@@ -12,7 +12,7 @@ pub(super) enum Manager {
     Launchd,
 }
 
-const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, and \
+const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
                           LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale-after-kind where that was not \
                           set and Tailscale is installed: to change them, run it again with every one the service \
                           should have. The daemon takes PATH from your login shell.";
@@ -160,9 +160,8 @@ impl Manager {
                     .status();
                 match enabled {
                     Ok(status) if status.success() => Ok(()),
-                    _ => Err("lingering is off, so systemd would stop the service when your last session ends, and \
-                              start it only when you log in again, and it could not be turned on: run `sudo loginctl \
-                              enable-linger \"$(id -un)\"`, then `lithiumd service install` again"
+                    _ => Err("Linux needs user lingering to keep services running after logout. Run `sudo loginctl \
+                              enable-linger \"$(id -un)\"` on that machine, then retry."
                         .to_owned()),
                 }
             }
@@ -172,11 +171,60 @@ impl Manager {
         }
     }
 
+    pub(super) fn enabled(self, name: &str) -> Result<bool, String> {
+        let mut command = match self {
+            Self::Systemd => {
+                let mut command = Command::new("systemctl");
+                command.args(["--user", "is-enabled", &unit(name)]);
+                command
+            }
+            Self::Launchd => {
+                let mut command = Command::new("launchctl");
+                command.args(["print-disabled", &domain()]);
+                command
+            }
+        };
+        let output =
+            command.stdin(Stdio::null()).output().map_err(|e| format!("Cannot check startup at login: {e}"))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        match self {
+            Self::Systemd => match text.trim() {
+                "enabled" => return Ok(true),
+                "disabled" | "masked" | "enabled-runtime" => return Ok(false),
+                _ => {}
+            },
+            Self::Launchd if output.status.success() && text.contains("disabled services") => {
+                // launchd only lists overrides. A plist in LaunchAgents starts by default.
+                let label = format!("\"{name}\"");
+                let state = text.lines().find_map(|line| {
+                    let (key, value) = line.split_once("=>")?;
+                    (key.trim() == label).then(|| value.trim())
+                });
+                match state {
+                    None | Some("enabled" | "false") => return Ok(true),
+                    Some("disabled" | "true") => return Ok(false),
+                    _ => {}
+                }
+            }
+            Self::Launchd => {}
+        }
+        Err("Cannot read startup at login from the service manager".into())
+    }
+
+    pub(super) fn set_enabled(self, name: &str, on: bool) -> Result<(), String> {
+        let action = if on { "enable" } else { "disable" };
+        let what = "change startup at login";
+        match self {
+            Self::Systemd => systemctl(what, &["--quiet", action, &unit(name)]),
+            Self::Launchd => ran(what, Command::new("launchctl").args([action, &target(name)])),
+        }
+    }
+
     pub(super) fn start(self, name: &str, file: &Path) -> Result<(), String> {
         match self {
             Self::Systemd => {
                 systemctl("read the units again", &["daemon-reload"])?;
-                systemctl("have the service start at login", &["--quiet", "enable", &unit(name)])?;
+                self.set_enabled(name, true)?;
                 self.restart(name, file)
             }
             // launchd reads an agent's file only as it takes the agent, so the agent is let go and taken again, from a
@@ -184,8 +232,7 @@ impl Manager {
             // run. An agent's command is not spared: `claude` ends every process the command started, whatever its
             // session, as it is stopped.
             Self::Launchd => {
-                // A `launchctl disable` the user made would have launchd refuse the agent.
-                _ = quietly(Command::new("launchctl").args(["enable", &target(name)]));
+                self.set_enabled(name, true)?;
                 let file = file.to_str().ok_or("the agent's path is not UTF-8")?;
                 let mut command = Command::new("/bin/sh");
                 command.args([
@@ -238,7 +285,7 @@ impl Manager {
             Self::Systemd => {
                 // systemd reads which links to take away from the unit's file, so the unit is disabled while it is
                 // there; once it has been read again without it, the running service is still known, to be stopped.
-                systemctl("have the service no longer start at login", &["--quiet", "disable", &unit(name)])?;
+                self.set_enabled(name, false)?;
                 removed()?;
                 systemctl("read the units again", &["daemon-reload"])?;
                 systemctl("stop the service", &["stop", &unit(name)])

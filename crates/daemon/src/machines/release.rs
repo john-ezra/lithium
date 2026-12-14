@@ -1,8 +1,8 @@
+use super::Machines;
 use super::exchange::{Answer, ExchangeFailure, Request};
-use super::{Machines, NOT_A_MEMBER};
 use lithium_protocol::edit_interface;
 use lithium_protocol::machines::UpdateOffer;
-use lithium_protocol::machines::{Channel, MachineKind, MachinesAnswer, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{Channel, MachinesAnswer, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{ItemId, RESTART_PENDING, ThreadId};
 use lithium_update::{Installer, next_release};
 use serde::{Deserialize, Serialize};
@@ -49,17 +49,7 @@ impl Machines {
         let Some(name) = machine else {
             return self.handle_release(action).await.map(|status| MachinesAnswer::Release { status });
         };
-        let (key, addresses) = {
-            let roster = self.roster()?;
-            let (entry, local) = roster.member(&name).ok_or(NOT_A_MEMBER)?;
-            if local.off {
-                return Err("Switched off here".into());
-            }
-            if entry.kind() == MachineKind::Controller {
-                return Err("Manage this controller on the machine itself".into());
-            }
-            (entry.key, entry.dialed_at())
-        };
+        let (key, addresses) = self.settings_target(&name)?;
         match self.ask(&key, addresses, &Request::Release { action }).await {
             Ok(Answer::Release { result }) => result.map(|status| MachinesAnswer::Release { status }),
             Ok(_) => Err("Update Lithium on that machine first".into()),

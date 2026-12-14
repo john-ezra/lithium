@@ -13,6 +13,10 @@ use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
+    pub fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
+        self.ask_group(MachinesRequest::Startup { machine, enabled })
+    }
+
     pub fn manage_release(&self, machine: Option<String>, action: crate::data::ReleaseAction) -> Ticket {
         self.ask_group(MachinesRequest::Release { machine, action })
     }
@@ -89,6 +93,14 @@ impl Daemons {
 
 /// As the commands of [`Daemons`] above.
 impl Link {
+    /// Earlier daemons do not report their startup mode.
+    pub async fn running_as_service(&mut self) -> io::Result<bool> {
+        match self.ask_group(MachinesRequest::Startup { machine: None, enabled: None }).await {
+            Response::Machines(MachinesResponse::Startup { managed, .. }) => Ok(managed),
+            _ => Err(answered_otherwise()),
+        }
+    }
+
     pub async fn make_pairing_code(&mut self, name: String) -> Response {
         self.ask_group(MachinesRequest::Allow { name }).await
     }

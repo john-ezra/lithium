@@ -17,7 +17,7 @@ This page does not describe what each view does. The interface does that itself:
 
 The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon).
 
-Either way puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
+Both routes provide `lithium` and `lithiumd`. The script offers to [run the daemon as a service](#running-as-a-service). With mise, run `lithiumd service install` yourself for automatic startup. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
 
 ### The install script
 
@@ -32,6 +32,8 @@ Either way puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service instal
 ```
 
 It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium` or `lithiumd` that it did not put there.
+
+On first install, press Enter to start the daemon now and at login or type `n` to start it manually. The prompt reads from the terminal even when the script comes from a pipe. Without a terminal or an answer, startup stays manual. For an unattended install, end the command with `| sh -s -- --service` to enable the service, including Linux user lingering, or `| sh -s -- --no-service` to skip it. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
 
 | Variable | What it sets |
 | --- | --- |
@@ -63,7 +65,7 @@ Run `lithium update` to fetch a newer build on the selected channel through the 
 
 Keep linked machines on compatible builds. A change to the protocol can interrupt connections until the other machines are updated too. Dev builds can change the protocol more than once before the next stable release.
 
-After installing, `lithium update` offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+After installing, `lithium update` offers to restart a managed daemon. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
 
 ## Running
 
@@ -277,7 +279,11 @@ To change keys, write rules in `keybindings.json` in the state directory. The fi
 
 ## Running as a service
 
-The daemon is meant to run from login on, whether or not an interface is open.
+Open **Settings > Environments**, choose this machine or a reachable member and toggle **Start at login**. Manage a controller locally. The change leaves the running daemon and its work alone. Turning startup off keeps the service definition and Linux user lingering intact. After a reboot, run `lithiumd` on that machine before connecting again. A remote change asks for confirmation before you give up that access.
+
+Turning startup on uses the saved service settings or creates a service from the running daemon if none exists. A foreground daemon stays in the foreground. The service takes over at the next login on macOS or when the user service manager next starts on Linux, usually at boot. To start it immediately, finish any active work, stop the foreground daemon and run `lithiumd service restart`.
+
+To install or replace the service explicitly, restart it or remove it, use these commands.
 
 ```sh
 lithiumd service install [--kind (controller | worker | both)]

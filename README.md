@@ -38,13 +38,11 @@ Install it:
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 ```
 
-The script puts `lithium` and `lithiumd` in `~/.local/bin`, and says so where that folder is not on your `PATH`. With it there, have the daemon run from login on:
+The script puts `lithium` and `lithiumd` in `~/.local/bin` and tells you if you need to add it to your `PATH`. On first install, press Enter to start Lithium now and automatically at login. Then run `lithium` to open the interface. On Linux this also enables user lingering, so your user services can keep running after logout.
 
-```sh
-lithiumd service install
-```
+Choose **No** to start `lithiumd` yourself and run `lithium` in another terminal. You can change **Start at login** under **Settings > Environments** for this machine or a reachable group member. Your current work keeps running.
 
-A fresh service runs locally until you choose a kind when pairing or give it a listening address. To choose at installation, run `lithiumd service install --kind worker`, `--kind controller` or `--kind both`. A controller never listens. A worker or a machine that does both listens on Tailscale by default where installed, so your other devices signed in as you can pair without a code and run agents here. See [Pairing machines](docs/TECHNICAL.md#pairing-machines).
+A fresh service runs locally until you choose a kind when pairing or give it a listening address. A controller never listens. A worker or a machine that does both listens on Tailscale by default where installed, so your other devices signed in as you can pair without a code and run agents here. See [Pairing machines](docs/TECHNICAL.md#pairing-machines).
 
 To join an existing group, press `Alt+,` on the new machine to open Settings. Choose **Environments** and **Join a group**, then pair with one member set to **Worker** or **Both**. The rest of the group appears automatically. **Online** means the machine has a live Lithium connection to at least one group member. Open its details to see which members it connects to.
 
@@ -60,7 +58,7 @@ versions_host_exclude = ["john-ezra/lithium"]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
 ```
 
-[Installing](docs/TECHNICAL.md#installing) in the technical documentation says where the script puts things, and what each of those settings is for.
+With mise, run `lithiumd service install` for automatic startup or `lithiumd` to start manually. See [Installing](docs/TECHNICAL.md#installing) for unattended installs and mise settings.
 
 ## Using it
 

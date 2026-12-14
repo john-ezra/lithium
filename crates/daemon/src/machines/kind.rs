@@ -56,9 +56,8 @@ impl Machines {
                 let kind = self.roster()?.of(&key).map_or(held, |kept| kept.entry.kind());
                 Ok(MachinesAnswer::Kind { machine: Some(name.to_owned()), kind })
             }
-            Ok(Answer::Linear(_) | Answer::Release { .. } | Answer::Unknown) | Err(ExchangeFailure::NotTaken) => {
-                Err(format!("{name} runs an earlier Lithium, which has no kinds"))
-            }
+            Ok(Answer::Linear(_) | Answer::Startup { .. } | Answer::Release { .. } | Answer::Unknown)
+            | Err(ExchangeFailure::NotTaken) => Err(format!("{name} runs an earlier Lithium, which has no kinds")),
             Err(ExchangeFailure::Unanswered | ExchangeFailure::Failed(_)) => Ok(MachinesAnswer::Unreachable {
                 reason: format!("{name} did not answer, so whether it took the kind is not known: ask it again"),
             }),

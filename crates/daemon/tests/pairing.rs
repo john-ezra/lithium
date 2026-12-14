@@ -41,6 +41,9 @@ impl<'a> Daemon<'a> {
                 .unwrap(),
         );
         let child = command
+            .env("HOME", path.home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env("LITHIUM_SERVICE", "lithium-test")
             .env("LITHIUM_HOME", path.home())
             .env("LITHIUM_SOCKET", &path.0)
             .env("LITHIUM_LISTEN", listen)
@@ -177,6 +180,40 @@ fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daem
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     (target, caller)
+}
+
+#[test]
+fn disabling_startup_remotely_preserves_the_service_and_never_stops_work() {
+    let (target, caller) = (SocketPath::new(), SocketPath::new());
+    let (manager, file, response) = if cfg!(target_os = "macos") {
+        (
+            "launchctl",
+            "Library/LaunchAgents/lithium-test.plist",
+            "disabled services = {\n \"lithium-test\" => disabled\n}",
+        )
+    } else {
+        ("systemctl", ".config/systemd/user/lithium-test.service", "disabled")
+    };
+    for path in [&target, &caller] {
+        let programs = path.without_providers();
+        let command = std::env::split_paths(&programs).next().unwrap().join(manager);
+        let script = format!("#!/bin/sh\necho \"$@\" >> \"$HOME/requests\"\necho '{response}'\n");
+        std::fs::write(&command, script).unwrap();
+        std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let file = target.home().join(file);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "existing settings").unwrap();
+    let (_target, controller) = paired(&target, &caller);
+    let off = MachinesRequest::Startup { machine: Some("Mac mini".into()), enabled: Some(false) };
+    assert!(matches!(controller.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
+    let requests = std::fs::read_to_string(target.home().join("requests")).unwrap();
+    assert!(requests.split_whitespace().any(|word| word == "disable"));
+    assert!(
+        !requests.split_whitespace().any(|word| matches!(word, "stop" | "restart" | "bootout" | "kickstart" | "--now"))
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "existing settings");
+    assert!(!caller.home().join("requests").exists());
 }
 
 fn thread_files(path: &SocketPath) -> Vec<String> {

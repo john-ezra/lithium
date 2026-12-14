@@ -9,6 +9,11 @@ use std::net::SocketAddr;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MachinesResponse {
+    Startup {
+        enabled: bool,
+        uses_linger: bool,
+        managed: bool,
+    },
     Release(crate::data::ReleaseStatus),
     /// `id` is the number [`crate::daemons::Daemons::revoke_pairing_code`] takes; `listening` is where the daemon
     /// listens now.
@@ -58,6 +63,9 @@ pub enum MachinesResponse {
 /// `Err` is why the connection the command was asked on gave no answer.
 pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
     let answered = match answer {
+        Ok(MachinesAnswer::Startup { enabled, uses_linger, managed }) => {
+            MachinesResponse::Startup { enabled, uses_linger, managed }
+        }
         Ok(MachinesAnswer::Release { status }) => MachinesResponse::Release(status),
         Ok(MachinesAnswer::Refused { reason }) => return Response::Refused(reason),
         Ok(MachinesAnswer::Code { id, code, seconds, listening }) => {

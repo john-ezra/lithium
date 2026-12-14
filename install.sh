@@ -3,6 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 #
+# On a first install, pass --service or --no-service to answer the login question without a terminal.
 # Given `upgrade`, as lithium update gives it, it moves an install it made to the newest release and leaves the
 # commands where they are.
 #
@@ -30,12 +31,35 @@ fetch() {
     esac
 }
 
+# The script itself can occupy stdin when piped from curl. Only an answer from the
+# terminal counts, including Enter for the default. EOF gives no permission.
+wants_service() {
+    case "$mode" in
+        --service) return 0 ;;
+        --no-service) return 1 ;;
+    esac
+    [ -t 2 ] && ( : </dev/tty ) 2>/dev/null || return 1
+    printf '\nA background service keeps agents working when you close Lithium.\n' >&2
+    case "$platform" in
+        linux-*) printf 'Linux user lingering lets all your user services keep running after logout.\n' >&2 ;;
+    esac
+    while true; do
+        printf 'Start Lithium now and automatically at login? [Y/n] ' >&2
+        IFS= read -r answer </dev/tty || return 1
+        case "$answer" in
+            '' | [Yy] | [Yy][Ee][Ss]) return 0 ;;
+            [Nn] | [Nn][Oo]) return 1 ;;
+        esac
+    done
+}
+
 # Nothing runs until the whole script has arrived, so one cut short in the pipe from curl does nothing.
 main() {
     mode=${1:-install}
+    [ "$#" -le 1 ] || fail "choose either --service or --no-service"
     case "$mode" in
-        install | upgrade) ;;
-        *) fail "takes upgrade or nothing, and was given $mode" ;;
+        install | upgrade | --service | --no-service) ;;
+        *) fail "expected --service, --no-service or upgrade, got $mode" ;;
     esac
 
     repository=john-ezra/lithium
@@ -115,9 +139,11 @@ main() {
         rm -rf "$staging"
         trap - EXIT
     fi
+    fresh=yes
+    [ ! -L "$versions/current" ] || fresh=no
     ln -sfn "$version" "$versions/current"
 
-    [ "$mode" = install ] || return 0
+    [ "$mode" != upgrade ] || return 0
     mkdir -p "$bin_dir"
     for command in lithium lithiumd; do
         [ -L "$bin_dir/$command" ] || ln -s "$versions/current/bin/$command" "$bin_dir/$command"
@@ -127,7 +153,28 @@ main() {
         *":$bin_dir:"*) ;;
         *) printf '%s is not on your PATH: add it, then open a new terminal.\n' "$bin_dir" ;;
     esac
-    printf 'lithiumd service install has the daemon run from login on, and lithium opens the interface.\n'
+    # A previous install (including through mise) can own the service. Reinstalling
+    # it would discard its settings and stop running work.
+    name=${LITHIUM_SERVICE:-lithiumd}
+    case "$platform" in
+        macos-*) service=$HOME/Library/LaunchAgents/$name.plist ;;
+        linux-*)
+            case "${XDG_CONFIG_HOME:-}" in
+                /*) config=$XDG_CONFIG_HOME ;;
+                *) config=$HOME/.config ;;
+            esac
+            service=$config/systemd/user/$name.service ;;
+    esac
+    if [ "$fresh" = no ] || [ -e "$service" ] || [ -L "$service" ]; then
+        printf 'Startup at login is unchanged.\n'
+    elif wants_service; then
+        "$bin_dir/lithiumd" service install ||
+            fail "the commands are installed. Check the error above, then retry with lithiumd service install"
+        printf 'Run lithium to open the interface.\n'
+    else
+        printf 'Start lithiumd manually, then run lithium in another terminal.\n'
+        printf 'To start automatically at login instead, run lithiumd service install.\n'
+    fi
 }
 
 main "$@"

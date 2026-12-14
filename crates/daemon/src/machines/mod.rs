@@ -54,6 +54,8 @@ const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 pub(crate) struct Machines {
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
+    // Keep the launch link before an upgrade moves it away from the running binary.
+    launcher: Result<PathBuf, String>,
     updates: release::Updates,
     list: ListSender,
     lifetime: Duration,
@@ -130,6 +132,7 @@ impl Machines {
         Self {
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
+            launcher: crate::service::launcher(),
             updates: release::Updates::default(),
             list,
             lifetime: CODE_LIFETIME,
@@ -173,6 +176,7 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
@@ -217,6 +221,36 @@ impl Machines {
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
+    }
+
+    async fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Result<MachinesAnswer, String> {
+        let answer = match machine {
+            None => self.own_startup(enabled).await,
+            Some(name) => {
+                let (key, addresses) = self.settings_target(&name)?;
+                self.ask(&key, addresses, &exchange::Request::Startup { enabled })
+                    .await
+                    .map_err(|_| "No reply. Refresh to check startup at login.")?
+            }
+        };
+        match answer {
+            exchange::Answer::Startup { result, uses_linger, managed } => {
+                result.map(|enabled| MachinesAnswer::Startup { enabled, uses_linger, managed })
+            }
+            _ => Err("Update Lithium on that machine first".into()),
+        }
+    }
+
+    async fn own_startup(&self, enabled: Option<bool>) -> exchange::Answer {
+        let launcher = self.launcher.clone();
+        let result = tokio::task::spawn_blocking(move || crate::service::startup(launcher, enabled))
+            .await
+            .unwrap_or_else(|_| Err("Could not check startup at login".into()));
+        exchange::Answer::Startup {
+            result,
+            uses_linger: cfg!(target_os = "linux"),
+            managed: crate::service::running_as_service(),
+        }
     }
 
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {

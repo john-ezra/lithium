@@ -116,6 +116,14 @@ impl Update {
         if let Err(error) = self.note_restart_pending(version) {
             println!("Cannot note that a restart is due, for lithium update to ask again: {error}.");
         }
+        // A foreground daemon can have a service enabled for its next login. Restarting
+        // that service would leave the old process using files we are about to remove.
+        if let Ok(mut link) = Link::connect_for_machines(socket).await
+            && matches!(link.running_as_service().await, Ok(false))
+        {
+            println!("Finish active work, stop the foreground daemon and start lithiumd again to run {version}.");
+            return false;
+        }
         println!("Restarting the daemon ends every turn under way and every process in its threads' terminals.");
         let question = format!("Restart the daemon now, so that it runs {version}?");
         match &self.consent {

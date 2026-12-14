@@ -30,6 +30,7 @@ use std::net::{IpAddr, SocketAddr};
 #[derive(Debug, PartialEq, Eq)]
 pub enum MachinesPageChoice {
     Back,
+    Startup(bool),
     /// Sent by the page through its context, its answer awaited under the ticket it is sent with.
     Ask(Asked),
 }
@@ -90,6 +91,7 @@ enum Row {
     Open(Destination),
     Kind,
     Reachable,
+    Startup,
     Code(u64),
     Switch(Switch),
     ByCode,
@@ -130,7 +132,8 @@ enum Switch {
     Remove,
 }
 
-const SWITCHES: [Switch; 3] = [Switch::On, Switch::Kind, Switch::Remove];
+const MEMBER_ROWS: [Row; 4] =
+    [Row::Switch(Switch::On), Row::Switch(Switch::Kind), Row::Startup, Row::Switch(Switch::Remove)];
 
 const REACHES: [ReachableBy; 2] = [ReachableBy::Code, ReachableBy::Tailscale];
 
@@ -147,13 +150,14 @@ enum MachinesPrompt {
     TurnOff(Switch, Asked),
     /// Of this machine, or of a member by its name.
     Controller(Option<String>),
+    Startup(bool),
     Revoke(u64, String),
 }
 
 impl MachinesPrompt {
     /// Whether it is a question to confirm, where the others take what is typed.
     fn confirms(&self) -> bool {
-        matches!(self, Self::TurnOff(..) | Self::Controller(_) | Self::Revoke(..))
+        matches!(self, Self::TurnOff(..) | Self::Controller(_) | Self::Startup(_) | Self::Revoke(..))
     }
 }
 
@@ -161,6 +165,12 @@ impl MachinesPrompt {
 struct Code {
     id: u64,
     code: PairingCode,
+}
+
+enum Startup {
+    Pending(Ticket, bool),
+    Known { enabled: bool, uses_linger: bool },
+    Failed(String),
 }
 
 pub struct MachinesPage {
@@ -179,6 +189,7 @@ pub struct MachinesPage {
     /// All from the one message that carries them, so what is shown of this machine never disagrees.
     reachable: Option<Reachability>,
     opened: Option<Destination>,
+    startup: Option<Startup>,
     tailnet: Option<Result<Vec<TailnetDevice>, String>>,
     /// Waits apart from `waiting`, as Tailscale may be slow to answer and nothing else on the page waits on it.
     listing: Option<Ticket>,
@@ -234,6 +245,7 @@ impl MachinesPage {
             listing: None,
             cursor: None,
             opened: None,
+            startup: None,
             choosing: None,
             pairing: None,
             refused: None,
@@ -252,6 +264,7 @@ impl MachinesPage {
     pub fn open(&mut self) -> Option<MachinesPageChoice> {
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
         (self.choosing, self.refused, self.pairing) = (None, None, None);
+        self.startup = None;
         self.cursor = self.group.as_ref().map(initial_row);
         self.view.visible(true);
         Some(MachinesPageChoice::Ask(Asked::Refresh))
@@ -262,11 +275,10 @@ impl MachinesPage {
     fn listed(&mut self, group: MachinesListed) {
         self.code.take_if(|made| !group.codes.iter().any(|code| code.id == made.id));
         let listed = |name: &str| group.members.iter().find(|member| member.name == name);
-        if let (Some((MachinesPrompt::TurnOff(..), _)), Some(Destination::Member(name))) = (&self.asking, &self.opened)
+        if let (Some((MachinesPrompt::TurnOff(..) | MachinesPrompt::Startup(_), _)), Some(Destination::Member(name))) =
+            (&self.asking, &self.opened)
         {
-            let unchanged = |(now, before): (&Member, &Member)| {
-                SWITCHES.into_iter().all(|switch| is_on(now, switch) == is_on(before, switch))
-            };
+            let unchanged = |(now, before): (&Member, &Member)| now.off == before.off;
             if !listed(name).zip(self.member(name)).is_some_and(unchanged) {
                 self.asking = None;
                 let said = format!("{name} changed meanwhile, so nothing was done: ask again of what shows now.");
@@ -304,6 +316,7 @@ impl MachinesPage {
 
     pub fn daemon_lost(&mut self) {
         self.code = None;
+        self.startup = None;
         self.pairing = None;
         (self.reachable, self.choosing, self.refused) = (None, None, None);
         self.keeping_cursor(|page| page.lost = true);
@@ -383,7 +396,7 @@ impl MachinesPage {
             return;
         }
         if answer.is_ok() && matches!(asked, Asked::Pair { .. } | Asked::PairTailnet(_)) {
-            self.opened = None;
+            self.back();
             self.cursor = Some(Row::Open(Destination::Add));
         }
         let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", shown_reason(app, reason)), true);
@@ -405,6 +418,7 @@ impl MachinesPage {
                 None
             }
             (Asked::Switch { name, on }, Ok(MachinesResponse::Switched { told, not_told })) => {
+                self.startup = None;
                 self.settling = !self.listed_since_asked;
                 Some((machines::switched(&name, on, told, not_told), false))
             }
@@ -467,7 +481,12 @@ impl MachinesPage {
             () if key.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if key.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
             () if key.kind == KeyEventKind::Repeat => {}
-            () if key.matches("r") => return Some(MachinesPageChoice::Ask(Asked::Refresh)),
+            () if key.matches("r") => {
+                if !matches!(self.startup, Some(Startup::Pending(..))) {
+                    self.startup = None;
+                }
+                return Some(MachinesPageChoice::Ask(Asked::Refresh));
+            }
             () if self.busy() => {}
             () if key.matches("p") || key.matches("a") => {
                 if matches!(self.opened, Some(Destination::Member(_))) {
@@ -495,6 +514,17 @@ impl MachinesPage {
                     let name = self.unused().find(|code| code.id == id).map(|code| code.name.clone());
                     self.asking = name.map(|name| (MachinesPrompt::Revoke(id, name), String::new()));
                 }
+                Some(Row::Startup) => match self.startup {
+                    Some(Startup::Known { enabled, uses_linger }) => {
+                        if (enabled && self.shown_member().is_some()) || (!enabled && uses_linger) {
+                            self.asking = Some((MachinesPrompt::Startup(!enabled), String::new()));
+                        } else {
+                            return Some(MachinesPageChoice::Startup(!enabled));
+                        }
+                    }
+                    Some(Startup::Failed(_)) => self.startup = None,
+                    _ => {}
+                },
                 Some(Row::Switch(switch)) => return self.turn(switch),
                 Some(Row::Open(destination)) => {
                     self.opened = Some(destination);
@@ -523,6 +553,8 @@ impl MachinesPage {
 
     fn back(&mut self) -> Option<MachinesPageChoice> {
         let Some(destination) = self.opened.take() else { return Some(MachinesPageChoice::Back) };
+        self.startup = None;
+        self.asking = None;
         self.cursor = Some(Row::Open(destination));
         None
     }
@@ -599,20 +631,22 @@ impl MachinesPage {
     /// asked it.
     fn typed(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let (asking, typed) = self.asking.as_mut()?;
-        let confirmed = match asking {
-            MachinesPrompt::TurnOff(_, off) => Some(off.clone()),
-            MachinesPrompt::Controller(machine) => {
-                Some(Asked::SetKind { machine: machine.clone(), kind: MachineKind::Controller })
-            }
-            MachinesPrompt::Revoke(id, _) => Some(Asked::Revoke(*id)),
-            _ => None,
-        };
-        if let Some(confirmed) = confirmed {
+        if asking.confirms() {
             if key.kind == KeyEventKind::Repeat {
                 return None;
             }
-            self.asking = None;
-            return key.matches("ctrl+y").then(|| self.ask(confirmed));
+            if !key.matches("ctrl+y") {
+                self.asking = None;
+                return None;
+            }
+            let confirmed = match self.asking.take()?.0 {
+                MachinesPrompt::Startup(on) => return Some(MachinesPageChoice::Startup(on)),
+                MachinesPrompt::TurnOff(_, off) => off,
+                MachinesPrompt::Controller(machine) => Asked::SetKind { machine, kind: MachineKind::Controller },
+                MachinesPrompt::Revoke(id, _) => Asked::Revoke(id),
+                _ => unreachable!("only a confirmation"),
+            };
+            return Some(self.ask(confirmed));
         }
         match key.code {
             KeyCode::Escape => self.asking = None,
@@ -638,7 +672,10 @@ impl MachinesPage {
                     MachinesPrompt::Allowed => {
                         return self.pair(Asked::Allow(typed.to_owned()));
                     }
-                    MachinesPrompt::TurnOff(..) | MachinesPrompt::Controller(_) | MachinesPrompt::Revoke(..) => {
+                    MachinesPrompt::TurnOff(..)
+                    | MachinesPrompt::Controller(_)
+                    | MachinesPrompt::Startup(_)
+                    | MachinesPrompt::Revoke(..) => {
                         unreachable!("a question is confirmed before")
                     }
                 };
@@ -700,9 +737,9 @@ impl MachinesPage {
             }
             Some(Destination::Here) => {
                 let codes = self.unused().map(|code| Row::Code(code.id));
-                [Row::Kind, Row::Reachable].into_iter().chain(codes).collect()
+                [Row::Kind, Row::Reachable, Row::Startup].into_iter().chain(codes).collect()
             }
-            Some(Destination::Member(_)) => SWITCHES.into_iter().map(Row::Switch).collect(),
+            Some(Destination::Member(_)) => MEMBER_ROWS.to_vec(),
             Some(Destination::Add) => {
                 let Some(available) = &self.tailnet else { return Vec::new() };
                 let devices = available
@@ -723,6 +760,10 @@ impl MachinesPage {
                     Switch::On | Switch::Kind => "switch off",
                 };
                 return vec![Hint::own("ctrl+y", turns), Hint::own("any other key", "keeps it")];
+            }
+            Some((MachinesPrompt::Startup(on), _)) => {
+                let action = if *on { "enable startup" } else { "disable startup" };
+                return vec![Hint::own("ctrl+y", action), Hint::own("any other key", "cancel")];
             }
             Some((MachinesPrompt::Controller(_), _)) => {
                 return vec![Hint::own("ctrl+y", "make it a controller"), Hint::own("any other key", "keeps it")];
@@ -762,6 +803,11 @@ impl MachinesPage {
                 Some(Row::Reachable) => {
                     self.reachable.as_ref().is_some_and(|said| said.kind != MachineKind::Controller).then_some("choose")
                 }
+                Some(Row::Startup) => match self.startup {
+                    Some(Startup::Known { enabled, .. }) => Some(if enabled { "turn off" } else { "turn on" }),
+                    Some(Startup::Failed(_)) => Some("retry"),
+                    _ => None,
+                },
                 Some(Row::Code(_)) => Some("revoke"),
                 Some(Row::Open(_)) => Some("open"),
                 Some(Row::Device(_) | Row::ByCode) => Some("pair"),
@@ -781,6 +827,19 @@ impl MachinesPage {
             MachinesPrompt::Code(address) => format!("Pairing code from {address}: "),
             MachinesPrompt::Name(address, _) => format!("Name to know {address} by: "),
             MachinesPrompt::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
+            MachinesPrompt::Startup(on) => {
+                let name =
+                    self.shown_member().map_or_else(|| "this machine".into(), |member| one_line(app, &member.name));
+                return Some(if *on {
+                    format!(
+                        "Start Lithium at login on {name}? Linux user lingering lets all services for this account keep running after logout."
+                    )
+                } else {
+                    format!(
+                        "Turn off startup at login on {name}? After reboot you may need to start lithiumd on {name} before you can reconnect."
+                    )
+                });
+            }
             MachinesPrompt::Controller(None) => {
                 return Some(
                     "Make this machine a controller? Its daemon stops listening, and the other machines of its group \
@@ -1009,6 +1068,7 @@ impl MachinesPage {
             let label = format!("    {}", pad(app, "Dialed by the group at", LABEL));
             lines.add(None, &[(label, muted), (dialed, None)], None);
         }
+        self.startup_line(lines, LABEL);
         for listed in self.unused() {
             let chosen = Some(self.cursor == Some(Row::Code(listed.id)));
             let name = one_line(app, &listed.name);
@@ -1177,7 +1237,11 @@ impl MachinesPage {
             lines.said(&unreached, 0);
         }
         lines.text("");
-        for switch in SWITCHES {
+        for row in MEMBER_ROWS {
+            let Row::Switch(switch) = row else {
+                self.startup_line(lines, 24);
+                continue;
+            };
             let (title, value, means) = match switch {
                 Switch::On => {
                     let (value, means) = match is_on(member, switch) {
@@ -1199,6 +1263,35 @@ impl MachinesPage {
             lines.add(Some(chosen), &parts, None);
             lines.on(Mark::Row(Row::Switch(switch)));
         }
+    }
+
+    fn startup_line(&self, lines: &mut Lines, width: usize) {
+        let (state, hint) = match &self.startup {
+            Some(Startup::Known { enabled: true, .. }) => ("On", ""),
+            Some(Startup::Known { enabled: false, .. }) => ("Off", "Start lithiumd manually after reboot"),
+            Some(Startup::Pending(_, true)) => ("Saving…", ""),
+            Some(Startup::Failed(_)) => ("Unavailable", ""),
+            _ if self.lost => ("Unknown", ""),
+            _ => ("Checking…", ""),
+        };
+        let label = pad(lines.app, "Start at login", width);
+        let parts = [(label, None), (state.into(), None), (hint.into(), Some(lines.theme.muted))];
+        lines.add(Some(self.cursor == Some(Row::Startup)), &parts, None);
+        lines.on(Mark::Row(Row::Startup));
+        if let Some(Startup::Failed(reason)) = &self.startup {
+            lines.said(&shown_reason(lines.app, reason), 4);
+        }
+    }
+
+    fn request_startup(&mut self, enabled: Option<bool>, cx: &mut dyn Context) {
+        let machine = match &self.opened {
+            Some(Destination::Here) => None,
+            Some(Destination::Member(name)) => Some(name.clone()),
+            _ => return,
+        };
+        let ticket = cx.daemons().startup(machine, enabled);
+        cx.hear(ticket);
+        self.startup = Some(Startup::Pending(ticket, enabled.is_some()));
     }
 
     fn availability(&self, theme: Theme, status: Availability) -> Part {
@@ -1402,6 +1495,10 @@ impl MachinesPage {
     pub fn chose(&mut self, chosen: Option<MachinesPageChoice>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match chosen {
             Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
+            Some(MachinesPageChoice::Startup(on)) => {
+                self.request_startup(Some(on), around);
+                DialogOutcome::Took
+            }
             Some(MachinesPageChoice::Ask(asked)) => {
                 self.send(asked, around);
                 DialogOutcome::Took
@@ -1414,7 +1511,17 @@ impl MachinesPage {
 /// It owns no command, and hears what it asked of the group.
 impl Feature for MachinesPage {
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
-        if let Answer::Response(response) = answer {
+        if matches!(self.startup, Some(Startup::Pending(pending, _)) if pending == ticket) {
+            let result = match answer {
+                Answer::Response(response) => answered(response),
+                Answer::Dropped => Err("No reply. Refresh to check startup at login.".into()),
+            };
+            self.startup = Some(match result {
+                Ok(MachinesResponse::Startup { enabled, uses_linger, .. }) => Startup::Known { enabled, uses_linger },
+                Ok(_) => Startup::Failed(NOT_ASKED.into()),
+                Err(reason) => Startup::Failed(reason),
+            });
+        } else if let Answer::Response(response) = answer {
             self.answered(app, ticket, response, cx);
         }
     }
@@ -1435,6 +1542,9 @@ impl Feature for MachinesPage {
         if reached && let Some(reachable) = cx.daemons().reachability().cloned() {
             self.reached(reachable);
         }
+        if !self.lost && self.startup.is_none() {
+            self.request_startup(None, cx);
+        }
         listed || reached
     }
 }
@@ -1450,6 +1560,7 @@ impl Dialog for MachinesPage {
 
     fn hidden(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
         self.opened = None;
+        self.startup = None;
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {

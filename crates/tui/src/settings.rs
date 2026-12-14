@@ -138,9 +138,19 @@ impl Section {
                 &["defaults", "project settings", "model", "new thread", "setup", "script", "worktree", "command"]
             }
             Section::SourceControl => &["linear", "issues", "tracker", "api key", "teams"],
-            Section::Environments => {
-                &["machines", "availability", "online", "connections", "pair", "link", "allow", "tailscale"]
-            }
+            Section::Environments => &[
+                "machines",
+                "start at login",
+                "startup",
+                "service",
+                "availability",
+                "online",
+                "connections",
+                "pair",
+                "link",
+                "allow",
+                "tailscale",
+            ],
             Section::Archive => &["archived", "unarchive"],
         }
     }

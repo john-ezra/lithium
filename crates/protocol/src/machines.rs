@@ -101,6 +101,8 @@ pub enum ConnectionHello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    /// Read with None or set the named machine's startup at login. No running daemon is stopped.
+    Startup { machine: Option<String>, enabled: Option<bool> },
     /// A machine manages its own release. None names this machine.
     Release { machine: Option<String>, action: ReleaseAction },
     /// Good once and for five minutes. Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`]
@@ -150,6 +152,12 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Startup {
+        enabled: bool,
+        uses_linger: bool,
+        /// Whether a service restart would replace the current daemon. Independent of the next login.
+        managed: bool,
+    },
     Release {
         status: ReleaseStatus,
     },

@@ -5,7 +5,7 @@
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
-use super::{Machines, lock};
+use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
@@ -24,6 +24,9 @@ use tokio::task::JoinSet;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
+    Startup {
+        enabled: Option<bool>,
+    },
     Release {
         action: ReleaseAction,
     },
@@ -40,6 +43,11 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
+    Startup {
+        result: Result<bool, String>,
+        uses_linger: bool,
+        managed: bool,
+    },
     Release {
         result: Result<ReleaseStatus, String>,
     },
@@ -192,6 +200,18 @@ impl Machines {
         }
     }
 
+    pub(super) fn settings_target(&self, name: &str) -> Result<(PublicKey, Vec<SocketAddr>), String> {
+        let roster = self.roster()?;
+        let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
+        if local.off {
+            return Err("Switched off here".into());
+        }
+        if entry.kind() == MachineKind::Controller {
+            return Err("Manage this controller on the machine itself".into());
+        }
+        Ok((entry.key, entry.dialed_at()))
+    }
+
     /// A member yet to be given the present roster is given it first, over the same connection, so that it holds every
     /// member this daemon names in what it asks.
     pub(super) async fn ask(
@@ -276,19 +296,20 @@ impl Machines {
                     Ok(Ok(None)) => None,
                     Ok(Err(_)) | Err(_) => return,
                 };
+            if matches!(request, Some(Request::Release { .. } | Request::Startup { .. })) {
+                let allowed = self.roster().is_ok_and(|roster| {
+                    roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
+                });
+                if !allowed {
+                    return;
+                }
+            }
             let answered = match request {
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
                 }
-                Some(Request::Release { action }) => {
-                    let allowed = self.roster().is_ok_and(|roster| {
-                        roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
-                    });
-                    if !allowed {
-                        return;
-                    }
-                    Ok(Answer::Release { result: self.handle_release(action).await })
-                }
+                Some(Request::Release { action }) => Ok(Answer::Release { result: self.handle_release(action).await }),
+                Some(Request::Startup { enabled }) => Ok(self.own_startup(enabled).await),
                 Some(Request::SetKind { kind }) => {
                     if self.roster().is_ok_and(|roster| roster.is_member(&caller)) {
                         self.answer_kind(GroupConnection { stream, transport, caller }, kind);
