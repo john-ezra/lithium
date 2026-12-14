@@ -49,9 +49,6 @@ impl Machines {
         let Some(name) = machine else {
             return self.handle_release(action).await.map(|status| MachinesAnswer::Release { status });
         };
-        if matches!(action, ReleaseAction::Check | ReleaseAction::Install { .. }) {
-            return Err("Updates must be run on this machine".into());
-        }
         let (key, addresses) = {
             let roster = self.roster()?;
             let (entry, local) = roster.member(&name).ok_or(NOT_A_MEMBER)?;
@@ -67,7 +64,8 @@ impl Machines {
             Ok(Answer::Release { result }) => result.map(|status| MachinesAnswer::Release { status }),
             Ok(_) => Err("Update Lithium on that machine first".into()),
             Err(ExchangeFailure::NotTaken) => Err("Connection refused".into()),
-            Err(_) => Err("No reply. Refresh to check this machine.".into()),
+            // A restart drops the exchange. Let the client verify the running version.
+            Err(_) => Ok(MachinesAnswer::Unreachable { reason: "No reply. Refresh to check this machine.".into() }),
         }
     }
 

@@ -363,7 +363,8 @@ impl Settings {
         }
         (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
-        (section == Section::Updates).then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
+        (section == Section::Updates && self.updates.refresh_on_entry())
+            .then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
     }
 
     pub fn choose(&mut self, act: Act) {
@@ -500,7 +501,7 @@ impl Settings {
         if homing.is_none_or(|held| held.homes.is_empty()) {
             self.homing = None;
         }
-        let lines = self.lines(app, held);
+        let lines = self.lines(app, held, inside);
         self.refused = held
             .projects
             .iter()
@@ -578,7 +579,7 @@ impl Settings {
         draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &theme);
     }
 
-    fn lines(&self, app: &App, held: &SettingsValues) -> Vec<Line> {
+    fn lines(&self, app: &App, held: &SettingsValues, inside: usize) -> Vec<Line> {
         let choice = |act: Act, name: &str, said: String, chosen: bool| Line::Choice {
             mark: Mark::Act(act),
             name: name.to_owned(),
@@ -646,7 +647,7 @@ impl Settings {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
             }
-            Some(Section::Updates) => self.updates.lines(app, &mut lines),
+            Some(Section::Updates) => self.updates.lines(app, &mut lines, inside),
             Some(Section::Providers) => {
                 let accounts = held.accounts.iter().map(|account| one_line(app, &account.name)).collect::<Vec<_>>();
                 let accounts = if accounts.is_empty() { "None yet".to_owned() } else { accounts.join(", ") };

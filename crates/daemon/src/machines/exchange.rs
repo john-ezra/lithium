@@ -287,9 +287,6 @@ impl Machines {
                     if !allowed {
                         return;
                     }
-                    if matches!(action, ReleaseAction::Check | ReleaseAction::Install { .. }) {
-                        return;
-                    }
                     Ok(Answer::Release { result: self.handle_release(action).await })
                 }
                 Some(Request::SetKind { kind }) => {
@@ -361,7 +358,13 @@ impl Connection {
             send(&mut self.stream, &mut self.transport, request).await?;
             receive::<Answer>(&mut self.stream, &mut self.transport).await
         };
-        match tokio::time::timeout(ANSWERED_WITHIN, asked).await {
+        // Checking can make two GitHub requests. Installing also downloads the archive.
+        let within = match request {
+            Request::Release { action: ReleaseAction::Install { .. } } => std::time::Duration::from_secs(600),
+            Request::Release { action: ReleaseAction::Check } => std::time::Duration::from_secs(90),
+            _ => ANSWERED_WITHIN,
+        };
+        match tokio::time::timeout(within, asked).await {
             Ok(Ok(Some(answer))) => Ok(answer),
             Ok(Ok(None)) | Err(_) => Err(ExchangeFailure::Unanswered),
             Ok(Err(error)) => Err(ExchangeFailure::Failed(error)),
