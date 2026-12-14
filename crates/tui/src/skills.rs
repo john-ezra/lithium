@@ -3,11 +3,12 @@
 
 use lithium_client::data::{Attachment, Input, Item, ItemKind, ItemState};
 use opentui::syntax::tree_sitter::{Node, Parser};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct Loaded {
-    pub names: BTreeSet<String>,
+    pub files: BTreeMap<String, Option<String>>,
 }
 
 impl Loaded {
@@ -25,33 +26,45 @@ impl Loaded {
         }
         match &item.input {
             Some(Input::Command { command: Attachment::Inline { text, .. } }) if text.contains("SKILL.md") => {
-                let paths = read_paths(text);
-                let names = paths.iter().filter_map(|path| skill_folder(path));
-                self.names.extend(names.filter(|name| !read_error(&item.attachments, name)).map(str::to_owned));
-            }
-            Some(Input::Tool { input: Attachment::Inline { text, .. } }) => {
-                if let Some(name) = tool_skill(&item.text, text) {
-                    self.names.insert(name);
+                for path in read_paths(text) {
+                    if let Some(name) = skill_folder(&path)
+                        && !read_error(&item.attachments, name)
+                    {
+                        let file = self.files.entry(name.to_owned()).or_default();
+                        if !path.contains('$') {
+                            *file = Some(path);
+                        }
+                    }
                 }
             }
+            Some(Input::Tool { input: Attachment::Inline { text, .. } }) => self.observe_tool(&item.text, text),
             _ => {}
         }
     }
-}
 
-fn tool_skill(title: &str, input: &str) -> Option<String> {
-    let tool = title.split_whitespace().next()?;
-    if tool != "Skill" && !input.contains("SKILL.md") {
-        return None;
+    fn observe_tool(&mut self, title: &str, input: &str) {
+        let tool = title.split_whitespace().next();
+        if tool != Some("Skill") && !input.contains("SKILL.md") {
+            return;
+        }
+        let Ok(fields) = serde_json::from_str::<serde_json::Value>(input) else { return };
+        let path = match tool {
+            Some("Skill") => {
+                if let Some(name) = fields["skill"].as_str().map(str::trim).filter(|name| !name.is_empty()) {
+                    self.files.entry(name.to_owned()).or_default();
+                }
+                return;
+            }
+            Some("Read") => fields["file_path"].as_str(),
+            Some("View" | "view_file") => fields["AbsolutePath"].as_str(),
+            _ => None,
+        };
+        if let Some(path) = path
+            && let Some(name) = skill_folder(path)
+        {
+            self.files.insert(name.to_owned(), Some(path.to_owned()));
+        }
     }
-    let fields: serde_json::Value = serde_json::from_str(input).ok()?;
-    let name = match tool {
-        "Skill" => fields["skill"].as_str()?.trim(),
-        "Read" => skill_folder(fields["file_path"].as_str()?)?,
-        "View" | "view_file" => skill_folder(fields["AbsolutePath"].as_str()?)?,
-        _ => return None,
-    };
-    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn skill_folder(path: &str) -> Option<&str> {
@@ -73,6 +86,18 @@ fn read_error(output: &[Attachment], name: &str) -> bool {
     })
 }
 
+// Only the thread's daemon knows its home directory.
+fn shell_path(folder: &Path, path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("$HOME/").or_else(|| path.strip_prefix("${HOME}/")) {
+        return PathBuf::from(format!("~/{rest}"));
+    }
+    match path {
+        "~" | "$HOME" | "${HOME}" => PathBuf::from("~"),
+        _ if path.starts_with("~/") => PathBuf::from(path),
+        _ => folder.join(path),
+    }
+}
+
 fn read_paths(command: &str) -> Vec<String> {
     // Codex wraps the script in the user's shell. Its quotes belong to the wrapper.
     let outer = shlex::split(command);
@@ -86,7 +111,7 @@ fn read_paths(command: &str) -> Vec<String> {
         _ => command,
     };
     if !script.contains([';', '|', '&', '<', '>', '\n', '(', ')']) {
-        return simple_read(script).unwrap_or_default();
+        return simple_read(script, Path::new(""));
     }
     let mut parser = Parser::new();
     let mut paths = Vec::new();
@@ -94,8 +119,9 @@ fn read_paths(command: &str) -> Vec<String> {
         && let Some(tree) = parser.parse(script, None)
     {
         let root = tree.root_node();
+        let mut folder = PathBuf::new();
         for statement in root.named_children(&mut root.walk()) {
-            collect_reads(statement, script, &mut paths);
+            collect_reads(statement, script, &mut folder, &mut paths);
         }
     }
     paths
@@ -103,22 +129,26 @@ fn read_paths(command: &str) -> Vec<String> {
 
 // Stay at the top level so that examples, here-documents and conditional bodies are never treated as calls.
 // Only the last statement has a known exit status. Earlier && chains may have stopped at their first command.
-fn collect_reads(mut statement: Node<'_>, script: &str, paths: &mut Vec<String>) {
+fn collect_reads(mut statement: Node<'_>, script: &str, folder: &mut PathBuf, paths: &mut Vec<String>) {
     let last = statement.next_named_sibling().is_none();
+    let mut commands = Vec::new();
     while statement.kind() == "list" {
         if statement.child(1).is_none_or(|op| op.kind() != "&&") {
             return;
         }
         if last && let Some(right) = statement.named_child(1) {
-            collect_read(right, script, paths);
+            commands.push(right);
         }
         let Some(left) = statement.named_child(0) else { return };
         statement = left;
     }
-    collect_read(statement, script, paths);
+    // Apply directory changes in execution order before resolving a relative read.
+    for command in std::iter::once(statement).chain(commands.into_iter().rev()) {
+        collect_read(command, script, folder, paths);
+    }
 }
 
-fn collect_read(statement: Node<'_>, script: &str, paths: &mut Vec<String>) {
+fn collect_read(statement: Node<'_>, script: &str, folder: &mut PathBuf, paths: &mut Vec<String>) {
     let reader = match statement.kind() {
         "command" => statement,
         "pipeline" => match statement.named_child(0) {
@@ -128,15 +158,29 @@ fn collect_read(statement: Node<'_>, script: &str, paths: &mut Vec<String>) {
         _ => return,
     };
     let command = &script[reader.byte_range()];
-    if command.contains("SKILL.md")
-        && !reader.has_error()
-        && let Some(read) = simple_read(command)
+    if statement.kind() == "command"
+        && command.starts_with("cd")
+        && let Some(words) = shlex::split(command)
+        && let [program, directory] = words.as_slice()
+        && program == "cd"
     {
-        paths.extend(read);
+        *folder = shell_path(folder, directory);
+    }
+    if command.contains("SKILL.md") && !reader.has_error() {
+        paths.extend(simple_read(command, folder));
     }
 }
 
-fn simple_read(script: &str) -> Option<Vec<String>> {
+fn simple_read(script: &str, folder: &Path) -> Vec<String> {
+    read_arguments(script)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| path.ends_with("/SKILL.md"))
+        .map(|path| shell_path(folder, &path).to_string_lossy().into_owned())
+        .collect()
+}
+
+fn read_arguments(script: &str) -> Option<Vec<String>> {
     if script.contains(unquoted("<>`()*?")) {
         return None;
     }
@@ -195,6 +239,11 @@ mod tests {
     use super::*;
     use crate::testing::{THREAD, inline};
     use lithium_protocol::{ItemId, Thread, ThreadEvent};
+    use std::collections::BTreeSet;
+
+    fn names(thread: &Thread) -> BTreeSet<String> {
+        Loaded::from_items(&thread.items).files.into_keys().collect()
+    }
 
     #[test]
     fn compound_commands_count_reads_but_skip_examples_fallbacks_and_missing_files() {
@@ -216,7 +265,8 @@ cd project && sed -n '1,40p' skills/four/SKILL.md""#,
         thread.apply(&ThreadEvent::ItemCompleted { item, at: None });
 
         let expected = ["one", "two", "three", "four"].map(str::to_owned);
-        assert_eq!(Loaded::from_items(&thread.items).names, BTreeSet::from(expected));
+        assert_eq!(names(&thread), BTreeSet::from(expected));
+        assert_eq!(Loaded::from_items(&thread.items).files["four"].as_deref(), Some("project/skills/four/SKILL.md"));
     }
 
     #[test]
@@ -230,10 +280,7 @@ cd project && sed -n '1,40p' skills/four/SKILL.md""#,
         thread.apply(&ThreadEvent::InputGiven { item, input: Input::Command { command } });
         thread.apply(&ThreadEvent::ItemCompleted { item, at: None });
 
-        assert_eq!(
-            Loaded::from_items(&thread.items).names,
-            BTreeSet::from(["review".into(), "writing".into(), "{one,two}".into()])
-        );
+        assert_eq!(names(&thread), BTreeSet::from(["review", "writing", "{one,two}"].map(str::to_owned)));
     }
 
     #[test]
@@ -259,7 +306,6 @@ cd project && sed -n '1,40p' skills/four/SKILL.md""#,
                 ThreadEvent::ItemFailed { item, at: None }
             });
         }
-        let loaded = Loaded::from_items(&thread.items);
-        assert_eq!(loaded.names, BTreeSet::from(["design".to_owned(), "review".to_owned(), "writing".to_owned()]));
+        assert_eq!(names(&thread), BTreeSet::from(["design", "review", "writing"].map(str::to_owned)));
     }
 }

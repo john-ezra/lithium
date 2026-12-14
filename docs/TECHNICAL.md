@@ -159,7 +159,9 @@ A daemon run as a service takes these from the service, not from the shell, as [
 
 ## Skills loaded
 
-In Settings (Alt+,), open General and choose Show loaded skills. The details column lists each skill once across the thread, including earlier turns after compaction. This starts off and applies to all threads on this interface, even when tool calls are hidden in chat.
+The details column shows loaded skills by default. It lists each skill once across the thread, including earlier turns after compaction, even when tool calls are hidden in chat. Click a skill with a known path or select it with the arrow keys and press Enter to read its current `SKILL.md` beside the thread. Dimmed names have no known path.
+
+In Settings (Alt+,), open General and choose Hide loaded skills or Show loaded skills. The choice applies to all threads on this interface. Upgrades keep saved settings, including the previous default of Hide.
 
 The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
 

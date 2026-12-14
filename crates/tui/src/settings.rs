@@ -618,7 +618,7 @@ impl Settings {
                 }));
                 lines.push(Line::Heading("Skills in thread details".to_owned()));
                 lines.push(Line::Said("Lists skills the agent opened through tool calls.".to_owned()));
-                let skills = [(false, "Hide loaded skills", "The default"), (true, "Show loaded skills", "")];
+                let skills = [(true, "Show loaded skills", "The default"), (false, "Hide loaded skills", "")];
                 lines.extend(skills.map(|(show, name, said)| {
                     choice(Act::LoadedSkills(show), name, said.to_owned(), held.loaded_skills == show)
                 }));

@@ -1045,6 +1045,7 @@ impl Screen {
                     self.run(app, command);
                 }
             }
+            details::DetailsAction::Skill(id) => self.open_file(app, id, None),
             details::DetailsAction::PullRequest(id) => self.open_pull_request(app, id),
             details::DetailsAction::PreviousAgents => self.run(app, Command::PreviousAgents),
             details::DetailsAction::MoreAgents(group) => {

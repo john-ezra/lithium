@@ -1,5 +1,5 @@
 //! `interface.json` in the state directory holds `threads_column` and `details_column`, in `every_project` whether the
-//! list shows a folder for each project, in `loaded_skills` whether details list skills (off by default),
+//! list shows a folder for each project, in `loaded_skills` whether details list skills (on by default),
 //! in `update_channel` the local release choice (Stable by default),
 //! in `readable_line_length` whether a thread keeps to the lane, in `panes` the panes of each thread that has
 //! companions, under the identifier of the start that made it, and in `last_project` the project the user last sent a
@@ -30,7 +30,7 @@ struct InterfaceFile {
     details_column: bool,
     #[serde(default)]
     every_project: bool,
-    #[serde(default)]
+    #[serde(default = "on")]
     loaded_skills: bool,
     #[serde(default)]
     update_channel: Channel,
@@ -75,7 +75,7 @@ impl Default for InterfaceFile {
             threads_column: true,
             details_column: true,
             every_project: false,
-            loaded_skills: false,
+            loaded_skills: true,
             update_channel: Channel::Stable,
             readable_line_length: true,
             panes: Map::new(),
