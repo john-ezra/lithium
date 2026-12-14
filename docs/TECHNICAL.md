@@ -141,6 +141,8 @@ A worktree an agent asks for, for a task it delegates or a thread it launches, r
 
 In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
 
+Use `comment_on_issue` to post a new comment. To edit one, call `read_issue` and pass the same issue key or URL, the comment’s `id` as `commentId` and the full replacement Markdown as `body` to `update_issue_comment`. The issue must belong to a team selected for the project. Linear decides whether the connected account can edit the comment.
+
 Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.
 
 Agents can inspect both directions of an issue link with `list_issue_relations`. Use `set_issue_relation` to add or remove a link. For example, when A must finish before B, use A as `key`, B as `otherKey` and `blocks` as the relation. Both teams must be selected for the Lithium project. Remove an existing link explicitly before changing its kind or direction.

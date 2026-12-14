@@ -74,7 +74,7 @@ impl Api<'_> {
         if status == 429 || has_code("RATELIMITED") {
             return Err(Refusal { reason: Reason::RateLimited, detail: "Linear's rate limit was reached.".to_owned() });
         }
-        if status == 401 || status == 403 || has_code("AUTHENTICATION_ERROR") {
+        if status == 401 || has_code("AUTHENTICATION_ERROR") {
             return Err(Refusal { reason: Reason::Unauthenticated, detail: "Linear rejected the API key.".to_owned() });
         }
         if matches!(text, Err(ureq::Error::Timeout(_))) {
@@ -83,6 +83,9 @@ impl Api<'_> {
         if let Some(first) = errors.first() {
             let said = first["message"].as_str().map(str::trim).filter(|said| !said.is_empty());
             return Err(Refusal::failed(said.unwrap_or("Linear refused the request.")));
+        }
+        if status == 403 {
+            return Err(Refusal::failed("Linear denied permission for this request."));
         }
         match answer.and_then(|mut answer| answer.get_mut("data").map(Value::take)) {
             Some(data) if (200..300).contains(&status) && data.is_object() => Ok(data),

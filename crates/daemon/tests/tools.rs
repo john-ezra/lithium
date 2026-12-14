@@ -1227,10 +1227,13 @@ fn linear_answer(body: &Value) -> Value {
             };
             json!({"issues": {"nodes": [issue], "pageInfo": {"hasNextPage": false, "endCursor": null}}})
         }
-        "Issue" => {
+        "Issue" | "IssueComment" => {
             let identifier = variables["id"].as_str().unwrap();
             let (team, number) = identifier.split_once('-').unwrap();
             let mut issue = linear_issue(team, number.parse().unwrap(), "2026-11-03T00:00:00.000Z");
+            if operation == "IssueComment" {
+                return json!({"data":{"issue":issue,"comment":{"issue":{"id":"issue-eng-7"}}}});
+            }
             issue["description"] = json!("What is wrong.");
             issue["team"]["states"] = json!({"nodes": [
                 {"id": "state-done", "name": "Done", "type": "completed", "position": 0},
@@ -1298,6 +1301,7 @@ fn linear_answer(body: &Value) -> Value {
         }
         "IssueRelationCreate" => json!({"issueRelationCreate":{"success":true}}),
         "IssueRelationDelete" => json!({"issueRelationDelete":{"success":true}}),
+        "CommentUpdate" => json!({"commentUpdate": {"success": true}}),
         "CommentCreate" => json!({"commentCreate": {"success": true}}),
         other => panic!("the stand-in for Linear was asked {other}"),
     };
@@ -1320,6 +1324,36 @@ async fn issue_tool(bridge: &mut Bridged, name: &str, arguments: Value) -> Value
     let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
     assert_eq!(answer["result"]["isError"], false, "{name}: {answer}");
     answer["result"]["structuredContent"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_edit_only_reaches_linear_for_its_own_issue_in_a_selected_team() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let bind = |teams| LinearAsk::Bind { project: thread.project, teams };
+    linear_ask(&mut client, bind(vec!["OPS".into()])).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let text = "    reviewed\n\n[change](https://example.org/commit/123)";
+    let args = |key| json!({"key":key, "commentId":"eng-comment", "body":text});
+    for key in ["ENG-7", "OPS-1"] {
+        let request = json!({"name":"update_issue_comment","arguments":args(key)});
+        assert_eq!(bridge.ask("tools/call", request).await["result"]["isError"], true);
+    }
+    linear_ask(&mut client, bind(vec!["OPS".into(), "ENG".into()])).await;
+    issue_tool(&mut bridge, "update_issue_comment", args("ENG-7")).await;
+    let requests = asked.lock().unwrap();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|(_, b)| b["query"].as_str().unwrap().starts_with("mutation"))
+        .map(|(_, b)| &b["variables"])
+        .collect();
+    assert_eq!(writes, [&json!({"id":"eng-comment","input":{"body":text}})]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

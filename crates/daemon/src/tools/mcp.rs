@@ -94,6 +94,7 @@ const TOOLS: &[Tool] = &[
     issues::CREATE,
     issues::UPDATE,
     issues::COMMENT,
+    issues::UPDATE_COMMENT,
     issues::SET_STATE,
     issues::RELATIONS,
     issues::SET_RELATION,

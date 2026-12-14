@@ -257,12 +257,17 @@ fn team_issue(api: &Api, team: &str, key: &str) -> Result<Value, Refusal> {
     let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
     // One comment, not none: Linear refuses a page of none.
     let issue = api.issue(&identifier, 1)?.ok_or_else(Refusal::not_found)?;
+    require_team(&issue, team)?;
+    Ok(issue)
+}
+
+fn require_team(issue: &Value, team: &str) -> Result<(), Refusal> {
     let (team, theirs) = (team.trim().to_uppercase(), issue["team"]["key"].as_str().unwrap_or_default());
     if theirs != team {
         let id = issue["identifier"].as_str().unwrap_or_default();
         return Err(Refusal::failed(format!("{id} belongs to Linear team {theirs}, not {team}.")));
     }
-    Ok(issue)
+    Ok(())
 }
 
 pub(crate) struct Fields {
@@ -360,6 +365,27 @@ pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields) -> Result
 pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str) -> Result<(), Refusal> {
     let issue = team_issue(api, team, key)?;
     api.comment(issue["id"].as_str().unwrap_or_default(), body)
+}
+
+pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, body: &str) -> Result<(), Refusal> {
+    let key = identifier(key).ok_or_else(Refusal::not_found)?;
+    // Comment IDs are global, and a comment may have fallen off the first page since it was read.
+    let query = "query IssueComment($id: String!, $commentId: String!) {
+        issue(id: $id) { id identifier team { key } }
+        comment(id: $commentId) { issue { id } }
+    }";
+    let data = api.call(query, json!({"id": key, "commentId": comment}))?;
+    let issue = &data["issue"];
+    let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
+    require_team(issue, team)?;
+    if data["comment"]["issue"]["id"] != id {
+        return Err(Refusal::failed("This comment does not belong to the requested issue."));
+    }
+    let query = "mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
+        commentUpdate(id: $id, input: $input) { success }
+    }";
+    let data = api.call(query, json!({"id": comment, "input": {"body": body}}))?;
+    super::api::applied(&data["commentUpdate"])
 }
 
 pub(crate) fn set_state(api: &Api, team_key: &str, key: &str, state: &str) -> Result<(), Refusal> {

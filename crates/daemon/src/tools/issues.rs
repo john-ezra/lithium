@@ -146,18 +146,38 @@ pub(super) const UPDATE: Tool = Tool {
     call: update,
 };
 
+fn comment_properties() -> Map<String, Value> {
+    let mut properties = target_properties();
+    properties.insert("body".to_owned(), json!({"type": "string", "minLength": 1, "maxLength": BODY_LIMIT}));
+    properties
+}
+
 pub(super) const COMMENT: Tool = Tool {
     name: "comment_on_issue",
     title: "Comment on issue",
     description: "Post a comment on an issue.",
-    input: || {
-        let mut properties = target_properties();
-        properties.insert("body".to_owned(), json!({"type": "string", "minLength": 1, "maxLength": BODY_LIMIT}));
-        object(properties, &["body"])
-    },
+    input: || object(comment_properties(), &["body"]),
     access: Access::Acts,
     open_world: true,
     call: comment,
+};
+
+pub(super) const UPDATE_COMMENT: Tool = Tool {
+    name: "update_issue_comment",
+    title: "Edit issue comment",
+    description: "Replace an existing comment on an issue by key or URL. Read the latest comment with read_issue first \
+                  and send its full Markdown body with your changes.",
+    input: || {
+        let mut properties = comment_properties();
+        properties.insert(
+            "commentId".into(),
+            json!({"type":"string","minLength":1,"maxLength":128,"description":"Comment ID from read_issue."}),
+        );
+        object(properties, &["commentId", "body"])
+    },
+    access: Access::Acts,
+    open_world: true,
+    call: update_comment,
 };
 
 pub(super) const SET_STATE: Tool = Tool {
@@ -582,22 +602,43 @@ fn create(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     })
 }
 
+fn comment_body(arguments: &Map<String, Value>) -> Result<&str, Failure> {
+    let text = arguments.get("body").and_then(Value::as_str).unwrap_or_default();
+    if text.is_empty() || text.chars().count() > BODY_LIMIT {
+        return Err(invalid(format!("`body` must be a string of 1 to {BODY_LIMIT} characters.")));
+    }
+    if text.trim().is_empty() {
+        return Err(operation_failed("comment", "A comment needs some text."));
+    }
+    Ok(text)
+}
+
 fn comment(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
-        let text = match arguments.get("body") {
-            Some(Value::String(text)) if !text.is_empty() && text.chars().count() <= BODY_LIMIT => text.clone(),
-            _ => return Err(invalid(format!("`body` must be a string of 1 to {BODY_LIMIT} characters."))),
-        };
+        let text = comment_body(arguments)?;
         let target = resolve(linear, context, arguments)?;
         if !target.writable {
             return Err(read_only("comment"));
         }
-        if text.trim().is_empty() {
-            return Err(operation_failed("comment", "A comment needs some text."));
+        let api = linear.api(&context.connected()?.key);
+        issues::comment(&api, &target.team, &target.key, text).map_err(|refusal| refused("comment", refusal))?;
+        Ok(target.identity())
+    })
+}
+
+fn update_comment(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
+    calling(caller, arguments, |linear, context, arguments| {
+        let text = comment_body(arguments)?;
+        let id = trimmed(arguments, "commentId", 128)?.ok_or_else(|| invalid("Pass a commentId from read_issue."))?;
+        let target = resolve(linear, context, arguments)?;
+        if !target.writable || Some(target.project) != context.project {
+            return Err(read_only("updateComment"));
         }
         let api = linear.api(&context.connected()?.key);
-        issues::comment(&api, &target.team, &target.key, &text).map_err(|refusal| refused("comment", refusal))?;
-        Ok(target.identity())
+        issues::update_comment(&api, &target.team, &target.key, &id, text).map_err(|r| refused("updateComment", r))?;
+        let mut said = target.identity();
+        said["commentId"] = json!(id);
+        Ok(said)
     })
 }
 
