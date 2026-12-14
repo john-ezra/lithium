@@ -26,7 +26,7 @@ A background service on each machine keeps work running when you close Lithium's
 
 Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The release needs no compiler or npm.
 
-**Only controlling other machines?** You can skip this table. Otherwise, put the tools you use on the `PATH` of the machine doing the work before starting Lithium.
+You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs). Install only the tools you use on each machine. If you only control other machines from here, skip this table.
 
 | To use | You'll need |
 | --- | --- |

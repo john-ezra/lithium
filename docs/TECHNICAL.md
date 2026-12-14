@@ -25,11 +25,11 @@ The script offers to [run the daemon as a service](#running-as-a-service). With 
 
 A controller needs the local daemon and terminal interface. It can use the agents, repositories and pull requests on other machines without installing their tools locally.
 
-On each machine that runs agents, make sure the daemon can find the [tools you use](../README.md#installing) on its `PATH`. Sign in to the agents you use there (`codex`, `agy` or `claude`). Claude Code also needs `node` to run Lithium's adapter, even when `claude` is a native executable.
+You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Codex (`codex`) and Antigravity (`agy`) directly. For Claude Code it needs both `claude` and `node`. Node runs Lithium's adapter even when `claude` is a native executable.
 
 Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
 
-If Lithium cannot find a program, check the machine running the thread. A [login service](#running-as-a-service) reads the login shell's `PATH` at startup. If you change that path, finish any running work before restarting the daemon.
+The daemon looks for these programs on its `PATH`. You can add a program to a directory already on that path without restarting Lithium. If you add a directory to `PATH`, finish any running work before restarting the daemon. A [login service](#running-as-a-service) reads your login shell's `PATH` at startup.
 
 ### The install script
 
