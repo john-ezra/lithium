@@ -1001,7 +1001,7 @@ impl Page {
         self.footer.show(app, left, vec![button], room);
         let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
         let host = key(Command::Host);
-        let shows_machine = model.on() != Machine::HERE || model.run_on().len() > 1;
+        let shows_machine = model.on() != Machine::HERE || model.can_change_host();
         let (mut left, mut right) = (Vec::new(), Vec::new());
         if shows_machine {
             left.extend(label(&model.machine_name(model.on()), theme.muted, "", host.clone(), 0));

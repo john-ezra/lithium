@@ -72,6 +72,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let strategy = object(&arguments, "workspaceStrategy")?;
         let message = text(&arguments, "message", MESSAGE_LIMIT)?.filter(|message| !message.trim().is_empty());
         let key = text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
+        caller.daemon.machines.standing().require_host().map_err(invalid)?;
         let parent = caller.thread(caller.thread)?;
         let held = caller.held()?;
         let project = number(&arguments, "projectId", 0)?.map(|id| ProjectId(id as u64));

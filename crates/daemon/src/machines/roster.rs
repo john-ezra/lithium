@@ -81,7 +81,7 @@ impl Entry {
     }
 
     /// Where members found it comes first.
-    pub fn found_or_listening(&self) -> Vec<SocketAddr> {
+    pub fn dialed_at(&self) -> Vec<SocketAddr> {
         let particular = self.listens.at.iter().filter(|address| !address.ip().is_unspecified());
         let mut dialed = self.found.at.clone();
         dialed.extend(particular.filter(|address| !self.found.at.contains(address)));
@@ -93,11 +93,6 @@ impl Entry {
     pub fn kind(&self) -> MachineKind {
         let listens_nowhere = self.listens.stamp > 0 && self.listens.at.is_empty();
         if self.kind.stamp == 0 && listens_nowhere { MachineKind::Controller } else { self.kind.is }
-    }
-
-    /// Empty for a controller, which listens nowhere.
-    pub fn dialed_at(&self) -> Vec<SocketAddr> {
-        if self.kind() == MachineKind::Controller { Vec::new() } else { self.found_or_listening() }
     }
 
     fn take(&mut self, theirs: Self) {

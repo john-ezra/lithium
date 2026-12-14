@@ -219,12 +219,10 @@ impl Machines {
         self.0.borrow().named.len() > 1
     }
 
-    /// The machines no new thread starts on unless the user picks one: each that is a controller or a worker, while
-    /// this machine links to another. Only this machine is ever the controller, since it links to none.
+    /// Machines that cannot host a new conversation.
     pub fn avoided(&self) -> Vec<Machine> {
         let registry = self.0.borrow();
-        let several = registry.named.len() > 1;
-        let avoided = registry.named.iter().filter(|held| several && held.kind != MachineKind::Both);
+        let avoided = registry.named.iter().filter(|held| !held.kind.is_both());
         avoided.map(|held| held.machine).collect()
     }
 
@@ -234,7 +232,10 @@ impl Machines {
         self.is_of(machine, MachineKind::Worker)
     }
 
-    /// Whether it is a controller, which no other machine reaches, so that what it keeps shows only on it.
+    pub fn hosts_projects(&self, machine: Machine) -> bool {
+        self.is_of(machine, MachineKind::Both)
+    }
+
     pub fn is_controller(&self, machine: Machine) -> bool {
         self.is_of(machine, MachineKind::Controller)
     }

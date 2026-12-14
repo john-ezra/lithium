@@ -2,7 +2,7 @@
 //! what that machine last told. The kinds of two machines alone decide whether the agents of one may work on the other.
 
 use super::exchange::{Answer, ExchangeFailure, Request};
-use super::{Machines, NOT_A_MEMBER};
+use super::{Machines, NOT_A_MEMBER, Standing};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer};
 
 /// Why the agents of one machine may not work on another.
@@ -23,6 +23,25 @@ pub(crate) fn agent_work(own: MachineKind, there: MachineKind) -> Result<(), NoA
     }
 }
 
+impl Standing {
+    pub(crate) fn takes_work(self) -> bool {
+        self.kind != MachineKind::Controller
+    }
+
+    pub(crate) fn require_work(self) -> Result<(), String> {
+        self.takes_work()
+            .then_some(())
+            .ok_or_else(|| "This machine is a controller. Choose a machine that runs work.".into())
+    }
+
+    pub(crate) fn require_host(self) -> Result<(), String> {
+        self.kind
+            .is_both()
+            .then_some(())
+            .ok_or_else(|| "Choose a machine set to Both to host projects and start conversations.".into())
+    }
+}
+
 impl Machines {
     /// `machine` is a member by its name, or this machine where `None`.
     pub(super) async fn set_kind(&self, machine: Option<&str>, kind: MachineKind) -> Result<MachinesAnswer, String> {
@@ -30,30 +49,13 @@ impl Machines {
             self.set_own_kind(kind).await?;
             return Ok(MachinesAnswer::Kind { machine: None, kind: self.reachability().0.kind });
         };
-        let (key, off, addresses, held) = {
-            let roster = self.roster()?;
-            let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
-            (entry.key, local.off, entry.dialed_at(), entry.kind())
-        };
-        let on_itself = format!("its kind is set on {name} itself, from its machines page or with lithium pair --kind");
-        if held == MachineKind::Controller {
-            return Err(format!("{name} is a controller, which no machine can dial: {on_itself}"));
-        }
-        if off {
-            return Err(format!(
-                "{name} is switched off on this machine, so it is not asked: switch it on first, from the machines \
-                 page or with lithium pair --switch-on"
-            ));
-        }
-        if addresses.is_empty() {
-            return Err(format!("{name} cannot be dialed, as the group knows nowhere it listens: {on_itself}"));
-        }
+        let (key, addresses) = self.settings_target(name)?;
         match self.ask(&key, addresses, &Request::SetKind { kind }).await {
             Ok(Answer::Roster(members)) => {
                 self.take(key, members)?;
                 // Told even where nothing changed, so that whoever asked hears how it stands.
                 self.changed.send_replace(());
-                let kind = self.roster()?.of(&key).map_or(held, |kept| kept.entry.kind());
+                let kind = self.roster()?.of(&key).ok_or(NOT_A_MEMBER)?.entry.kind();
                 Ok(MachinesAnswer::Kind { machine: Some(name.to_owned()), kind })
             }
             Ok(Answer::Linear(_) | Answer::Startup { .. } | Answer::Release { .. } | Answer::Unknown)

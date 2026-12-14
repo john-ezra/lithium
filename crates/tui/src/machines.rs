@@ -34,7 +34,7 @@ Manage machines:
 
 Kinds: controller (send), worker (receive), both
 Modes: code, tailscale
-By default, worker and both let your Tailscale devices pair without a code.";
+By default, all kinds let your Tailscale devices pair without a code.";
 
 const LINK_SCHEME: &str = "lithium://";
 
@@ -150,7 +150,7 @@ impl PairCommand {
 
 pub const THIS_MACHINE: &str = "This machine";
 
-/// Follows the member's name. As a controller, and a member that never said where it listens.
+/// Follows the member's name. For a member with no known address.
 pub const CANNOT_BE_DIALED: &str = "cannot be dialed";
 
 pub fn kind_name(kind: MachineKind) -> &'static str {
@@ -164,26 +164,15 @@ pub fn kind_name(kind: MachineKind) -> &'static str {
 /// What the machine asked to set its kind answered, which is its kind as it then stands.
 pub fn kind_set(machine: Option<&str>, asked: MachineKind, kind: MachineKind) -> Result<String, String> {
     let name = machine.map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
-    let controller = format!(
-        "{name} is a controller now: its daemon listens nowhere, each link another machine held to it has ended, and \
-         no agent may be delegated to it."
-    );
-    match (kind == asked, kind, machine) {
-        (false, ..) => Err(format!("{name} could not keep the change, and is still {}", a_kind(kind))),
-        (true, MachineKind::Controller, None) => {
-            Ok(format!("{controller} A new thread starts on another machine of its group unless this one is picked."))
-        }
-        (true, MachineKind::Controller, Some(_)) => {
-            Ok(format!("{controller} Its kind is changed from now on only on {name} itself."))
-        }
-        (true, MachineKind::Worker, _) => Ok(format!(
-            "{name} is a worker now: the agents of every other machine of its group may work on it, its own agents \
-             work on no other machine, and new conversations start elsewhere."
-        )),
-        (true, MachineKind::Both, _) => {
-            Ok(format!("{name} is both now: it sends and takes work, and listens where configured."))
-        }
+    if kind != asked {
+        return Err(format!("{name} could not keep the change and is still {}", a_kind(kind)));
     }
+    let work = match kind {
+        MachineKind::Controller => "sends work and hosts no projects",
+        MachineKind::Worker => "takes delegated work and hosts no projects",
+        MachineKind::Both => "sends and takes work and can host projects",
+    };
+    Ok(format!("{name} is {} now. It {work}.", a_kind(kind)))
 }
 
 fn a_kind(kind: MachineKind) -> &'static str {
@@ -295,7 +284,6 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
     match word {
         "code" => Ok(ReachableBy::Code),
         "tailscale" => Ok(ReachableBy::Tailscale),
-        "nobody" => Err("use 'lithium pair --kind controller' to stop accepting connections".to_owned()),
         _ => Err("lithium pair --reachable-by takes code or tailscale".to_owned()),
     }
 }
@@ -311,20 +299,12 @@ pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[Soc
         ReachableBy::Code => "pairing requires a code",
         ReachableBy::Tailscale => "your devices signed in to Tailscale as you can pair without a code",
     });
-    let controller = "This machine is a controller. It can connect to other machines but accepts no incoming work.";
-    match (kind, pairing) {
-        (MachineKind::Controller, None) => controller.to_owned(),
-        (MachineKind::Controller, Some(pairing)) => {
-            format!("{controller} If you choose worker or both, {pairing}.")
-        }
-        (MachineKind::Worker | MachineKind::Both, None) => format!(
-            "This machine is {} but has no listener. Choose controller to send work only, or choose worker or both \
-             with Tailscale installed or LITHIUM_LISTEN set.",
+    match pairing {
+        None => format!(
+            "This machine is {}. To accept connections, set lithium pair --reachable-by code or tailscale.",
             a_kind(kind)
         ),
-        (MachineKind::Worker | MachineKind::Both, Some(pairing)) => {
-            format!("This machine is {} and {pairing}. {listens}", a_kind(kind))
-        }
+        Some(pairing) => format!("This machine is {} and {pairing}. {listens}", a_kind(kind)),
     }
 }
 
@@ -351,39 +331,32 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
     Ok(PairCommand::PairTailnet { device: device.to_owned(), name, port })
 }
 
-fn prompt_kind(allow: bool) -> Result<MachineKind, String> {
+fn prompt_kind() -> Result<MachineKind, String> {
     use std::io::IsTerminal;
-    let choices = if allow { "worker or both" } else { "controller, worker or both" };
+    let choices = "controller, worker or both";
     if !std::io::stdin().is_terminal() {
         return Err(format!("choose this machine's kind with --kind followed by {choices}"));
     }
     eprintln!("How will you use this machine?");
-    if !allow {
-        eprintln!("  controller   Send work only, never listen");
-    }
+    eprintln!("  controller   Send work only");
     eprintln!("  worker       Receive delegated work only");
     eprintln!("  both         Send and receive work");
-    eprintln!("Worker and both allow your Tailscale devices to pair without a code by default.");
+    eprintln!("All kinds allow your Tailscale devices to pair without a code by default.");
     eprint!("This machine ({choices}): ");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).map_err(|error| error.to_string())?;
     Ok(line.trim().parse()?)
 }
 
-async fn prepare_pairing(link: &mut Link, requested: Option<MachineKind>, allow: bool) -> Result<(), String> {
+async fn prepare_pairing(link: &mut Link, requested: Option<MachineKind>) -> Result<(), String> {
     let MachinesResponse::Reachability { needs_kind, kind, .. } = answered(link.read_reachability().await)? else {
         return Err(NOT_ASKED.to_owned());
     };
     let chosen = match requested {
         Some(kind) => kind,
-        None if needs_kind => prompt_kind(allow)?,
+        None if needs_kind => prompt_kind()?,
         None => kind,
     };
-    if allow && chosen == MachineKind::Controller {
-        return Err(
-            "a controller cannot accept a pairing. Make a code on the other machine and enter it here".to_owned()
-        );
-    }
     if requested.is_some() || needs_kind {
         let MachinesResponse::Kind { machine: None, kind: now } = answered(link.set_kind(None, chosen).await)? else {
             return Err(NOT_ASKED.to_owned());
@@ -396,7 +369,7 @@ async fn prepare_pairing(link: &mut Link, requested: Option<MachineKind>, allow:
 pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Path) -> Result<String, String> {
     let mut link = Link::connect_for_machines(path).await.map_err(|error| error.to_string())?;
     if command.pairs() {
-        prepare_pairing(&mut link, kind, matches!(command, PairCommand::Allow(_))).await?;
+        prepare_pairing(&mut link, kind).await?;
     }
     let answer = answered(command.clone().ask(&mut link).await)?;
     match (command, answer) {
@@ -437,7 +410,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::SetKind { machine: None, kind: asked }, MachinesResponse::Kind { machine: None, kind }) => {
             let set = kind_set(None, asked, kind)?;
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, by, listening, .. } if kind != MachineKind::Controller => {
+                MachinesResponse::Reachability { kind, by, listening, .. } => {
                     Ok(format!("{set}\n{}", reachability(kind, by, &listening)))
                 }
                 _ => Ok(set),
@@ -453,7 +426,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
                 MachinesResponse::Reachability { needs_kind: true, .. } if members.is_empty() => {
                     Ok("This machine is local only. Choose its kind when pairing.".to_owned())
                 }
-                MachinesResponse::Reachability { kind, .. } => Ok(kinds_listed(kind, &members)),
+                MachinesResponse::Reachability { kind, needs_kind, .. } => Ok(kinds_listed(kind, needs_kind, &members)),
                 _ => Err(NOT_ASKED.to_owned()),
             }
         }
@@ -476,8 +449,12 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
     }
 }
 
-fn kinds_listed(here: MachineKind, members: &[Member]) -> String {
-    let mut listed = format!("This machine is {}.", a_kind(here));
+fn kinds_listed(here: MachineKind, needs_kind: bool, members: &[Member]) -> String {
+    let mut listed = if needs_kind {
+        format!("Choose a kind for this machine. It currently acts as {}.", a_kind(here))
+    } else {
+        format!("This machine is {}.", a_kind(here))
+    };
     if !members.is_empty() {
         listed += "\nThe other machines of its group, each as the group last heard it from that machine:";
         let names: Vec<String> = members.iter().map(|member| printable_line(&member.name)).collect();
@@ -585,7 +562,7 @@ fn tailnet_listed(devices: &[TailnetDevice]) -> String {
     if devices.is_empty() {
         listed += "\n    no device";
     } else if devices.iter().any(|device| device.member.is_none()) {
-        listed += "\nUse lithium pair --tailscale <device> to pair with a machine set to worker or both.";
+        listed += "\nUse lithium pair --tailscale <device> to pair with a machine accepting connections.";
     }
     listed
 }

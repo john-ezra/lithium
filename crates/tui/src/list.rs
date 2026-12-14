@@ -976,7 +976,7 @@ impl List {
     }
 
     /// Each project once, by its home, with the checkouts of its repository beside it, in the list's order. Where
-    /// machines that are sat at each keep the repository as a project, each is one, and the checkouts go with the
+    /// several hosts each keep the repository as a project, each is one, and the checkouts go with the
     /// first. Checkouts with no project to be seen come under their folder's name. `up` says whether a machine is
     /// reachable.
     pub fn in_settings(&self, app: &App, up: &dyn Fn(Machine) -> bool) -> Vec<ProjectHeld> {
@@ -1009,7 +1009,7 @@ impl List {
     }
 
     /// Where the home of the group's project `of` could be, or, with none, of its checkouts: each machine that keeps
-    /// the repository as a project, and each that is sat at and has a checkout of it. Empty where that leaves nothing
+    /// the repository as a project, and each eligible host with a checkout. Empty where that leaves nothing
     /// to choose.
     fn homes_offered(
         &self,
@@ -1021,8 +1021,12 @@ impl List {
         if group.key == GroupKey::NoProject {
             return Vec::new();
         }
-        let sat_at = group.checkouts().iter().filter(|(at, _)| !self.machines.is_worker(at.machine));
-        let places: Vec<&(ProjectAt, &Project)> = group.homes().iter().chain(sat_at).collect();
+        let places: Vec<_> = group
+            .homes()
+            .iter()
+            .chain(group.checkouts())
+            .filter(|(at, _)| self.machines.hosts_projects(at.machine))
+            .collect();
         if places.len() < 2 && of.is_some() {
             return Vec::new();
         }
@@ -1061,8 +1065,7 @@ impl List {
         inside: usize,
         unreached: bool,
     ) -> Option<Vec<String>> {
-        let alone = self.machines.is_controller(to.machine);
-        let said = self.home_plan(of, to)?.asked(&|machine| self.machines.name(machine), unreached, alone);
+        let said = self.home_plan(of, to)?.asked(&|machine| self.machines.name(machine), unreached);
         Some(said.iter().flat_map(|said| wrapped(app, &one_line(app, said), inside)).collect())
     }
 
@@ -1736,14 +1739,14 @@ impl List {
         }
     }
 
-    /// With none up, this one alone, so that what is typed is refused as unsent.
     fn can_add_on(&self) -> Vec<Machine> {
-        let mut up: Vec<Machine> =
-            self.machines.all().into_iter().filter(|machine| !self.down.contains_key(machine)).collect();
+        let mut up: Vec<Machine> = self
+            .machines
+            .all()
+            .into_iter()
+            .filter(|machine| !self.down.contains_key(machine) && !self.machines.is_controller(*machine))
+            .collect();
         up.sort_by_cached_key(|machine| (*machine != Machine::HERE, self.machines.name(*machine).to_lowercase()));
-        if up.is_empty() {
-            up.push(Machine::HERE);
-        }
         up
     }
 
@@ -1755,6 +1758,11 @@ impl List {
 
     fn choose_machine(&mut self, key: &KeyEvent, at: Machine) -> Option<ListChoice> {
         let (machines, place) = self.machine_choices(at);
+        if machines.is_empty() {
+            self.asking = None;
+            self.say("No machine is available to add a folder.".into());
+            return None;
+        }
         let by = match () {
             () if key.matches("enter") => {
                 self.ask_folder(machines[place], ADD_FROM);
@@ -3094,7 +3102,8 @@ impl Feature for List {
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
             (Command::AddProject, _) => match self.can_add_on()[..] {
                 [only] => self.ask_folder(only, ADD_FROM),
-                _ => self.asking = Some(ListPrompt::Machine(Machine::HERE)),
+                [] => self.say("No machine is available to add a folder.".into()),
+                [first, ..] => self.asking = Some(ListPrompt::Machine(first)),
             },
             (Command::Rename, Some(Spot::Project(key))) => {
                 let list = self.copy.read();

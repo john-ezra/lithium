@@ -81,9 +81,7 @@ impl HomePlan {
         self.from.iter().copied().chain(self.others.iter().map(|(at, _)| *at))
     }
 
-    /// The question, then what choosing does, a sentence each. `unreached` says some machine of the group is not
-    /// reachable, and `alone` that the machine chosen is a controller, which no other machine reaches.
-    pub fn asked(&self, name: &dyn Fn(Machine) -> String, unreached: bool, alone: bool) -> Vec<String> {
+    pub fn asked(&self, name: &dyn Fn(Machine) -> String, unreached: bool) -> Vec<String> {
         let (to, title) = (name(self.to.machine), &self.title);
         let mut said = Vec::new();
         match &self.takes {
@@ -122,9 +120,6 @@ impl HomePlan {
         }
         if self.leaves().next().is_some() {
             said.push("Threads stay on the machine they ran on.".to_owned());
-        }
-        if alone {
-            said.push(format!("No other machine can reach {to}, a controller, so the project shows only there."));
         }
         said
     }

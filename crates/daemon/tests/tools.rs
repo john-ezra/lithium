@@ -1518,7 +1518,17 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
     let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
     assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
-    let (mut there, thread) = Client::with_thread(&worker.0, "claude", &clone(&worker)).await;
+    until("learned where to send work", async || {
+        let MachinesAnswer::Machines { members, .. } = Client::ask_machines(&home.0, &MachinesRequest::List).await
+        else {
+            return None;
+        };
+        members.iter().any(|member| member.can_be_dialed()).then_some(())
+    })
+    .await;
+    let thread = Client::join_on(&home.0, "worker").await.start("claude", &clone(&worker)).await;
+    let mut there = Client::join(&worker.0).await;
+    let thread = there.open(thread.id).await;
     assert_eq!(thread.project, first);
     until("shared the project's team", async || {
         let (reply, _) = linear_ask(&mut there, LinearAsk::Status).await;

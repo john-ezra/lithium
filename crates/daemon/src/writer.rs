@@ -98,6 +98,13 @@ impl Writer {
         Self { chosen, provider, write, models }
     }
 
+    pub(crate) fn for_machine(mut self, standing: crate::machines::Standing) -> Self {
+        if !standing.takes_work() {
+            self.write = None;
+        }
+        self
+    }
+
     pub(crate) fn can_write(&self) -> bool {
         self.write.is_some()
     }

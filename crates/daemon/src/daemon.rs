@@ -20,7 +20,6 @@ use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Remake, SentMessage, Thread};
 use crate::writer::Writer;
-use lithium_protocol::machines::MachineKind;
 use lithium_protocol::{
     At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
     ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
@@ -197,6 +196,7 @@ pub(crate) struct ServedThread {
 }
 
 struct ThreadServices<'a> {
+    standing: watch::Receiver<Standing>,
     threads: &'a Arc<ThreadTable>,
     store: &'a Store,
     list: &'a ListSender,
@@ -214,7 +214,7 @@ impl ServedThread {
         serving: ThreadServices<'_>,
         setting_up: bool,
     ) -> Self {
-        let ThreadServices { threads, store, list, git, syncing, natives } = serving;
+        let ThreadServices { standing, threads, store, list, git, syncing, natives } = serving;
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         stored.thread.rewinds = agent.rewinds();
@@ -230,6 +230,7 @@ impl ServedThread {
             account,
             captures,
             natives.clone(),
+            standing,
             setting_up,
         ));
         crate::sync::follow(&thread, syncing);
@@ -301,6 +302,7 @@ impl Daemon {
             let account = accounts.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
             let serving = ThreadServices {
+                standing: machines.follow_reachability(),
                 threads: &table,
                 store: &store,
                 list: &list,
@@ -379,6 +381,7 @@ impl Daemon {
 
     /// Starts a fork, side chat or handoff in the source's workspace, once for each `send_id` as a start is.
     pub(crate) async fn fork(&self, send_id: SendId, thread: ThreadId, at: ForkAt) -> Result<Arc<Thread>, String> {
+        self.machines.standing().require_host()?;
         self.once(send_id, StartKind::Fork { thread, at }).await
     }
 
@@ -440,6 +443,7 @@ impl Daemon {
         first: Option<&str>,
         asked_by: AskedBy,
     ) -> Result<Arc<Thread>, String> {
+        self.machines.standing().require_work()?;
         let default = self.agents.first();
         let Some(agent) = agent.or(default.as_deref()) else {
             return Err("this daemon has no agents".to_owned());
@@ -614,6 +618,7 @@ impl Daemon {
         prompt: String,
         agent: impl FnOnce(&str) -> Box<dyn Agent>,
     ) -> Result<Option<Arc<Thread>>, String> {
+        self.machines.standing().require_work()?;
         let (chooses, launching) = (self.agents.chooses(&task.agent), self.agents.launching(&task.agent));
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
@@ -728,6 +733,7 @@ impl Daemon {
     /// A thread whose project already has that folder was left partly moved by an earlier turning, which this ends.
     /// Threads moved before an error stay moved.
     pub(crate) async fn project_from_thread(&self, id: ThreadId) -> Result<At, String> {
+        self.machines.standing().require_host()?;
         let stands = |thread: &Thread| {
             let held = thread.hold_summary()?;
             let summary = held.summary();
@@ -897,6 +903,7 @@ impl Daemon {
 
     fn serving(&self) -> ThreadServices<'_> {
         ThreadServices {
+            standing: self.machines.follow_reachability(),
             threads: &self.threads,
             store: &self.store,
             list: &self.list,
@@ -918,7 +925,7 @@ impl Daemon {
     }
 
     pub(crate) fn writer(&self) -> Writer {
-        self.agents.writer(self.remembered.writer())
+        self.agents.writer(self.remembered.writer()).for_machine(self.machines.standing())
     }
 
     /// As T3 Code archives a thread, its side chats go with it, and an unarchive brings back those its archive took,
@@ -1109,13 +1116,11 @@ impl Daemon {
     }
 }
 
-/// A folder is a project or a checkout by this machine's kind, so each is told anew as it comes to be a worker or
-/// stops being one.
 async fn relist_as_kind_changes(projects: Arc<Projects>, mut standing: watch::Receiver<Standing>) {
-    let mut worker = standing.borrow_and_update().kind == MachineKind::Worker;
+    let mut hosts = standing.borrow_and_update().kind.is_both();
     while standing.changed().await.is_ok() {
-        let now = standing.borrow_and_update().kind == MachineKind::Worker;
-        if std::mem::replace(&mut worker, now) != now {
+        let now = standing.borrow_and_update().kind.is_both();
+        if std::mem::replace(&mut hosts, now) != now {
             projects.relist();
         }
     }

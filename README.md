@@ -42,7 +42,7 @@ The script puts `lithium` and `lithiumd` in `~/.local/bin` and tells you if you 
 
 Choose **No** to start `lithiumd` yourself and run `lithium` in another terminal. You can change **Start at login** under **Settings > Environments** for this machine or a reachable group member. Your current work keeps running.
 
-A fresh service runs locally until you choose a kind when pairing or give it a listening address. A controller never listens. A worker or a machine that does both listens on Tailscale by default where installed, so your other devices signed in as you can pair without a code and run agents here. See [Pairing machines](docs/TECHNICAL.md#pairing-machines).
+A fresh service runs locally until you set it up for a group or give it a listening address. Setup uses Tailscale by default where installed, so your other devices signed in as you can pair without a code. Any member can manage any reachable member. Machine roles determine where work runs and projects live. See [Pairing machines](docs/TECHNICAL.md#pairing-machines).
 
 To join an existing group, press `Alt+,` on the new machine to open Settings. Choose **Environments** and **Join a group**, then pair with one member set to **Worker** or **Both**. The rest of the group appears automatically. **Online** means the machine has a live Lithium connection to at least one group member. Open its details to see which members it connects to.
 

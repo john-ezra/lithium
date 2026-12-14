@@ -145,7 +145,7 @@ impl Machines {
             going_off: Mutex::default(),
             seen: Mutex::default(),
             changed: watch::channel(()).0,
-            reachable: reachable::ReachableSetting::default(),
+            reachable: reachable::ReachableSetting::load(store.machines()),
             exchanges: Exchanges::default(),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
@@ -424,28 +424,8 @@ impl Machines {
     }
 
     /// Every connection accepted and not yet handed on is ended before this returns.
-    async fn listen(
-        self: Arc<Self>,
-        place: ListenAddress,
-        first: Bound,
-        serve: mpsc::UnboundedSender<DuplexStream>,
-        stop: impl Future<Output = ()>,
-    ) {
+    async fn listen(self: Arc<Self>, place: ListenAddress, first: Bound, serve: mpsc::UnboundedSender<DuplexStream>) {
         let mut accepted = JoinSet::new();
-        tokio::select! {
-            () = self.answer_at(place, first, &serve, &mut accepted) => {}
-            () = stop => {}
-        }
-        accepted.shutdown().await;
-    }
-
-    async fn answer_at(
-        self: &Arc<Self>,
-        place: ListenAddress,
-        first: Bound,
-        serve: &mpsc::UnboundedSender<DuplexStream>,
-        accepted: &mut JoinSet<()>,
-    ) {
         let listener = match first {
             Ok((listener, _)) => listener,
             Err(why) => {

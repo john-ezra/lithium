@@ -30,7 +30,7 @@ Usage: lithiumd service <command>
   uninstall                Stop and remove the service
 
 Kinds: controller (send), worker (receive), both
-By default, worker and both let your Tailscale devices pair without a code.
+By default, all kinds let your Tailscale devices pair without a code.
 
 Installing again restarts the service. A restart ends running turns and
 processes in thread terminals.";
@@ -241,21 +241,13 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
     let defaulted = "Tailscale is installed here and LITHIUM_LISTEN is not set";
     let own = match stored {
         Err(why) => {
-            return format!("It cannot read this machine's kind, so it listens nowhere, as a controller does: {why}");
+            return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
         }
         Ok(None) if on_tailnet || !named => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
         Ok(own) => own.unwrap_or_default(),
     };
-    if own.kind == MachineKind::Controller {
-        let controller = "machine is a controller, which wins, so it listens nowhere: lithium pair --kind both changes \
-                          that.";
-        return match (on_tailnet, named) {
-            (true, _) => format!("{defaulted}, but this {controller}"),
-            (false, true) => format!("LITHIUM_LISTEN names where to listen, but this {controller}"),
-            (false, false) => "This machine is a controller, so it listens nowhere: lithium pair --kind both changes \
-                               that."
-                .to_owned(),
-        };
+    if own.closed {
+        return "Listening is disabled. Use lithium pair --reachable-by to enable it.".to_owned();
     }
     let Some(by) = own.by else {
         return match (on_tailnet, named) {
@@ -287,7 +279,7 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
         ),
         (false, false) if crate::tailscale::installed() => format!(
             "LITHIUM_LISTEN names no place, but this machine is {set}, which wins, so it listens for other machines \
-             at {tailnet}: lithium pair --kind controller has it listen nowhere."
+             at {tailnet}."
         ),
         (false, false) => format!(
             "This machine is {set}, but LITHIUM_LISTEN names no place and Tailscale is not installed here, so it has \

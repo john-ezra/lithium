@@ -206,10 +206,11 @@ impl Machines {
         if local.off {
             return Err("Switched off here".into());
         }
-        if entry.kind() == MachineKind::Controller {
-            return Err("Manage this controller on the machine itself".into());
+        let addresses = entry.dialed_at();
+        if addresses.is_empty() {
+            return Err("No address. Check “Can be reached by” there.".into());
         }
-        Ok((entry.key, entry.dialed_at()))
+        Ok((entry.key, addresses))
     }
 
     /// A member yet to be given the present roster is given it first, over the same connection, so that it holds every
@@ -296,7 +297,7 @@ impl Machines {
                     Ok(Ok(None)) => None,
                     Ok(Err(_)) | Err(_) => return,
                 };
-            if matches!(request, Some(Request::Release { .. } | Request::Startup { .. })) {
+            if matches!(request, Some(Request::Release { .. } | Request::Startup { .. } | Request::SetKind { .. })) {
                 let allowed = self.roster().is_ok_and(|roster| {
                     roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
                 });
@@ -311,10 +312,10 @@ impl Machines {
                 Some(Request::Release { action }) => Ok(Answer::Release { result: self.handle_release(action).await }),
                 Some(Request::Startup { enabled }) => Ok(self.own_startup(enabled).await),
                 Some(Request::SetKind { kind }) => {
-                    if self.roster().is_ok_and(|roster| roster.is_member(&caller)) {
-                        self.answer_kind(GroupConnection { stream, transport, caller }, kind);
+                    if let Err(error) = self.set_own_kind(kind).await {
+                        eprintln!("lithiumd: cannot take the kind another member requested: {error}");
                     }
-                    return;
+                    self.roster().map(|roster| Answer::Roster(roster.told_to(&caller)))
                 }
                 Some(Request::Roster(members)) => self.answer_roster(caller, members).map(|roster| {
                     self.identify_link(caller, &stream);
@@ -333,23 +334,6 @@ impl Machines {
                 return;
             }
         }
-    }
-
-    /// Becoming a controller ends the listener the connection came in by, and with it every connection that listener
-    /// has not handed on, so this one is handed to a task of its own, which answers once the kind is set or refused.
-    /// A controller dials no other controller, so the answer may be all the caller ever hears of it.
-    fn answer_kind(self: &Arc<Self>, grouped: GroupConnection, kind: MachineKind) {
-        let GroupConnection { mut stream, mut transport, caller } = grouped;
-        let machines = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = machines.set_own_kind(kind).await {
-                eprintln!("lithiumd: cannot take the kind another member of the group asked for: {error}");
-            }
-            if let Ok(roster) = machines.roster() {
-                let _ = send(&mut stream, &mut transport, &Answer::Roster(roster.told_to(&caller))).await;
-            }
-            let _ = stream.shutdown().await;
-        });
     }
 
     /// To a machine removed here, answers its own entry alone and takes nothing from it.

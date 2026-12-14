@@ -1,10 +1,9 @@
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
-use lithium_protocol::machines::{MachineKind, Member, ReachableBy};
+use lithium_protocol::machines::{MachineKind, Member};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use tokio::io::AsyncReadExt;
 
 struct Daemon {
     machines: Arc<Machines>,
@@ -35,7 +34,7 @@ impl Daemon {
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
         let first = place.bind().await;
         let address = first.as_ref().unwrap().1;
-        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve, std::future::pending())));
+        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve)));
         address
     }
 
@@ -187,38 +186,6 @@ async fn the_machines_files_are_the_users_alone() {
         assert_eq!(mode(&directory), 0o700);
         assert_eq!((mode(&directory.join(files::KEY)), mode(&directory.join(files::GROUP))), (0o600, 0o600));
     }
-}
-
-#[tokio::test]
-async fn made_a_controller_a_machine_ends_every_connection_it_accepted_and_keeps_no_pairing_from_one() {
-    let target = Daemon::new();
-    let (serve, _served) = mpsc::unbounded_channel();
-    let _running =
-        tokio::spawn(target.machines.keep_listening(vec![ListenAddress::At("127.0.0.1:0".parse().unwrap())], serve));
-    let set = |by| target.ask(MachinesRequest::SetReachability { by });
-    let MachinesAnswer::Reachability { listening, .. } = set(ReachableBy::Code).await else { panic!("not listening") };
-    let code = target.allow("Framework").await;
-    let own = PrivateKey::generate().unwrap();
-    let mut pairing = TcpStream::connect(listening[0]).await.unwrap();
-    let mut handshake = noise::handshake(PAIRING, &own, &pre_shared_key(&code), true).unwrap();
-    pairing.write_all(&[PAIRING]).await.unwrap();
-    write_handshake(&mut pairing, &mut handshake).await.unwrap();
-    read_handshake(&mut handshake, &read_frame(&mut pairing, HANDSHAKE_FRAME).await.unwrap()).unwrap();
-    let mut link = TcpStream::connect(listening[0]).await.unwrap();
-    link.write_all(&[LINK]).await.unwrap();
-
-    let controller = MachineKind::Controller;
-    let made = target.ask(MachinesRequest::SetKind { machine: None, kind: controller }).await;
-    assert_eq!(made, MachinesAnswer::Kind { machine: None, kind: controller });
-
-    for stream in [&mut pairing, &mut link] {
-        // Well within HANDSHAKE_WITHIN, after which an unfinished connection ends however the setting stands.
-        let read = tokio::time::timeout(HANDSHAKE_WITHIN / 5, stream.read(&mut [0; 1])).await;
-        assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
-    }
-    let _ = write_handshake(&mut pairing, &mut handshake).await;
-    assert!(read_frame(&mut pairing, HANDSHAKE_FRAME).await.is_err());
-    assert_eq!(target.list().await, []);
 }
 
 #[tokio::test]

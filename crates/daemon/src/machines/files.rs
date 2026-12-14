@@ -101,6 +101,8 @@ pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
 pub(crate) struct Own {
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
+    // An explicit opt-out in the old format overrides even a configured address until setup.
+    pub closed: bool,
 }
 
 /// A daemon of a Lithium from before kinds reads version 1 alone, so one put back over this file listens nowhere.
@@ -115,7 +117,7 @@ struct ReachableFile {
     by: Option<ReachableBy>,
 }
 
-/// As a Lithium from before kinds kept it, when a machine reached by nobody was what a controller is now.
+/// Machines that opted out before kinds existed keep that choice on upgrade.
 #[derive(Deserialize)]
 struct ReachableBefore {
     by: ReachedBefore,
@@ -135,12 +137,12 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
     match version {
         REACHABLE_VERSION => {
             let file: ReachableFile = decode(&text).map_err(read)?;
-            Ok(Some(Own { kind: file.kind, by: file.by }))
+            Ok(Some(Own { kind: file.kind, by: file.by, closed: false }))
         }
         VERSION => Ok(Some(match decode::<ReachableBefore>(&text).map_err(read)?.by {
-            ReachedBefore::Nobody => Own { kind: MachineKind::Controller, by: None },
-            ReachedBefore::Code => Own { kind: MachineKind::Both, by: Some(ReachableBy::Code) },
-            ReachedBefore::Tailscale => Own { kind: MachineKind::Both, by: Some(ReachableBy::Tailscale) },
+            ReachedBefore::Nobody => Own { kind: MachineKind::Controller, by: None, closed: true },
+            ReachedBefore::Code => Own { by: Some(ReachableBy::Code), ..Own::default() },
+            ReachedBefore::Tailscale => Own { by: Some(ReachableBy::Tailscale), ..Own::default() },
         })),
         _ => Err(unreadable(
             REACHABLE,

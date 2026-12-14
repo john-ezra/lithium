@@ -134,11 +134,7 @@ pub enum MachinesRequest {
     /// Kept across restarts, and in force at once where this machine listens. Answered with
     /// [`MachinesAnswer::Reachability`] once kept, or with [`MachinesAnswer::Refused`], changing nothing.
     SetReachability { by: ReachableBy },
-    /// `None` is this machine. Kept by `machine` across restarts, which a member is asked once to set, and which starts
-    /// or stops its listening at once. Answered with [`MachinesAnswer::Kind`] as it then stands; with
-    /// [`MachinesAnswer::Refused`] where `machine` names no member, or one that is not asked: switched off here, an
-    /// earlier Lithium, or one nothing can dial, as a controller, whose kind is set on itself alone; or with
-    /// [`MachinesAnswer::Unreachable`] where it did not answer.
+    /// Ask this machine (None) or a reachable member to keep its new work role.
     SetKind { machine: Option<String>, kind: MachineKind },
     /// Here alone, and kept across restarts. Off, the machine is told to stop each task this machine delegated there,
     /// each of which ends here as cancelled, and every link to it ends. Answered with [`MachinesAnswer::Switched`]
@@ -190,7 +186,7 @@ pub enum MachinesAnswer {
         address: SocketAddr,
     },
     /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen: it
-    /// then listens nowhere, though it is no controller. For a controller it is what holds once it is one no longer.
+    /// then listens nowhere.
     Reachability {
         #[serde(default)]
         needs_kind: bool,
@@ -219,11 +215,9 @@ pub enum MachinesAnswer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineKind {
-    /// Sat at, and sends work. Its daemon listens nowhere, a link another machine held to it ends, and a new thread
-    /// starts on it only where the user picks it.
+    /// Sends work and hosts no projects.
     Controller,
-    /// Takes work, and sends none. Its daemon listens as that of [`Self::Both`] does, a new thread starts on it only
-    /// where the user picks it, and it is not offered where a client lists the machines a thread could run on.
+    /// Takes delegated work and hosts no projects.
     Worker,
     /// What a machine is until it is set otherwise.
     #[default]
@@ -262,7 +256,7 @@ pub enum ReachableBy {
 pub struct Member {
     /// No other member has it here.
     pub name: String,
-    /// Empty where it cannot be dialed, as a controller cannot.
+    /// Empty when no address is known.
     pub addresses: Vec<SocketAddr>,
     /// As the group last heard it from the machine.
     #[serde(default, skip_serializing_if = "MachineKind::is_both")]
@@ -321,7 +315,7 @@ pub struct TailnetDevice {
     /// IPv4 only.
     pub addresses: Vec<IpAddr>,
     pub online: bool,
-    /// The paired machine recognized on this device, including a controller with no listener.
+    /// The paired machine recognized on this device, even without a listener.
     pub member: Option<String>,
 }
 

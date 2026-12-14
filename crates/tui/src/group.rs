@@ -51,11 +51,9 @@ impl<'a> Group<'a> {
         self.homes.iter().find(|(at, _)| at.machine == machine).or(self.homes.first()).copied()
     }
 
-    /// Where a new thread in the group starts: as [`Self::acts_on`], but on a machine of `avoided` only where no other
-    /// machine is the project's home. Never in a checkout.
     pub fn starts_on(&self, machine: Machine, avoided: &[Machine]) -> Option<(ProjectAt, &'a Project)> {
         let others = || self.homes.iter().filter(|(at, _)| !avoided.contains(&at.machine));
-        others().find(|(at, _)| at.machine == machine).or_else(|| others().next()).or(self.homes.first()).copied()
+        others().find(|(at, _)| at.machine == machine).or_else(|| others().next()).copied()
     }
 
     fn activity(&self) -> Option<u64> {

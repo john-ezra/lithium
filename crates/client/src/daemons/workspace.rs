@@ -39,7 +39,7 @@ impl Daemons {
         match update {
             WorkspaceUpdate::Snapshot { workspace } => self.workspace(machine, *workspace),
             WorkspaceUpdate::LinearChanged => {
-                // A controller has no listener. It must initiate the encrypted exchange itself.
+                // A member without a listener must initiate the exchange itself.
                 if machine != Machine::HERE {
                     let _ = self.tell(Machine::HERE, request::Linear { ask: lithium_protocol::LinearAsk::Sync });
                 }
@@ -123,7 +123,7 @@ impl Daemons {
     }
 
     fn favorites(&self, machine: Machine, favorites: Favorites) {
-        // A controller cannot be dialed. It hears changes over the links it opened itself.
+        // A member without a listener hears changes over the links it opened itself.
         if self.models.merge_favorites(&favorites) && machine != Machine::HERE {
             let _ = self.tell(Machine::HERE, request::MergeFavorites { favorites });
         }

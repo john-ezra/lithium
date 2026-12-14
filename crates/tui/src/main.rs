@@ -290,7 +290,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         // A machine asked for by name is the one to start on, whatever was used last.
         Request::Home { agent } if on.is_some() => {
             let (projects, _) = runtime.block_on(link.list())?;
-            match list::projects_in_order(&projects).first() {
+            match list::projects_in_order(projects.iter().filter(|p| !p.checkout)).first() {
                 Some(project) => StartPage::New { agent, folder: project.folder.clone() },
                 None => StartPage::Home { agent },
             }

@@ -263,7 +263,8 @@ impl Chooser {
                 self.shows = ChooserList::Defaults { title, own: defaults.mode, all: mode };
             }
             ChooserSubject::RunOn { machines, on, worktree } => {
-                (self.cursor, self.placed) = (Some(Choice::Machine(on)), true);
+                let current = machines.iter().find(|(machine, _)| *machine == on).or_else(|| machines.first());
+                (self.cursor, self.placed) = (current.map(|(machine, _)| Choice::Machine(*machine)), true);
                 (self.agents, self.agent, self.selection, self.reported) =
                     (Vec::new(), None, Selection::default(), None);
                 self.shows = ChooserList::RunOn { machines, on, worktree };
@@ -745,7 +746,7 @@ impl Feature for Chooser {
                 choosing(model).is_some() && (model.shown().is_none() || model.allows(Action::Send))
             }
             Command::Worktree => !model.unsent().starting() && model.offers_worktree(),
-            Command::Host | Command::CycleHost => !model.unsent().starting() && model.run_on().len() > 1,
+            Command::Host | Command::CycleHost => !model.unsent().starting() && model.can_change_host(),
             _ => false,
         }
     }
@@ -763,8 +764,8 @@ impl Feature for Chooser {
             Command::CycleHost => {
                 let model = cx.model();
                 let machines = model.run_on();
-                let at = machines.iter().position(|at| at.machine == model.on()).unwrap_or_default();
-                if let Some(FolderAt { machine, folder }) = machines.into_iter().cycle().nth(at + 1) {
+                let next = machines.iter().position(|at| at.machine == model.on()).map_or(0, |at| at + 1);
+                if let Some(FolderAt { machine, folder }) = machines.into_iter().cycle().nth(next) {
                     cx.queue(Ask::MoveNew { machine, folder });
                 }
             }

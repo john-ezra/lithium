@@ -22,6 +22,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         let daemon = self.daemon;
         Ok(match message {
             ClientMessage::Start(asked) => {
+                // Remote delegation uses Start over a link. A local conversation needs a project host.
+                if !self.linked
+                    && let Err(why) = daemon.machines.standing().require_host()
+                {
+                    return Ok(Replying::Now(asked.replier(request).reply(Err(Failure::refused(why)))));
+                }
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Start { agent, folder, worktree, first, send_id } = asked;
                 let start = Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } };
@@ -60,6 +66,9 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::NoProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {
+                    if let Err(why) = daemon.machines.standing().require_host() {
+                        return listed(Err(why));
+                    }
                     let made = daemon.scratch().project(daemon.git(), daemon.projects()).await;
                     listed(made.map(|(project, at)| (project.id, at)))
                 })
@@ -136,7 +145,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::OpenTerminal(asked) => {
                 let request::OpenTerminal { thread: id, number, size } = asked;
-                let opened = daemon.thread(id).and_then(|thread| daemon.terminals().open(&thread, number, size));
+                let opened = match daemon.machines.standing().require_work() {
+                    Ok(()) => daemon.thread(id).and_then(|thread| daemon.terminals().open(&thread, number, size)),
+                    Err(reason) => Some(crate::terminal::TerminalOpening::Failed(reason)),
+                };
                 self.follow_terminal(request, &asked, (id, number), opened)
             }
             ClientMessage::FollowTerminal(asked) => {
@@ -202,7 +214,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::SendNow(asked) => {
                 let reply = asked.replier(request);
                 let request::SendNow { thread, item, turn } = asked;
-                Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.send_now(item, turn))))
+                let sent = daemon
+                    .machines
+                    .standing()
+                    .require_work()
+                    .map_err(Failure::refused)
+                    .and_then(|()| self.with_thread(thread, |thread| thread.send_now(item, turn)));
+                Replying::Now(reply.reply(sent))
             }
             ClientMessage::EditWaiting(asked) => {
                 let reply = asked.replier(request);

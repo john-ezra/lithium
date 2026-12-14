@@ -204,9 +204,11 @@ fn disabling_startup_remotely_preserves_the_service_and_never_stops_work() {
     let file = target.home().join(file);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "existing settings").unwrap();
-    let (_target, controller) = paired(&target, &caller);
+    let (managed, worker) = paired(&target, &caller);
+    managed.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
+    worker.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker });
     let off = MachinesRequest::Startup { machine: Some("Mac mini".into()), enabled: Some(false) };
-    assert!(matches!(controller.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
+    assert!(matches!(worker.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
     let requests = std::fs::read_to_string(target.home().join("requests")).unwrap();
     assert!(requests.split_whitespace().any(|word| word == "disable"));
     assert!(
@@ -429,7 +431,7 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
     }
 }
 
-/// A controller has no listening address. Offering it for pairing again would silently misreport membership.
+/// Offering a renamed device for pairing again would silently misreport membership.
 #[test]
 fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename() {
     let (desk, laptop) = (SocketPath::new(), SocketPath::new());
@@ -472,7 +474,7 @@ fn a_fresh_service_on_tailscale_is_local_until_the_user_chooses_a_kind() {
 }
 
 #[tokio::test]
-async fn a_machine_made_a_controller_is_reached_by_none_though_started_again_to_listen() {
+async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_after_restart() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
@@ -502,20 +504,53 @@ async fn a_machine_made_a_controller_is_reached_by_none_though_started_again_to_
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
 
     assert_eq!(made(&target, controller), MachinesAnswer::Kind { machine: None, kind: controller });
-    assert_eq!(linked.line().await, None);
-    assert!(TcpStream::connect(address).is_err());
-    let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
-    assert!(matches!(answer, MachinesAnswer::Unreachable { .. }), "{answer:?}");
+    let start = || request::Start {
+        agent: Some("test".into()),
+        folder: temp_folder(),
+        worktree: None,
+        first: None,
+        send_id: lithium_protocol::SendId::new().unwrap(),
+    };
+    assert!(linked.opened(start()).await.is_err());
+    assert!(Client::join(&target_path.0).await.opened(start()).await.is_err());
 
     target.stop();
     let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
-    assert_eq!(target.ask(&MachinesRequest::Reachability), stands(controller, Vec::new()));
-    assert!(TcpStream::connect(address).is_err());
-
-    assert_eq!(made(&target, both), MachinesAnswer::Kind { machine: None, kind: both });
+    assert_eq!(target.ask(&MachinesRequest::Reachability), stands(controller, vec![address]));
+    let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
+    assert!(linked.opened(start()).await.is_err());
+    let machine = Some("Mac mini".to_owned());
+    let made = caller.ask(&MachinesRequest::SetKind { machine: machine.clone(), kind: both });
+    assert_eq!(made, MachinesAnswer::Kind { machine, kind: both });
     assert_eq!(target.ask(&MachinesRequest::Reachability), stands(both, vec![address]));
-    let (_, linked) = Client::link(&caller_path.0, "Mac mini").await;
-    assert_eq!(linked, MachinesAnswer::Done);
+    linked.opened(start()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
+    let path = SocketPath::new();
+    let daemon = Daemon::start(&path, "127.0.0.1:0");
+    daemon.ask(&MachinesRequest::Reachability);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    client.say(thread.id, "first").await;
+    client.follow_until(&mut thread, |t| t.running_turn.is_some()).await;
+    client.say(thread.id, "second").await;
+    client.follow_until(&mut thread, |t| !t.waiting.is_empty()).await;
+    let role = |kind| MachinesRequest::SetKind { machine: None, kind };
+    daemon.ask(&role(MachineKind::Controller));
+    client.follow_until(&mut thread, |t| t.running_turn.is_none()).await;
+    daemon.stop();
+    let again = Daemon::start(&path, "127.0.0.1:0");
+    again.ask(&MachinesRequest::Reachability);
+    let mut client = Client::join(&path.0).await;
+    let mut resumed = client.open(thread.id).await;
+    assert_eq!(resumed.waiting, thread.waiting);
+    again.ask(&role(MachineKind::Both));
+    client.settle(&mut resumed).await;
+    assert_eq!(
+        resumed.items.iter().filter(|item| item.kind == ItemKind::UserMessage && item.text == "second").count(),
+        1
+    );
 }
 
 /// A worker that still listed a folder as a project would show its copy of the name and settings beside the project's

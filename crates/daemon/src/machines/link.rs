@@ -5,7 +5,7 @@ use super::presence::Snapshot;
 use super::roster::Roster;
 use super::{Machines, files, lock, since_epoch};
 use lithium_protocol::machines::{
-    HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, QUIET_FOR, SILENT_FOR,
+    HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, LINK_WITH_REPORTS, MachinesAnswer, QUIET_FOR, SILENT_FOR,
 };
 use std::collections::HashMap;
 use std::io;
@@ -201,12 +201,6 @@ impl Machines {
                 )));
             }
             let addresses = entry.dialed_at();
-            if entry.kind() == MachineKind::Controller {
-                return Err(unmade(format!(
-                    "{name} is a controller, which listens nowhere, so nothing links to it. It can still link to \
-                     this machine"
-                )));
-            }
             if addresses.is_empty() {
                 return Err(unmade(format!(
                     "{name} cannot be dialed: the group knows nowhere it listens for other machines. It can still \
@@ -427,7 +421,7 @@ pub(crate) async fn carry(
                 }
                 _ = changes.changed(), if reports => {
                     let Some(snapshot) = standing.snapshot() else { continue };
-                    // A controller cannot be dialed back. Let the caller fetch changes through the
+                    // A caller may have no listening address. Let the caller fetch changes through the
                     // authenticated roster exchange, even when the set of live links stays the same.
                     let current = standing.machines.exchanges.present();
                     let refresh = announced.is_some_and(|revision| revision != current);

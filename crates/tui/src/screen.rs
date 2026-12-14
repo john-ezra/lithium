@@ -2121,6 +2121,9 @@ impl Screen {
     /// repository is the daemon's to refuse.
     fn start_waits(&self, app: &App) -> Option<String> {
         let new = self.new_shown()?;
+        if self.avoids(self.on) {
+            return Some("Choose a machine set to Both to start a conversation.".to_owned());
+        }
         if new.handoff.is_none() && self.list.is_checkout(self.on, &new.folder) {
             return Some(crate::list::NO_START_IN_CHECKOUT.to_owned());
         }

@@ -137,6 +137,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         })?;
         return Ok(id);
     }
+    daemon.machines.standing().require_host()?;
     let project = daemon.project(task.project).ok_or_else(|| no_such_project(task.project))?;
     let start = SendId::new().map_err(|error| format!("the daemon cannot name the run's thread: {error}"))?;
     let worktree = task.worktree.then(NewWorktree::default);

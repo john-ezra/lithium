@@ -4,6 +4,7 @@ use crate::agent::{
 };
 use crate::checkpoint::Checkpoints;
 use crate::goal;
+use crate::machines::Standing;
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use lithium_protocol::{
@@ -17,7 +18,7 @@ use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 mod branch;
@@ -183,6 +184,7 @@ struct Rewind {
 /// of it directly is here; each other role that changes it has a view of its own, as [`Self::tasks`], and the agent
 /// has [`TurnRecord`].
 pub(crate) struct Thread {
+    standing: watch::Receiver<Standing>,
     id: ThreadId,
     /// `None` for a thread kept before starts were named.
     started_by: Option<SendId>,
@@ -224,7 +226,17 @@ impl Thread {
         list: ListSender,
         account: Account,
     ) -> Self {
-        Self::start_with(stored, store, agent, list, account, None, Natives::none(), false)
+        Self::start_with(
+            stored,
+            store,
+            agent,
+            list,
+            account,
+            None,
+            Natives::none(),
+            watch::channel(Standing::default()).1,
+            false,
+        )
     }
 
     /// With `setting_up`, the project's setup command is about to run, and no message is given to the agent until
@@ -238,6 +250,7 @@ impl Thread {
         account: Account,
         checkpoints: Option<Checkpoints>,
         natives: Natives,
+        standing: watch::Receiver<Standing>,
         setting_up: bool,
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
@@ -276,11 +289,12 @@ impl Thread {
         tasks::wake_unless_settled(&record);
         let ((waiting, waits), (rewinds, rewound)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let ended = agent.ended(id);
-        let answering = Answering { record: turn_record, store, account, checkpoints };
+        let answering = Answering { standing: standing.clone(), record: turn_record, store, account, checkpoints };
         let answering = tokio::spawn(answer(answering, agent, waits, rewound));
         Self {
             id,
             started_by,
+            standing,
             record,
             waiting,
             rewinds,
@@ -345,6 +359,7 @@ impl Thread {
     /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, where it took
     /// effect.
     pub fn send(&self, sent: SentMessage) -> Result<Option<At>, String> {
+        self.standing.borrow().require_work()?;
         let SentMessage { text, send_id, selection, steer, attachments, unattended } = sent;
         let (added, at, stopping) = {
             let mut state = self.record.lock();
@@ -631,6 +646,7 @@ impl Thread {
 }
 
 struct Answering {
+    standing: watch::Receiver<Standing>,
     record: TurnRecord,
     store: Store,
     account: Account,
@@ -643,7 +659,7 @@ async fn answer(
     mut waits: mpsc::UnboundedReceiver<()>,
     mut rewinds: mpsc::UnboundedReceiver<RewindRequest>,
 ) {
-    let Answering { record, store, account, checkpoints } = answering;
+    let Answering { mut standing, record, store, account, checkpoints } = answering;
     let folder = record.0.folder();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
@@ -653,24 +669,31 @@ async fn answer(
     // What a rewind, a checkpoint, and a turn wait on is boxed, since a task is as large as its largest wait, and every
     // thread has this one from the daemon's start.
     loop {
+        // Finish a running turn through a role change, but keep queued messages on disk until work resumes.
+        let can_run = standing.borrow_and_update().takes_work();
         let opening = tokio::select! {
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what the agent started
             // already, since a message it has yet to be given would reach it only in the middle of that turn.
             biased;
+            Ok(()) = standing.changed() => continue,
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
+                if let Err(reason) = standing.borrow().require_work() {
+                    let _ = said.send(Err(reason));
+                    continue;
+                }
                 let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
                 let rewound = rewind(&record, &account, &mut agent, checkpoints, folder, asked);
                 let _ = said.send(Box::pin(rewound).await);
                 continue;
             }
-            woke = agent::wake(agent.as_mut()), if listening => match woke {
+            woke = agent::wake(agent.as_mut()), if can_run && listening => match woke {
                 Some(why) => TurnOpener::Woke(why),
                 None => {
                     listening = false;
                     continue;
                 }
             },
-            message = waiting(&record, &mut waits) => match message {
+            message = waiting(&record, &mut waits), if can_run => match message {
                 Some(message) => TurnOpener::Message(message),
                 None => return,
             },

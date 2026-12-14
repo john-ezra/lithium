@@ -268,6 +268,10 @@ impl<'a> Model<'a> {
         self.daemons.run_on(self.on)
     }
 
+    pub fn can_change_host(&self) -> bool {
+        self.run_on().iter().any(|at| at.machine != self.on)
+    }
+
     /// Where a thread without a project would start, as one can only once the page's new thread is not starting.
     pub fn starts_alone(&self) -> Option<Machine> {
         if self.standing.starting { None } else { self.daemons.starts_alone(self.on) }

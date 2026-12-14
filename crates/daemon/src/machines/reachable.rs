@@ -1,11 +1,5 @@
-//! A listener exists only while this machine's kind lets a machine in and it has been given a way to be reached.
-//! Ending the listening ends every listener, every connection one accepted, and every link other machines hold to this
-//! one before the change is told, so none is kept or made until a listener runs again. Where members found this
-//! machine is theirs to write, and nothing here takes it away.
-//!
-//! `reachable.json` decides this machine's kind before the first listener opens. This machine publishes its kind and
-//! listening addresses to the group. Only a service without a saved kind consults its previous listening addresses
-//! to distinguish an existing listener from a machine that never chose to listen.
+//! Listening and pairing are shared by all kinds. Load the kind before resuming stored threads,
+//! even when the machine has no listener.
 
 use super::files::Own;
 use super::roster::Roster;
@@ -34,12 +28,6 @@ pub(crate) struct Standing {
     pub by: Option<ReachableBy>,
 }
 
-impl Standing {
-    fn listens(self) -> bool {
-        self.kind != MachineKind::Controller && self.by.is_some()
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Change {
     Kind(MachineKind),
@@ -49,30 +37,33 @@ enum Change {
 type ReachableRequest = (Change, oneshot::Sender<Result<(), String>>);
 
 pub(super) struct ReachableSetting {
+    initial: Option<Own>,
     /// Told at each change to it, and to where the daemon listens.
     standing: watch::Sender<Standing>,
     asks: mpsc::UnboundedSender<ReachableRequest>,
     asked: Mutex<Option<mpsc::UnboundedReceiver<ReachableRequest>>>,
-    /// Before this is set, `standing` says nothing of this machine.
+    /// Publish addresses only once the daemon has applied its listener configuration.
     in_force: AtomicBool,
 }
 
-impl Default for ReachableSetting {
-    fn default() -> Self {
+impl ReachableSetting {
+    pub(super) fn load(directory: &std::path::Path) -> Self {
+        let initial = initial(directory).unwrap_or_else(|error| {
+            eprintln!("lithiumd: cannot read machine settings, leaving work and listening disabled: {error}");
+            Some(Own { kind: MachineKind::Controller, by: None, closed: true })
+        });
+        let kind = initial.unwrap_or_default().kind;
+        let standing = watch::channel(Standing { kind, ..Standing::default() }).0;
         let (asks, asked) = mpsc::unbounded_channel();
-        let standing = watch::channel(Standing::default()).0;
-        Self { standing, asks, asked: Mutex::new(Some(asked)), in_force: AtomicBool::new(false) }
+        Self { initial, standing, asks, asked: Mutex::new(Some(asked)), in_force: AtomicBool::new(false) }
     }
 }
 
-/// Owned by the task that runs them, so that none outlives it.
 struct Listeners {
     named: Vec<ListenAddress>,
     kept: Own,
     serve: mpsc::UnboundedSender<DuplexStream>,
     running: JoinSet<()>,
-    /// Dropping one stops its listener.
-    stops: Vec<oneshot::Sender<()>>,
 }
 
 impl Listeners {
@@ -89,17 +80,20 @@ impl Listeners {
     /// With no way to be reached kept, naming places in `LITHIUM_LISTEN` means [`ReachableBy::Tailscale`], and naming
     /// none leaves this machine with none.
     fn standing(&self, kept: Own, needs_kind: bool) -> Standing {
-        let by = kept.by.or((!needs_kind && !self.named.is_empty()).then_some(ReachableBy::Tailscale));
+        let by = kept.by.or((!kept.closed && !needs_kind && !self.named.is_empty()).then_some(ReachableBy::Tailscale));
         Standing { needs_kind, kind: kept.kind, by }
     }
 }
 
 impl Own {
-    // Only an explicit choice can enable a listener on an older installation that had none.
-    fn choosing(mut self, kind: MachineKind) -> Self {
+    // First-time group setup can turn on listening. Subsequent role changes only change work.
+    fn choosing(mut self, kind: MachineKind, setup: bool) -> Self {
         self.kind = kind;
-        if kind != MachineKind::Controller && self.by.is_none() && tailscale::installed() {
-            self.by = Some(ReachableBy::Tailscale);
+        if setup {
+            self.closed = false;
+            if self.by.is_none() && tailscale::installed() {
+                self.by = Some(ReachableBy::Tailscale);
+            }
         }
         self
     }
@@ -109,7 +103,8 @@ pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
     let directory = home.userdata().join("machines");
-    let own = files::read_reachable(&directory).map_err(|error| error.to_string())?.unwrap_or_default().choosing(kind);
+    let saved = files::read_reachable(&directory).map_err(|error| error.to_string())?;
+    let own = saved.unwrap_or_default().choosing(kind, saved.is_none_or(|own| own.closed));
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -135,27 +130,20 @@ pub(crate) fn stored_reachability() -> Result<Option<Own>, String> {
 }
 
 impl Machines {
-    /// This machine's kind is read here, before the returned future opens any listener. Every listener ends with that
-    /// future.
+    /// Every listener ends with this future.
     pub(crate) fn keep_listening(
         self: &Arc<Self>,
         named: Vec<ListenAddress>,
         serve: mpsc::UnboundedSender<DuplexStream>,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let kept = match initial(&self.directory) {
-            Ok(kept) => kept,
-            Err(error) => {
-                eprintln!(
-                    "lithiumd: listens for no other machine, as a controller, since it cannot read this machine's \
-                     kind: {error}"
-                );
-                Some(Own { kind: MachineKind::Controller, by: None })
-            }
-        };
+        let kept = self.reachable.initial;
         // Older services and explicit addresses already opted into listening.
-        let needs_kind = kept.is_none() && (named.is_empty() || named == [ListenAddress::TailscaleAfterKind]);
+        let needs_kind = match kept {
+            Some(own) => own.closed,
+            None => named.is_empty() || named == [ListenAddress::TailscaleAfterKind],
+        };
         let kept = kept.unwrap_or_default();
-        let mut listeners = Listeners { named, kept, serve, running: JoinSet::new(), stops: Vec::new() };
+        let mut listeners = Listeners { named, kept, serve, running: JoinSet::new() };
         let standing = listeners.standing(kept, needs_kind);
         self.reachable.standing.send_replace(standing);
         self.reachable.in_force.store(true, Ordering::Relaxed);
@@ -163,7 +151,7 @@ impl Machines {
         let machines = self.clone();
         async move {
             let Some(mut asked) = asked else { return };
-            if standing.listens() {
+            if standing.by.is_some() {
                 match listeners.places() {
                     Ok(places) => machines.open(&mut listeners, places).await,
                     Err(why) => eprintln!("lithiumd: {why}"),
@@ -175,6 +163,10 @@ impl Machines {
                 let _ = answer.send(machines.put_in_force(&mut listeners, change).await);
             }
         }
+    }
+
+    pub(crate) fn standing(&self) -> Standing {
+        *self.reachable.standing.borrow()
     }
 
     pub(crate) fn reachability(&self) -> (Standing, Vec<SocketAddr>) {
@@ -235,17 +227,12 @@ impl Machines {
         let own = own.public();
         let (standing, listening) = self.reachability();
         roster.is_kind(own, standing.kind);
-        let addresses = match standing.kind {
-            MachineKind::Controller => Vec::new(),
-            _ if listening.is_empty() => return Ok(()),
-            _ => {
-                let mut addresses = listening;
-                addresses.sort();
-                addresses.dedup();
-                addresses
-            }
-        };
-        roster.listens_at(own, addresses);
+        if !listening.is_empty() {
+            let mut addresses = listening;
+            addresses.sort();
+            addresses.dedup();
+            roster.listens_at(own, addresses);
+        }
         Ok(())
     }
 
@@ -254,26 +241,20 @@ impl Machines {
         eprintln!("lithiumd: listening for other machines at {at}");
     }
 
-    /// Kept first, so that what is in force is what the next start finds, and told of only once the listeners have
-    /// started or ended. Where it cannot be kept, nothing changes; nor where a way to be reached is asked for and there
-    /// is nowhere to listen, though a machine made no controller with nowhere to listen is one all the same.
     async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, change: Change) -> Result<(), String> {
         let kept = match change {
-            Change::Kind(kind) => listeners.kept.choosing(kind),
-            Change::By(by) => Own { by: Some(by), ..listeners.kept },
+            Change::Kind(kind) => listeners.kept.choosing(kind, self.standing().needs_kind),
+            Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
         };
         let standing = listeners.standing(kept, false);
         let places = match change {
-            _ if !standing.listens() || !listeners.running.is_empty() => None,
+            _ if standing.by.is_none() || !listeners.running.is_empty() => None,
             Change::By(_) => Some(listeners.places()?),
             Change::Kind(_) => listeners.places().map_err(|why| eprintln!("lithiumd: {why}")).ok(),
         };
         files::write_reachable(&self.directory, kept)
             .map_err(|error| format!("cannot keep this machine's kind and how it can be reached: {error}"))?;
         listeners.kept = kept;
-        if !standing.listens() {
-            self.close(listeners).await;
-        }
         if let Some(places) = places {
             self.open(listeners, places).await;
         }
@@ -289,25 +270,7 @@ impl Machines {
             if let Ok((_, bound)) = &first {
                 self.listening_at(*bound);
             }
-            let (stop, stopped) = oneshot::channel();
-            listeners.stops.push(stop);
-            let stopped = async {
-                let _ = stopped.await;
-            };
-            listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone(), stopped));
-        }
-    }
-
-    async fn close(&self, listeners: &mut Listeners) {
-        listeners.stops.clear();
-        while listeners.running.join_next().await.is_some() {}
-        for at in lock(&self.listening).drain(..) {
-            eprintln!("lithiumd: stopped listening for other machines at {at}");
-        }
-        let links: Vec<_> = lock(&self.links).drain(..).collect();
-        for (_, link) in links {
-            link.abort();
-            let _ = link.await;
+            listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone()));
         }
     }
 }

@@ -59,7 +59,7 @@ impl Machines {
                 .or_else(|| {
                     roster.members().find(|(entry, _)| {
                         entry.device_id().is_none()
-                            && entry.found_or_listening().iter().any(|address| device.addresses.contains(&address.ip()))
+                            && entry.dialed_at().iter().any(|address| device.addresses.contains(&address.ip()))
                     })
                 })
                 .map(|(_, local)| local.name.clone());

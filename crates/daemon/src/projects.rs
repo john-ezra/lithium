@@ -1,8 +1,6 @@
-//! The folders this daemon keeps, each with the record of a project: its name, its defaults, and its actions. A folder
-//! is listed as a project, or as a checkout, which shows and takes nothing of that record. Every folder of a worker is
-//! a checkout, and on any other machine each one the user made so, which its record says. The record stays in the file
-//! all the while, so a folder listed as a project again has what it had.
-//!
+//! A folder listed as a checkout keeps its original project record on disk. Restoring its home or
+//! switching back to Both restores the name, defaults and actions.
+
 //! What a later daemon adds to a project's record, this version passes over, and a member this one lacks it reads as
 //! not said.
 
@@ -10,7 +8,6 @@ use crate::git::Git;
 use crate::machines::Standing;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, ListSender};
-use lithium_protocol::machines::MachineKind;
 use lithium_protocol::request::CarriedProject;
 use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
@@ -27,7 +24,7 @@ pub(crate) struct Projects {
     path: PathBuf,
     held: Mutex<ProjectsFile>,
     list: ListSender,
-    /// This machine's kind, as it stands: a worker has no projects, so every folder of one is a checkout.
+    /// This machine's kind, as it stands: only Both hosts projects.
     standing: watch::Receiver<Standing>,
 }
 
@@ -67,13 +64,13 @@ impl Projects {
         Ok(Self { path, held: Mutex::new(held), list, standing })
     }
 
-    fn of_a_worker(&self) -> bool {
-        self.standing.borrow().kind == MachineKind::Worker
+    fn cannot_host(&self) -> bool {
+        !self.standing.borrow().kind.is_both()
     }
 
-    /// Whether the folder is a checkout: any of a worker's, and else one the user made so.
+    /// Whether the folder is a checkout: any on a machine that cannot host projects, and else one the user made so.
     fn is_checkout(&self, kept: &Project) -> bool {
-        kept.checkout || self.of_a_worker()
+        kept.checkout || self.cannot_host()
     }
 
     /// As it is listed and acted on: a checkout shows nothing of the record its folder is kept with.
@@ -106,7 +103,7 @@ impl Projects {
         Ok(at)
     }
 
-    /// Each folder listed anew, as this machine has come to be a worker or stopped being one.
+    /// Each folder listed anew, when the machine gains or loses the ability to host projects.
     pub(crate) fn relist(&self) {
         let held = self.lock();
         for kept in &held.projects {
@@ -179,6 +176,7 @@ impl Projects {
     /// Made, with those above it, where it is not there. `~` names the home directory.
     pub(crate) async fn add(self: &Arc<Self>, folder: String) -> Result<(ProjectId, u64), String> {
         self.off("adding the project", move |projects| {
+            projects.standing.borrow().require_work()?;
             let folder = made_folder(&folder)?;
             let found = projects.of_folders([folder.as_str()]);
             found
@@ -240,8 +238,7 @@ impl Projects {
         .await
     }
 
-    /// The folder is a project, whatever it was, and with `carried` its record is what a home moved here brings. A
-    /// worker's stays a checkout, so that the home's settings are never handed to a machine that would not show them.
+    /// Refuse before taking settings that the machine would not show.
     pub(crate) async fn make_home(
         self: &Arc<Self>,
         id: ProjectId,
@@ -256,9 +253,9 @@ impl Projects {
             }
             let mut held = projects.lock();
             let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
-            if projects.of_a_worker() {
+            if projects.cannot_host() {
                 return Err(format!(
-                    "this machine is a worker, which keeps no projects, so {} stays a checkout",
+                    "only a machine set to Both can host projects, so {} stays a checkout",
                     held.projects[at].folder
                 ));
             }
