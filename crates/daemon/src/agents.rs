@@ -53,14 +53,26 @@ struct RegisteredAgent {
 }
 
 impl Registry {
+    fn active(&self, name: &str) -> Option<&RegisteredAgent> {
+        self.agents.get(name).filter(|entry| entry.enabled())
+    }
+
+    fn enabled(&self) -> impl Iterator<Item = (&String, &RegisteredAgent)> {
+        self.agents.iter().filter(|(_, entry)| entry.enabled())
+    }
+
     fn runnable(&self) -> impl Iterator<Item = &String> {
-        self.agents.iter().filter(|(_, entry)| entry.constructor.is_some()).map(|(name, _)| name)
+        self.enabled().filter(|(_, entry)| entry.constructor.is_some()).map(|(name, _)| name)
     }
 }
 
 impl RegisteredAgent {
-    fn listing(&self) -> (Option<Lister>, bool) {
-        (self.lister.clone(), self.live)
+    fn enabled(&self) -> bool {
+        self.launching.as_ref().is_none_or(LaunchSetup::enabled)
+    }
+
+    fn listing(&self) -> (Option<Lister>, bool, Option<LaunchSetup>) {
+        (self.lister.clone(), self.live, self.launching.clone())
     }
 }
 
@@ -148,12 +160,23 @@ impl Agents {
         let mut registry = self.registry.write().expect("the agents are consistent");
         for (agent, entry) in &mut registry.agents {
             if let (Some(changed), Some(commander)) = (entry.changing.take(), &entry.commander) {
-                tokio::spawn(tell_commands(agent.clone(), commander.clone(), changed, list.downgrade()));
+                tokio::spawn(tell_commands(
+                    agent.clone(),
+                    commander.clone(),
+                    entry.launching.clone(),
+                    changed,
+                    list.downgrade(),
+                ));
             }
         }
     }
 
     pub(crate) fn constructor(&self, name: &str) -> Option<Constructor> {
+        self.read().active(name)?.constructor.clone()
+    }
+
+    /// Disabled providers still own their history. Restoring a thread starts no program.
+    pub(crate) fn restore(&self, name: &str) -> Option<Constructor> {
         self.read().agents.get(name)?.constructor.clone()
     }
 
@@ -163,8 +186,7 @@ impl Agents {
 
     pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
         self.read()
-            .agents
-            .iter()
+            .enabled()
             .filter_map(|(name, entry)| entry.asker.clone().map(|asker| (name.clone(), asker)))
             .collect()
     }
@@ -175,47 +197,51 @@ impl Agents {
 
     /// Those that take the user's choice of what they run on.
     pub(crate) fn choosing(&self) -> Vec<String> {
-        self.read().agents.iter().filter(|(_, entry)| entry.lister.is_some()).map(|(name, _)| name.clone()).collect()
+        self.read().enabled().filter(|(_, entry)| entry.lister.is_some()).map(|(name, _)| name.clone()).collect()
     }
 
     pub(crate) fn first(&self) -> Option<String> {
-        self.read().first.clone()
+        let registry = self.read();
+        if self.providers.is_empty() {
+            return registry.first.clone();
+        }
+        self.providers().find(|(_, _, setup)| setup.enabled()).map(|(kind, ..)| kind.to_owned())
     }
 
     /// Why a start naming `agent` starts nothing.
     pub(crate) fn none_named(&self, agent: &str) -> String {
         let registry = self.read();
+        if registry.agents.get(agent).is_some_and(|entry| !entry.enabled()) {
+            return format!("Check the provider for \"{agent}\" in Settings > Providers on this machine.");
+        }
         let known: Vec<&str> = registry.runnable().map(String::as_str).collect();
         format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", "))
     }
 
     pub(crate) fn writes(&self, name: &str) -> bool {
-        self.read().agents.get(name).is_some_and(|entry| entry.writer.is_some())
+        self.read().active(name).is_some_and(|entry| entry.writer.is_some())
     }
 
     pub(crate) fn writers(&self) -> Vec<String> {
-        self.read().agents.iter().filter(|(_, entry)| entry.writer.is_some()).map(|(name, _)| name.clone()).collect()
+        self.read().enabled().filter(|(_, entry)| entry.writer.is_some()).map(|(name, _)| name.clone()).collect()
     }
 
     /// Writes as `chosen` says, with the models its agent offers.
     pub(crate) fn writer(&self, chosen: lithium_protocol::Writer) -> Writer {
-        let (writer, (lister, live)) = self
-            .read()
-            .agents
-            .get(&chosen.agent)
-            .map(|entry| (entry.writer.clone(), entry.listing()))
-            .unwrap_or_default();
+        let (writer, (lister, live, launching)) =
+            self.read().active(&chosen.agent).map(|entry| (entry.writer.clone(), entry.listing())).unwrap_or_default();
         let (provider, write) = writer.unzip();
         let (agent, models) = (chosen.agent.clone(), Arc::clone(&self.models));
+        let checking = launching.clone();
         let listing = Arc::new(move || -> ListFuture {
-            Box::pin(held_or_listed(agent.clone(), lister.clone(), live, Arc::clone(&models)))
+            Box::pin(held_or_listed(agent.clone(), lister.clone(), live, checking.clone(), Arc::clone(&models)))
         });
-        Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing)
+        Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing).for_provider(launching)
     }
 
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static + use<> {
-        let (lister, live) = self.read().agents.get(&agent).map(RegisteredAgent::listing).unwrap_or_default();
-        held_or_listed(agent, lister, live, Arc::clone(&self.models))
+        let (lister, live, launching) = self.read().active(&agent).map(RegisteredAgent::listing).unwrap_or_default();
+        held_or_listed(agent, lister, live, launching, Arc::clone(&self.models))
     }
 
     pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
@@ -232,13 +258,13 @@ impl Agents {
         models.get(agent).and_then(|listed| listed.model(&id)).map_or(id, |model| model.id.clone())
     }
 
-    /// As after the agent's account changes, which may sign it in to another account of the provider's.
+    /// A different launch configuration can change which models are available.
     pub(crate) fn forget_models(&self, agent: &str) {
         self.models.lock().expect("the models are consistent").remove(agent);
     }
 
     pub(crate) fn commands(&self, agent: &str, folder: &str) -> impl Future<Output = CommandList> + Send + 'static {
-        let commander = self.read().agents.get(agent).and_then(|entry| entry.commander.clone());
+        let commander = self.read().active(agent).and_then(|entry| entry.commander.clone());
         let folder = PathBuf::from(folder);
         async move {
             match commander {
@@ -274,11 +300,22 @@ impl Agents {
         self
     }
 
-    /// The first registered, then the others by name.
+    /// The built-in test agent is available by explicit request only. Never default to it when every provider is off.
+    pub(crate) fn offered(&self) -> Vec<String> {
+        let mut names = self.names();
+        if !self.providers.is_empty() {
+            let registry = self.read();
+            names.retain(|name| registry.agents.get(name).is_some_and(|entry| entry.launching.is_some()));
+        }
+        names
+    }
+
+    /// The first enabled provider, then the others by name.
     pub(crate) fn names(&self) -> Vec<String> {
+        let first = self.first();
         let registry = self.read();
-        let others = registry.runnable().filter(|name| registry.first.as_ref() != Some(*name));
-        registry.first.iter().chain(others).cloned().collect()
+        let others = registry.runnable().filter(|name| first.as_ref() != Some(*name));
+        first.iter().chain(others).cloned().collect()
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Registry> {
@@ -291,8 +328,13 @@ async fn held_or_listed(
     agent: String,
     lister: Option<Lister>,
     live: bool,
+    launching: Option<LaunchSetup>,
     models: Arc<Mutex<HashMap<String, ModelList>>>,
 ) -> ModelList {
+    // A delegation can hold this future until the child reports its model much later.
+    if launching.is_some_and(|setup| !setup.enabled()) {
+        return ModelList::Unavailable { reason: "The provider is no longer available.".to_owned() };
+    }
     let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
     let held = models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
     if let Some(held) = held {
@@ -309,6 +351,7 @@ async fn held_or_listed(
 async fn tell_commands(
     agent: String,
     commander: Commander,
+    launching: Option<LaunchSetup>,
     mut changed: broadcast::Receiver<PathBuf>,
     list: WeakListSender,
 ) {
@@ -318,6 +361,9 @@ async fn tell_commands(
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => return,
         };
+        if launching.as_ref().is_some_and(|setup| !setup.enabled()) {
+            continue;
+        }
         let Some(named) = folder.to_str().map(str::to_owned) else { continue };
         let commands = commander(&folder).await;
         let Some(list) = list.upgrade() else { return };

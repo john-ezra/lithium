@@ -10,10 +10,10 @@ use lithium_protocol::{
     Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck,
     PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
     Remark, RememberedChoice, RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection,
-    SendId, Setting, Settings, SignIn, Since, Skill, Source, StreamLine, Streamed, Subscription, Task, TaskEnd,
-    TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace,
-    ThreadState, ThreadSummary, ThreadUpdate, Todo, TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict,
-    WaitingMessage, WatchWake, Window, Workspace, WorkspaceUpdate, Writer, decode, encode,
+    SendId, Setting, Settings, Since, Skill, Source, StreamLine, Streamed, Subscription, Task, TaskEnd, TaskStatus,
+    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState,
+    ThreadSummary, ThreadUpdate, Todo, TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict, WaitingMessage,
+    WatchWake, Window, Workspace, WorkspaceUpdate, Writer, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -691,14 +691,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let account = Account {
         id: "claude_work".to_owned(),
         provider: "claude".to_owned(),
+        enabled: true,
+        missing_programs: Vec::new(),
         name: text.clone(),
-        variables: vec!["ANTHROPIC_API_KEY".to_owned()],
         arguments: Some("--add-dir \"/a b\"".to_owned()),
-        sign_in: None,
         limits: Limits::NotYetKnown,
     };
-    let signing = Account { sign_in: Some(SignIn::ApiKey), arguments: None, variables: Vec::new(), ..account.clone() };
-    let accounts = vec![account, signing];
+    let other =
+        Account { enabled: false, missing_programs: vec!["claude".to_owned()], arguments: None, ..account.clone() };
+    let accounts = vec![account, other];
     round_trip(&WorkspaceUpdate::Accounts {
         agents: agents.clone(),
         choosing: choosing.clone(),
@@ -743,14 +744,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&WorkspaceUpdate::Writer { writer, writers: vec![text.clone()] });
     let (account, name) = ("codex".to_owned(), text.clone());
     for change in [
+        AccountChange::SetProviderEnabled { provider: account.clone(), enabled: true },
         AccountChange::Add { provider: account.clone(), name: name.clone() },
         AccountChange::Rename { account: account.clone(), name: name.clone() },
         AccountChange::Remove { account: account.clone() },
-        AccountChange::SetVariable { account: account.clone(), name: name.clone(), value: text.clone() },
-        AccountChange::UnsetVariable { account: account.clone(), name: name.clone() },
         AccountChange::SetArguments { account: account.clone(), arguments: text.clone() },
-        AccountChange::SignInWithLogin { account: account.clone() },
-        AccountChange::SignInWithApiKey { account: account.clone(), key: text.clone() },
     ] {
         round_trip(&ClientMessage::ChangeAccount(request::ChangeAccount { change }));
     }

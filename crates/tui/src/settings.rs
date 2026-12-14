@@ -17,7 +17,7 @@ use crate::theme;
 use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_client::data::{Account, AccountChange, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
@@ -85,7 +85,7 @@ impl Section {
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
             Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Every key",
-            Section::Providers => "Accounts, and who writes titles and messages",
+            Section::Providers => "Providers by machine, launch options and text generation",
             Section::Threads => "Permissions for new threads",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Each project's defaults, setup, and checkouts",
@@ -122,10 +122,10 @@ impl Section {
             Section::Updates => &["update channel", "stable", "dev", "version"],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Providers => &[
+                "enable",
+                "disable",
                 "accounts",
-                "sign in",
-                "api key",
-                "variables",
+                "launch options",
                 "writer",
                 "titles",
                 "commit messages",
@@ -167,7 +167,7 @@ impl Section {
     }
 
     fn of_the_machine(self) -> bool {
-        matches!(self, Section::Providers | Section::Threads | Section::ScheduledTasks | Section::SourceControl)
+        matches!(self, Section::Threads | Section::ScheduledTasks | Section::SourceControl)
     }
 }
 
@@ -180,6 +180,7 @@ pub enum Act {
     Manage(Manage),
     Readable(bool),
     EveryProject(bool),
+    Provider(Machine, usize),
     Accounts,
     Writer,
     Mode(RuntimeMode),
@@ -209,6 +210,7 @@ impl Act {
             | Act::Readable(_)
             | Act::EveryProject(_)
             | Act::Mode(_) => "choose",
+            Act::Provider(..) => "toggle",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
             Act::MakeHome { .. } => "choose",
@@ -235,12 +237,19 @@ pub struct SettingsValues {
     pub loaded_skills: bool,
     pub readable: bool,
     pub every_project: bool,
-    pub accounts: Vec<Account>,
+    pub providers: Vec<ProviderHost>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
     pub projects: Vec<ProjectHeld>,
     /// Some machine of the group is not reachable, or has not listed its projects, so one may keep a project unseen.
     pub unreached: bool,
+}
+
+pub struct ProviderHost {
+    pub machine: Machine,
+    pub name: String,
+    pub controller: bool,
+    pub accounts: Option<Vec<Account>>,
 }
 
 /// A project as its settings show it: once, by its home, with its checkouts beside it.
@@ -322,6 +331,7 @@ pub struct Settings {
     from_list: bool,
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
+    toggles: Vec<(Ticket, Act)>,
     moves: Moves,
 }
 
@@ -355,6 +365,7 @@ impl Settings {
             room: room.clone(),
             from_list: false,
             removals: Vec::new(),
+            toggles: Vec::new(),
             moves: Moves::default(),
         }
     }
@@ -539,6 +550,7 @@ impl Settings {
         }
         if self.mark().is_none_or(|mark| !self.marks.contains(&mark)) {
             let chosen = lines.iter().find_map(|line| match line {
+                Line::Choice { mark: mark @ Mark::Act(Act::Provider(..)), .. } => Some(*mark),
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
                 _ => None,
             });
@@ -659,10 +671,37 @@ impl Settings {
             }
             Some(Section::Updates) => self.updates.lines(app, &mut lines, inside),
             Some(Section::Providers) => {
-                let accounts = held.accounts.iter().map(|account| one_line(app, &account.name)).collect::<Vec<_>>();
-                let accounts = if accounts.is_empty() { "None yet".to_owned() } else { accounts.join(", ") };
-                lines.push(choice(Act::Accounts, "Accounts", accounts, false));
-                lines.push(choice(Act::Writer, "Text generation model", writes(app, held), false));
+                for host in &held.providers {
+                    lines.push(Line::Heading(host.name.clone()));
+                    if host.controller {
+                        lines.push(Line::Said("Controllers run no agents.".to_owned()));
+                        continue;
+                    }
+                    let Some(accounts) = &host.accounts else {
+                        lines.push(Line::Said("Machine unavailable".to_owned()));
+                        continue;
+                    };
+                    for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
+                        let act = Act::Provider(host.machine, index);
+                        let name = provider_name(&account.provider);
+                        let said = if self.toggles.iter().any(|(_, pending)| *pending == act) {
+                            "Saving…".to_owned()
+                        } else {
+                            let state = if account.enabled { "On" } else { "Off" };
+                            match account.missing_programs.is_empty() {
+                                true => format!("{state} · Detected"),
+                                false => {
+                                    format!("{state} · Missing {}", one_line(app, &account.missing_programs.join(", ")))
+                                }
+                            }
+                        };
+                        lines.push(choice(act, name, said, account.enabled));
+                    }
+                    if host.machine == held.on {
+                        lines.push(choice(Act::Accounts, "Launch options", "Names and arguments".to_owned(), false));
+                        lines.push(choice(Act::Writer, "Text generation model", writes(app, held, accounts), false));
+                    }
+                }
             }
             Some(Section::Threads) => {
                 lines.push(Line::Heading("Permissions".to_owned()));
@@ -723,9 +762,12 @@ impl Settings {
     }
 }
 
-fn writes(app: &App, held: &SettingsValues) -> String {
+fn writes(app: &App, held: &SettingsValues, accounts: &[Account]) -> String {
     let Some(writer) = &held.writer else { return "Asking the daemon".to_owned() };
-    let account = held.accounts.iter().find(|account| account.id == writer.agent);
+    let account = accounts.iter().find(|account| account.id == writer.agent);
+    if account.is_some_and(|account| !account.active()) {
+        return "Choose an enabled provider".to_owned();
+    }
     let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| one_line(app, &account.name));
     match &writer.model {
         Some(model) => format!("{name} · {}", one_line(app, &held.models.name(held.on, &writer.agent, model))),
@@ -760,6 +802,12 @@ impl Dialog for Settings {
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Settings::key(self, app, key, back) {
+            Some(SettingsChoice::Act(Act::Provider(machine, index))) => {
+                if key.kind != KeyEventKind::Repeat {
+                    self.toggle(machine, index, around);
+                }
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Remove(project))) => {
                 let named = around.list().named(app, project);
                 self.remove(project, named, around);
@@ -785,6 +833,28 @@ impl Dialog for Settings {
 }
 
 impl Settings {
+    fn toggle(&mut self, machine: Machine, index: usize, cx: &mut dyn DialogSurroundings) {
+        let act = Act::Provider(machine, index);
+        if self.toggles.iter().any(|(_, pending)| *pending == act) {
+            return;
+        }
+        let account = cx
+            .model()
+            .offered(machine)
+            .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index));
+        let Some(account) = account.filter(|_| cx.up(machine)) else {
+            return self.tell("Cannot reach this machine.");
+        };
+        let change = AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
+        match cx.daemons().change_account(machine, change) {
+            Ok(ticket) => {
+                cx.hear(ticket);
+                self.toggles.push((ticket, act));
+            }
+            Err(_) => self.tell("Cannot reach this machine."),
+        }
+    }
+
     fn remove(&mut self, project: ProjectAt, named: String, cx: &mut dyn Context) {
         match cx.remove_project(project) {
             Some(ticket) => self.removals.push((ticket, named)),
@@ -860,7 +930,21 @@ impl Feature for Settings {
         }
     }
 
-    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if let Some(at) = self.toggles.iter().position(|(asked, _)| *asked == ticket) {
+            self.toggles.remove(at);
+            let name = one_line(app, &cx.model().machine_name(machine));
+            match answer {
+                Answer::Response(Response::Refused(reason)) => {
+                    self.tell(&format!("Cannot change providers on {name}. {}", shown_reason(app, &reason)));
+                }
+                Answer::Dropped => {
+                    self.tell(&format!("Connection lost. Check the provider setting when {name} reconnects."))
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.updates.heard(ticket, &answer, cx) {
             return;
         }

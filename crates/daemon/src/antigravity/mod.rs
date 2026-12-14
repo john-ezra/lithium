@@ -10,7 +10,7 @@ mod translate;
 mod usage;
 mod write;
 
-use crate::accounts::{LaunchSetup, Setup};
+use crate::accounts::LaunchSetup;
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, Turn, TurnFailed, TurnFuture, TurnStart,
@@ -25,8 +25,8 @@ use crate::skills;
 use crate::tools::{Bridge, Server, ToolToken};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    AuthenticateRequest, CancelNotification, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
-    EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
+    CancelNotification, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities, EnvVariable,
+    ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
     PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest,
     SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
@@ -39,20 +39,19 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 use translate::{Commands, Configurable, Levels, Step, Translator};
 use write::WriteFailure;
 
 /// Holds what it is handed for as long as it runs.
-type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<ToolToken>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<ToolToken>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
@@ -61,8 +60,8 @@ pub struct Antigravity {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
-    /// With the account's setup it was started under: until a session under the setup it has now has said, the models
-    /// are asked of a session opened only to ask.
+    /// Another login may be in use after the provider is turned off and back on.
+    /// Only reuse the model list until its availability changes.
     models: Arc<Mutex<Option<KnownModels>>>,
     /// Held while the models are asked, so that they are asked once at a time.
     asking: Arc<tokio::sync::Mutex<Option<ModelsFailure>>>,
@@ -76,13 +75,13 @@ pub struct Antigravity {
 
 #[derive(Clone)]
 struct KnownModels {
-    under: Setup,
+    since: watch::Receiver<bool>,
     models: Vec<Model>,
     default: Option<String>,
 }
 
 struct ModelsFailure {
-    setup: Setup,
+    since: watch::Receiver<bool>,
     at: Instant,
     reason: String,
 }
@@ -108,65 +107,14 @@ impl CommandsByFolder {
     }
 }
 
-const API_KEY: &str = "gemini-api-key";
-
-const APP_DATA: &str = "antigravity-acp";
-
-/// Would sign `agy` in otherwise than as the account says, or point it at another folder.
-const NOT_THE_ACCOUNTS: &[&str] = &[
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_LOCATION",
-    "GOOGLE_CLOUD_QUOTA_PROJECT",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "GCLOUD_PROJECT",
-    "CLOUDSDK_CORE_PROJECT",
-    "AGY_ACP_CCPA_PROJECT",
-    "AGY_ACP_ENABLE_OAUTH",
-    "GEMINI_HOME",
-    "AGY_ACP_FORCE_FILE_STORAGE",
-    "AGY_CLI_DISABLE_AUTO_UPDATE",
-];
-
-/// An account that signs in with an API key runs in its own folder in the state directory, handed the key in its
-/// environment alone, so that the sign-in `agy` keeps in the user's own folder is neither read nor changed.
-fn set_up(command: &mut Command, setup: &Setup) -> io::Result<()> {
-    let mut environment = setup.environment(std::env::vars_os());
-    if let Some(key) = &setup.key {
-        let settings = setup.profile.join(APP_DATA);
-        for folder in [&setup.profile, &settings] {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
-            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
-        }
-        let method = format!("{{\"auth\":{{\"type\":\"{API_KEY}\"}}}}\n");
-        crate::store::replace(&settings.join("settings.json"), method.as_bytes())?;
-        environment.retain(|(name, _)| !NOT_THE_ACCOUNTS.iter().any(|taken| name == taken));
-        environment.extend([
-            ("GEMINI_API_KEY".into(), key.into()),
-            ("GEMINI_HOME".into(), setup.profile.clone().into_os_string()),
-            ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
-            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()),
-        ]);
-        command.arg("--gemini-dir").arg(&setup.profile).args(["--app-data-dir", APP_DATA]);
-    }
-    command.env_clear().envs(environment);
-    Ok(())
-}
-
 const USAGE_WITHIN: Duration = Duration::from_secs(30);
 
 const USAGE_MOST: usize = 64 * 1024;
 
-async fn limits(program: &'static str, groups: Groups, setup: Setup) -> Option<Vec<Limit>> {
-    if setup.key.is_some() {
-        return None;
-    }
+async fn limits(program: &'static str, groups: Groups) -> Option<Vec<Limit>> {
     let mut command = Command::new(program);
     command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    set_up(&mut command, &setup).ok()?;
     // Asked in the background, it is never to update itself.
     command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     let started = groups.start_alone("Antigravity's agy usage", &mut command).ok()?;
@@ -207,7 +155,7 @@ fn unstarted(error: io::Error, command: &Command, folder: &Path) -> io::Error {
 impl Antigravity {
     pub fn new(launch: impl Fn(&Path) -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
         // What `launch` makes has no process of its own to hold a token for, so any it is handed is dead at once.
-        let launch = move |_, folder: PathBuf, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
+        let launch = move |_, folder: PathBuf, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let adapter = launch(&folder);
             Box::pin(async { adapter })
         };
@@ -224,17 +172,15 @@ impl Antigravity {
         }
     }
 
-    /// In the daemon's whole environment, as `agy` run there by the user would be, under the account's variables.
+    /// In the daemon's whole environment, as `agy` run there by the user would be.
     pub fn spawning(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread, folder: PathBuf, issued, setup: Setup| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.current_dir(&folder);
-                let set = set_up(&mut command, &setup);
                 Box::pin(async move {
-                    set?;
                     Adapter::spawn(&mut command, "Antigravity's agy", thread, &groups, issued)
                         .await
                         .map_err(|error| unstarted(error, &command, &folder))
@@ -288,40 +234,42 @@ impl Antigravity {
     /// Asked once at a time, every list waiting on it answered with the one ask, and not asked again for
     /// [`ASK_AGAIN_AFTER`] once it fails. The error says, for the user, why there are none.
     async fn models(&self) -> Result<KnownModels, String> {
-        let known = |setup: &Setup| match &*self.models.lock().expect("the models are consistent") {
-            Some(said) if said.under == *setup => Some(said.clone()),
+        let known = || match &*self.models.lock().expect("the models are consistent") {
+            Some(said) if matches!(said.since.has_changed(), Ok(false)) => Some(said.clone()),
             _ => None,
         };
-        if let Some(said) = known(&self.launching.now()) {
+        if let Some(said) = known() {
             return Ok(said);
         }
         let mut failed = self.asking.lock().await;
-        let setup = self.launching.now();
-        if let Some(said) = known(&setup) {
+        let since = self.launching.follow();
+        if let Some(said) = known() {
             return Ok(said);
         }
-        let recent = failed.as_ref().filter(|failed| failed.setup == setup && failed.at.elapsed() < ASK_AGAIN_AFTER);
+        let recent = failed
+            .as_ref()
+            .filter(|failed| matches!(failed.since.has_changed(), Ok(false)) && failed.at.elapsed() < ASK_AGAIN_AFTER);
         if let Some(ModelsFailure { reason, .. }) = recent {
             return Err(reason.clone());
         }
-        let asked = tokio::time::timeout(ASK_WITHIN, self.ask_models(setup.clone())).await;
+        let asked = tokio::time::timeout(ASK_WITHIN, self.ask_models(since.clone())).await;
         let asked = asked.unwrap_or_else(|_| Err(ASK_TIMED_OUT.to_owned()));
         *failed =
-            asked.as_ref().err().map(|reason| ModelsFailure { setup, at: Instant::now(), reason: reason.clone() });
+            asked.as_ref().err().map(|reason| ModelsFailure { since, at: Instant::now(), reason: reason.clone() });
         asked
     }
 
     /// From an `agy` started only to ask, in the daemon's own folder, whose session is offered no tools and sent no
     /// prompt. The error says, for the user, why there are none.
-    async fn ask_models(&self, setup: Setup) -> Result<KnownModels, String> {
+    async fn ask_models(&self, since: watch::Receiver<bool>) -> Result<KnownModels, String> {
         let here = std::env::current_dir().map_err(|_| UNSAID.to_owned())?;
-        let (_helper, opened) = write::Helper::open(self, &here, setup.clone()).await.map_err(unasked)?;
+        let (_helper, opened) = write::Helper::open(self, &here).await.map_err(unasked)?;
         let mut config = Configurable::observing(Arc::clone(&self.levels));
         config.hear_answer(&opened);
         if config.models.is_empty() {
             return Err(UNSAID.to_owned());
         }
-        let said = KnownModels { under: setup, models: config.models, default: config.model };
+        let said = KnownModels { since, models: config.models, default: config.model };
         *self.models.lock().expect("the models are consistent") = Some(said.clone());
         Ok(said)
     }
@@ -350,10 +298,9 @@ impl Antigravity {
         Self { usage: Some("agy"), ..agy }
     }
 
-    /// An account that signs in with an API key, which no plan's limits apply to, is not asked.
     pub fn asker(&self) -> Option<Asker> {
-        let (program, groups, launching) = (self.usage?, self.groups.clone(), self.launching.clone());
-        Some(Arc::new(move || Box::pin(limits(program, groups.clone(), launching.now()))))
+        let (program, groups) = (self.usage?, self.groups.clone());
+        Some(Arc::new(move || Box::pin(limits(program, groups.clone()))))
     }
 
     pub async fn stop(&self) {
@@ -685,9 +632,8 @@ impl AntigravityAgent {
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
         let tools = if tools.is_some() { Tools::Attached } else { Tools::Absent };
-        let setup = self.antigravity.launching.now();
-        let keyed = setup.key.is_some();
-        let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued, setup.clone())
+        let since = self.antigravity.launching.follow();
+        let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued)
             .await
             .map_err(would_not_start)?;
         let mut connection = Connection {
@@ -719,13 +665,6 @@ impl AntigravityAgent {
         connection.steers = agreed.steers;
         // An `agy` that adds nothing to a session's prompt is told nothing of Lithium.
         let appended = agreed.appends.then(|| appending(tools));
-        if keyed {
-            let signing_in = connection.call("authenticate", AuthenticateRequest::new(API_KEY), turn).await;
-            if let Err(unanswered) = signing_in {
-                let failed = "could not authenticate with the configured credentials";
-                return Err(Self::unanswered(&mut connection, unanswered, failed).await);
-            }
-        }
         let Some(session) = self.session.clone() else {
             let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers).meta(appended);
             let opened = match connection.call("session/new", params, turn).await {
@@ -738,7 +677,7 @@ impl AntigravityAgent {
                 return Err(TurnFailed(UNFOLLOWABLE.to_owned()));
             };
             turn.keep(&session);
-            self.hear_opened(&mut connection, &opened, &setup, true, turn);
+            self.hear_opened(&mut connection, &opened, since, true, turn);
             self.session = Some(session.clone());
             connection.session = session;
             return Ok(connection);
@@ -760,7 +699,7 @@ impl AntigravityAgent {
         };
         match resumed {
             Ok(resumed) => {
-                self.hear_opened(&mut connection, &resumed, &setup, false, turn);
+                self.hear_opened(&mut connection, &resumed, since, false, turn);
                 connection.session = session;
                 Ok(connection)
             }
@@ -772,7 +711,14 @@ impl AntigravityAgent {
     }
 
     /// Only a new session, not a resumed one, runs on the model a session runs on unless told.
-    fn hear_opened(&self, connection: &mut Connection, opened: &RawValue, setup: &Setup, new: bool, turn: &mut Turn) {
+    fn hear_opened(
+        &self,
+        connection: &mut Connection,
+        opened: &RawValue,
+        since: watch::Receiver<bool>,
+        new: bool,
+        turn: &mut Turn,
+    ) {
         connection.config.hear_answer(opened);
         turn.settings(connection.config.settings());
         if !connection.config.models.is_empty() {
@@ -780,9 +726,12 @@ impl AntigravityAgent {
             let default = if new {
                 connection.config.model.clone()
             } else {
-                known.as_ref().filter(|said| said.under == *setup).and_then(|said| said.default.clone())
+                known
+                    .as_ref()
+                    .filter(|said| matches!(said.since.has_changed(), Ok(false)))
+                    .and_then(|said| said.default.clone())
             };
-            *known = Some(KnownModels { under: setup.clone(), models: connection.config.models.clone(), default });
+            *known = Some(KnownModels { since, models: connection.config.models.clone(), default });
         }
     }
 

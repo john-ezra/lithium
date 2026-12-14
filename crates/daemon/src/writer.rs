@@ -12,7 +12,6 @@ use crate::agent::ListFuture;
 use crate::attachments::Attached;
 use lithium_protocol::{Options, Writer as Chosen};
 use serde_json::{Value, json};
-use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -45,6 +44,7 @@ pub(crate) struct Writer {
     chosen: Chosen,
     provider: String,
     write: Option<WriteFn>,
+    launching: Option<LaunchSetup>,
     models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
 }
 
@@ -95,7 +95,12 @@ impl Writer {
         write: Option<WriteFn>,
         models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
     ) -> Self {
-        Self { chosen, provider, write, models }
+        Self { chosen, provider, write, models, launching: None }
+    }
+
+    pub(crate) fn for_provider(mut self, launching: Option<LaunchSetup>) -> Self {
+        self.launching = launching;
+        self
     }
 
     pub(crate) fn for_machine(mut self, standing: crate::machines::Standing) -> Self {
@@ -106,11 +111,11 @@ impl Writer {
     }
 
     pub(crate) fn can_write(&self) -> bool {
-        self.write.is_some()
+        self.write.is_some() && self.launching.as_ref().is_none_or(LaunchSetup::enabled)
     }
 
     pub(crate) async fn write(&self, folder: &Path, asked: &WriteRequest) -> Result<Value, String> {
-        let Some(write) = &self.write else {
+        let Some(write) = self.write.as_ref().filter(|_| self.can_write()) else {
             return Err(format!(
                 "No text generation provider is available: this daemon cannot write with \"{}\".",
                 self.chosen.agent
@@ -132,16 +137,6 @@ impl Writer {
             false => Err(format!("{} returned invalid structured output.", self.provider)),
         }
     }
-}
-
-/// A provider's program writes under these, so that nothing is written under another sign-in.
-pub(crate) fn variables(launching: &LaunchSetup) -> Vec<(String, OsString)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    launching.now().variables(home.as_deref()).collect()
-}
-
-pub(crate) fn variable_pairs(variables: &[(String, OsString)]) -> Vec<(&str, &OsStr)> {
-    variables.iter().map(|(name, value)| (name.as_str(), value.as_os_str())).collect()
 }
 
 pub(crate) fn limited(value: &str, most: usize) -> String {
@@ -234,7 +229,7 @@ mod tests {
     async fn claude_writes_under_the_accounts_own_settings() {
         let directory = TestDirectory::new();
         let arguments = vec!["--settings".to_owned(), "account.json".to_owned()];
-        let launching = LaunchSetup::of(crate::accounts::Setup { arguments, ..Default::default() });
+        let launching = LaunchSetup::of(crate::accounts::Setup { arguments });
         let (writer, bin) = claude_stand_in(&directory, launching);
         let account = r#"{
             // The account's own endpoint.

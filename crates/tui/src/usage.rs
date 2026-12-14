@@ -43,7 +43,7 @@ pub struct Usage {
 }
 
 fn follows_limits(account: &Account) -> bool {
-    account.limits != Limits::NoSource
+    account.active() && account.limits != Limits::NoSource
 }
 
 pub fn follows(model: &Model) -> bool {

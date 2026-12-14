@@ -1,6 +1,5 @@
-//! A provider's first account is named as the provider is and is there whether or not the file is, so that every thread
-//! kept before there were accounts runs on it; it is never removed. The values of an account's variables and its API
-//! key are kept in `accounts.json` and nowhere else: never in the log, a thread, or anything a client is sent.
+//! A provider is enabled once per machine. Its accounts keep their names and launch arguments, so older threads
+//! still resolve the same agent. All sign-in belongs to the provider's CLI.
 
 use crate::account::Account;
 use crate::agent::{Agent, Asker, Commander, Constructor, Lister};
@@ -10,36 +9,51 @@ use crate::remembered::Remembered;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{AccountChange, Limits, SignIn};
+use lithium_protocol::{AccountChange, Limits};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// A daemon refuses a file of another version, which it would misread.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 const LONGEST_ID: usize = 64;
-
-/// Their values name a folder, whose leading `~` is read as the home folder, since the program they are handed to reads
-/// no `~` itself.
-const FOLDERS: &[&str] = &["CODEX_HOME", "CLAUDE_CONFIG_DIR"];
-
-const HIDDEN: &str = "[hidden]";
-
-/// A shorter value is not hidden: it could not be told from ordinary words.
-const HIDDEN_FROM: usize = 8;
 
 pub struct Provider {
     /// Also the first account's name, until the user renames it.
     pub name: String,
+    /// Looked up on the daemon's PATH without running anything or checking credentials.
+    pub programs: &'static [&'static str],
     pub hears_limits: bool,
     pub takes_arguments: bool,
-    pub takes_key: bool,
     pub agent: Arc<dyn Fn(LaunchSetup) -> ProviderParts + Send + Sync>,
+}
+
+impl Provider {
+    pub fn missing_programs(&self) -> Vec<&'static str> {
+        self.programs.iter().copied().filter(|name| required_program(&self.name, name).is_err()).collect()
+    }
+}
+
+pub(crate) fn required_program(provider: &str, name: &str) -> Result<PathBuf, String> {
+    let mut problem = None;
+    if let Some(path) = std::env::var_os("PATH") {
+        for folder in std::env::split_paths(&path) {
+            let candidate = folder.join(name);
+            match std::fs::metadata(&candidate) {
+                Ok(file) if file.is_file() && file.permissions().mode() & 0o111 != 0 => return Ok(candidate),
+                Ok(_) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => problem = Some(format!("Cannot check `{name}` on the daemon's PATH: {error}")),
+            }
+        }
+    }
+    Err(problem.unwrap_or_else(|| format!("{provider} needs `{name}` on the daemon's PATH.")))
 }
 
 pub struct ProviderParts {
@@ -55,10 +69,36 @@ pub struct ProviderParts {
 }
 
 /// Read as each program starts, so that a change applies to the programs started after it.
-#[derive(Clone, Default)]
-pub struct LaunchSetup(Arc<Mutex<Setup>>);
+#[derive(Clone)]
+pub struct LaunchSetup {
+    setup: Arc<Mutex<Setup>>,
+    /// Shared by all accounts of this provider, including threads already open.
+    enabled: watch::Sender<bool>,
+}
+
+impl Default for LaunchSetup {
+    fn default() -> Self {
+        Self { setup: Arc::default(), enabled: watch::Sender::new(true) }
+    }
+}
 
 impl LaunchSetup {
+    fn another_account(&self) -> Self {
+        Self { setup: Arc::default(), enabled: self.enabled.clone() }
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.send_replace(enabled);
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        *self.enabled.borrow()
+    }
+
+    pub(crate) fn follow(&self) -> watch::Receiver<bool> {
+        self.enabled.subscribe()
+    }
+
     pub fn now(&self) -> Setup {
         self.lock().clone()
     }
@@ -69,57 +109,19 @@ impl LaunchSetup {
 
     #[cfg(test)]
     pub(crate) fn of(setup: Setup) -> Self {
-        Self(Arc::new(Mutex::new(setup)))
+        Self { setup: Arc::new(Mutex::new(setup)), ..Self::default() }
     }
 
     fn lock(&self) -> MutexGuard<'_, Setup> {
         // Nothing panics while the lock is held, so it is never poisoned.
-        self.0.lock().expect("an account's setup is consistent")
+        self.setup.lock().expect("an account's setup is consistent")
     }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Setup {
-    /// Set over the daemon's own environment, in the order set.
-    pub variables: Vec<(String, String)>,
     /// Added to the program's command line.
     pub arguments: Vec<String>,
-    pub key: Option<String>,
-    /// In the state directory, for a program that keeps a sign-in of its own there.
-    pub profile: PathBuf,
-}
-
-impl Setup {
-    pub fn environment(
-        &self,
-        environment: impl IntoIterator<Item = (OsString, OsString)>,
-    ) -> Vec<(OsString, OsString)> {
-        let mut environment: Vec<(OsString, OsString)> = environment.into_iter().collect();
-        let home = environment.iter().find(|(name, _)| name == "HOME").map(|(_, home)| PathBuf::from(home));
-        for (name, value) in self.variables(home.as_deref()) {
-            environment.retain(|(had, _)| had != name.as_str());
-            environment.push((name.into(), value));
-        }
-        environment
-    }
-
-    /// A program may echo its environment as it fails, and what it says is kept in a thread and told to its clients.
-    pub(crate) fn hidden(&self, said: &str) -> String {
-        let values = self.variables.iter().map(|(_, value)| value.as_str()).chain(self.key.as_deref());
-        let mut secrets: Vec<&str> = values.filter(|value| value.chars().count() >= HIDDEN_FROM).collect();
-        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        secrets.into_iter().fold(said.to_owned(), |said, secret| said.replace(secret, HIDDEN))
-    }
-
-    pub fn variables(&self, home: Option<&Path>) -> impl Iterator<Item = (String, OsString)> {
-        self.variables.iter().map(move |(name, value)| {
-            let value = match (FOLDERS.contains(&name.as_str()), home) {
-                (true, Some(home)) => from_home(value, home),
-                _ => OsString::from(value),
-            };
-            (name.clone(), value)
-        })
-    }
 }
 
 pub(crate) fn from_home(value: &str, home: &Path) -> OsString {
@@ -171,24 +173,44 @@ struct StoredAccount {
     id: String,
     provider: String,
     name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    variables: Vec<Variable>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     arguments: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Variable {
-    name: String,
-    value: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
+    #[serde(default)]
+    enabled_providers: BTreeSet<String>,
     accounts: Vec<StoredAccount>,
+}
+
+impl File {
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).expect("the accounts can be written as JSON");
+        replace(path, &bytes)
+    }
+}
+
+struct Held {
+    accounts: Vec<LoadedAccount>,
+    enabled: BTreeSet<String>,
+    takes_work: bool,
+    missing: HashMap<String, Vec<String>>,
+}
+
+impl Held {
+    fn file(&self) -> File {
+        let accounts = self.accounts.iter().map(|account| account.stored.clone()).collect();
+        File { version: VERSION, enabled_providers: self.enabled.clone(), accounts }
+    }
+
+    fn apply(&self, kind: &str, setup: &LaunchSetup) {
+        let active = self.takes_work && self.enabled.contains(kind) && !self.missing.contains_key(kind);
+        if setup.enabled() != active {
+            setup.set_enabled(active);
+        }
+    }
 }
 
 struct LoadedAccount {
@@ -197,18 +219,15 @@ struct LoadedAccount {
 }
 
 impl LoadedAccount {
-    fn launch(&self, profiles: &Path) {
-        let variables = self.stored.variables.iter().map(|kept| (kept.name.clone(), kept.value.clone())).collect();
-        let (arguments, key) = (words(&self.stored.arguments), self.stored.key.clone());
-        self.launching.set(Setup { variables, arguments, key, profile: profiles.join(&self.stored.id) });
+    fn launch(&self) {
+        self.launching.set(Setup { arguments: words(&self.stored.arguments) });
     }
 }
 
 /// The first account of each provider that the file has no record of is first among its provider's.
 pub(crate) struct Accounts {
     path: PathBuf,
-    profiles: PathBuf,
-    held: Mutex<Vec<LoadedAccount>>,
+    held: Mutex<Held>,
     /// By id, as the threads run on them.
     running: Mutex<HashMap<String, Account>>,
     asking: LimitsPoller,
@@ -218,56 +237,93 @@ pub(crate) struct Accounts {
 impl Accounts {
     /// An account of a provider the daemon lacks is kept as it is. A file that is there but cannot be read is left as
     /// it is, since writing over it would lose every account it holds.
-    pub(crate) fn open(path: PathBuf, profiles: PathBuf, agents: &Agents, list: ListSender) -> io::Result<Self> {
-        let mut stored = match std::fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+    pub(crate) fn open(
+        path: PathBuf,
+        agents: &Agents,
+        list: ListSender,
+        takes_work: bool,
+        used: impl FnOnce() -> HashSet<String>,
+    ) -> io::Result<Self> {
+        let previous = match std::fs::read(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
             Ok(bytes) => {
                 let unreadable = |why: String| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("accounts.json cannot be read: {why}"))
                 };
                 let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if file.version != VERSION {
-                    let why =
-                        format!("it is of version {}, and this lithiumd reads only version {VERSION}", file.version);
-                    return Err(unreadable(why));
+                if !matches!(file.version, 1 | VERSION) {
+                    return Err(unreadable(format!("unsupported version {}", file.version)));
                 }
-                file.accounts
+                Some(file)
             }
         };
+        let upgrade = previous.as_ref().is_some_and(|file| file.version == 1);
+        let migrate = previous.is_none() || upgrade;
+        let mut file = previous.unwrap_or_else(|| File {
+            version: VERSION,
+            accounts: Vec::new(),
+            enabled_providers: BTreeSet::new(),
+        });
+        let stored = &mut file.accounts;
         for (kind, provider, _) in agents.providers() {
             if !stored.iter().any(|account| account.id == kind) {
                 let first = StoredAccount {
                     id: kind.to_owned(),
                     provider: kind.to_owned(),
                     name: provider.name.clone(),
-                    variables: Vec::new(),
                     arguments: String::new(),
-                    key: None,
                 };
                 let at = stored.iter().position(|account| account.provider == kind).unwrap_or(stored.len());
                 stored.insert(at, first);
             }
         }
-        let held: Vec<LoadedAccount> = stored
+        // Version 1 created an entry for every supported provider on the first edit. Only actual use is evidence.
+        if migrate {
+            let used = used();
+            file.enabled_providers = stored
+                .iter()
+                .filter(|account| used.contains(&account.id))
+                .map(|account| account.provider.clone())
+                .collect();
+            if upgrade {
+                // Preserve the original privately. Version 2 neither deserializes nor passes on its keys or variables.
+                std::fs::hard_link(&path, path.with_extension("v1.json"))?;
+            }
+            // Even an empty choice is final. Never infer consent again on a later restart.
+            file.version = VERSION;
+            file.save(&path)?;
+        }
+        let accounts: Vec<LoadedAccount> = file
+            .accounts
             .into_iter()
             .map(|stored| {
                 // The first account's agent is already registered with the provider, and is started as it says.
-                let launching = match agents.providers().find(|(kind, ..)| *kind == stored.id) {
-                    Some((.., first)) => first.clone(),
+                let launching = match agents.providers().find(|(kind, ..)| *kind == stored.provider) {
+                    Some((.., first)) if stored.id == stored.provider => first.clone(),
+                    Some((.., first)) => first.another_account(),
                     None => LaunchSetup::default(),
                 };
                 LoadedAccount { stored, launching }
             })
             .collect();
-        for account in &held {
-            account.launch(&profiles);
+        let held = Held {
+            accounts,
+            enabled: file.enabled_providers,
+            takes_work,
+            missing: missing_programs(agents, takes_work),
+        };
+        for (kind, _, setup) in agents.providers() {
+            held.apply(kind, setup);
+        }
+        for account in &held.accounts {
+            account.launch();
             if account.stored.id != account.stored.provider {
                 agents.add(&account.stored.id, &account.stored.provider, account.launching.clone());
             }
         }
         let (running, asking) = (Mutex::default(), LimitsPoller::default());
-        Ok(Self { path, profiles, held: Mutex::new(held), running, asking, list })
+        Ok(Self { path, held: Mutex::new(held), running, asking, list })
     }
 
     /// The one a thread of the agent `name` runs on, started as `launching` says.
@@ -296,22 +352,19 @@ impl Accounts {
     /// Those whose provider the daemon has.
     pub(crate) fn listed(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
         let held = self.lock();
-        held.iter()
+        held.accounts
+            .iter()
             .filter_map(|account| {
                 let stored = &account.stored;
                 let (_, provider, _) = agents.providers().find(|(kind, ..)| *kind == stored.provider)?;
                 let unheard = if provider.hears_limits { Limits::NotYetKnown } else { Limits::NoSource };
-                let sign_in = match &stored.key {
-                    Some(_) => SignIn::ApiKey,
-                    None => SignIn::Login,
-                };
                 Some(lithium_protocol::Account {
                     id: stored.id.clone(),
                     provider: stored.provider.clone(),
                     name: stored.name.clone(),
-                    variables: stored.variables.iter().map(|variable| variable.name.clone()).collect(),
+                    enabled: held.takes_work && held.enabled.contains(&stored.provider),
+                    missing_programs: held.missing.get(&stored.provider).cloned().unwrap_or_default(),
                     arguments: provider.takes_arguments.then(|| stored.arguments.clone()),
-                    sign_in: provider.takes_key.then_some(sign_in),
                     limits: self.limits(&stored.id).unwrap_or(unheard),
                 })
             })
@@ -332,18 +385,53 @@ impl Accounts {
         remembered: &Remembered,
         change: AccountChange,
     ) -> Result<(String, u64), String> {
-        // Every change but a new name starts the account's program otherwise, which may sign it in to another account
-        // of the provider's.
-        let starts_otherwise = !matches!(change, AccountChange::Rename { .. });
+        let rename = matches!(change, AccountChange::Rename { .. });
+        let provider = matches!(change, AccountChange::SetProviderEnabled { .. });
         let id = self.keep(agents, change)?;
-        agents.forget_models(&id);
-        if starts_otherwise {
-            self.asking.afresh(&id, || self.forget_limits(&id));
+        if provider {
+            self.forget_provider(agents, &id);
+        } else {
+            agents.forget_models(&id);
+            if !rename {
+                self.asking.afresh(&id, || self.forget_limits(&id));
+            }
         }
         agents.follow_commands(&self.list);
         // The agents that write are told again, as an account added or removed is one more or one fewer.
         let listed = self.list.send(ListChange::Accounts);
         Ok((id, listed.max(remembered.tell_writer())))
+    }
+
+    fn forget_provider(&self, agents: &Agents, kind: &str) {
+        let held = self.lock();
+        for account in held.accounts.iter().filter(|account| account.stored.provider == kind) {
+            let id = &account.stored.id;
+            agents.forget_models(id);
+            self.asking.afresh(id, || self.forget_limits(id));
+        }
+    }
+
+    fn refresh(&self, agents: &Agents, remembered: &Remembered, takes_work: bool) {
+        let missing = missing_programs(agents, takes_work);
+        let mut held = self.lock();
+        let role_changed = std::mem::replace(&mut held.takes_work, takes_work) != takes_work;
+        if !role_changed && missing == held.missing {
+            return;
+        }
+        let before = std::mem::replace(&mut held.missing, missing);
+        let mut changed = Vec::new();
+        for (kind, _, setup) in agents.providers() {
+            if role_changed || before.get(kind) != held.missing.get(kind) {
+                held.apply(kind, setup);
+                changed.push(kind);
+            }
+        }
+        drop(held);
+        for kind in changed {
+            self.forget_provider(agents, kind);
+        }
+        self.list.send(ListChange::Accounts);
+        remembered.tell_writer();
     }
 
     fn forget_limits(&self, name: &str) {
@@ -354,105 +442,99 @@ impl Accounts {
 
     fn keep(&self, agents: &Agents, change: AccountChange) -> Result<String, String> {
         let mut held = self.lock();
+        let mut file = held.file();
         let (index, mut stored) = match &change {
+            AccountChange::SetProviderEnabled { provider, enabled } => {
+                let Some((kind, harness, setup)) = agents.providers().find(|(kind, ..)| kind == provider) else {
+                    return Err(format!("unknown provider {provider}"));
+                };
+                if *enabled {
+                    if !held.takes_work {
+                        return Err("A controller cannot run providers.".to_owned());
+                    }
+                    let missing = harness.missing_programs();
+                    if !missing.is_empty() {
+                        return Err(format!("{} needs {} on the daemon's PATH.", harness.name, missing.join(", ")));
+                    }
+                    file.enabled_providers.insert(provider.clone());
+                } else {
+                    file.enabled_providers.remove(provider);
+                }
+                file.save(&self.path).map_err(|error| format!("the daemon cannot keep the change: {error}"))?;
+                held.enabled = file.enabled_providers;
+                if *enabled {
+                    held.missing.remove(kind);
+                }
+                held.apply(kind, setup);
+                return Ok(provider.clone());
+            }
             AccountChange::Add { provider, name } => {
-                let Some((kind, ..)) = agents.providers().find(|(kind, ..)| kind == provider) else {
+                let Some((kind, harness, _)) = agents.providers().find(|(kind, ..)| kind == provider) else {
                     return Err(format!("this daemon has no provider named \"{provider}\""));
                 };
+                if !harness.takes_arguments {
+                    return Err(format!("{} has no launch arguments to save.", harness.name));
+                }
                 let name = named(name)?;
-                let taken = |id: &str| held.iter().any(|account| account.stored.id == id);
-                let id = available_id(kind, &name, taken).ok_or("an account's name needs a letter or a digit")?;
-                let stored = StoredAccount {
-                    id,
-                    provider: kind.to_owned(),
-                    name,
-                    variables: Vec::new(),
-                    arguments: String::new(),
-                    key: None,
-                };
+                let taken = |id: &str| held.accounts.iter().any(|account| account.stored.id == id);
+                let id = available_id(kind, &name, taken).ok_or("a preset's name needs a letter or a digit")?;
+                let stored = StoredAccount { id, provider: kind.to_owned(), name, arguments: String::new() };
                 (None, stored)
             }
             AccountChange::Rename { account, .. }
             | AccountChange::Remove { account }
-            | AccountChange::SetVariable { account, .. }
-            | AccountChange::UnsetVariable { account, .. }
-            | AccountChange::SetArguments { account, .. }
-            | AccountChange::SignInWithLogin { account }
-            | AccountChange::SignInWithApiKey { account, .. } => {
-                let Some(index) = held.iter().position(|held| held.stored.id == *account) else {
+            | AccountChange::SetArguments { account, .. } => {
+                let Some(index) = held.accounts.iter().position(|held| held.stored.id == *account) else {
                     return Err(format!("this daemon has no account \"{account}\""));
                 };
-                (Some(index), held[index].stored.clone())
+                (Some(index), held.accounts[index].stored.clone())
             }
         };
-        let Some((_, provider, _)) = agents.providers().find(|(kind, ..)| *kind == stored.provider) else {
+        let Some((_, provider, first)) = agents.providers().find(|(kind, ..)| *kind == stored.provider) else {
             return Err(format!("this daemon has no provider named \"{}\"", stored.provider));
         };
         let mut removed = false;
         match change {
+            AccountChange::SetProviderEnabled { .. } => unreachable!("provider choices apply to all accounts"),
             AccountChange::Add { .. } => {}
             AccountChange::Rename { name, .. } => stored.name = named(&name)?,
             AccountChange::Remove { .. } if stored.id == stored.provider => {
-                return Err(format!("the first {} account cannot be removed", provider.name));
+                return Err(format!("the first {} preset cannot be removed", provider.name));
             }
             AccountChange::Remove { .. } => removed = true,
-            AccountChange::SetVariable { name, value, .. } => {
-                let name = name.trim();
-                if name.is_empty() || name.contains(['=', '\0']) {
-                    return Err("an environment variable's name cannot be empty or hold `=`".to_owned());
-                }
-                match stored.variables.iter_mut().find(|variable| variable.name == name) {
-                    Some(variable) => variable.value = value,
-                    None => stored.variables.push(Variable { name: name.to_owned(), value }),
-                }
-            }
-            AccountChange::UnsetVariable { name, .. } => stored.variables.retain(|variable| variable.name != name),
             AccountChange::SetArguments { .. } if !provider.takes_arguments => {
                 return Err(format!("{} takes no launch arguments", provider.name));
             }
             AccountChange::SetArguments { arguments, .. } => stored.arguments = arguments.trim().to_owned(),
-            AccountChange::SignInWithLogin { .. } => stored.key = None,
-            AccountChange::SignInWithApiKey { .. } if !provider.takes_key => {
-                return Err(format!("{} signs in with no API key of Lithium's", provider.name));
-            }
-            AccountChange::SignInWithApiKey { key, .. } => {
-                let key = key.trim();
-                if key.is_empty() {
-                    return Err("an API key cannot be empty".to_owned());
-                }
-                stored.key = Some(key.to_owned());
-            }
         }
         let id = stored.id.clone();
-        let mut accounts: Vec<StoredAccount> = held.iter().map(|held| held.stored.clone()).collect();
+        let accounts = &mut file.accounts;
         match (index, removed) {
             (Some(index), true) => drop(accounts.remove(index)),
             (Some(index), false) => accounts[index] = stored.clone(),
             (None, _) => accounts.push(stored.clone()),
         }
-        let file = File { version: VERSION, accounts };
-        let bytes = serde_json::to_vec_pretty(&file).expect("the accounts can be written as JSON");
-        replace(&self.path, &bytes).map_err(|error| format!("the daemon cannot keep the change: {error}"))?;
+        file.save(&self.path).map_err(|error| format!("the daemon cannot keep the change: {error}"))?;
         match (index, removed) {
             (Some(index), true) => {
-                held.remove(index);
+                held.accounts.remove(index);
                 agents.remove(&id);
             }
             (Some(index), false) => {
-                held[index].stored = stored;
-                held[index].launch(&self.profiles);
+                held.accounts[index].stored = stored;
+                held.accounts[index].launch();
             }
             (None, _) => {
-                let account = LoadedAccount { stored, launching: LaunchSetup::default() };
-                account.launch(&self.profiles);
+                let account = LoadedAccount { stored, launching: first.another_account() };
+                account.launch();
                 agents.add(&id, &account.stored.provider, account.launching.clone());
-                held.push(account);
+                held.accounts.push(account);
             }
         }
         Ok(id)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<LoadedAccount>> {
+    fn lock(&self) -> MutexGuard<'_, Held> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.held.lock().expect("the accounts are consistent")
     }
@@ -463,10 +545,36 @@ impl Accounts {
     }
 }
 
+fn missing_programs(agents: &Agents, takes_work: bool) -> HashMap<String, Vec<String>> {
+    if !takes_work {
+        return HashMap::new();
+    }
+    agents
+        .providers()
+        .filter_map(|(kind, provider, _)| {
+            let missing = provider.missing_programs();
+            (!missing.is_empty()).then(|| (kind.to_owned(), missing.into_iter().map(str::to_owned).collect()))
+        })
+        .collect()
+}
+
+/// A harness installed or removed while the daemon runs changes availability, never consent.
+pub(crate) async fn detect(daemon: Arc<crate::Daemon>) {
+    let mut standing = daemon.machines.follow_reachability();
+    loop {
+        let takes_work = standing.borrow_and_update().takes_work();
+        daemon.accounts().refresh(daemon.agents(), daemon.remembered(), takes_work);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if takes_work => {}
+            _ = standing.changed() => {}
+        }
+    }
+}
+
 fn named(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("an account's name cannot be empty".to_owned());
+        return Err("a preset's name cannot be empty".to_owned());
     }
     Ok(name.to_owned())
 }

@@ -184,6 +184,7 @@ struct Rewind {
 /// of it directly is here; each other role that changes it has a view of its own, as [`Self::tasks`], and the agent
 /// has [`TurnRecord`].
 pub(crate) struct Thread {
+    enabled: watch::Receiver<bool>,
     standing: watch::Receiver<Standing>,
     id: ThreadId,
     /// `None` for a thread kept before starts were named.
@@ -289,11 +290,13 @@ impl Thread {
         tasks::wake_unless_settled(&record);
         let ((waiting, waits), (rewinds, rewound)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let ended = agent.ended(id);
+        let enabled = account.enabled();
         let answering = Answering { standing: standing.clone(), record: turn_record, store, account, checkpoints };
         let answering = tokio::spawn(answer(answering, agent, waits, rewound));
         Self {
             id,
             started_by,
+            enabled,
             standing,
             record,
             waiting,
@@ -360,6 +363,7 @@ impl Thread {
     /// effect.
     pub fn send(&self, sent: SentMessage) -> Result<Option<At>, String> {
         self.standing.borrow().require_work()?;
+        require_enabled(&self.enabled)?;
         let SentMessage { text, send_id, selection, steer, attachments, unattended } = sent;
         let (added, at, stopping) = {
             let mut state = self.record.lock();
@@ -645,6 +649,14 @@ impl Thread {
     }
 }
 
+fn require_enabled(enabled: &watch::Receiver<bool>) -> Result<(), String> {
+    if *enabled.borrow() {
+        Ok(())
+    } else {
+        Err("Enable this thread's provider in Settings > Providers on its machine.".to_owned())
+    }
+}
+
 struct Answering {
     standing: watch::Receiver<Standing>,
     record: TurnRecord,
@@ -660,6 +672,7 @@ async fn answer(
     mut rewinds: mpsc::UnboundedReceiver<RewindRequest>,
 ) {
     let Answering { mut standing, record, store, account, checkpoints } = answering;
+    let mut enabled = account.enabled();
     let folder = record.0.folder();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
@@ -669,20 +682,21 @@ async fn answer(
     // What a rewind, a checkpoint, and a turn wait on is boxed, since a task is as large as its largest wait, and every
     // thread has this one from the daemon's start.
     loop {
-        // Finish a running turn through a role change, but keep queued messages on disk until work resumes.
-        let can_run = standing.borrow_and_update().takes_work();
+        // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
+        let can_run = standing.borrow_and_update().takes_work() && *enabled.borrow_and_update();
         let opening = tokio::select! {
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what the agent started
             // already, since a message it has yet to be given would reach it only in the middle of that turn.
             biased;
             Ok(()) = standing.changed() => continue,
+            Ok(()) = enabled.changed() => continue,
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
-                if let Err(reason) = standing.borrow().require_work() {
+                if let Err(reason) = standing.borrow().require_work().and_then(|_| require_enabled(&enabled)) {
                     let _ = said.send(Err(reason));
                     continue;
                 }
                 let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
-                let rewound = rewind(&record, &account, &mut agent, checkpoints, folder, asked);
+                let rewound = rewind(&record, &mut agent, checkpoints, folder, asked);
                 let _ = said.send(Box::pin(rewound).await);
                 continue;
             }
@@ -740,7 +754,6 @@ async fn answer(
 
 async fn rewind(
     record: &TurnRecord,
-    account: &Account,
     agent: &mut Box<dyn Agent>,
     checkpoints: Option<&Checkpoints>,
     folder: &Path,
@@ -770,7 +783,7 @@ async fn rewind(
             NotRewound::Failed(why) => (why, " Try again; if it keeps failing, check the provider."),
             NotRewound::Cannot(why) => (why, ""),
         };
-        let why = account.hidden(why.trim_end_matches('.'));
+        let why = why.trim_end_matches('.');
         return Err(format!("The provider could not roll back this conversation: {why}.{advice}"));
     }
     if let Some(checkpoints) = restoring

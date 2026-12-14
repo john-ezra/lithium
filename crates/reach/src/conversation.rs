@@ -1,7 +1,7 @@
 use crate::terminal::Terminal;
 use lithium_protocol::{
-    Answer, ClientLine, DaemonLine, Delivery, Hello, Home, ItemKind, ItemState, ProjectId, RequestId, TaskStatus,
-    Thread, ThreadId, Writer, decode, encode, request, temporary_path_for_sockets,
+    AccountChange, Answer, Call, ClientLine, DaemonLine, Delivery, Hello, Home, ItemKind, ItemState, RequestId,
+    TaskStatus, Thread, ThreadId, Writer, decode, encode, request, temporary_path_for_sockets,
 };
 use lithium_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use lithium_reach::stand_in::{
@@ -94,6 +94,8 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         conversation =
             converse_with_claude(&places, &daemon_runs, claude, others, &log, &runs).map(|()| others.clone());
     }
+
+    let conversation = conversation.and_then(|_| daemon_runs.require_idle(&runs.borrow(), &DISABLED));
 
     println!("lithium-reach: what each program reached in the conversations, in the order first reached:");
     let mut breaches = Vec::new();
@@ -229,7 +231,9 @@ fn converse_with_the_test_agent(
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
     let first = RunRecorder::new("lithiumd, first run", start_daemon(places, daemon, daemon_runs, log)?, runs);
-    add_project(first.until_it_answers(&places.socket)?, &places.folder)?;
+    let folder = places.folder.to_str().ok_or("the project path is not UTF-8")?.to_owned();
+    call(first.until_it_answers(&places.socket)?, request::AddProject { folder })
+        .map_err(|error| format!("cannot add the project: {error}"))?;
     let (starting, mut terminal) = start_interface(places, interface, &["--agent".as_ref(), "test".as_ref()])?;
     let starting = RunRecorder::new("lithium, starting a thread and sending a message", starting, runs);
     // Idle shows only once the interface has connected.
@@ -315,6 +319,7 @@ fn converse_with_the_test_agent(
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
     second.finish(keeps())?;
+    daemon_runs.require_idle(&runs.borrow(), &["node", "claude"])?;
     Ok(thread)
 }
 
@@ -330,7 +335,9 @@ fn converse_with_claude(
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
     let started = RunRecorder::new("lithiumd, with Claude", start_daemon(places, daemon, daemon_runs, log)?, runs);
-    started.until_it_answers(&places.socket)?;
+    let change = AccountChange::SetProviderEnabled { provider: "claude".to_owned(), enabled: true };
+    call(started.until_it_answers(&places.socket)?, request::ChangeAccount { change })
+        .map_err(|error| format!("cannot enable Claude: {error}"))?;
     let (starting, mut terminal) = start_interface(places, interface, &["--agent".as_ref(), "claude".as_ref()])?;
     let starting =
         RunRecorder::new("lithium, holding turns with Claude: answered, denied, and interrupted", starting, runs);
@@ -401,8 +408,8 @@ fn woken(thread: &Thread) -> Result<String, String> {
     Ok(message.text.clone())
 }
 
-/// The agents of the user's accounts with the daemon in the check, not its built-in test agent.
-const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, codex";
+/// Only Claude is enabled, even though all the programs are on PATH.
+const DELEGATES_TO: &str = "This thread can delegate to: claude";
 
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_Y: &[u8] = b"\x19";
@@ -446,10 +453,12 @@ const CHANGED: &str = "Changed in the worktree\n";
 const NOTES: &str = "notes.txt";
 const LINK: &str = "notes-link";
 
+/// Installed throughout both conversations but never enabled, even for background requests.
+const DISABLED: [&str; 2] = ["codex", "agy"];
+
 /// `git` is given the check's own settings in place of the user's and the system's, so that what it reaches, and so the
-/// check, is the same whatever the user's settings are. `false` stands in for `codex` and `agy`, which the daemon
-/// starts to ask for usage limits once a client follows its list, and for `node` where the Agent SDK is not installed,
-/// so that no provider's program runs but the stand-in for `claude`.
+/// check, is the same whatever the user's settings are. `false` stands in for disabled programs to keep the user's
+/// own programs out of reach even if the daemon starts one by mistake.
 struct DaemonRuns {
     bin: PathBuf,
     path: OsString,
@@ -466,7 +475,7 @@ impl DaemonRuns {
         let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "git", &here));
         let found = found.ok_or("no `git` is on PATH, and the daemon runs it")?;
         let silent = std::env::var_os("PATH").and_then(|path| first_on(&path, "false", &here));
-        let silent = silent.ok_or("no `false` is on PATH, which the daemon is to run as `codex` and `agy`")?;
+        let silent = silent.ok_or("no `false` is on PATH to stand in for disabled programs")?;
         let bin = scratch.0.join("bin");
         std::fs::create_dir(&bin).map_err(|error| format!("cannot make a directory for PATH: {error}"))?;
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -497,12 +506,22 @@ impl DaemonRuns {
         let (git, git_programs) = (PathBuf::new(), PathBuf::new());
         let mut runs = Self { bin, path, git, git_programs, silent: silent.clone(), settings, shell };
         runs.git = runs.put(&found, "git")?;
-        for provider in ["codex", "agy"] {
+        for provider in DISABLED {
             runs.put(&silent, provider)?;
         }
         runs.git_programs = PathBuf::from(runs.git_says(&places.folder, &["--exec-path"])?.trim_end());
         repository(&runs, &places.folder)?;
         Ok(runs)
+    }
+
+    fn require_idle(&self, runs: &[Run], names: &[&str]) -> Result<(), String> {
+        for name in names {
+            let start = Expected::Start(self.bin.join(name));
+            if let Some(run) = runs.iter().find(|run| start.seen_in(&run.observation.reaches)) {
+                return Err(format!("{}: attempted to start `{name}` while its provider was disabled", run.name));
+            }
+        }
+        Ok(())
     }
 
     fn put(&self, program: &Path, name: &str) -> Result<PathBuf, String> {
@@ -556,13 +575,12 @@ fn adapter_directory() -> PathBuf {
 }
 
 impl Claude {
-    /// `None` where the SDK is not installed, with `false` put on the `PATH` as `node` instead, since the daemon starts
-    /// the adapter to ask for usage limits in any conversation. Installed at another version than its lockfile pins, it
-    /// is not the SDK to observe.
+    /// Without the SDK the check still puts both programs on PATH to catch any launch before opt-in.
     fn installed(runs: &DaemonRuns, stand_in: &Path) -> Result<Option<Self>, String> {
         let directory = adapter_directory();
         if pinned_sdk(&directory)?.is_none() {
             runs.put(&runs.silent, "node")?;
+            runs.put(&runs.silent, "claude")?;
             return Ok(None);
         }
         let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
@@ -874,20 +892,19 @@ fn answers(socket: &Path, deadline: Instant) -> Option<BufReader<UnixStream>> {
     decode::<Hello>(&hello).ok()?.is_compatible().then_some(connection)
 }
 
-fn add_project(mut connection: BufReader<UnixStream>, folder: &Path) -> Result<(), String> {
-    let folder = folder.to_str().ok_or("the project path is not UTF-8")?.to_owned();
-    let add = ClientLine { id: RequestId(1), message: request::AddProject { folder }.into() };
+fn call<C: Call>(mut connection: BufReader<UnixStream>, request: C) -> Result<(), String> {
+    let ask = ClientLine { id: RequestId(1), message: request.into() };
     let mut line = String::new();
     let stream = connection.get_mut();
     stream
         .write_all(&encode(&Hello::current()))
-        .and_then(|()| stream.write_all(&encode(&add)))
+        .and_then(|()| stream.write_all(&encode(&ask)))
         .and_then(|()| connection.read_line(&mut line))
-        .map_err(|error| format!("cannot add the project: {error}"))?;
+        .map_err(|error| error.to_string())?;
     let Ok(DaemonLine::Reply(reply)) = decode(&line) else {
-        return Err("no reply to adding the project".to_owned());
+        return Err("the daemon gave no reply".to_owned());
     };
-    reply.read::<ProjectId>().map(|_| ()).map_err(|failure| failure.message)
+    reply.read::<C::Reply>().map(|_| ()).map_err(|failure| failure.message)
 }
 
 fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(ObservedProcess, Terminal), String> {

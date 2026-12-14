@@ -4,7 +4,7 @@ The [README](../README.md) says what Lithium is, how to install it, and the basi
 
 Lithium is two programs. A daemon on each machine, `lithiumd`, owns that machine's agents, state, worktrees, and terminals. The interface, `lithium`, is a client of it.
 
-The daemon knows four agents:
+The daemon supports these agents. [Choose which providers to enable](#choosing-providers) on each machine.
 
 - `claude` is Claude Code, reached through Anthropic's Agent SDK.
 - `codex` is OpenAI's Codex, reached through `codex app-server`.
@@ -30,6 +30,24 @@ You can add agents after installing Lithium. Install and sign in to the [agents 
 Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
 
 The daemon looks for these programs on its `PATH`. You can add a program to a directory already on that path without restarting Lithium. If you add a directory to `PATH`, finish any running work before restarting the daemon. A [login service](#running-as-a-service) reads your login shell's `PATH` at startup.
+
+### Choosing providers
+
+On a new machine, all providers start off. Press `Alt+,`, open **Providers**, select a provider under the machine that will run it, and press `Enter`. You can do this from any connected interface, including for a worker. Press `Alt+M` in a new thread to choose an enabled provider and model.
+
+![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.png)
+
+**Detected** means the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
+
+Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
+
+Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
+
+#### Upgrading from a version without provider switches
+
+Update the daemon and interface together on each machine. Lithium keeps providers used by local threads, remembered choices, scheduled tasks and an explicitly saved text generation model enabled. A provider stays unavailable while its executable is missing. If you only installed a provider, enable it in Settings.
+
+Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carries forward names and launch arguments. The original may contain API keys or environment variables. Keep it private. Lithium no longer supplies those values or manages a separate Antigravity sign-in. Set any environment variables you still need outside Lithium. If you used a saved key or a different configuration directory, sign in through the CLI before resuming work. A provider may need its original configuration directory to resume an old session. The conversation in Lithium remains readable.
 
 ### The install script
 
@@ -147,6 +165,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
+    accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
@@ -475,7 +494,7 @@ bin/check
 
 It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, and runs every test. It also runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK nor a login.
 
-On Linux it then holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
+On Linux it checks that disabled providers stay idle and holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 

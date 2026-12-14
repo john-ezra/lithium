@@ -3,15 +3,14 @@
 //! in it as it starts.
 
 use super::rpc::{self, Calls, Incoming, Refusal};
-use super::{API_KEY, Antigravity, cancelled, translate};
-use crate::accounts::Setup;
+use super::{Antigravity, cancelled, translate};
 use crate::child::LineWait;
 use crate::git::actions::Scratch;
 use crate::writer::{WRITING_LIMIT, WriteFn, WriteInput, json_object};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    AuthenticateRequest, CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest,
-    PromptRequest, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
+    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -34,17 +33,15 @@ const ONLY_THE_INPUT: &str = "Use only the input below. Do not use tools, read o
 const ITS_OWN: [&str; 4] = [".agents", ".agents/skills", ".gemini", ".gemini/skills"];
 
 impl Antigravity {
-    /// Says why it did not write, with the account's values and key hidden.
     pub fn writer(&self) -> WriteFn {
         let antigravity = self.clone();
         Arc::new(move |writing| {
             let antigravity = antigravity.clone();
             Box::pin(async move {
-                let written = match tokio::time::timeout(WRITING_LIMIT, antigravity.write(writing)).await {
+                match tokio::time::timeout(WRITING_LIMIT, antigravity.write(writing)).await {
                     Ok(written) => written,
                     Err(_) => Err("Antigravity text generation timed out.".to_owned()),
-                };
-                written.map_err(|why| antigravity.launching.now().hidden(&why))
+                }
             })
         })
     }
@@ -65,7 +62,7 @@ impl Antigravity {
     }
 
     async fn converse(&self, folder: &Path, writing: &WriteInput) -> Result<String, String> {
-        let (mut helper, opened) = Helper::open(self, folder, self.launching.now()).await.map_err(said)?;
+        let (mut helper, opened) = Helper::open(self, folder).await.map_err(said)?;
         let session = translate::opened(&opened).filter(|session| is_uuid_v4(session));
         let Some(session) = session else {
             return Err("Antigravity returned an invalid text helper session ID.".to_owned());
@@ -145,22 +142,13 @@ fn said(halted: WriteFailure) -> String {
 }
 
 impl Helper {
-    /// Has agreed on version 1 of the protocol, signed in as the account says, and opened a session offered no tools.
-    pub(super) async fn open(
-        antigravity: &Antigravity,
-        folder: &Path,
-        setup: Setup,
-    ) -> Result<(Self, Box<RawValue>), WriteFailure> {
-        let keyed = setup.key.is_some();
-        let adapter =
-            (antigravity.launch)(None, folder.to_owned(), None, setup).await.map_err(WriteFailure::Unstarted)?;
+    /// Has agreed on version 1 of the protocol, and opened a session offered no tools.
+    pub(super) async fn open(antigravity: &Antigravity, folder: &Path) -> Result<(Self, Box<RawValue>), WriteFailure> {
+        let adapter = (antigravity.launch)(None, folder.to_owned(), None).await.map_err(WriteFailure::Unstarted)?;
         let mut helper = Helper { adapter, calls: Calls::default() };
         let initialized = helper.call("initialize", InitializeRequest::new(ProtocolVersion::V1)).await?;
         if translate::initialized(&initialized).is_none_or(|agreed| agreed.version != 1) {
             return Err(WriteFailure::Failed);
-        }
-        if keyed {
-            helper.call("authenticate", AuthenticateRequest::new(API_KEY)).await?;
         }
         let opened = helper.call("session/new", NewSessionRequest::new(folder.to_owned())).await?;
         Ok((helper, opened))

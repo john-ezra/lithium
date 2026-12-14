@@ -61,10 +61,8 @@ impl Account {
         self.lock().launching = launching;
     }
 
-    /// `said` with none of the account's values in it, as [`Setup::hidden`](crate::Setup::hidden) says.
-    pub(crate) fn hidden(&self, said: &str) -> String {
-        let launching = self.lock().launching.clone();
-        launching.now().hidden(said)
+    pub(crate) fn enabled(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.lock().launching.follow()
     }
 
     pub(crate) fn limits(&self) -> Limits {

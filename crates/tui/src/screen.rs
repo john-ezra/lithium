@@ -2810,7 +2810,7 @@ impl Screen {
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
+            Act::Provider(..) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
         }
         self.marks.over(app);
     }
@@ -4698,6 +4698,21 @@ impl DialogSurroundings for Screen {
 
     fn held(&self, app: &App) -> settings::SettingsValues {
         let offered = self.offered(self.on);
+        let mut machines = self.machines.all();
+        machines.sort_by_key(|machine| *machine != self.on);
+        let providers = machines
+            .into_iter()
+            .map(|machine| settings::ProviderHost {
+                machine,
+                name: if machine == Machine::HERE {
+                    "This machine".to_owned()
+                } else {
+                    one_line(app, &self.machines.name(machine))
+                },
+                controller: self.machines.is_controller(machine),
+                accounts: self.offered(machine).filter(|_| self.up(machine)).map(|offer| offer.accounts),
+            })
+            .collect();
         settings::SettingsValues {
             on: self.on,
             models: self.daemons.models().clone(),
@@ -4711,7 +4726,7 @@ impl DialogSurroundings for Screen {
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
-            accounts: offered.map(|offered| offered.accounts).unwrap_or_default(),
+            providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),
             unreached: self.machines.all().into_iter().any(|machine| !self.up(machine)) || self.unlisted(),
         }

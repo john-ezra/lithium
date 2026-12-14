@@ -1,11 +1,10 @@
-use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text, variable_pairs, variables};
+use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text};
 use crate::accounts::LaunchSetup;
 use crate::claude::launch;
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use lithium_protocol::Bytes;
 use serde_json::{Value, json};
-use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,11 +16,8 @@ const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-sessi
 pub fn claude(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
-        let (git, variables, setup) = (git.clone(), variables(&launching), launching.now());
-        Box::pin(async move {
-            let written = write(&git, &variables, &setup.arguments, writing).await;
-            written.map_err(|why| setup.hidden(&why))
-        })
+        let (git, setup) = (git.clone(), launching.now());
+        Box::pin(async move { write(&git, &setup.arguments, writing).await })
     })
 }
 
@@ -32,12 +28,7 @@ struct CommandOutput {
     stderr: String,
 }
 
-async fn write(
-    git: &Git,
-    variables: &[(String, OsString)],
-    arguments: &[String],
-    writing: WriteInput,
-) -> Result<Value, String> {
+async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<Value, String> {
     // Over the account's own, which may name its endpoint or credentials, so that Claude writes as the account does.
     let mut settings = Value::Object(launch::settings(arguments, &writing.folder)?.unwrap_or_default());
     settings["disableAllHooks"] = json!(true);
@@ -52,10 +43,10 @@ async fn write(
     let folder = apart.as_ref().map_or(writing.folder.as_path(), |apart| apart.0.as_path());
     let images = image_blocks(&writing).await;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-    let mut ran = attempt(git, variables, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
+    let mut ran = attempt(git, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
-        ran = attempt(git, variables, folder, &scratch.0, &writing, &settings, None).await?;
+        ran = attempt(git, folder, &scratch.0, &writing, &settings, None).await?;
     }
     if !ran.success {
         let detail = error_result(ran.stdout.trim())
@@ -80,24 +71,21 @@ async fn write(
 
 async fn attempt(
     git: &Git,
-    variables: &[(String, OsString)],
     folder: &Path,
     scratch: &Path,
     writing: &WriteInput,
     settings: &str,
     images: Option<&[Value]>,
 ) -> Result<CommandOutput, String> {
-    let ran = run(git, variables, folder, scratch, writing, settings, images, true).await?;
+    let ran = run(git, folder, scratch, writing, settings, images, true).await?;
     if ran.success || !ran.stderr.contains(NO_SESSION_PERSISTENCE_REJECTED) {
         return Ok(ran);
     }
-    run(git, variables, folder, scratch, writing, settings, images, false).await
+    run(git, folder, scratch, writing, settings, images, false).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run(
     git: &Git,
-    variables: &[(String, OsString)],
     folder: &Path,
     scratch: &Path,
     writing: &WriteInput,
@@ -141,7 +129,7 @@ async fn run(
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
     std::fs::write(&file, input).map_err(cannot)?;
     let input = std::fs::File::open(&file).map_err(cannot)?;
-    let ran = git.program("claude", folder, &args, Some(input), &variable_pairs(variables), WRITING_LIMIT).await?;
+    let ran = git.program("claude", folder, &args, Some(input), &[], WRITING_LIMIT).await?;
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     // A stream of JSON is a message to a line, the result last.
     let stdout = match images {

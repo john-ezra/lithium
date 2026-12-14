@@ -103,7 +103,11 @@ impl WriterPage {
         let (writer, writers) = told.map(|told| (told.writer, told.writers)).unzip();
         (self.writer, self.writers, self.machine) = (writer, writers.unwrap_or_default(), machine);
         self.shown_at = self.models.revision();
-        self.cursor = self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone()));
+        self.cursor = self
+            .agent()
+            .filter(|agent| self.writers.contains(agent))
+            .or_else(|| self.writers.first().cloned())
+            .map(Choice::Agent);
         self.window.to_first();
         self.view.visible(true);
         self.draw(app);
@@ -120,6 +124,9 @@ impl WriterPage {
 
     /// `None` until the agent's models are listed since the page showed.
     fn list(&self, agent: &str) -> Option<ModelList> {
+        if !self.writers.iter().any(|offered| offered == agent) {
+            return None;
+        }
         let listed = self.models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
         listed.then(|| self.models.list(self.on, agent)).flatten()
     }
@@ -223,6 +230,10 @@ impl WriterPage {
         }
         lines.push(ChooserLine::Heading("Model".to_owned()));
         let said = match self.list(&writer.agent).as_ref() {
+            None if self.writers.is_empty() => Some("Enable a provider in Settings > Providers.".to_owned()),
+            None if !self.writers.contains(&writer.agent) => {
+                Some("Choose an enabled provider for text generation.".to_owned())
+            }
             None => Some("Asking the provider which models it offers.".to_owned()),
             Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
             Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The provider lists none.".to_owned()),
@@ -263,7 +274,8 @@ impl Dialog for WriterPage {
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.on = around.on();
         let told = around.writer(self.on);
-        if let Some(WriterOffer { writer, .. }) = &told
+        if let Some(WriterOffer { writer, writers }) = &told
+            && writers.contains(&writer.agent)
             && around.up(self.on)
         {
             let _ = around.daemons().refresh_models(self.on, writer.agent.clone());

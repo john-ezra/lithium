@@ -249,12 +249,11 @@ impl Daemon {
         let machines = Arc::new(Machines::new(&store, list.clone(), endpoint).with_threads(&table));
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
-        let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents, list.clone())?;
-        agents.follow_commands(&list);
+        let remembered = Remembered::open(&store, list.clone());
         let schedules = Schedules::open(store.schedules().to_owned())?;
         let syncing = Arc::default();
         let (natives, heard) = Natives::channel();
-        let (mut stored, mut not_loaded) = (Vec::new(), Vec::new());
+        let (mut history, mut not_loaded) = (Vec::new(), Vec::new());
         store.load_threads(|loaded| {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
@@ -264,23 +263,43 @@ impl Daemon {
                     return;
                 }
             };
+            history.push(loaded);
+        })?;
+        let accounts = Accounts::open(
+            store.accounts().to_owned(),
+            &agents,
+            list.clone(),
+            machines.standing().takes_work(),
+            || {
+                let mut used: HashSet<_> = history.iter().map(|loaded| loaded.thread.agent.clone()).collect();
+                used.extend(remembered.choices().into_keys());
+                used.extend(schedules.list().into_iter().map(|task| task.agent));
+                if store.writer().is_file() {
+                    used.insert(remembered.writer().agent);
+                }
+                used
+            },
+        )?;
+        agents.follow_commands(&list);
+        let mut stored = Vec::with_capacity(history.len());
+        for loaded in history {
             let id = loaded.thread.id;
-            if agents.constructor(&loaded.thread.agent).is_none() {
+            if agents.restore(&loaded.thread.agent).is_none() {
                 eprintln!(
                     "lithiumd: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
                 );
                 not_loaded.push(loaded.not_loaded(NotLoadedReason::NoAgent));
-                return;
+                continue;
             }
             stored.push(store.resume(loaded));
-        })?;
+        }
         place_in_projects(&projects, &mut stored, &git)
             .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
         // A fork is newer than the thread it was forked from, which is served first.
         stored.sort_unstable_by_key(|stored| stored.thread.id.0);
         for stored in stored {
-            let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
+            let constructor = agents.restore(&stored.thread.agent).expect("only a thread of an agent is loaded");
             let forked = stored.thread.forked_from.as_ref().and_then(|from| {
                 threads.get(&from.thread).and_then(|source: &ServedThread| source.thread.fork().point_of(from))
             });
@@ -326,7 +345,7 @@ impl Daemon {
         Ok(Self {
             agents,
             machines,
-            remembered: Remembered::open(&store, list.clone()),
+            remembered,
             scratch: Scratch::new(store.home().clone()),
             store,
             git,
@@ -446,7 +465,7 @@ impl Daemon {
         self.machines.standing().require_work()?;
         let default = self.agents.first();
         let Some(agent) = agent.or(default.as_deref()) else {
-            return Err("this daemon has no agents".to_owned());
+            return Err("Enable a provider in Settings > Providers on this machine.".to_owned());
         };
         let Some(constructor) = self.agents.constructor(agent) else { return Err(self.agents.none_named(agent)) };
         let (chooses, launching) = (self.agents.chooses(agent), self.agents.launching(agent));
@@ -518,7 +537,7 @@ impl Daemon {
         let source = self.thread(thread).ok_or_else(|| no_such_thread(thread))?;
         let mut point = source.fork().point(at)?;
         let Some(constructor) = self.agents.constructor(&point.agent) else {
-            return Err(format!("this daemon has no agent named \"{}\"", point.agent));
+            return Err(self.agents.none_named(&point.agent));
         };
         let (chooses, launching) = (self.agents.chooses(&point.agent), self.agents.launching(&point.agent));
         let (folder, mut origin, _) = self.place(point.folder.clone(), None).await?;
@@ -593,7 +612,7 @@ impl Daemon {
         prompt: String,
     ) -> Result<Option<Arc<Thread>>, String> {
         let Some(constructor) = self.agents.constructor(&task.agent) else {
-            return Err(format!("this daemon has no agent named \"{}\"", task.agent));
+            return Err(self.agents.none_named(&task.agent));
         };
         self.make_child(parent, task, worktree, prompt, |folder| constructor(Path::new(folder), Conversation::New))
             .await
@@ -1159,16 +1178,14 @@ async fn own_folder(scratch: String, first: &str, start: SendId) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::{LaunchSetup, Provider, ProviderParts, Setup};
-    use crate::agent::{Commander, Turn, TurnFailed, TurnFuture, TurnStart};
+    use crate::accounts::{Provider, ProviderParts};
+    use crate::agent::Commander;
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
     use crate::thread::SentMessage;
     use lithium_protocol::{AccountChange, CommandList};
-    use lithium_protocol::{
-        Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, ThreadState, Verdict, checks_standing,
-    };
+    use lithium_protocol::{Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, Verdict, checks_standing};
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1389,28 +1406,20 @@ mod tests {
         assert_eq!(again, first, "the daemon started again placed the threads otherwise");
     }
 
-    #[test]
-    fn an_account_added_runs_its_threads_under_its_own_variables_and_no_client_is_told_their_values() {
-        let directory = TestDirectory::new();
-        let folder = directory.0.to_str().unwrap().to_owned();
-        let started: Arc<Mutex<Vec<Vec<_>>>> = Arc::default();
-        // Each daemon on a runtime of its own, whose end lets go of the state for the next.
-        let serving = |act: &dyn Fn(&tokio::runtime::Runtime, &Daemon)| {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let _entered = runtime.enter();
-            let started = started.clone();
-            let agent = Arc::new(move |launching: LaunchSetup| {
-                let started = started.clone();
-                let constructor: Constructor = Arc::new(move |_: &Path, _| {
-                    started.lock().unwrap().push(launching.now().variables);
-                    Box::new(TestAgent::default()) as Box<dyn Agent>
-                });
-                let commander: Commander = Arc::new(|_: &Path| {
+    fn with_providers(directory: &TestDirectory, act: impl FnOnce(&tokio::runtime::Runtime, &Daemon)) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let provider = |name: &str| Provider {
+            name: name.to_owned(),
+            programs: &[],
+            hears_limits: true,
+            takes_arguments: true,
+            agent: Arc::new(|_| {
+                let commander: Commander = Arc::new(|_| {
                     Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
-                        as crate::agent::CommandsFuture
                 });
                 ProviderParts {
-                    constructor,
+                    constructor: Arc::new(|_, _| Box::new(TestAgent::default())),
                     lister: TestAgent::lister(),
                     commander,
                     asker: None,
@@ -1418,111 +1427,65 @@ mod tests {
                     live: false,
                     writer: None,
                 }
-            });
-            let provider = Provider {
-                name: "Claude".to_owned(),
-                hears_limits: true,
-                takes_arguments: true,
-                takes_key: false,
-                agent,
-            };
-            let agents = Agents::new().provide("claude", provider);
-            let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-            act(&runtime, &daemon);
+            }),
         };
-        let secret = "a value no client is told";
-
-        serving(&|runtime, daemon| {
-            let change =
-                |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change).map(|(id, _)| id);
-            let add = AccountChange::Add { provider: "claude".to_owned(), name: "Work".to_owned() };
-            let id = change(add).unwrap();
-            let (account, name, value) = (id.clone(), "ANTHROPIC_API_KEY".to_owned(), secret.to_owned());
-            change(AccountChange::SetVariable { account, name, value }).unwrap();
-            runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), &folder, None, None)).unwrap();
-        });
-        serving(&|_, daemon| {
-            let accounts = daemon.accounts().listed(daemon.agents());
-            let told = serde_json::to_string(&accounts).unwrap();
-            let named: Vec<(String, String, Vec<String>)> =
-                accounts.into_iter().map(|account| (account.id, account.name, account.variables)).collect();
-            assert_eq!(
-                named,
-                [
-                    ("claude".to_owned(), "Claude".to_owned(), Vec::new()),
-                    ("claude_work".to_owned(), "Work".to_owned(), vec!["ANTHROPIC_API_KEY".to_owned()])
-                ]
-            );
-            assert!(!told.contains(secret), "a client is told {told}");
-            assert_eq!(daemon.thread(ThreadId(1)).map(|thread| thread.runs_on().0).as_deref(), Some("claude_work"));
-        });
-        let variables = vec![("ANTHROPIC_API_KEY".to_owned(), secret.to_owned())];
-        assert_eq!(*started.lock().unwrap(), [variables.clone(), variables]);
-        let mode = std::fs::metadata(directory.state().join("accounts.json")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    struct Echoing(LaunchSetup);
-
-    impl Agent for Echoing {
-        fn run_turn<'a>(&'a mut self, _: TurnStart<'a>, _: &'a mut Turn) -> TurnFuture<'a> {
-            let Setup { variables, key, .. } = self.0.now();
-            let said: Vec<String> =
-                variables.iter().map(|(name, value)| format!("{name}={value}")).chain(key).collect();
-            Box::pin(std::future::ready(Err(TurnFailed(format!("Could not sign in: {}", said.join(", "))))))
-        }
+        let agents = Agents::new().provide("claude", provider("Claude")).provide("codex", provider("Codex"));
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+        act(&runtime, &daemon);
     }
 
     #[test]
-    fn a_turns_failure_is_kept_without_the_values_and_key_of_its_account() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
+    fn an_upgrade_enables_only_used_providers_and_leaves_credentials_out_of_active_settings() {
         let directory = TestDirectory::new();
-        let folder = directory.0.to_str().unwrap().to_owned();
-        let agent = Arc::new(|launching: LaunchSetup| {
-            let constructor: Constructor =
-                Arc::new(move |_: &Path, _| Box::new(Echoing(launching.clone())) as Box<dyn Agent>);
-            let commander: Commander = Arc::new(|_: &Path| {
-                Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
-                    as crate::agent::CommandsFuture
-            });
-            ProviderParts {
-                constructor,
-                lister: TestAgent::lister(),
-                commander,
-                asker: None,
-                changed: None,
-                live: false,
-                writer: None,
-            }
+        let folder = directory.0.to_str().unwrap();
+        let path = directory.state().join("accounts.json");
+        with_providers(&directory, |runtime, daemon| {
+            let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change).unwrap();
+            change(AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true });
+            let (id, _) = change(AccountChange::Add { provider: "claude".into(), name: "Work".into() });
+            runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), folder, None, None)).unwrap();
         });
-        let provider = Provider {
-            name: "Antigravity".to_owned(),
-            hears_limits: false,
-            takes_arguments: false,
-            takes_key: true,
-            agent,
+        let legacy = br#"{"version":1,"accounts":[
+            {"id":"claude","provider":"claude","name":"Claude"},
+            {"id":"claude_work","provider":"claude","name":"Work","arguments":"--verbose",
+             "variables":[{"name":"ANTHROPIC_API_KEY","value":"old-variable"}]},
+            {"id":"codex","provider":"codex","name":"Codex","key":"old-key"}
+        ]}"#;
+        std::fs::write(&path, legacy).unwrap();
+        with_providers(&directory, |_, daemon| {
+            let agents = daemon.agents();
+            assert_eq!(agents.offered(), ["claude", "claude_work"]);
+            assert_eq!(agents.launching("claude_work").now().arguments, ["--verbose"]);
+            let settings = std::fs::read_to_string(&path).unwrap();
+            assert!(!settings.contains("old-variable") && !settings.contains("old-key"));
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::read(path.with_extension("v1.json")).unwrap(), legacy);
+        });
+    }
+
+    #[test]
+    fn disabling_a_provider_survives_restart_and_keeps_its_other_accounts_threads_readable() {
+        let directory = TestDirectory::new();
+        let folder = directory.0.to_str().unwrap();
+        let set = |daemon: &Daemon, enabled| {
+            let change = AccountChange::SetProviderEnabled { provider: "claude".into(), enabled };
+            daemon.accounts().change(daemon.agents(), daemon.remembered(), change).unwrap();
         };
-        let agents = Agents::new().provide("antigravity", provider);
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change).map(|(id, _)| id);
-        let add = AccountChange::Add { provider: "antigravity".to_owned(), name: "Work".to_owned() };
-        let account = change(add).unwrap();
-        for (name, value) in [("HTTPS_PROXY", "http://user:a-long-password@127.0.0.1:8"), ("SHORT", "seven77")] {
-            let (account, name, value) = (account.clone(), name.to_owned(), value.to_owned());
-            change(AccountChange::SetVariable { account, name, value }).unwrap();
-        }
-        let key = "AIza-a-key-no-one-is-told".to_owned();
-        change(AccountChange::SignInWithApiKey { account: account.clone(), key }).unwrap();
-        let thread =
-            runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&account), &folder, None, None)).unwrap();
-
-        thread.send(SentMessage::typed("Hello")).unwrap();
-        until("the turn's failure", &|| thread.hold_summary().unwrap().summary().state == ThreadState::Failed);
-
-        let items = thread.subscribe().unwrap().0.items;
-        let failure = items.iter().find(|item| item.kind == ItemKind::Failure).map(|item| item.text.as_str());
-        assert_eq!(failure, Some("Could not sign in: HTTPS_PROXY=[hidden], SHORT=seven77, [hidden]"));
+        with_providers(&directory, |runtime, daemon| {
+            set(daemon, true);
+            let add = AccountChange::Add { provider: "claude".into(), name: "Work".into() };
+            let (id, _) = daemon.accounts().change(daemon.agents(), daemon.remembered(), add).unwrap();
+            let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), folder, None, None)).unwrap();
+            set(daemon, false);
+            assert!(thread.send(SentMessage::typed("blocked".to_owned())).is_err());
+        });
+        with_providers(&directory, |_, daemon| {
+            let thread = daemon.thread(ThreadId(1)).unwrap();
+            assert_eq!(thread.runs_on().0, "claude_work");
+            assert!(thread.send(SentMessage::typed("still blocked".to_owned())).is_err());
+            set(daemon, true);
+            assert!(thread.send(SentMessage::typed("ready".to_owned())).is_ok());
+        });
     }
 
     #[test]

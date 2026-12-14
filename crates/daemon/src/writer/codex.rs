@@ -1,10 +1,9 @@
-use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text, variable_pairs, variables};
-use crate::accounts::LaunchSetup;
+use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text};
+use crate::accounts::{LaunchSetup, Setup};
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use lithium_protocol::ModelList;
 use serde_json::{Value, json};
-use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,18 +20,12 @@ pub fn codex(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
         let setup = launching.now();
-        let account = Account { variables: variables(&launching), arguments: setup.arguments.clone() };
         let git = git.clone();
-        Box::pin(async move { write(&git, &account, writing).await.map_err(|why| setup.hidden(&why)) })
+        Box::pin(async move { write(&git, &setup, writing).await })
     })
 }
 
-struct Account {
-    variables: Vec<(String, OsString)>,
-    arguments: Vec<String>,
-}
-
-async fn write(git: &Git, account: &Account, writing: WriteInput) -> Result<Value, String> {
+async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value, String> {
     let WriteInput { folder, prompt, schema, images, model, options, models, .. } = writing;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
     let (schema_file, answer, prompt_file) =
@@ -85,8 +78,7 @@ async fn write(git: &Git, account: &Account, writing: WriteInput) -> Result<Valu
     }
     args.push("-".into());
     let input = std::fs::File::open(&prompt_file).map_err(cannot)?;
-    let ran =
-        git.program("codex", &folder, &args, Some(input), &variable_pairs(&account.variables), WRITING_LIMIT).await?;
+    let ran = git.program("codex", &folder, &args, Some(input), &[], WRITING_LIMIT).await?;
     if !ran.status.success() {
         let said = printed_text(&ran.stderr, &ran.stdout);
         return Err(match said.is_empty() {
@@ -98,12 +90,10 @@ async fn write(git: &Git, account: &Account, writing: WriteInput) -> Result<Valu
     serde_json::from_str(&written).map_err(|_| "Codex returned invalid structured output.".to_owned())
 }
 
-async fn enabled_servers(git: &Git, account: &Account, folder: &Path) -> Vec<String> {
+async fn enabled_servers(git: &Git, account: &Setup, folder: &Path) -> Vec<String> {
     let mut args = shared(&account.arguments, &LISTING);
     args.extend(NO_PLUGINS.iter().copied().chain(["mcp", "list", "--json"]).map(String::from));
-    let Ok(listed) =
-        git.program("codex", folder, &args, None, &variable_pairs(&account.variables), LISTING_LIMIT).await
-    else {
+    let Ok(listed) = git.program("codex", folder, &args, None, &[], LISTING_LIMIT).await else {
         return Vec::new();
     };
     let listed: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap_or_default();

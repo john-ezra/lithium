@@ -41,7 +41,6 @@ struct Inner {
     machines: PathBuf,
     projects: PathBuf,
     accounts: PathBuf,
-    profiles: PathBuf,
     remembered: PathBuf,
     linear: PathBuf,
     defaults: PathBuf,
@@ -312,7 +311,7 @@ impl Store {
         let content = private_directory(directory, "content")?;
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
-        let (accounts, profiles) = (directory.join("accounts.json"), directory.join("accounts"));
+        let accounts = directory.join("accounts.json");
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
@@ -337,7 +336,6 @@ impl Store {
             machines,
             projects,
             accounts,
-            profiles,
             remembered,
             linear,
             defaults,
@@ -402,10 +400,6 @@ impl Store {
 
     pub(crate) fn accounts(&self) -> &Path {
         &self.0.accounts
-    }
-
-    pub(crate) fn profiles(&self) -> &Path {
-        &self.0.profiles
     }
 
     pub(crate) fn remembered(&self) -> &Path {

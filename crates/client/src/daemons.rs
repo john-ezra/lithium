@@ -431,7 +431,11 @@ impl DaemonOffer {
     /// The accounts of the agent's provider, the agent's own among them.
     pub fn provider_accounts(&self, agent: &str) -> Vec<Account> {
         let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
-        self.accounts.iter().filter(|account| Some(&account.provider) == provider).cloned().collect()
+        self.accounts
+            .iter()
+            .filter(|account| account.active() && Some(&account.provider) == provider)
+            .cloned()
+            .collect()
     }
 
     /// `own` is included so that the built-in test agent is offered only where it was asked for.

@@ -125,7 +125,7 @@ impl Codex {
             let groups = groups.clone();
             move |thread, folder: PathBuf, issued, setup: Setup| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
-                command.env_clear().envs(setup.environment(environment.iter().cloned()));
+                command.env_clear().envs(environment.iter().cloned());
                 command.args(&setup.arguments).current_dir(folder);
                 Box::pin(
                     async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
@@ -1784,7 +1784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_app_server_is_started_in_the_whole_environment_it_is_given_under_its_accounts_own() {
+    async fn an_app_server_inherits_its_environment_and_gets_its_launch_arguments() {
         let environment = [
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
             ("HOME".into(), "/home/someone".into()),
@@ -1797,14 +1797,7 @@ mod tests {
             command
         };
         let codex = Codex::spawning(printing, environment.clone());
-        let setup = Setup {
-            variables: vec![
-                ("CODEX_HOME".to_owned(), "~/second".to_owned()),
-                ("OPENAI_API_KEY".to_owned(), "k".to_owned()),
-            ],
-            arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()],
-            ..Setup::default()
-        };
+        let setup = Setup { arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()] };
 
         let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None, setup).await.unwrap();
         let mut given = Vec::new();
@@ -1815,9 +1808,8 @@ mod tests {
 
         let mut expected: Vec<String> = environment
             .iter()
-            .filter(|(name, _)| name != "CODEX_HOME")
             .map(|(name, value)| format!("{}={}", name.to_str().unwrap(), value.to_str().unwrap()))
-            .chain(["CODEX_HOME=/home/someone/second", "OPENAI_API_KEY=k", "-c", "model=\"a b\""].map(String::from))
+            .chain(["-c", "model=\"a b\""].map(String::from))
             .collect();
         expected.sort();
         // `sh` sets these itself.

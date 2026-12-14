@@ -228,9 +228,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     let (claude_git, codex_git) = (git.clone(), git.clone());
     let claude = Provider {
         name: "Claude".to_owned(),
+        programs: &["claude", "node"],
         hears_limits: true,
         takes_arguments: true,
-        takes_key: false,
         agent: Arc::new(move |launching| {
             let writer = Some(claude_writer(&claude_git, launching.clone()));
             let claude = claude.on(launching);
@@ -241,9 +241,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     };
     let codex = Provider {
         name: "Codex".to_owned(),
+        programs: &["codex"],
         hears_limits: true,
         takes_arguments: true,
-        takes_key: false,
         agent: Arc::new(move |launching| {
             let writer = Some(codex_writer(&codex_git, launching.clone()));
             let codex = codex.on(launching);
@@ -255,9 +255,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     };
     let antigravity = Provider {
         name: "Antigravity".to_owned(),
+        programs: &["agy"],
         hears_limits: true,
         takes_arguments: false,
-        takes_key: true,
         agent: Arc::new(move |launching| {
             let antigravity = antigravity.on(launching);
             let (lister, commander) = (antigravity.lister(), antigravity.commander());

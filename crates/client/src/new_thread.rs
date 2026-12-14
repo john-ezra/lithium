@@ -66,7 +66,7 @@ impl NewThread {
         self.named
             .clone()
             .or_else(|| default.filter(known))
-            .or_else(|| Some(self.carried.as_ref()?.agent.clone()))
+            .or_else(|| Some(self.carried.as_ref()?.agent.clone()).filter(known))
             .or_else(|| offered?.last_agent.clone().filter(known))
             .or_else(|| names.first().cloned())
     }

@@ -110,6 +110,7 @@ pub async fn serve(
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));
     watching.spawn(limits::run(daemon.clone()));
+    watching.spawn(accounts::detect(daemon.clone()));
     if let Some(heard) = daemon.take_subagents() {
         watching.spawn(subagents::run(daemon.clone(), heard));
     }

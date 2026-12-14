@@ -1,5 +1,3 @@
-//! A variable's value and an API key are typed as dots and never drawn: the view says only that one is set.
-
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
@@ -11,7 +9,7 @@ use crate::keys_line::KeysLine;
 use crate::limits;
 use crate::window::Window;
 use lithium_client::daemons::{Offers, Ticket};
-use lithium_client::data::{Account, AccountChange, SignIn};
+use lithium_client::data::{Account, AccountChange};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
@@ -31,16 +29,13 @@ pub enum AccountsChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Account(String),
-    /// The account's id, then the variable's index among the account's.
-    Variable(String, usize),
     Arguments(String),
-    SignIn(String),
 }
 
 impl Row {
     fn account(&self) -> &str {
         match self {
-            Self::Account(id) | Self::Variable(id, _) | Self::Arguments(id) | Self::SignIn(id) => id,
+            Self::Account(id) | Self::Arguments(id) => id,
         }
     }
 }
@@ -51,19 +46,9 @@ enum AccountPrompt {
     /// The id of the provider's first account.
     NewName(String),
     Rename(String),
-    VariableName(String),
-    /// The account's id, and the variable's name.
-    VariableValue(String, String),
     Arguments(String),
-    Key(String),
     /// The account's name, and its provider's.
     Remove(String, String),
-}
-
-impl AccountPrompt {
-    fn secret(&self) -> bool {
-        matches!(self, Self::VariableValue(..) | Self::Key(_))
-    }
 }
 
 /// `kind` is the id of the provider's first account.
@@ -73,13 +58,6 @@ pub fn provider_name(kind: &str) -> &str {
         "codex" => "Codex",
         "antigravity" => "Antigravity",
         other => other,
-    }
-}
-
-fn sign_in_name(sign_in: SignIn) -> &'static str {
-    match sign_in {
-        SignIn::Login => "Google account",
-        SignIn::ApiKey => "Gemini API key",
     }
 }
 
@@ -225,27 +203,17 @@ impl Accounts {
             _ if key.matches("escape") || back => return Some(AccountsChoice::Back),
             _ if key.matches("up") => self.cursor = Some(rows[at.saturating_sub(1)].clone()),
             _ if key.matches("down") => self.cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
-            Row::Account(_) if key.matches("a") => self.ask(AccountPrompt::NewName(account.provider.clone()), ""),
+            Row::Account(_) if key.matches("a") && account.arguments.is_some() => {
+                self.ask(AccountPrompt::NewName(account.provider.clone()), "")
+            }
             Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Rename(id), &account.name),
             Row::Account(_) if key.matches("d") && !account.is_first() => {
                 let provider = provider_name(&account.provider).to_owned();
                 self.ask(AccountPrompt::Remove(account.name.clone(), provider), "");
             }
-            Row::Account(_) if key.matches("v") => self.ask(AccountPrompt::VariableName(id), ""),
-            Row::Variable(_, variable) if key.matches("enter") => {
-                self.ask(AccountPrompt::VariableValue(id, account.variables[variable].clone()), "");
-            }
-            Row::Variable(_, variable) if key.matches("d") => {
-                let name = account.variables[variable].clone();
-                return Some(AccountsChoice::Change(AccountChange::UnsetVariable { account: id, name }));
-            }
             Row::Arguments(_) if key.matches("enter") => {
                 self.ask(AccountPrompt::Arguments(id), account.arguments.as_deref().unwrap_or_default());
             }
-            Row::SignIn(_) if key.matches("enter") && account.sign_in == Some(SignIn::ApiKey) => {
-                return Some(AccountsChoice::Change(AccountChange::SignInWithLogin { account: id }));
-            }
-            Row::SignIn(_) if key.matches("enter") || key.matches("k") => self.ask(AccountPrompt::Key(id), ""),
             _ => {}
         }
         self.draw(app);
@@ -270,16 +238,7 @@ impl Accounts {
                 let change = match asking {
                     AccountPrompt::NewName(provider) => AccountChange::Add { provider, name: typed },
                     AccountPrompt::Rename(account) => AccountChange::Rename { account, name: typed },
-                    AccountPrompt::VariableName(account) => {
-                        self.asking =
-                            Some((AccountPrompt::VariableValue(account, typed.trim().to_owned()), String::new()));
-                        return None;
-                    }
-                    AccountPrompt::VariableValue(account, name) => {
-                        AccountChange::SetVariable { account, name, value: typed }
-                    }
                     AccountPrompt::Arguments(account) => AccountChange::SetArguments { account, arguments: typed },
-                    AccountPrompt::Key(account) => AccountChange::SignInWithApiKey { account, key: typed },
                     AccountPrompt::Remove(..) => unreachable!("a removal is confirmed before"),
                 };
                 return Some(AccountsChoice::Change(change));
@@ -298,9 +257,7 @@ impl Accounts {
         for account in self.accounts() {
             let id = || account.id.clone();
             rows.push(Row::Account(id()));
-            rows.extend((0..account.variables.len()).map(|variable| Row::Variable(id(), variable)));
             rows.extend(account.arguments.as_ref().map(|_| Row::Arguments(id())));
-            rows.extend(account.sign_in.map(|_| Row::SignIn(id())));
         }
         rows
     }
@@ -323,18 +280,15 @@ impl Accounts {
         let account = self.account_on_cursor();
         match &self.cursor {
             None | Some(Row::Account(_)) => {
-                keys.extend([Hint::own("a", "add account"), Hint::own("r", "rename")]);
+                if account.as_ref().is_some_and(|account| account.arguments.is_some()) {
+                    keys.push(Hint::own("a", "add preset"));
+                }
+                keys.push(Hint::own("r", "rename"));
                 if account.is_some_and(|account| !account.is_first()) {
                     keys.push(Hint::own("d", "remove"));
                 }
-                keys.push(Hint::own("v", "add variable"));
             }
-            Some(Row::Variable(..)) => keys.extend([Hint::own("enter", "set value"), Hint::own("d", "unset")]),
             Some(Row::Arguments(_)) => keys.push(Hint::own("enter", "edit")),
-            Some(Row::SignIn(_)) if account.and_then(|account| account.sign_in) == Some(SignIn::ApiKey) => {
-                keys.extend([Hint::own("enter", "use Google account"), Hint::own("k", "replace key")]);
-            }
-            Some(Row::SignIn(_)) => keys.push(Hint::own("enter", "use API key")),
         }
         keys.extend([Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
         keys
@@ -345,17 +299,16 @@ impl Accounts {
         let accounts = self.accounts();
         let name = |id: &str| accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
         let question = match asking {
-            AccountPrompt::NewName(provider) => format!("Name of the new {} account: ", provider_name(provider)),
+            AccountPrompt::NewName(provider) => format!("Name of the new {} preset: ", provider_name(provider)),
             AccountPrompt::Rename(id) => format!("New name for {}: ", name(id)),
-            AccountPrompt::VariableName(id) => format!("Environment variable for {}: ", name(id)),
-            AccountPrompt::VariableValue(_, variable) => format!("Value of {variable}: "),
             AccountPrompt::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
-            AccountPrompt::Key(id) => format!("Gemini API key for {}: ", name(id)),
             AccountPrompt::Remove(account, provider) => {
-                return Some(format!("Remove the {provider} account {account}? Its saved settings will be removed."));
+                return Some(format!(
+                    "Remove the {provider} preset {account}? Its threads will be unavailable after restart."
+                ));
             }
         };
-        let typed = if asking.secret() { "•".repeat(typed.chars().count()) } else { one_line(app, typed) };
+        let typed = one_line(app, typed);
         Some(format!("{question}{typed}▏"))
     }
 
@@ -366,8 +319,9 @@ impl Accounts {
         self.prompt.fg(theme.foreground);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title
-            .set_text(self.machine.as_ref().map_or_else(|| "Accounts".to_owned(), |on| format!("Accounts on {on}")));
+        self.title.set_text(
+            self.machine.as_ref().map_or_else(|| "Launch options".to_owned(), |on| format!("Launch options on {on}")),
+        );
         let asked = self.asked(app);
         self.prompt.visible(asked.is_some()).set_text(cut_end(app, asked.as_deref().unwrap_or_default(), inside));
         let named = match self.asking {
@@ -390,11 +344,6 @@ impl Accounts {
                 lines.push((None, View::new(app).row().padding_x(1).child(&Text::new(app, heading).bold())));
             }
             lines.push((Some(Row::Account(at())), self.account_line(app, account, &Row::Account(at()), inside)));
-            for (variable, name) in account.variables.iter().enumerate() {
-                let row = Row::Variable(at(), variable);
-                let line = self.detail(app, &row, "Variable", &format!("{} set", one_line(app, name)));
-                lines.push((Some(row), line));
-            }
             if let Some(arguments) = &account.arguments {
                 let said = if arguments.is_empty() { "none".to_owned() } else { one_line(app, arguments) };
                 lines.push((
@@ -402,16 +351,9 @@ impl Accounts {
                     self.detail(app, &Row::Arguments(at()), "Launch arguments", &said),
                 ));
             }
-            if let Some(sign_in) = account.sign_in {
-                let said = match sign_in {
-                    SignIn::Login => sign_in_name(sign_in).to_owned(),
-                    SignIn::ApiKey => format!("{}, set", sign_in_name(sign_in)),
-                };
-                lines.push((Some(Row::SignIn(at())), self.detail(app, &Row::SignIn(at()), "Sign-in", &said)));
-            }
         }
         if lines.is_empty() {
-            let none = Text::new(app, cut_end(app, "No accounts yet.", inside)).fg(theme.muted);
+            let none = Text::new(app, cut_end(app, "No presets yet.", inside)).fg(theme.muted);
             lines.push((None, View::new(app).row().padding_x(1).child(&none)));
         }
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(asked.is_some()));
@@ -468,7 +410,7 @@ impl Dialog for Accounts {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the accounts", self.named.all())
+        ("Here, in launch options", self.named.all())
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
@@ -540,51 +482,5 @@ impl Feature for Accounts {
         {
             self.tell(app, &reason);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::screen::StartPage;
-    use crate::testing::{in_settings, settled, starting};
-    use lithium_protocol::request;
-    use lithium_protocol::{Account, AccountChange, ClientMessage, Limits, SignIn, WorkspaceUpdate};
-
-    fn account(id: &str, provider: &str, name: &str) -> Account {
-        Account {
-            id: id.to_owned(),
-            provider: provider.to_owned(),
-            name: name.to_owned(),
-            variables: Vec::new(),
-            arguments: (provider != "antigravity").then(String::new),
-            sign_in: (provider == "antigravity").then_some(SignIn::Login),
-            limits: if provider == "antigravity" { Limits::NoSource } else { Limits::NotYetKnown },
-        }
-    }
-
-    #[test]
-    fn a_variables_value_is_typed_as_dots_and_sent_as_typed() {
-        let (app, sent) = starting(100, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
-        let accounts = vec![account("claude", "claude", "Claude")];
-        let agents = vec!["claude".to_owned()];
-        app.proxy().send(WorkspaceUpdate::Accounts { agents: agents.clone(), choosing: agents, accounts }).unwrap();
-        settled(&app);
-
-        in_settings(&app, &["Providers", "Accounts"]);
-        app.press("v");
-        app.type_text("ANTHROPIC_API_KEY");
-        app.press("enter");
-        app.paste("sk-secret");
-        let typing = settled(&app);
-        app.press("enter");
-
-        assert!(typing.contains("Value of ANTHROPIC_API_KEY: •••••••••"), "{typing}");
-        assert!(!typing.contains("sk-secret"), "{typing}");
-        let change = AccountChange::SetVariable {
-            account: "claude".to_owned(),
-            name: "ANTHROPIC_API_KEY".to_owned(),
-            value: "sk-secret".to_owned(),
-        };
-        assert_eq!(sent.borrow().last(), Some(&ClientMessage::ChangeAccount(request::ChangeAccount { change })));
     }
 }

@@ -73,6 +73,8 @@ If you're using this machine solely to control others, continue to [Connect your
 
 ## Your first project
 
+Press `Alt+,` and open **Providers**. Lithium detects the tools on each machine. Select a provider and press `Enter` to [enable it on that machine](docs/TECHNICAL.md#choosing-providers). Sign in or switch subscriptions through the provider’s CLI.
+
 1. Press `Alt+L`, then `A`, and choose a project folder.
 2. Pick an agent and model with `Alt+M`. Set permissions with `Alt+Y`.
 3. Ask “How do I run the tests for this project?” and press `Enter`.
@@ -92,7 +94,7 @@ Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Env
 2. **Mac mini.** Choose **Join a group** and select the desktop under the same Tailscale account or [pair by code](docs/TECHNICAL.md#pairing-machines). Choose **Worker** to take delegated work. If no prompt appears, set **Kind** in the machine's details. Check that the Mac is listening too.
 3. **Laptop.** Join through the desktop and choose **Controller** to work from here while the other machines run the agents.
 
-Add the repository folder on the desktop first. Then, from the desktop, press `Alt+L`, then `A`, choose the Mac, and select its clone of the same repository. Lithium adds it as a [checkout](docs/TECHNICAL.md#where-a-project-lives).
+Open **Settings > Providers** and enable Codex on the desktop and Claude on the Mac mini. Add the repository folder on the desktop first. Then, from the desktop, press `Alt+L`, then `A`, choose the Mac, and select its clone of the same repository. Lithium adds it as a [checkout](docs/TECHNICAL.md#where-a-project-lives).
 
 On the laptop, press `Alt+L` and open the desktop's project.
 

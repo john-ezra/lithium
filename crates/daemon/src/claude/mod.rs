@@ -11,7 +11,7 @@ mod usage;
 pub use translate::takes_up;
 
 use crate::account::Account;
-use crate::accounts::LaunchSetup;
+use crate::accounts::{LaunchSetup, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, RewindFuture, Turn,
@@ -33,7 +33,6 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -420,22 +419,6 @@ impl Claude {
             goal_command: None,
         }
     }
-}
-
-fn required_program(name: &str) -> Result<PathBuf, String> {
-    let mut problem = None;
-    if let Some(path) = std::env::var_os("PATH") {
-        for folder in std::env::split_paths(&path) {
-            let candidate = folder.join(name);
-            match std::fs::metadata(&candidate) {
-                Ok(file) if file.is_file() && file.permissions().mode() & 0o111 != 0 => return Ok(candidate),
-                Ok(_) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => problem = Some(format!("Cannot check `{name}` on the daemon's PATH: {error}")),
-            }
-        }
-    }
-    Err(problem.unwrap_or_else(|| format!("Claude Code needs `{name}` on the daemon's PATH.")))
 }
 
 /// The session's identifier is kept in the thread's record, so that an adapter started again, by this daemon or a later
@@ -936,8 +919,8 @@ impl ClaudeAgent {
         let program = match &self.claude.program {
             Program::Given(program) => program.clone(),
             Program::OnPath => {
-                required_program("node")?;
-                let claude = required_program("claude")?;
+                required_program("Claude Code", "node")?;
+                let claude = required_program("Claude Code", "claude")?;
                 Some(claude.into_os_string().into_string().map_err(|_| "The path to Claude Code is not UTF-8.")?)
             }
         };
@@ -954,12 +937,7 @@ impl ClaudeAgent {
             options["forkSession"] = json!(true);
         }
         if let Some(environment) = &self.claude.environment {
-            let mut environment = environment.clone();
-            let home = environment.get("HOME").and_then(Value::as_str).map(PathBuf::from);
-            for (name, value) in setup.variables(home.as_deref()) {
-                environment.insert(name, json!(value.to_string_lossy()));
-            }
-            options["env"] = Value::Object(environment);
+            options["env"] = Value::Object(environment.clone());
         }
         launch::add(&mut options, &setup.arguments);
         if let Some(Server { command, args, env }) = tools {

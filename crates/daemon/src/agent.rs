@@ -520,17 +520,8 @@ impl Turn {
 
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
         self.record.take_up();
-        let text = self.recorded(kind, text);
+        let text = text.to_owned();
         OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text, at: None }))
-    }
-
-    /// Without the values of the agent's account, as [`Account::hidden`] says, for an item that may carry what the
-    /// program said of a failure.
-    fn recorded(&self, kind: ItemKind, text: &str) -> String {
-        match kind {
-            ItemKind::Failure | ItemKind::Notice | ItemKind::Compaction => self.account.hidden(text),
-            _ => text.to_owned(),
-        }
     }
 
     /// For an item that is whole as it starts.
@@ -660,9 +651,7 @@ impl Turn {
                 self.record.release_unattended();
                 None
             }
-            TurnOutcome::Failed(TurnFailed(reason)) => {
-                Some((ItemKind::Failure, self.recorded(ItemKind::Failure, &reason)))
-            }
+            TurnOutcome::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, reason)),
             TurnOutcome::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
         self.record.end_open(|item, kind| match why {
