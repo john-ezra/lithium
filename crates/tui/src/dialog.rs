@@ -63,7 +63,6 @@ impl Layer {
             .position(Edge::Left, 0)
             .size(Length::percent(100.0), Length::percent(100.0))
             .z_index(1)
-            .bg(theme::SCRIM)
             .column()
             .align_items(Align::Center)
             .child(&panel)
@@ -94,7 +93,9 @@ impl Layer {
     /// Fills the panel here so that its fill is in the theme in force, since it is fitted each time the screen is drawn
     /// again. Where the dialog `fills`, its panel is the whole screen, with no space of its own around the view.
     pub fn fit(&self, app: &App, width: u16, height: u16, fills: bool) {
-        fill(&app.theme(), &self.panel);
+        let theme = app.theme();
+        self.view.bg(theme.background.with_alpha(theme::SCRIM_ALPHA));
+        fill(&theme, &self.panel);
         self.fills.set(fills);
         if fills {
             self.panel.size(width, height).padding_x(0).padding_y(0);
