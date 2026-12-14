@@ -216,8 +216,6 @@ Markdown files open in Preview. A skill's YAML metadata stays visible above the 
 
 Links to a specific line and Find (Ctrl+F) open Source so you can see the exact text. After searching, press Esc to end Find and P to return to Preview. Files over 4 MiB open in Source only.
 
-![The same skill in Preview on the left and Source on the right](MARKDOWN.png)
-
 ## Keys
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
