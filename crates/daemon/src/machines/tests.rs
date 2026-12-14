@@ -220,3 +220,18 @@ async fn made_a_controller_a_machine_ends_every_connection_it_accepted_and_keeps
     assert!(read_frame(&mut pairing, HANDSHAKE_FRAME).await.is_err());
     assert_eq!(target.list().await, []);
 }
+
+#[tokio::test]
+async fn changing_a_members_channel_preserves_its_other_settings_and_the_callers_channel() {
+    use lithium_protocol::machines::{Channel, ReleaseAction};
+    let (target, caller, _) = paired().await;
+    let file = target.directory.state().join("interface.json");
+    std::fs::write(&file, r#"{"panes":{"kept":1}}"#).unwrap();
+    let set =
+        MachinesRequest::Release { machine: Some("Mac mini".into()), action: ReleaseAction::Choose(Channel::Dev) };
+    assert!(matches!(caller.ask(set).await, MachinesAnswer::Release { .. }));
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(kept, serde_json::json!({"panes":{"kept":1},"update_channel":"dev"}));
+    let here = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    assert!(matches!(caller.ask(here).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
+}

@@ -53,7 +53,7 @@ Each line of the mise settings in the README's steps answers to something:
 
 ### Upgrading
 
-Open **Settings > General > Update channel** to see the running version and choose which releases this machine follows. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
+Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. A controller can only be managed locally. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
 Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
 

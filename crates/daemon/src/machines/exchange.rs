@@ -7,7 +7,7 @@ use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
 use super::{Machines, lock};
 use crate::linear;
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,6 +24,9 @@ use tokio::task::JoinSet;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
+    Release {
+        action: ReleaseAction,
+    },
     /// The target takes it, answering with its own.
     Roster(Shared),
     Linear(linear::Shared),
@@ -37,6 +40,9 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
+    Release {
+        result: Result<ReleaseStatus, String>,
+    },
     Roster(Shared),
     Linear(linear::Shared),
     /// The answer to a request of a `type` this daemon does not know.
@@ -273,6 +279,15 @@ impl Machines {
             let answered = match request {
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
+                }
+                Some(Request::Release { action }) => {
+                    let allowed = self.roster().is_ok_and(|roster| {
+                        roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
+                    });
+                    if !allowed {
+                        return;
+                    }
+                    Ok(Answer::Release { result: self.own_release(action) })
                 }
                 Some(Request::SetKind { kind }) => {
                     if self.roster().is_ok_and(|roster| roster.is_member(&caller)) {

@@ -3,7 +3,8 @@
 //! it, nor what only finds the daemon on this machine.
 
 pub use lithium_protocol::machines::{
-    Availability, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
+    UnusedCode,
 };
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 pub use lithium_protocol::request::CarriedProject;

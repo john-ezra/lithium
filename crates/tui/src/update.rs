@@ -5,12 +5,12 @@
 use crate::fit::printable_line;
 use crate::interface::Interface;
 use crate::list::runs;
-use lithium_client::data::ThreadSummary;
+use lithium_client::data::{Channel, ThreadSummary};
 use lithium_client::files::write_whole;
 use lithium_client::link::Link;
 use lithium_client::local::{Home, RESTART_PENDING, started_as};
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -19,19 +19,11 @@ use std::process::{Command, Stdio};
 pub const HELP: &str = "\
 Usage: lithium update [--yes]
 
-Upgrade Lithium from the channel chosen in Settings > General (default Stable).
+Upgrade Lithium from the channel chosen in Settings > Updates (default Stable).
 Ask before restarting the daemon.
 A restart ends running turns and every process in thread terminals.
 
   --yes  Restart without asking";
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Channel {
-    #[default]
-    Stable,
-    Dev,
-}
 
 #[derive(Deserialize)]
 struct Release {
@@ -66,31 +58,29 @@ fn github<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
     serde_json::from_slice(&response.stdout).map_err(|error| format!("cannot read GitHub's answer: {error}"))
 }
 
-impl Channel {
-    fn next(self, current: &str) -> Result<Option<Version>, String> {
-        let current = Version::parse(current).map_err(|error| format!("cannot read the installed version: {error}"))?;
-        let candidate = match self {
-            Self::Dev => {
-                let releases: Vec<Release> = github("releases")?;
-                releases.iter().filter_map(|release| release.version(self)).max()
-            }
-            Self::Stable => {
-                let latest: Release = github("releases/latest")?;
-                latest.version(self)
-            }
-        };
-        let Some(next) = candidate.filter(|v| v > &current) else { return Ok(None) };
-        if self == Self::Dev && !current.pre.is_empty() {
-            return Ok(Some(next));
+fn next_release(channel: Channel, current: &str) -> Result<Option<Version>, String> {
+    let current = Version::parse(current).map_err(|error| format!("cannot read the installed version: {error}"))?;
+    let candidate = match channel {
+        Channel::Dev => {
+            let releases: Vec<Release> = github("releases")?;
+            releases.iter().filter_map(|release| release.version(channel)).max()
         }
-
-        // Either channel may lack changes from the other, even at a higher version. After a promotion
-        // the stable merge commit and its Dev parent have different IDs but identical source trees.
-        let comparison: serde_json::Value = github(&format!("compare/v{current}...v{next}?per_page=1"))?;
-        let tree = |path| comparison.pointer(path).and_then(|v| v.as_str()).ok_or("GitHub omitted the commit tree");
-        let included = tree("/base_commit/commit/tree/sha")? == tree("/merge_base_commit/commit/tree/sha")?;
-        Ok(included.then_some(next))
+        Channel::Stable => {
+            let latest: Release = github("releases/latest")?;
+            latest.version(channel)
+        }
+    };
+    let Some(next) = candidate.filter(|v| v > &current) else { return Ok(None) };
+    if channel == Channel::Dev && !current.pre.is_empty() {
+        return Ok(Some(next));
     }
+
+    // Either channel may lack changes from the other, even at a higher version. After a promotion
+    // the stable merge commit and its Dev parent have different IDs but identical source trees.
+    let comparison: serde_json::Value = github(&format!("compare/v{current}...v{next}?per_page=1"))?;
+    let tree = |path| comparison.pointer(path).and_then(|v| v.as_str()).ok_or("GitHub omitted the commit tree");
+    let included = tree("/base_commit/commit/tree/sha")? == tree("/merge_base_commit/commit/tree/sha")?;
+    Ok(included.then_some(next))
 }
 
 pub struct Update {
@@ -163,7 +153,7 @@ impl Update {
         let after = if channel == Channel::Stable && !before.contains('-') {
             self.installer.upgrade(None)?;
             self.installer.version()?
-        } else if let Some(next) = channel.next(&before)? {
+        } else if let Some(next) = next_release(channel, &before)? {
             self.installer.upgrade(Some(&next))?;
             let selected = self.installer.version()?;
             if selected != next.to_string() {

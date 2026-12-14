@@ -13,6 +13,10 @@ use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
+    pub fn manage_release(&self, machine: Option<String>, action: crate::data::ReleaseAction) -> Ticket {
+        self.ask_group(MachinesRequest::Release { machine, action })
+    }
+
     /// A code good once and for five minutes, for the machine to be known by `name`. Refused where a member has that
     /// name.
     pub fn make_pairing_code(&self, name: String) -> Ticket {

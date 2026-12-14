@@ -8,6 +8,7 @@ mod link;
 mod noise;
 mod presence;
 mod reachable;
+mod release;
 mod roster;
 mod tailnet;
 #[cfg(test)]
@@ -165,6 +166,7 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
             MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
