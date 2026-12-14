@@ -429,6 +429,7 @@ pub enum Ask {
     },
     /// A new thread's page, in the project of the page shown.
     NewHere,
+    ConfirmDiscardDraft,
     DiscardDraft,
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.

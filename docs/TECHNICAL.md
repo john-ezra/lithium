@@ -175,6 +175,8 @@ The list appears after a successful skill call or a recognizable read of a `SKIL
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
 
+Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft or Ctrl+Y when prompted to discard it and return to the previous conversation if available.
+
 In the model picker, press F on a model to add it to favorites or remove it.
 
 Type `/handoff` in an idle thread to request a briefing for a fresh thread. Open Agents to move between the two threads.

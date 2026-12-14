@@ -1288,6 +1288,10 @@ impl Page {
         }
         let conversation = match &*self.shown {
             PageContents::Thread(conversation) => conversation.clone(),
+            PageContents::New(new) if !new.starting() && key.matches("escape") => {
+                cx.queue(Ask::ConfirmDiscardDraft);
+                return feature::Keyed::Took;
+            }
             PageContents::New(_) if self.wants_worktree(cx.model().unsent()) && key.matches("tab") => {
                 self.choice.switch(&self.message_box.message);
                 return feature::Keyed::Took;

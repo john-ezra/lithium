@@ -860,13 +860,9 @@ impl Screen {
             self.run(app, command);
             return true;
         }
-        let acting = self.cover.take_acting();
         let took = self.list_key(app, key) && !key.matches("ctrl+c");
-        if acting && self.stack().keys() == Layer::Column(Column::Threads) {
-            match self.list.asks_the_user() {
-                true => self.cover.set_acting(true),
-                false => self.reveal(app),
-            }
+        if self.cover.acting() && self.stack().keys() == Layer::Column(Column::Threads) && !self.list.asks_the_user() {
+            self.reveal(app);
         }
         took
     }
@@ -1710,6 +1706,13 @@ impl Screen {
                 Ask::ClearNotes => self.page.notes.clear(),
                 Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
                 Ask::NewHere => self.new_in_project(app),
+                Ask::ConfirmDiscardDraft => {
+                    if self.has_draft() {
+                        self.cover_column(app, Column::Threads);
+                        self.list_acts(app, |list, cx| list.ask_delete_current_draft(app, cx));
+                        self.cover.set_acting(self.list.asks_the_user());
+                    }
+                }
                 Ask::DiscardDraft => {
                     if let Some(new) = self.new_shown() {
                         self.empty_box(app);
@@ -1721,6 +1724,9 @@ impl Screen {
                         self.explicit_draft = false;
                         self.page.notes.clear();
                         self.marks.page(app);
+                        if self.cover.acting() && self.works(app, Command::Back) {
+                            self.run(app, Command::Back);
+                        }
                     }
                 }
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
@@ -3781,9 +3787,12 @@ impl Screen {
         self.visited = ended;
     }
 
+    fn has_draft(&self) -> bool {
+        self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty()
+    }
+
     fn list_here<'a>(&self, folder: &'a str, project: Option<ProjectAt>) -> PageContext<'a> {
-        let draft = self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty();
-        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft }
+        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft: self.has_draft() }
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {

@@ -157,8 +157,8 @@ impl Cover {
         self.searched_from.take()
     }
 
-    pub fn take_acting(&mut self) -> bool {
-        std::mem::take(&mut self.acting)
+    pub fn acting(&self) -> bool {
+        self.acting
     }
 
     pub fn set_acting(&mut self, acting: bool) {

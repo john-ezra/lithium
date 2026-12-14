@@ -1703,6 +1703,11 @@ impl List {
         None
     }
 
+    pub fn ask_delete_current_draft(&mut self, app: &App, cx: &mut dyn Context) {
+        self.cursor = Some(Spot::Draft(self.current));
+        self.ask_delete(app, Target::Draft(self.current), cx);
+    }
+
     fn ask_delete(&mut self, app: &App, target: Target, cx: &mut dyn Context) {
         let list = self.copy.read();
         let offer = match target {
@@ -3467,6 +3472,22 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn confirming_escape_discards_the_open_draft_even_when_another_thread_needs_an_answer() {
+        let (app, sent) = listing(80, 24, threads());
+        app.press("alt+n");
+        app.type_text("Unsent idea");
+        app.press("escape");
+        settled(&app);
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.press("alt+l");
+        let listed = settled(&app);
+
+        assert!(deletes(&sent).is_empty());
+        assert!(!listed.contains("Unsent idea"), "{listed}");
     }
 
     #[test]
