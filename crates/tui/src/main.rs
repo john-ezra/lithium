@@ -64,6 +64,7 @@ mod setup;
 mod shown;
 mod skills;
 mod slash;
+mod startup;
 mod steps;
 mod terminal;
 #[cfg(test)]
@@ -77,6 +78,7 @@ mod usage;
 mod viewer;
 mod visibility;
 mod waker;
+mod welcome;
 mod window;
 mod worktree;
 mod writer;
@@ -271,8 +273,13 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     // Connecting, and opening a thread asked for by its id, before the app takes the terminal leaves any failure
     // readable in the shell.
     let path = local_socket_path();
+    let state = Home::of_this_user().ok().map(|home| home.userdata());
     let mut link = match &on {
         Some(on) => runtime.block_on(Link::connect_on(&path, on))?,
+        None if matches!(request, Request::Home { agent: None }) => {
+            let Some(link) = startup::connect(&runtime, &path, state.as_deref())? else { return Ok(()) };
+            link
+        }
         None => runtime.block_on(Link::connect(&path))?,
     };
     let (paired, kind) = runtime.block_on(group(&path))?;
@@ -284,7 +291,6 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             .ok_or_else(|| format!("{name} is not a member of this machine's group that it links to"))?,
         None => Machine::HERE,
     };
-    let state = Home::of_this_user().ok().map(|home| home.userdata());
     let interface = state.as_deref().map_or_else(Interface::kept_nowhere, Interface::in_state);
     let start = match request {
         // A machine asked for by name is the one to start on, whatever was used last.

@@ -6,7 +6,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Context, Feature};
+use crate::feature::{Answer, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -31,6 +31,7 @@ use std::net::{IpAddr, SocketAddr};
 pub enum MachinesPageChoice {
     Back,
     Startup(bool),
+    Providers(String),
     /// Sent by the page through its context, its answer awaited under the ticket it is sent with.
     Ask(Asked),
 }
@@ -185,6 +186,7 @@ pub struct MachinesPage {
     /// All from the one message that carries them, so what is shown of this machine never disagrees.
     reachable: Option<Reachability>,
     opened: Option<Destination>,
+    from_setup: bool,
     startup: Option<Startup>,
     tailnet: Option<Result<Vec<TailnetDevice>, String>>,
     /// Waits apart from `waiting`, as Tailscale may be slow to answer and nothing else on the page waits on it.
@@ -241,6 +243,7 @@ impl MachinesPage {
             listing: None,
             cursor: None,
             opened: None,
+            from_setup: false,
             startup: None,
             choosing: None,
             pairing: None,
@@ -257,7 +260,8 @@ impl MachinesPage {
         }
     }
 
-    pub fn open(&mut self) -> Option<MachinesPageChoice> {
+    pub fn open(&mut self, from_setup: bool) -> Option<MachinesPageChoice> {
+        self.from_setup = from_setup;
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
         (self.choosing, self.refused, self.pairing) = (None, None, None);
         self.startup = None;
@@ -391,9 +395,14 @@ impl MachinesPage {
             }
             return;
         }
-        if answer.is_ok() && matches!(asked, Asked::Pair { .. } | Asked::PairTailnet(_)) {
+        let paired = match (&asked, &answer) {
+            (Asked::Pair { name, .. }, Ok(MachinesResponse::Done))
+            | (Asked::PairTailnet(_), Ok(MachinesResponse::Paired { name, .. })) => Some(name),
+            _ => None,
+        };
+        if let Some(name) = paired {
             self.back();
-            self.cursor = Some(Row::Open(Destination::Add));
+            self.cursor = Some(Row::Open(Destination::Member(name.clone())));
         }
         let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", shown_reason(app, reason)), true);
         let doing = match &asked {
@@ -484,6 +493,11 @@ impl MachinesPage {
                 return Some(MachinesPageChoice::Ask(Asked::Refresh));
             }
             () if self.busy() => {}
+            () if key.matches("e")
+                && let Some(member) = self.provider_host() =>
+            {
+                return Some(MachinesPageChoice::Providers(member.name.clone()));
+            }
             () if key.matches("p") || key.matches("a") => {
                 if matches!(self.opened, Some(Destination::Member(_))) {
                     self.back();
@@ -704,6 +718,14 @@ impl MachinesPage {
         self.group.as_ref()?.members.iter().find(|member| member.name == name)
     }
 
+    fn provider_host(&self) -> Option<&Member> {
+        let member = match &self.cursor {
+            Some(Row::Open(Destination::Member(name))) => self.member(name)?,
+            _ => self.shown_member()?,
+        };
+        (!member.off && member.can_be_dialed() && member.kind != MachineKind::Controller).then_some(member)
+    }
+
     fn shown_member(&self) -> Option<&Member> {
         let Destination::Member(name) = self.opened.as_ref()? else { return None };
         self.member(name)
@@ -793,6 +815,9 @@ impl MachinesPage {
                 None => None,
             };
             keys.extend(action.map(|action| Hint::own("enter", action)));
+            if self.provider_host().is_some() {
+                keys.push(Hint::own("e", "enable providers"));
+            }
             keys.extend(PAGE_KEYS.iter().cloned());
         }
         keys.extend(MOVE_KEYS.iter().cloned());
@@ -1455,7 +1480,19 @@ impl MachinesPage {
     /// What the screen does once the page has asked something.
     pub fn chose(&mut self, chosen: Option<MachinesPageChoice>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match chosen {
+            Some(MachinesPageChoice::Back) if self.from_setup => DialogOutcome::Close,
             Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
+            Some(MachinesPageChoice::Providers(name)) => {
+                if let Some(on) = around.daemons().machines().named(&name)
+                    && around.up(on)
+                {
+                    around.queue(Ask::Providers(on));
+                } else {
+                    self.said =
+                        Some(("Waiting for a connection to this machine. Try again once connected.".into(), true));
+                }
+                DialogOutcome::Took
+            }
             Some(MachinesPageChoice::Startup(on)) => {
                 self.request_startup(Some(on), around);
                 DialogOutcome::Took
@@ -1584,6 +1621,45 @@ mod tests {
 
     fn listed(members: Vec<Member>) -> GroupUpdate {
         GroupUpdate::Machines(lithium_protocol::MachinesListed { members, ..Default::default() })
+    }
+
+    #[test]
+    fn enabling_a_provider_on_a_paired_machine_leaves_the_current_machine_alone() {
+        use crate::testing::{FromMachine, WholeList, among, mark};
+        use lithium_client::machine::Machine;
+        use lithium_protocol::{Account, AccountChange, ClientMessage, Limits};
+
+        let (app, machines, sent) = among(100, 24, StartPage::Home { agent: None }, &["studio"], |_| Machine::HERE);
+        let studio = machines.named("studio").unwrap();
+        let account = Account {
+            id: "codex".into(),
+            provider: "codex".into(),
+            enabled: false,
+            missing_programs: vec![],
+            name: "Codex".into(),
+            arguments: None,
+            limits: Limits::NoSource,
+        };
+        let offer = WholeList { accounts: vec![account], ..Default::default() };
+        app.proxy().send(offer.clone()).unwrap();
+        app.proxy().send(FromMachine { machine: studio, said: offer }).unwrap();
+        app.proxy().send(listed(vec![member("studio")])).unwrap();
+        settled(&app);
+        in_settings(&app, &["Environments"]);
+        mark(&app, "studio");
+        app.press("e");
+        app.press("space");
+        app.press("enter");
+        settled(&app);
+        let changes: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter_map(|(machine, message)| match message {
+                ClientMessage::ChangeAccount(request) => Some((*machine, request.change.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [(studio, AccountChange::SetProviderEnabled { provider: "codex".into(), enabled: true })]);
     }
 
     #[test]

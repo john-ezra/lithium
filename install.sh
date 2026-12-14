@@ -31,28 +31,6 @@ fetch() {
     esac
 }
 
-# The script itself can occupy stdin when piped from curl. Only an answer from the
-# terminal counts, including Enter for the default. EOF gives no permission.
-wants_service() {
-    case "$mode" in
-        --service) return 0 ;;
-        --no-service) return 1 ;;
-    esac
-    [ -t 2 ] && ( : </dev/tty ) 2>/dev/null || return 1
-    printf '\nA background service keeps agents working when you close Lithium.\n' >&2
-    case "$platform" in
-        linux-*) printf 'Linux user lingering lets all your user services keep running after logout.\n' >&2 ;;
-    esac
-    while true; do
-        printf 'Start Lithium now and automatically at login? [Y/n] ' >&2
-        IFS= read -r answer </dev/tty || return 1
-        case "$answer" in
-            '' | [Yy] | [Yy][Ee][Ss]) return 0 ;;
-            [Nn] | [Nn][Oo]) return 1 ;;
-        esac
-    done
-}
-
 # Nothing runs until the whole script has arrived, so one cut short in the pipe from curl does nothing.
 main() {
     mode=${1:-install}
@@ -167,13 +145,16 @@ main() {
     esac
     if [ "$fresh" = no ] || [ -e "$service" ] || [ -L "$service" ]; then
         printf 'Startup at login is unchanged.\n'
-    elif wants_service; then
+    elif [ "$mode" = --service ]; then
         "$bin_dir/lithiumd" service install ||
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
         printf 'Run lithium to open the interface.\n'
-    else
+    elif [ "$mode" = --no-service ]; then
+        (umask 077 && mkdir -p "$home/userdata")
         printf 'Start lithiumd manually, then run lithium in another terminal.\n'
         printf 'To start automatically at login instead, run lithiumd service install.\n'
+    else
+        printf 'Run lithium to choose how it starts and set up your providers.\n'
     fi
 }
 

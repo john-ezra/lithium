@@ -135,6 +135,13 @@ pub fn build(
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
     let homing = matches!(start, StartPage::Home { .. });
+    let welcome = on == Machine::HERE
+        && matches!(start, StartPage::Home { agent: None })
+        && !machines.several()
+        && interface.initialize().unwrap_or_else(|error| {
+            eprintln!("Cannot initialize interface preferences: {error}");
+            false
+        });
     let shown = match start {
         StartPage::Thread(opened) => {
             let copy = daemons.follow(ThreadAt::new(on, opened.thread.id), *opened);
@@ -188,6 +195,7 @@ pub fn build(
             side_chat_wanted: None,
             page,
             homing,
+            welcome,
             cover: Cover::default(),
             wanted: None,
             onward: None,
@@ -567,6 +575,7 @@ const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon
 struct Screen {
     page: Page,
     homing: bool,
+    welcome: bool,
     cover: Cover,
     wanted: Option<ThreadAt>,
     onward: Option<Onward>,
@@ -1629,6 +1638,7 @@ impl Screen {
                     }
                     _ => {}
                 },
+                Ask::Providers(on) => self.providers(app, on, false),
                 Ask::Cover(kind) => self.cover(app, kind),
                 Ask::Open(id) => self.open(app, id),
                 Ask::Show(id) => {
@@ -1778,6 +1788,21 @@ impl Screen {
         let before = mem::replace(&mut self.relisted, relisted);
         if before.0 == relisted.0 && before != relisted {
             self.ask_head();
+        }
+        if self.welcome && self.daemons.thread_list().read().listed.contains(&Machine::HERE) {
+            self.welcome = false;
+            let list = self.daemons.thread_list().read();
+            if !self.stack().covered()
+                && !self.daemons.any_project()
+                && list.threads.is_empty()
+                && !self.machines.is_controller(Machine::HERE)
+                && self
+                    .daemons
+                    .offered(Machine::HERE)
+                    .is_some_and(|offer| !offer.accounts.is_empty() && !offer.accounts.iter().any(|a| a.enabled))
+            {
+                self.providers(app, Machine::HERE, self.machines.hosts_projects(Machine::HERE));
+            }
         }
         self.follow_avoided(app);
         self.page_moved(app);
@@ -2425,12 +2450,13 @@ impl Screen {
         self.rules.size(self.columns.middle, height).visible(!self.laid.alone).set_text(rules);
         self.refused.visible(false);
         self.beside.set(self.columns.details, height);
-        self.details.view.width(self.columns.details).visible(self.columns.details > 0);
+        let dialog = self.stack().dialog();
+        let welcome = dialog == Some(DialogKind::Welcome) && self.dialogs.borrow().welcome.first_launch();
+        self.details.view.width(self.columns.details).visible(self.columns.details > 0 && !welcome);
         self.threads.set(if beside { self.columns.threads } else { width }, height);
         self.list.set_column(beside);
-        self.list.view.width(self.threads.width()).visible(beside || listing);
-        self.main.visible(beside || !listing);
-        let dialog = self.stack().dialog();
+        self.list.view.width(self.threads.width()).visible((beside || listing) && !welcome);
+        self.main.visible((beside || !listing) && !welcome);
         self.popup.fit(app, width, height, dialog.is_some_and(|kind| self.dialogs.borrow().get(kind).fills()));
         self.popup.show(dialog.is_some());
         self.list.popup.fit(app, width, height, false);
@@ -2534,6 +2560,11 @@ impl Screen {
                 conversation.borrow_mut().set_showing(app, keys == Some(Pane::Companion(Companion::Child(*id))));
             }
         }
+    }
+
+    fn providers(&mut self, app: &App, on: Machine, first: bool) {
+        self.dialogs.borrow_mut().welcome.open(on, first);
+        self.cover(app, DialogKind::Welcome);
     }
 
     /// The dialog shows over what showed, the column with the keys staying beneath it.
@@ -2745,7 +2776,8 @@ impl Screen {
                 self.cover(app, DialogKind::Issues);
             }
             SeparatePage::Machines => {
-                let asked = self.dialogs.borrow_mut().machines.open();
+                let from_setup = self.stack().dialog() == Some(DialogKind::Welcome);
+                let asked = self.dialogs.borrow_mut().machines.open(from_setup);
                 self.cover(app, DialogKind::Machines);
                 self.drive(app, DialogKind::Machines, |dialogs, around| dialogs.machines.chose(asked, around));
             }
@@ -4176,6 +4208,9 @@ impl Screen {
 
     /// The new thread the page shows starts, with what its box holds as its first message.
     fn start_new(&mut self, app: &App, then_new: bool) {
+        if self.model().needs_provider() {
+            return self.providers(app, self.on, false);
+        }
         if let Some(why) = self.start_waits(app) {
             self.note(why);
             return self.marks.page(app);

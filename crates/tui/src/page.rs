@@ -1028,14 +1028,9 @@ impl Page {
         let link = match &facts.down {
             Some(disconnected) => Some(down_said(app, disconnected)),
             None if !model.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
-            None if model.agent().is_none()
-                && !model.avoided().contains(&model.on())
-                && model
-                    .offered(model.on())
-                    .is_some_and(|offer| !offer.accounts.is_empty() && offer.agent_names.is_empty()) =>
-            {
-                let key = facts.key(Command::Settings).map(|key| format!(" ({key})")).unwrap_or_default();
-                Some(format!("Enable a provider in Settings{key} > Providers to start a conversation."))
+            None if model.needs_provider() => {
+                let key = facts.key(Command::Model).map(|key| format!(" ({key})")).unwrap_or_default();
+                Some(format!("Choose a provider{key} to start a conversation."))
             }
             None => None,
         };

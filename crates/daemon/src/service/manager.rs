@@ -22,18 +22,6 @@ impl Manager {
         if cfg!(target_os = "macos") { Self::Launchd } else { Self::Systemd }
     }
 
-    pub(super) fn file(self, home: &Path, name: &str) -> PathBuf {
-        match self {
-            Self::Systemd => {
-                let config =
-                    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|config| config.is_absolute());
-                let config = config.unwrap_or_else(|| home.join(".config"));
-                config.join("systemd").join("user").join(format!("{name}.service"))
-            }
-            Self::Launchd => home.join("Library").join("LaunchAgents").join(format!("{name}.plist")),
-        }
-    }
-
     pub(super) fn log(self, home: &Path, name: &str) -> String {
         match self {
             Self::Systemd => format!("journalctl --user -u {name}.service"),

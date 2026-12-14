@@ -1,6 +1,37 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// The interface checks the same place the daemon writes, including a service that is currently off.
+pub struct LoginService {
+    pub name: String,
+    pub home: PathBuf,
+    pub file: PathBuf,
+}
+
+impl LoginService {
+    pub fn of_this_user() -> Result<Self, String> {
+        let name = match std::env::var("LITHIUM_SERVICE") {
+            Ok(name) if !name.is_empty() => name,
+            Err(std::env::VarError::NotUnicode(_)) => return Err("LITHIUM_SERVICE is not UTF-8".to_owned()),
+            _ => "lithiumd".to_owned(),
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
+            return Err(format!(
+                "LITHIUM_SERVICE holds {name:?}, where a name of letters, digits, '.', '-', and '_' is due"
+            ));
+        }
+        let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+        let home = home.ok_or("HOME is not set, so the user's own folders are not known")?;
+        let file = if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents").join(format!("{name}.plist"))
+        } else {
+            let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|config| config.is_absolute());
+            config.unwrap_or_else(|| home.join(".config")).join("systemd/user").join(format!("{name}.service"))
+        };
+        Ok(Self { name, home, file })
+    }
+}
+
 /// macOS allows 104 bytes with the terminating zero, and Linux 108.
 pub const LONGEST_SOCKET_PATH: usize = 104 - 1;
 

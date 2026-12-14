@@ -44,10 +44,6 @@ curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh |
 
 Add `~/.local/bin` to your `PATH` if needed.
 
-For automatic startup, press Enter when prompted or run `lithiumd service install` if a fresh install gives no prompt. This uses launchd on macOS or a systemd user manager on Linux. On Linux it also enables user lingering so all your user services can run after logout.
-
-For manual startup, decline the offer and run `lithiumd` in a separate terminal.
-
 See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
 
 <details>
@@ -63,19 +59,23 @@ versions_host_exclude = ["john-ezra/lithium"]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
 ```
 
-Run `lithiumd service install` for automatic startup or `lithiumd` for manual startup.
-
 </details>
 
-Run `lithium` to open the interface. On macOS, set your terminal to send Option as Alt.
+## First launch
 
-If you're using this machine solely to control others, continue to [Connect your machines](#connect-your-machines).
+![Startup, providers and the first project or conversation on Linux](docs/FIRST-LAUNCH.png)
+
+Run `lithium`. On macOS, set your terminal to send Option as Alt.
+
+1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
+2. Press `Space` to select each provider you want on this machine, then `Enter` to enable your choices. Sign in through the provider’s CLI. Press `Esc` to skip this step.
+3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
+
+If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/TECHNICAL.md#choosing-providers).
 
 ## Your first project
 
-Press `Alt+,` and open **Providers**. Lithium detects the tools on each machine. Select a provider and press `Enter` to [enable it on that machine](docs/TECHNICAL.md#choosing-providers). Sign in or switch subscriptions through the provider’s CLI.
-
-1. Press `Alt+L`, then `A`, and choose a project folder.
+1. Choose **Open a project** during setup or press `Alt+L`, then `A`, and choose a folder.
 2. Pick an agent and model with `Alt+M`. Set permissions with `Alt+Y`.
 3. Ask “How do I run the tests for this project?” and press `Enter`.
 4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
@@ -94,7 +94,7 @@ Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Env
 2. **Mac mini.** Choose **Join a group** and select the desktop under the same Tailscale account or [pair by code](docs/TECHNICAL.md#pairing-machines). Choose **Worker** to take delegated work. If no prompt appears, set **Kind** in the machine's details. Check that the Mac is listening too.
 3. **Laptop.** Join through the desktop and choose **Controller** to work from here while the other machines run the agents.
 
-Open **Settings > Providers** and enable Codex on the desktop and Claude on the Mac mini. Add the repository folder on the desktop first. Then, from the desktop, press `Alt+L`, then `A`, choose the Mac, and select its clone of the same repository. Lithium adds it as a [checkout](docs/TECHNICAL.md#where-a-project-lives).
+Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first. Then, from the desktop, press `Alt+L`, then `A`, choose the Mac, and select its clone of the same repository. Lithium adds it as a [checkout](docs/TECHNICAL.md#where-a-project-lives).
 
 On the laptop, press `Alt+L` and open the desktop's project.
 

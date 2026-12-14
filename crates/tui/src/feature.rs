@@ -247,6 +247,17 @@ impl<'a> Model<'a> {
         self.daemons.offered(machine)
     }
 
+    pub fn needs_provider(&self) -> bool {
+        if self.shown.is_some() || self.starting() || !self.reachable() || self.avoided().contains(&self.on) {
+            return false;
+        }
+        let Some(offer) = self.offered(self.on) else { return false };
+        // The built-in test agent has no provider. Leave an unknown explicit name to the daemon to explain.
+        offer.agent_names.is_empty()
+            && !offer.accounts.is_empty()
+            && self.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
+    }
+
     /// The agent of the thread shown, or the one the new thread would start on.
     pub fn agent(&self) -> Option<String> {
         match self.shown {
@@ -371,6 +382,7 @@ pub enum Ask {
     /// closes.
     Close,
     Cover(DialogKind),
+    Providers(Machine),
     /// The page shows the thread, opening it.
     Open(ThreadAt),
     /// The page shows the thread, which the daemons hold a copy of.

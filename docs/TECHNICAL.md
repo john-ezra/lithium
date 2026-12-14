@@ -19,7 +19,7 @@ The [README's steps](../README.md#installing) install Lithium from this reposito
 
 Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
 
-The script offers to [run the daemon as a service](#running-as-a-service). With mise, run `lithiumd service install` yourself for automatic startup. For manual startup with either method, run `lithiumd` in a separate terminal.
+With either installation method, run `lithium` in a terminal. If the local daemon has no state directory or service yet and is not running, choose **Start now and at login** to [install the service](#running-as-a-service). **Start manually** initializes the state directory and exits. Start `lithiumd` in a separate terminal and run `lithium` again. Esc exits without making a choice.
 
 ### What each machine needs
 
@@ -33,7 +33,9 @@ The daemon looks for these programs on its `PATH`. You can add a program to a di
 
 ### Choosing providers
 
-On a new machine, all providers start off. Press `Alt+,`, open **Providers**, select a provider under the machine that will run it, and press `Enter`. You can do this from any connected interface, including for a worker. Press `Alt+M` in a new thread to choose an enabled provider and model.
+On a new machine, all providers start off. The first time you open `lithium` in an empty, unpaired workspace, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then open a project, start a conversation without a project or connect another machine. A controller needs no local provider. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
+
+In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 
 ![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.png)
 
@@ -63,7 +65,7 @@ Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carrie
 
 It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium` or `lithiumd` that it did not put there.
 
-On first install, press Enter to start the daemon now and at login or type `n` to start it manually. The prompt reads from the terminal even when the script comes from a pipe. Without a terminal or an answer, startup stays manual. For an unattended install, end the command with `| sh -s -- --service` to enable the service, including Linux user lingering, or `| sh -s -- --no-service` to skip it. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
+The script leaves interactive setup to the first launch. For an unattended first install, end the command with `| sh -s -- --service` to enable and start the service, including Linux user lingering, or `| sh -s -- --no-service` for manual startup. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
 
 | Variable | What it sets |
 | --- | --- |

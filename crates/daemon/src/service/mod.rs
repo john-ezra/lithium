@@ -126,20 +126,8 @@ pub(crate) fn startup(program: Result<PathBuf, String>, enabled: Option<bool>) -
 
 /// `LITHIUM_SERVICE` names another, so that one installed to be tried leaves the user's own alone.
 fn service() -> Result<Service, String> {
-    let name = match std::env::var("LITHIUM_SERVICE") {
-        Ok(name) if !name.is_empty() => name,
-        Err(std::env::VarError::NotUnicode(_)) => return Err("LITHIUM_SERVICE is not UTF-8".to_owned()),
-        _ => "lithiumd".to_owned(),
-    };
-    if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
-        return Err(format!(
-            "LITHIUM_SERVICE holds {name:?}, where a name of letters, digits, '.', '-', and '_' is due"
-        ));
-    }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
-    let home = home.ok_or("HOME is not set, so the user's own folders are not known")?;
+    let lithium_protocol::LoginService { name, home, file } = lithium_protocol::LoginService::of_this_user()?;
     let manager = Manager::of_this_system();
-    let file = manager.file(&home, &name);
     Ok(Service { name, manager, home, file })
 }
 

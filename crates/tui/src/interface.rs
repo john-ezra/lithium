@@ -128,6 +128,16 @@ impl Interface {
         Self { kept: InterfaceFile::default(), state: None }
     }
 
+    /// Initialize the ordinary preferences once, even when the user skips setup without changing a setting.
+    pub fn initialize(&self) -> std::io::Result<bool> {
+        let Some(state) = &self.state else { return Ok(false) };
+        if state.join(FILE).try_exists()? {
+            return Ok(false);
+        }
+        edit_interface(state, |_: &mut InterfaceFile| {})?;
+        Ok(true)
+    }
+
     /// The user's choice, which holds only where the terminal has room for the column.
     pub fn shows(&self, column: Column) -> bool {
         self.kept.shows(column)

@@ -742,6 +742,7 @@ impl Dialog for Chooser {
 impl Feature for Chooser {
     fn available(&self, _: &App, command: Command, model: &feature::Model) -> bool {
         match command {
+            Command::Model if model.needs_provider() => true,
             Command::Model | Command::Effort | Command::Mode => {
                 choosing(model, command).is_some() && (model.shown().is_none() || model.allows(Action::Send))
             }
@@ -753,6 +754,7 @@ impl Feature for Chooser {
 
     fn title(&self, _: &App, command: Command, model: &feature::Model) -> &'static str {
         match command {
+            Command::Model if model.needs_provider() => "Choose providers",
             Command::Worktree if wants_worktree(model) => "Start without a worktree",
             command => entry_of(command).title,
         }
@@ -760,6 +762,7 @@ impl Feature for Chooser {
 
     fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
         match command {
+            Command::Model if cx.model().needs_provider() => cx.queue(Ask::Providers(cx.model().on())),
             Command::Worktree => want_worktree(cx, !wants_worktree(&cx.model())),
             Command::CycleHost => {
                 let model = cx.model();
