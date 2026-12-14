@@ -21,6 +21,7 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
 
 - The `<runtime_info>` line says images can be embedded where T3 Code's says images, video, and audio: Lithium's interface shows no video and plays no audio. It leaves out the sentence on linking every other file for T3 Code's files viewer.
 - The pull request block says to use the pull request tools "not gh", leaving out "or cafe", a tool Lithium does not know.
+- The same block directs agents to Lithium’s issue and Linear tools. T3 Code asks agents to link issues regardless of how they worked on them and leaves the choice of tool open.
 - T3 Code's agent feedback line and its list of a thread's other folders are left out: Lithium has no feedback tool and no thread of several folders.
 - The first orchestration section says settings go in `runtimeMode` and `interactionMode`, beside `target`, where T3 Code's go in `target.options`, as Lithium's `delegate_task` takes them.
 - The second section:
