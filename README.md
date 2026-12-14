@@ -26,12 +26,12 @@ A background service on each machine keeps work running when you close Lithium's
 
 Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The release needs no compiler or npm.
 
-**Only controlling other machines?** You can skip the following requirements entirely. Otherwise, put the tools you use on the `PATH` of the machine doing the work before starting Lithium.
+**Only controlling other machines?** You can skip this table. Otherwise, put the tools you use on the `PATH` of the machine doing the work before starting Lithium.
 
 | To use | You'll need |
 | --- | --- |
 | Codex | Signed-in `codex` |
-| Claude Code | Signed-in `claude` and Node.js |
+| Claude Code | Signed-in `claude` and Node.js (`node`) |
 | Antigravity | Signed-in `agy` |
 | Git repositories | `git` on each machine with a checkout |
 | GitHub pull requests and checks | Signed-in `gh` where the thread runs |

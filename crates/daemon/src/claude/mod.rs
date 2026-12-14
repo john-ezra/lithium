@@ -207,8 +207,7 @@ pub struct Claude {
 enum Program {
     /// Or the SDK's own copy if `None`.
     Given(Option<String>),
-    /// Looked for as each turn starts, so that nothing is looked for until a thread needs it; the SDK's own copy if
-    /// there is none.
+    /// The packaged SDK omits its own copy of Claude Code.
     OnPath,
 }
 
@@ -423,15 +422,20 @@ impl Claude {
     }
 }
 
-fn find_program(name: &str) -> Option<String> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|folder| folder.join(name))
-        .find(|path| {
-            std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-        })?
-        .into_os_string()
-        .into_string()
-        .ok()
+fn required_program(name: &str) -> Result<PathBuf, String> {
+    let mut problem = None;
+    if let Some(path) = std::env::var_os("PATH") {
+        for folder in std::env::split_paths(&path) {
+            let candidate = folder.join(name);
+            match std::fs::metadata(&candidate) {
+                Ok(file) if file.is_file() && file.permissions().mode() & 0o111 != 0 => return Ok(candidate),
+                Ok(_) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => problem = Some(format!("Cannot check `{name}` on the daemon's PATH: {error}")),
+            }
+        }
+    }
+    Err(problem.unwrap_or_else(|| format!("Claude Code needs `{name}` on the daemon's PATH.")))
 }
 
 /// The session's identifier is kept in the thread's record, so that an adapter started again, by this daemon or a later
@@ -931,7 +935,11 @@ impl ClaudeAgent {
         }
         let program = match &self.claude.program {
             Program::Given(program) => program.clone(),
-            Program::OnPath => find_program("claude"),
+            Program::OnPath => {
+                required_program("node")?;
+                let claude = required_program("claude")?;
+                Some(claude.into_os_string().into_string().map_err(|_| "The path to Claude Code is not UTF-8.")?)
+            }
         };
         if let Some(program) = program {
             options["pathToClaudeCodeExecutable"] = json!(program);

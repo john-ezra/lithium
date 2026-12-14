@@ -17,11 +17,23 @@ This page does not describe what each view does. The interface does that itself:
 
 The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon).
 
-Both routes provide `lithium` and `lithiumd`. The script offers to [run the daemon as a service](#running-as-a-service). With mise, run `lithiumd service install` yourself for automatic startup. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
+Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
+
+The script offers to [run the daemon as a service](#running-as-a-service). With mise, run `lithiumd service install` yourself for automatic startup. For manual startup with either method, run `lithiumd` in a separate terminal.
+
+### What each machine needs
+
+A controller needs the local daemon and terminal interface. It can use the agents, repositories and pull requests on other machines without installing their tools locally.
+
+On each machine that runs agents, make sure the daemon can find the [tools you use](../README.md#installing) on its `PATH`. Sign in to the agents you use there (`codex`, `agy` or `claude`). Claude Code also needs `node` to run Lithium's adapter, even when `claude` is a native executable.
+
+Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
+
+If Lithium cannot find a program, check the machine running the thread. A [login service](#running-as-a-service) reads the login shell's `PATH` at startup. If you change that path, finish any running work before restarting the daemon.
 
 ### The install script
 
-`install.sh` needs `sh`, `curl`, `tar`, and `sha256sum` or `shasum`. It downloads the newest release's archive for this machine, checks it against the SHA-256 the release carries beside it, and unpacks it into Lithium's home:
+`install.sh` needs `sh`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. It downloads the newest release's archive for this machine, checks it against the SHA-256 the release carries beside it, and unpacks it into Lithium's home:
 
 ```
 ~/.lithium/versions/
@@ -76,7 +88,7 @@ cargo run --bin lithiumd
 cargo run --bin lithium
 ```
 
-Installed, the service already runs the daemon, and `lithium` is all there is to type.
+With the daemon running, type `lithium` to open the interface.
 
 ```
 lithium [--on <machine>] [--agent <name>]
@@ -432,7 +444,7 @@ bin/fetch-opentui
 
 The script downloads the archive for this machine, checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`. The interface links the library's shared form and never its static archive, because the library carries FFmpeg under the LGPL, which asks that whoever receives Lithium can replace it. Nothing is installed outside the repository.
 
-The Claude adapter needs Node and the Agent SDK, at the version its lockfile pins. Install it once, inside the repository:
+To run Claude from a source checkout, use npm to install the locked Agent SDK once in that checkout.
 
 ```sh
 (cd adapters/claude && npm ci)
