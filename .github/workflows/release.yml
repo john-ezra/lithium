@@ -2,15 +2,18 @@ name: Release
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0 6,18 * * *'
+      timezone: America/Los_Angeles
   workflow_run:
     workflows: [Check]
     types: [completed]
-    branches: [main, dev]
+    branches: [main]
 
 permissions:
   contents: read
 
-# Keep checked pushes in order, including when several arrive during notarization.
+# Let each release see what the previous run published, even during notarization.
 concurrency:
   group: publish
   queue: max
@@ -23,8 +26,9 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
-        vars.AUTOMATIC_RELEASES == 'true'))
+       (vars.AUTOMATIC_RELEASES == 'true' &&
+        (github.event_name == 'schedule' ||
+         (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'))))
     permissions:
       contents: write
       actions: read
@@ -45,8 +49,15 @@ jobs:
           CHECKED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           previous=$(gh release view --json tagName --jq .tagName)
-          # A workflow_run checkout is main. Build the exact commit that passed, even when the branch moved.
-          commit=${CHECKED_SHA:-$(git rev-parse refs/remotes/origin/dev)}
+          checks="repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=dev&event=push"
+          case "$GITHUB_EVENT_NAME" in
+            workflow_run) commit=$CHECKED_SHA ;;
+            workflow_dispatch) commit=$(git rev-parse refs/remotes/origin/dev) ;;
+            schedule)
+              commit=$(gh api "$checks&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+              [[ -n "$commit" ]] || exit 0
+              ;;
+          esac
           git merge-base --is-ancestor "$commit" "refs/remotes/origin/$BRANCH"
           start=$previous
           prerelease=false
@@ -66,7 +77,7 @@ jobs:
             fi
 
             if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-              result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=dev&event=push&head_sha=$commit" \
+              result=$(gh api "$checks&head_sha=$commit" \
                 --jq '.workflow_runs[0].conclusion // "pending"')
               if [[ "$result" != success ]]; then
                 echo "Check on dev at $commit has not passed ($result)."

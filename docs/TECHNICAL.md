@@ -516,7 +516,7 @@ Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, 
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
+The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
 
 ### Measuring
 
@@ -541,15 +541,15 @@ A session with Codex is recorded by `cargo run -p lithiumd --example codex-recor
 
 Keep `main` as the default branch. Start ordinary work from `dev` and target `dev` in pull requests. [Check](../.github/workflows/check.yml) runs on pull requests and pushes to both branches.
 
-- **Dev.** After Check passes on a push to `dev`, [Release](../.github/workflows/release.yml) builds that commit and publishes a prerelease. To retry the latest checked tip, use **Actions > Release > Run workflow** on `main`. Commits that have already shipped are skipped. The workflow runs from `main` so the release environment stays restricted to that branch.
+- **Dev.** At 6 AM and 6 PM Pacific time, [Release](../.github/workflows/release.yml) selects the latest push to `dev` that passed Check. A newer push still in testing can ship on the next run. For an early release, use **Actions > Release > Run workflow** on `main`. This builds the current tip of `dev` only if it passed Check. Both paths skip commits that have already shipped. An early release leaves the schedule unchanged.
 - **Stable.** Promote tested work with a pull request from `dev` into `main`. Check that its head is the commit you tested. Use a merge commit between these permanent branches so the next release includes only new work. After Check passes on the push to `main`, Release publishes the stable build as Latest. Its notes start at the previous stable tag, even if there have been several prereleases.
 - **Emergency fixes.** Branch from `main` under `fix/hotfix-*` and open a pull request into `main`. Merge `main` back into `dev` through a pull request with a merge commit before publishing another Dev build.
 
-The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
+Release runs from `main` so the release environment stays restricted to that branch. Changes to the schedule take effect when they reach `main`. The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners package the same commit in parallel. Each verifies its archive's SHA-256 and runs both programs. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in a draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the failed Release workflow to retry the same commit.
+Three native runners package the same commit in parallel. Each verifies its archive's SHA-256 and runs both programs. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in a draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun a failed Stable workflow to retry the same commit. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
