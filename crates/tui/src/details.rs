@@ -15,6 +15,7 @@ use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
 use crate::list::{ThreadStanding, standing_word};
 use crate::pull_request::PullRequestId;
 use crate::todos;
+use crate::viewer::FileId;
 use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, Thread, ThreadState, Todo};
 use lithium_client::machine::ThreadAt;
 use opentui::native::WrapMode;
@@ -55,6 +56,7 @@ pub struct PaneEntry {
 pub enum DetailsAction {
     Run(Command),
     PullRequest(PullRequestId),
+    Skill(FileId),
     PreviousAgents,
     /// The agents' view, with every agent of the group the column left some out of.
     MoreAgents(agents::AgentGroup),
@@ -298,16 +300,33 @@ impl Pen<'_> {
                 None => self.accounts_limits(&said.accounts, said.now),
             },
             thread.and_then(|thread| self.pull_requests(thread)),
-            said.skills.filter(|skills| !skills.names.is_empty()).map(|skills| {
-                let count = skills.names.len().to_string().fg(self.theme.muted);
-                let head = vec![self.heading("Skills loaded", Some(count))];
-                let entries = skills.names.iter().map(|name| vec![self.muted(&one_line(self.app, name))]).collect();
-                Section::listed(head, entries, usize::MAX)
-            }),
+            thread.zip(said.skills).and_then(|(thread, skills)| self.skills(&thread.folder, skills)),
         ];
         let agents = self.agents(&said.agents, said.previous_open, said.turn);
         let after = thread.map(|thread| [self.todos(thread), self.commands(thread)]).into_iter().flatten().flatten();
         before.into_iter().flatten().chain(agents).chain(after).collect()
+    }
+
+    fn skills(&self, folder: &str, skills: &crate::skills::Loaded) -> Option<Section> {
+        if skills.files.is_empty() {
+            return None;
+        }
+        let count = skills.files.len().to_string().fg(self.theme.muted);
+        let head = vec![self.heading("Skills loaded", Some(count))];
+        let (entries, presses) = skills
+            .files
+            .iter()
+            .map(|(name, path)| {
+                let press = path.as_ref().map(|path| {
+                    let path = crate::links::named(folder, path);
+                    DetailsAction::Skill(FileId::of(&path))
+                });
+                let color = if press.is_some() { self.theme.foreground } else { self.theme.muted };
+                let label = cut_end(self.app, &one_line(self.app, name), self.inside);
+                (vec![vec![label.fg(color)]], press)
+            })
+            .unzip();
+        Some(Section { presses, ..Section::listed(head, entries, usize::MAX) })
     }
 
     fn title(&self, thread: Option<&Thread>) -> Section {

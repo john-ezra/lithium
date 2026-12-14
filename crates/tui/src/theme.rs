@@ -20,6 +20,7 @@ const YELLOW: usize = 3;
 const BLUE: usize = 4;
 const MAGENTA: usize = 5;
 const CYAN: usize = 6;
+const MUTED: usize = 8;
 
 /// WCAG 2's contrast bar for large text and for marks that tell a state, which is what these colors draw.
 const LEGIBLE: f32 = 3.0;
@@ -27,13 +28,14 @@ const LEGIBLE: f32 = 3.0;
 const PANEL: f32 = 0.05;
 const RAISED: f32 = 0.10;
 const TRACK: f32 = 0.14;
+const THUMB: f32 = 0.55;
 const BORDER: f32 = 0.24;
 
 const CHOSEN: f32 = 0.22;
 const SELECTED: f32 = 0.38;
 const CHANGED: f32 = 0.2;
 
-pub const SCRIM: Color = Color::rgba(0, 0, 0, 115);
+pub const SCRIM_ALPHA: u8 = 115;
 
 pub const LEFT: u16 = 4;
 pub const RIGHT: u16 = 2;
@@ -213,8 +215,10 @@ fn omarchy(colors: &Path) -> Option<Colors> {
             color(&["green", "color2"]),
             color(&["yellow", "color3"]),
             color(&["blue", "color4"]),
-            color(&["magenta", "color5"]),
+            color(&["magenta", "color5", "purple"]),
             color(&["cyan", "color6"]),
+            None,
+            color(&["muted", "color8", "dark_foreground", "dark_fg"]),
         ],
         foreground: color(&["foreground", "fg", "color7"]),
         background: color(&["background", "bg", "color0"]),
@@ -239,48 +243,58 @@ fn omarchy(colors: &Path) -> Option<Colors> {
 /// The base is left unpainted: a painted base would end where the terminal's cells end and leave the terminal's padding
 /// around it as a frame of another color.
 fn on(terminal: &TerminalPalette, mode: Option<ThemeMode>, accent: Option<Color>) -> Colors {
-    let mode = mode.or(terminal.mode()).unwrap_or(ThemeMode::Dark);
+    let slot = |index: usize| terminal.colors.get(index).copied().flatten();
+    let background = terminal.background.or_else(|| slot(0));
+    let mode = mode.or_else(|| background.map(ThemeMode::from_background)).unwrap_or(ThemeMode::Dark);
     let fixed = Theme::for_mode(mode);
-    let base = terminal.background.unwrap_or(fixed.background);
-    let text = terminal.foreground.unwrap_or(fixed.foreground);
-    let legible = |color: &Color| contrast(*color, base) >= LEGIBLE;
-    let own = |slot: usize, otherwise: Color| {
-        terminal.colors.get(slot).copied().flatten().filter(legible).unwrap_or(otherwise)
-    };
-    // Not OpenTUI's own accent, which is also its mark of success, and the two must be told apart.
-    let accent = accent.filter(legible).unwrap_or_else(|| own(BLUE, fixed.focus));
+    let base = background.unwrap_or(fixed.background);
+    let text = terminal
+        .foreground
+        .or_else(|| slot(7).filter(|color| contrast(*color, base) >= LEGIBLE))
+        .unwrap_or(fixed.foreground);
     let raised = mixed(base, text, RAISED);
-    let (magenta, cyan) = match mode {
-        ThemeMode::Dark => (Color::hex(0xc792ea), Color::hex(0x89ddff)),
-        ThemeMode::Light => (Color::hex(0x8250df), Color::hex(0x0550ae)),
-    };
+    let track = mixed(base, text, TRACK);
+    let thumb = legible(mixed(base, text, THUMB), text, track);
+
+    // Some terminals report their foreground and background but no ANSI colors.
+    let ansi = |index| slot(index).or_else(|| slot(index + 8));
+    let has_colors = accent.is_some() || (RED..=CYAN).any(|index| ansi(index).is_some());
+    let fallback = |default| if has_colors { text } else { default };
+    let hue = |index, otherwise| legible(ansi(index).unwrap_or(otherwise), text, base);
+    let blue = hue(BLUE, accent.unwrap_or_else(|| fallback(fixed.focus)));
+    let accent = legible(accent.unwrap_or(blue), text, base);
+    let highlight_bg = mixed(raised, accent, CHOSEN);
+    // Commands and descriptions keep their muted color even on the highlighted row.
+    let muted = legible(slot(MUTED).unwrap_or(thumb), text, highlight_bg);
     let hues = Hues {
-        muted: fixed.muted,
-        red: own(RED, fixed.error),
-        green: own(GREEN, fixed.success),
-        yellow: own(YELLOW, fixed.warning),
-        blue: own(BLUE, fixed.focus),
-        magenta: own(MAGENTA, magenta),
-        cyan: own(CYAN, cyan),
+        muted,
+        red: hue(RED, fallback(fixed.error)),
+        green: hue(GREEN, fallback(fixed.success)),
+        yellow: hue(YELLOW, fallback(fixed.warning)),
+        blue,
+        magenta: hue(MAGENTA, accent),
+        cyan: hue(CYAN, accent),
     };
     let theme = Theme {
-        background: Color::rgba(base.r, base.g, base.b, 0),
+        background: base.with_alpha(0),
         surface: mixed(base, text, PANEL),
         foreground: text,
+        muted,
         accent,
         border: mixed(base, text, BORDER),
         focus: accent,
-        selection_bg: mixed(base, accent, SELECTED),
-        highlight_bg: mixed(raised, accent, CHOSEN),
+        selection_bg: legible(mixed(base, accent, SELECTED), base, text),
+        selection_fg: text,
+        highlight_bg,
         highlight_fg: text,
         input_bg: raised,
         input_focused_bg: raised,
         cursor: text,
-        track: mixed(base, text, TRACK),
+        track,
+        thumb,
         success: hues.green,
         warning: hues.yellow,
         error: hues.red,
-        ..fixed
     };
     Colors { theme, syntax: code(&hues) }
 }
@@ -326,6 +340,15 @@ fn code(hues: &Hues) -> SyntaxTheme {
     styles
 }
 
+/// Preserve the supplied color when possible, including on light themes where more contrast means darker text.
+fn legible(color: Color, toward: Color, against: Color) -> Color {
+    (0..100)
+        .step_by(5)
+        .map(|percent| mixed(color, toward, percent as f32 / 100.0))
+        .find(|candidate| contrast(*candidate, against) >= LEGIBLE)
+        .unwrap_or(toward)
+}
+
 /// WCAG 2's contrast ratio, from 1 for the same color to 21 for black and white.
 fn contrast(one: Color, other: Color) -> f32 {
     let (one, other) = (luminance(one), luminance(other));
@@ -364,6 +387,7 @@ pub fn painted(theme: &Theme) -> Theme {
 pub fn diff(theme: &Theme) -> DiffColors {
     let page = painted(theme);
     DiffColors {
+        line_number: theme.muted,
         added_bg: mixed(page.background, theme.success, CHANGED),
         removed_bg: mixed(page.background, theme.error, CHANGED),
         added_sign: theme.success,
