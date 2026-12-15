@@ -77,7 +77,25 @@ pub struct TerminalHint {
     pub progress: Option<u8>,
 }
 
+impl ProgramState {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Done => 1,
+            Self::Error => 2,
+            Self::Working => 3,
+            Self::Blocked(_) => 4,
+        }
+    }
+}
+
 impl TerminalHint {
+    fn priority(self) -> u8 {
+        self.program
+            .or_else(|| (self.shell == Foreground::Running).then_some(ProgramState::Working))
+            .map_or(0, ProgramState::priority)
+    }
+
     pub fn blocked(self) -> bool {
         matches!(self.program, Some(ProgramState::Blocked(_)))
     }
@@ -90,13 +108,7 @@ impl TerminalHint {
 impl TerminalActivity {
     pub fn primary(&self) -> Option<&ProgramReport> {
         // Prefer the most recent of equally urgent reports, even when its parent is idle.
-        self.records.iter().max_by_key(|record| match record.state {
-            ProgramState::Idle => 0,
-            ProgramState::Done => 1,
-            ProgramState::Error => 2,
-            ProgramState::Working => 3,
-            ProgramState::Blocked(_) => 4,
-        })
+        self.records.iter().max_by_key(|record| record.state.priority())
     }
 
     pub fn app<'a>(&'a self, record: &'a ProgramReport) -> Option<&'a str> {
@@ -132,7 +144,9 @@ impl crate::Thread {
 
     pub fn terminal_hints(&self) -> impl Iterator<Item = TerminalHint> + '_ {
         let ended = self.terminal_activity.iter().map(|(n, _)| n).filter(|n| self.terminals.binary_search(n).is_err());
-        self.terminals.iter().chain(ended).map(|&n| self.terminal_hint(n))
+        let mut hints: Vec<_> = self.terminals.iter().chain(ended).map(|&n| self.terminal_hint(n)).collect();
+        hints.sort_by_key(|hint| (std::cmp::Reverse(hint.priority()), hint.number));
+        hints.into_iter()
     }
 }
 

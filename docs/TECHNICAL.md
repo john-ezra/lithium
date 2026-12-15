@@ -188,6 +188,10 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
 
 A terminal's history file holds whatever its shell printed, passwords and secrets that scrolled past included, readable by you alone in `userdata/terminals/<id>/<n>`; it goes when you close the terminal or its shell exits, and with every other of its thread when the thread is archived or deleted.
 
+Shells with OSC 133 integration can tell Lithium when a foreground command starts and ends. Programs that use OSC 7501 can report progress, an input request or a result. The daemon keeps these reports in memory so another client can see them after reconnecting. A silent terminal has unknown activity. A terminal request is a label from a program. Answer it in that terminal. Only the agent can request a Lithium approval.
+
+When the terminal running Lithium advertises OSC 7501 support, it receives Lithium's overall status and the kind of input needed. Commands, titles, machine names and message text stay out of that report.
+
 Deleting a thread removes its file and keeps nothing of it. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
 
 Each program's log is its standard error. Neither writes conversation content there, nor anything typed into a thread's terminal.

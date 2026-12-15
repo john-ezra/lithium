@@ -45,17 +45,18 @@ impl Reports {
             if let Some(marker) = body.strip_prefix(b"133;") {
                 self.mark(marker);
                 self.changed = true;
-                continue;
-            }
-            let Some(pairs) = body.strip_prefix(b"7501;") else { continue };
-            if pairs == b"?" {
-                if typed.len() + QUERY.len() <= super::TYPED_WAITING {
-                    typed.extend_from_slice(QUERY);
+            } else if let Some(pairs) = body.strip_prefix(b"7501;") {
+                if pairs == b"?" {
+                    if typed.len() + QUERY.len() <= super::TYPED_WAITING {
+                        typed.extend_from_slice(QUERY);
+                    }
+                } else if next - start <= 4096
+                    && let Ok(pairs) = str::from_utf8(pairs)
+                {
+                    self.report(pairs);
                 }
-            } else if next - start <= 4096
-                && let Ok(pairs) = str::from_utf8(pairs)
-            {
-                self.report(pairs);
+            } else {
+                continue;
             }
             bytes.copy_within(from..start, kept);
             kept += start - from;
@@ -202,12 +203,15 @@ fn text(value: &str, limit: usize) -> Option<String> {
     if bytes.0.len() > limit || bytes.base64() != padded {
         return None;
     }
-    let decoded = String::from_utf8(bytes.0).ok()?;
-    let unsafe_char = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
-    };
-    (!decoded.chars().any(unsafe_char)).then_some(decoded)
+    let mut decoded = String::from_utf8(bytes.0).ok()?;
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    // Disarm invisible formatting in the label without losing a valid state change.
+    decoded.retain(
+        |c| !matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'),
+    );
+    Some(decoded)
 }
 
 #[cfg(test)]
@@ -222,7 +226,7 @@ mod tests {
         let mut reports = Reports::default();
         let (mut sent, mut replies) = (Vec::new(), Vec::new());
         let input = concat!(
-            "start\x1b]7501;?\x1b\\\x1b]7501;state=working:app=cargo\x07",
+            "start\x1b]133;C;cmdline_url=test\x07\x1b]7501;?\x1b\\\x1b]7501;state=working:app=cargo\x07",
             "\x1b]7501;id=build/test:state=working\x07",
             "\x1b]7501;id=build2:state=blocked:kind=auth:msg=TG9nIGlu\x1b\\",
             "\x1b]7501;state=clear:id=build\x07",

@@ -2,8 +2,9 @@
 //! Nothing from a workspace, command, question or terminal is copied into the payload.
 
 use lithium_client::daemons::Daemons;
-use lithium_client::data::{ItemKind, ItemState, ThreadState};
+use lithium_client::data::{InputNeeded, ProgramKind as Reason, ProgramState as Report, ThreadState};
 use lithium_client::revision::Revision;
+use lithium_client::thread_list::ThreadList;
 use opentui::native::{CapabilityFlags, ProgramKind, ProgramState, ProgramStatus};
 use opentui::prelude::App;
 
@@ -17,14 +18,14 @@ impl Host {
     /// Capability detection finishes after startup. Check on the spinner clock so a late reply or a full
     /// output buffer never needs another agent event, and bursts produce at most one report per tick.
     pub fn refresh(&mut self, app: &App, daemons: &Daemons) {
-        // An open question can change kind without changing the corresponding list row.
-        let revision = daemons.revision();
+        let list = daemons.thread_list();
+        let revision = list.revision();
         if self.observed == Some(revision)
             || !app.session().capabilities().is_ok_and(|c| c.flags.contains(CapabilityFlags::PROGRAM_STATUS))
         {
             return;
         }
-        let state = overall(daemons);
+        let state = overall(&list.read());
         if self.sent != Some(state) {
             let name = if state == ProgramState::Clear { "" } else { "lithium" };
             if !app.set_program_status(ProgramStatus { state, app: name, ..Default::default() }) {
@@ -46,37 +47,44 @@ impl Drop for Host {
     }
 }
 
-fn overall(daemons: &Daemons) -> ProgramState {
+fn overall(list: &ThreadList) -> ProgramState {
     use ProgramState::*;
-    let list = daemons.thread_list().read();
     let mut status = Idle;
     let mut input = None;
+    let mut blocked = |kind| {
+        input = Some(match input {
+            Some(previous) if previous != kind => None,
+            _ => kind,
+        });
+    };
     let mut unknown = list.listed.is_empty();
     for (at, thread) in &list.threads {
         if thread.place.archived.is_some() {
             continue;
         }
-        let busy = crate::list::runs(thread.state) || thread.commands_running > 0 || thread.tasks_running > 0;
+        let terminals = &thread.activity.terminals;
+        let busy = crate::list::runs(thread.state)
+            || thread.commands_running > 0
+            || thread.tasks_running > 0
+            || terminals.iter().any(|t| t.working() || t.blocked());
         if !list.listed.contains(&at.machine) {
             unknown |= busy;
             continue;
         }
         if thread.state == ThreadState::Asking {
-            let kind = daemons.thread(*at).filter(|_| daemons.follows(*at)).and_then(|live| {
-                live.items.iter().rev().find(|item| item.state == ItemState::Open && item.kind.asks_the_user()).map(
-                    |item| {
-                        if item.kind == ItemKind::PermissionRequest {
-                            ProgramKind::Permission
-                        } else {
-                            ProgramKind::Question
-                        }
-                    },
-                )
-            });
-            if input.is_some_and(|before| before != kind) {
-                return Blocked(None);
+            blocked(thread.activity.input.map(|kind| match kind {
+                InputNeeded::Permission => ProgramKind::Permission,
+                InputNeeded::Question => ProgramKind::Question,
+            }));
+        }
+        for terminal in terminals {
+            if let Some(Report::Blocked(kind)) = terminal.program {
+                blocked(kind.map(|kind| match kind {
+                    Reason::Permission => ProgramKind::Permission,
+                    Reason::Question => ProgramKind::Question,
+                    Reason::Auth => ProgramKind::Auth,
+                }));
             }
-            input = Some(kind);
         }
         status = match status {
             _ if busy => Working,

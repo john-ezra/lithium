@@ -106,7 +106,7 @@ On the laptop, press `Alt+L` and open the desktop's project.
 - Fork from a reply or open a side chat while your agent works.
 - Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, and usage limits.
 - Arrange a [workspace for each thread](docs/TECHNICAL.md#thread-workspaces). Press `Alt+R` to split, resize or move panes.
-- Open files at the lines an agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), view images, and run multiple terminals per thread.
+- Open files at the lines an agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), view images, and run multiple terminals per thread. See what a shell or program reports even while its pane is hidden.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.
 - Connect [Linear](docs/TECHNICAL.md#linear) once for the group to manage issues and projects.
 - Schedule agents to run recurring tasks.
