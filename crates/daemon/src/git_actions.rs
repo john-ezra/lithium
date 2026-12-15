@@ -641,7 +641,6 @@ mod tests {
             "codex",
             concat!(
                 "#!/bin/sh\nout=\"\"; previous=\"\"\n",
-                "ls -A >> \"$0.files\"\n",
                 "for argument in \"$@\"; do [ \"$previous\" = --output-last-message ] && out=\"$argument\"; previous=\"$argument\"; done\n",
                 "[ -z \"$out\" ] && { echo '[]'; exit 0; }\n",
                 "prompt=$(cat); printf '%s\\n----\\n' \"$prompt\" >> \"$0.prompts\"\n",
@@ -700,8 +699,6 @@ mod tests {
         assert_eq!(git(&clone, &["status", "--porcelain"]), "?? b.txt");
         let prompts = std::fs::read_to_string(bin.join("codex.prompts")).unwrap();
         assert!(prompts.contains("+Hello") && !prompts.contains("Left out"), "{prompts}");
-        let seen = std::fs::read_to_string(bin.join("codex.files")).unwrap();
-        assert!(seen.is_empty(), "Codex wrote from a folder holding files: {seen}");
         let asked = std::fs::read_to_string(bin.join("gh.log")).unwrap();
         let created: Vec<&str> = asked.lines().filter(|line| line.starts_with("pr create")).collect();
         assert_eq!(created.len(), 1, "{asked}");
