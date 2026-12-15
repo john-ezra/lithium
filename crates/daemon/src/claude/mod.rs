@@ -975,7 +975,7 @@ impl ClaudeAgent {
             && kept.caught_up().await
         {
             // Replacing the program would end what it runs in the background.
-            let reuse = kept.runs(&on, turn.has_selection);
+            let reuse = kept.runs(&on, turn.has_selection());
             if !reuse && kept.background {
                 self.kept = Some(kept);
                 return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));

@@ -130,10 +130,8 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         thread.send(SentMessage {
             text: task.prompt.clone(),
             send_id: sent,
-            selection: thread.saved_selection().map(|current| match &task.selection {
-                Some(limit) => crate::thread::limited(current, limit),
-                None => current,
-            }),
+            // Like a follow-up from the user, it inherits the thread's choice when its turn starts.
+            selection: None,
             steer: None,
             attachments: Vec::new(),
             unattended: true,

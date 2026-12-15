@@ -43,8 +43,8 @@ use setup::{Setup, SetupState};
 pub(crate) use tasks::{TaskStart, Tasks};
 use terminals::{Terminals, TerminalsState};
 use titling::{Titling, TitlingState};
+pub(crate) use turn::TurnRecord;
 use turn::TurnState;
-pub(crate) use turn::{TurnRecord, limited};
 
 /// Where each change to the workspace goes, before the thread's own clients hear of it. It counts them, so that each
 /// has the same number on every connection's stream of the workspace, known as it is made. Its clones share it; a
@@ -491,10 +491,6 @@ impl Thread {
 
     pub(crate) fn title(&self) -> String {
         self.record.peek().log.thread().title().into_owned()
-    }
-
-    pub(crate) fn saved_selection(&self) -> Option<Selection> {
-        self.record.peek().log.thread().selection.clone()
     }
 
     pub(crate) fn selection(&self) -> Option<Selection> {
@@ -1163,8 +1159,7 @@ impl Record {
     }
 
     fn selection(&self) -> Option<Selection> {
-        let state = self.peek();
-        state.turn.selection(&state.log)
+        self.peek().log.thread().selection.clone()
     }
 
     fn latest_item(&self) -> Option<ItemId> {

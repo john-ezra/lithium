@@ -143,7 +143,7 @@ A worktree an agent asks for, for a task it delegates or a thread it launches, r
 
 ### Scheduled tasks
 
-Use an interval of at least one minute (`everyMs` of 60000). A task that continues in a thread uses that thread’s current model. It runs with the more restrictive of the permissions in effect when it was scheduled and when it runs. Plan mode applies if either requires it.
+Use an interval of at least one minute (`everyMs` of 60000). A task that continues in an existing thread uses the thread’s model, permissions and Plan setting when its turn starts. This includes changes made while the prompt was queued. A task that starts a new thread uses the settings saved with the task.
 
 ### GitHub pull requests
 

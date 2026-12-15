@@ -49,8 +49,9 @@ pub(super) const SCHEDULE: Tool = Tool {
                 },
                 "title": {"type": "string", "maxLength": TITLE_LIMIT},
                 "enabled": {"type": "boolean", "description": "Default true."},
-                "bindToCurrentThread": {"type": "boolean", "description": "Post here, else new thread per run. \
-                    Unset: true in own project, else false; updates keep it."},
+                "bindToCurrentThread": {"type": "boolean", "description": "Use this thread’s settings when the turn \
+                    starts, or open a new thread with the task’s saved settings. Defaults to true in this project \
+                    and false elsewhere. Updates keep the current choice."},
                 "clientRequestId": {"type": "string", "maxLength": REQUEST_LIMIT,
                     "description": "Reuse it to retry the same call. A new call gets a new key."},
                 "scheduledTaskId": {"type": "integer", "minimum": 1},
@@ -287,7 +288,7 @@ fn permitted(caller: &Caller, parent: &Thread, id: ScheduleId) -> Result<Schedul
     let not_found = || Failure { code: "task_not_found", message: format!("Scheduled task {} was not found.", id.0) };
     let task = caller.daemon.schedules().get(id).ok_or_else(not_found)?;
     let held = parent.selection().unwrap_or_default();
-    let bound = task.thread.and_then(|thread| caller.daemon.thread(thread)).and_then(|thread| thread.saved_selection());
+    let bound = task.thread.and_then(|thread| caller.daemon.thread(thread)).and_then(|thread| thread.selection());
     for runs_on in [Some(task.selection.clone().unwrap_or_default()), bound].into_iter().flatten() {
         within(&held, runs_on.mode, runs_on.plan)
             .map_err(|refusal| Failure { code: refusal.code, message: refusal.message })?;
@@ -400,7 +401,7 @@ mod tests {
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
     use crate::thread::SentMessage;
-    use lithium_protocol::{Selection, SendId, ThreadEvent};
+    use lithium_protocol::{Selection, SendId};
     use tokio::sync::{Notify, mpsc};
 
     struct Report(mpsc::UnboundedSender<Selection>, Arc<Notify>);
@@ -410,15 +411,7 @@ mod tests {
             Box::pin(async move {
                 turn.handing_over()?;
                 turn.taken_up();
-                let selected = turn.selection();
-                if selected.plan {
-                    turn.settings(lithium_protocol::Settings {
-                        mode: lithium_protocol::Setting::new("plan"),
-                        plan: true,
-                        ..Default::default()
-                    });
-                }
-                self.0.send(selected).unwrap();
+                self.0.send(turn.selection()).unwrap();
                 self.1.notified().await;
                 Ok(())
             })
@@ -426,7 +419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bound_run_keeps_both_permission_limits_for_its_turn_only() {
+    async fn a_scheduled_prompt_and_its_tools_follow_a_mode_change_ahead_of_it_in_the_queue() {
         let home = TestDirectory::new();
         let store = Store::open(&home.0).unwrap();
         let (send, mut seen) = mpsc::unbounded_channel();
@@ -451,18 +444,17 @@ mod tests {
             (SCHEDULE.call)(caller.clone(), args.as_object().unwrap().clone()).await.map_err(|e| e.message).unwrap();
         let id = ScheduleId(made["scheduledTaskId"].as_u64().unwrap());
         let current = Selection { model: Some("second".to_owned()), ..Selection::default() };
-        thread.select(current.clone());
+        let mut next = SentMessage::typed("Start work");
+        next.selection = Some(current.clone());
+        thread.send(next).unwrap();
         let task = daemon.schedules().get(id).unwrap();
         schedules::run(&daemon, task, Trigger::Manual).await.unwrap();
         finish.notify_one();
-
-        let expected = Selection { mode: RuntimeMode::ApprovalRequired, plan: true, ..current.clone() };
-        assert_eq!(seen.recv().await.unwrap(), expected);
-        assert_eq!(caller.held().map_err(|e| e.message).unwrap(), expected);
-        let mut events = thread.events().unwrap();
+        assert_eq!(seen.recv().await.unwrap(), current);
         finish.notify_one();
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
-        assert_eq!(thread.selection(), Some(current));
-        assert!(!thread.subscribe().unwrap().0.settings.plan);
+
+        assert_eq!(seen.recv().await.unwrap(), current);
+        assert_eq!(caller.held().map_err(|e| e.message).unwrap(), current);
+        finish.notify_one();
     }
 }

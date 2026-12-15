@@ -33,8 +33,6 @@ pub(super) struct TurnState {
 /// What the record takes in, it hands over under the same lock, so the agent hears in the record's order, and hears
 /// nothing the record refused.
 struct LiveTurn {
-    /// A scheduled prompt can restrict this turn without changing the user's next turn.
-    limited: Option<Selection>,
     to_agent: mpsc::UnboundedSender<FromUser>,
     /// `None` once the user has interrupted.
     interrupt: Option<oneshot::Sender<()>>,
@@ -44,17 +42,7 @@ struct LiveTurn {
 
 pub(super) type Begun = (ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>, Option<Selection>);
 
-pub(crate) fn limited(mut current: Selection, limit: &Selection) -> Selection {
-    current.mode = current.mode.min(limit.mode);
-    current.plan |= limit.plan;
-    current
-}
-
 impl TurnState {
-    pub(super) fn selection(&self, log: &Log) -> Option<Selection> {
-        self.live.as_ref().and_then(|live| live.limited.clone()).or_else(|| log.thread().selection.clone())
-    }
-
     /// From when a message is to be handed to the agent, before the agent takes it up, until the turn ends.
     pub(super) fn running(&self) -> bool {
         self.live.is_some()
@@ -82,31 +70,25 @@ impl TurnState {
 
     /// A turn the agent started opens in the conversation at once; a message's, once the agent takes the message up.
     fn begin(&mut self, log: &mut Log, opening: &TurnOpener) -> Option<Begun> {
-        let (item, pending) = match opening {
+        let (item, pending, chosen) = match opening {
             TurnOpener::Message(_) if log.closed() => return None,
-            TurnOpener::Message(message) => (message.id, Some(message.id)),
+            TurnOpener::Message(message) => {
+                // A launch or delegation can choose the first turn's settings. Older daemons also queued
+                // a temporary limit with later scheduled prompts, which must never select a mode for the thread.
+                let chosen =
+                    if message.unattended && !log.thread().turns.is_empty() { None } else { message.selection.clone() };
+                (message.id, Some(message.id), chosen)
+            }
             TurnOpener::Woke(text) => {
                 let item = log.next_id();
                 if !log.publish(ThreadEvent::Woke { item, text: text.clone(), at: None }) {
                     return None;
                 }
-                (item, None)
+                (item, None, None)
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        // A launch or delegation sets the new thread's choice with its first message. An unattended
-        // choice in an existing thread only limits its own message, even if modes changed in the queue.
-        let (limited, chosen) = match opening {
-            TurnOpener::Message(message) if message.unattended && !log.thread().turns.is_empty() => {
-                let saved = log.thread().selection.as_ref();
-                let choice =
-                    saved.zip(message.selection.as_ref()).map(|(current, limit)| limited(current.clone(), limit));
-                (choice.filter(|choice| Some(choice) != saved), None)
-            }
-            TurnOpener::Message(message) => (None, message.selection.clone()),
-            TurnOpener::Woke(_) => (None, None),
-        };
-        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, limited });
+        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending });
         Some((item, from_user, interrupted, chosen))
     }
 
@@ -139,7 +121,7 @@ impl TurnState {
     fn set_aside(&mut self, log: &mut Log) -> bool {
         let untouched = self.live.as_ref().is_some_and(|turn| turn.pending.is_some() && turn.interrupt.is_some());
         if untouched {
-            self.finish_live(log);
+            self.live = None;
             // The turn ends with no event of its own that would say its start is over.
             if log.thread().starting.is_some() {
                 log.show(Shown::Starting(None));
@@ -148,18 +130,8 @@ impl TurnState {
         untouched
     }
 
-    fn finish_live(&mut self, log: &mut Log) {
-        let temporary = self.live.take().is_some_and(|turn| turn.limited.is_some());
-        let held = &log.thread().settings;
-        // A mode reported for a restricted turn must not override the user's next choice in the composer.
-        if temporary && held.mode.is_some() {
-            let settings = Settings { model: held.model.clone(), ..Settings::default() };
-            log.publish(ThreadEvent::SettingsChanged { settings });
-        }
-    }
-
     fn end(&mut self, log: &mut Log) {
-        self.finish_live(log);
+        self.live = None;
         log.publish(ThreadEvent::TurnCompleted { at: None });
         self.wake(log);
     }
@@ -319,15 +291,6 @@ impl TurnState {
         let Some(running) = &self.live else { return };
         let taken_up = running.pending.is_none() && log.thread().running_turn == Some(turn);
         let Some(waiting) = self.users_waiting(log, message) else { return };
-        // Steering would run this prompt with the active turn's permissions.
-        if waiting.unattended
-            && let Some(limit) = &waiting.selection
-        {
-            let active = self.selection(log).unwrap_or_default();
-            if delegation::within(limit, active.mode, active.plan).is_err() {
-                return;
-            }
-        }
         if taken_up && running.interrupt.is_some() && !super::is_command(&waiting.text) {
             let _ = running.to_agent.send(FromUser::Steer(message));
         }
