@@ -1173,12 +1173,18 @@ impl List {
     }
 
     pub fn adjacent_project(&self, current: Option<GroupKey>, previous: bool) -> Option<GroupKey> {
+        let avoided = self.machines.avoided();
         let projects: Vec<_> = self
-            .order()
+            .rows(&self.copy.read())
             .into_iter()
-            .filter_map(|spot| match spot {
-                Spot::Project(key) => Some(key),
-                _ => None,
+            .filter_map(|row| {
+                let Row::Project(group) = row else { return None };
+                let key = group.key;
+                // An isolated checkout can still resume an existing thread, but cannot host a new one.
+                (Some(key) == current
+                    || group.starts_on(self.page.machine, &avoided).is_some()
+                    || !self.project_threads(key).is_empty())
+                .then_some(key)
             })
             .collect();
         let index = projects.iter().position(|key| Some(*key) == current);
