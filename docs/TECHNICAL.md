@@ -186,7 +186,8 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
-    agent-configuration.json  the chosen source folder and instructions
+    agent-configuration.json  the source, choices and fingerprint of an offline copy
+    agent-copy           a private link to the current offline copy on a receiving machine
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -235,6 +236,16 @@ Turn on Claude, Codex or Antigravity separately. This applies to all accounts of
 At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) and a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
 
 Lithium leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
+
+### Share with linked machines
+
+On the source machine, enable at least one provider. Under Linked machines, open a destination, review its skills, then choose Start sharing. This machine inherits the same providers and their skill selections. You can exclude additional skills for that destination before sending anything. New skills are included unless excluded. A machine with its own source keeps it. To let it receive a copy instead, disconnect its source first.
+
+Lithium sends the chosen Markdown file, the contents of `docs/` and the included folders under `skills/` over the direct encrypted connection. Use relative paths within the folder. Scripts retain execute permission. Hidden entries (including `.git`), symbolic links and other top-level files stay out. Each machine can receive up to 4,096 regular files totaling 16 MiB. Only put files you mean to share in those folders. Each machine still needs the programs and permissions its skills require.
+
+Edit the originals on the source machine. Lithium checks for changes there and updates the selected machines automatically. The last copy works offline. Changes, including Stop sharing and Disconnect, take effect on another machine when it reconnects. Switching a machine off keeps the copy. Removing a machine detaches it once the removal reaches it. Neither operation can recall files someone already saved elsewhere.
+
+Open Agent configuration and choose Refresh to check sync and retry a transfer. If the receiving machine has local edits, Lithium pauses use of that copy and leaves the files intact. Move the folder shown in Settings to a safe place, then refresh to get a clean copy. Merge any edits you want into the original folder yourself.
 
 ## Skills loaded
 

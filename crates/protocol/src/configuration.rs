@@ -9,6 +9,8 @@ pub enum Configure {
     Instructions(Option<String>),
     Provider { provider: String, enabled: bool },
     Skill { provider: String, name: String, enabled: bool },
+    Share { machine: String, enabled: bool },
+    MachineSkill { machine: String, name: String, enabled: bool },
     Disconnect,
 }
 
@@ -18,6 +20,10 @@ pub struct Configuration {
     pub source: Option<AgentFolder>,
     #[serde(default)]
     pub providers: Providers,
+    #[serde(default)]
+    pub destinations: Vec<Destination>,
+    #[serde(default)]
+    pub received_from: Option<String>,
     pub notices: Vec<String>,
 }
 
@@ -31,3 +37,11 @@ pub struct AgentFolder {
 
 /// An enabled provider takes new skills by default. Each set holds the exclusions.
 pub type Providers = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destination {
+    pub machine: String,
+    pub enabled: bool,
+    pub excluded: std::collections::BTreeSet<String>,
+    pub status: String,
+}

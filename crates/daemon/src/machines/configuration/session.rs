@@ -32,11 +32,16 @@ impl Library {
 
 impl Configuration {
     pub(crate) fn library(&self, provider: &str) -> io::Result<Library> {
+        let _guard = super::lock(&self.writing);
         let settings = self.read()?;
         let Some(excluded) = settings.providers.get(provider).filter(|_| settings.enabled.contains(provider)) else {
             return Ok(Library::default());
         };
         let Some(path) = &settings.source else { return Ok(Library::default()) };
+        if !settings.unchanged().unwrap_or(false) {
+            return Err(io::Error::other("The offline copy has changed. Resolve the conflict before using it."));
+        }
+        let published = self.published(&settings)?;
         let folder = source::inspect(path)?;
         let mut guidance = String::new();
         if let Some(name) = &settings.instructions {
@@ -47,8 +52,8 @@ impl Configuration {
             let text = read(&file, 128 * 1024)?;
             guidance = format!(
                 "User instructions from {}. Resolve relative references from {}.\n\n{text}\n",
-                file.display(),
-                path.display()
+                published.join(name).display(),
+                published.display()
             );
         }
         let mut skills = Vec::new();
@@ -64,7 +69,7 @@ impl Configuration {
             guidance.push_str(&format!(
                 "\n- ${} ({}) {}",
                 skill.name,
-                file.display(),
+                published.join("skills").join(name).join("SKILL.md").display(),
                 skill.description.as_deref().unwrap_or("")
             ));
             skills.push(skill);

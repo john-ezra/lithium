@@ -1,13 +1,18 @@
+mod bundle;
+mod sharing;
+pub(super) use sharing::{Have, Receipt, Update};
 mod session;
 mod source;
 pub(crate) use session::Library;
 
-use super::{Machines, lock};
+use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::store;
 use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure};
 use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{Home, encode};
 use serde::{Deserialize, Serialize};
+use sharing::{Destination, Replica};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -17,6 +22,8 @@ pub(crate) struct Configuration {
     file: PathBuf,
     default: PathBuf,
     writing: Mutex<()>,
+    progress: Mutex<BTreeMap<PublicKey, String>>,
+    watching: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +32,9 @@ struct Settings {
     providers: lithium_protocol::configuration::Providers,
     #[serde(default)]
     enabled: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    destinations: BTreeMap<PublicKey, Destination>,
+    replica: Option<Replica>,
     source: Option<PathBuf>,
     instructions: Option<String>,
 }
@@ -37,10 +47,16 @@ enum Saved {
 impl Machines {
     pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<MachinesAnswer, String> {
         let machines = self.clone();
-        let status = tokio::task::spawn_blocking(move || machines.configuration.apply(action))
-            .await
-            .map_err(|_| "Agent configuration interrupted")?
-            .map_err(|e| e.to_string())?;
+        let (status, changed) = tokio::task::spawn_blocking(move || {
+            let _guard = lock(&machines.writing);
+            let roster = machines.roster()?;
+            machines.configuration.apply(action, &roster).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| "Agent configuration interrupted")??;
+        if changed || status.received_from.is_some() || status.destinations.iter().any(|d| d.enabled) {
+            self.configuration_changed();
+        }
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
         Ok(MachinesAnswer::Configuration { status })
     }
@@ -52,6 +68,8 @@ impl Configuration {
             file: home.userdata().join("agent-configuration.json"),
             default: home.path().join("agents"),
             writing: Mutex::new(()),
+            progress: Mutex::default(),
+            watching: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -68,13 +86,39 @@ impl Configuration {
         }
     }
 
-    fn apply(&self, action: Configure) -> io::Result<Status> {
+    fn save(&self, settings: Settings) -> io::Result<()> {
+        let watching = settings.sharing();
+        store::replace(&self.file, &encode(&Saved::V1(settings)))?;
+        self.watching.send_replace(watching);
+        Ok(())
+    }
+
+    fn apply(&self, action: Configure, roster: &Roster) -> io::Result<(Status, bool)> {
         let _guard = lock(&self.writing);
         let before = self.read()?;
         let mut settings = before.clone();
         let mut notices = Vec::new();
         let mut selecting = false;
+        if before.replica.is_some() && !matches!(action, Configure::Status) {
+            return Err(io::Error::other("Edit the configuration on its source machine."));
+        }
         match action {
+            Configure::Share { machine, enabled } => {
+                let (entry, local) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
+                if enabled && (local.off || settings.enabled.is_empty()) {
+                    return Err(io::Error::other("Turn on the machine and at least one provider first."));
+                }
+                settings.destinations.entry(entry.key).or_default().enabled = enabled;
+            }
+            Configure::MachineSkill { machine, name, enabled } => {
+                let (entry, _) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
+                let excluded = &mut settings.destinations.entry(entry.key).or_default().excluded;
+                if enabled {
+                    excluded.remove(&name);
+                } else {
+                    excluded.insert(name);
+                }
+            }
             Configure::Create => {
                 source::create(&self.default)?;
                 settings.source = Some(self.default.clone());
@@ -140,12 +184,35 @@ impl Configuration {
         }
         if before.source != settings.source {
             settings.enabled.clear();
+            for destination in settings.destinations.values_mut() {
+                destination.enabled = false;
+            }
         }
-        let mut providers = settings.providers.clone();
-        providers.retain(|name, _| settings.enabled.contains(name));
-        if before != settings {
-            store::replace(&self.file, &encode(&Saved::V1(settings)))?;
+        let changed = before != settings;
+        if changed {
+            self.save(settings.clone())?;
+            lock(&self.progress).clear();
         }
-        Ok(Status { default_folder: self.default.display().to_string(), source, providers, notices })
+        let received_from = settings.replica.as_ref().map(|r| {
+            roster
+                .of(&r.from)
+                .and_then(|m| m.here.as_ref())
+                .map(|local| local.name.clone())
+                .unwrap_or_else(|| "former member".into())
+        });
+        if settings.replica.is_some() && !settings.unchanged().unwrap_or(false) {
+            notices
+                .push("Local changes. Move this folder aside to keep your edits and refresh from the source.".into());
+        }
+        let destinations = self.destinations(&settings, roster);
+        let status = Status {
+            default_folder: self.default.display().to_string(),
+            source,
+            providers: settings.providers(),
+            notices,
+            destinations,
+            received_from,
+        };
+        Ok((status, changed))
     }
 }

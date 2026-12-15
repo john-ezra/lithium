@@ -417,6 +417,9 @@ impl Machines {
             (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
+            if let Err(e) = self.forget_configuration(key) {
+                eprintln!("lithiumd: could not detach agent configuration: {e}");
+            }
             self.cut_links(key);
             self.end_links(key);
         }

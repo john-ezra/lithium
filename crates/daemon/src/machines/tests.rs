@@ -267,3 +267,39 @@ async fn a_provider_still_excludes_private_skills_after_being_turned_off_and_bac
     let status = set(provider(true)).await;
     assert!(status.providers["codex"].contains("private"));
 }
+
+#[tokio::test]
+async fn sharing_excludes_private_files_and_keeps_an_edited_copy() {
+    use lithium_protocol::configuration::Configure;
+    use std::fs;
+    let (target, caller, _) = paired().await;
+    let set = async |daemon: &Daemon, action| match daemon.ask(MachinesRequest::Configure { action }).await {
+        MachinesAnswer::Configuration { status } => status,
+        other => panic!("{other:?}"),
+    };
+    let root = std::path::PathBuf::from(set(&caller, Configure::Create).await.source.unwrap().path);
+    for name in ["one", "private"] {
+        let folder = root.join("skills").join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), name).unwrap();
+    }
+    fs::write(root.join("private.md"), "private").unwrap();
+    std::os::unix::fs::symlink(root.join("private.md"), root.join("skills/one/link")).unwrap();
+    set(&caller, Configure::Provider { provider: "codex".into(), enabled: true }).await;
+    set(&caller, Configure::MachineSkill { machine: "Mac mini".into(), name: "private".into(), enabled: false }).await;
+    set(&caller, Configure::Share { machine: "Mac mini".into(), enabled: true }).await;
+    let sync = async || {
+        let (key, addresses) = caller.machines.settings_target("Mac mini").unwrap();
+        caller.machines.clone().exchange(key, addresses).await;
+        let folder = set(&target, Configure::Status).await.source.unwrap();
+        std::path::PathBuf::from(folder.path)
+    };
+    let copy = sync().await;
+    assert_eq!(fs::read_to_string(copy.join("skills/one/SKILL.md")).unwrap(), "one");
+    for private in ["private.md", "skills/private", "skills/one/link"] {
+        assert!(!copy.join(private).exists(), "{private}");
+    }
+    fs::write(copy.join("AGENTS.md"), "local edit").unwrap();
+    fs::write(root.join("AGENTS.md"), "source edit").unwrap();
+    assert_eq!(fs::read_to_string(sync().await.join("AGENTS.md")).unwrap(), "local edit");
+}

@@ -7,10 +7,17 @@ use opentui::prelude::App;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+pub enum Filter {
     Provider(&'static str),
-    Filter(&'static str),
-    Toggle(&'static str, usize),
+    Machine(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Share(usize),
+    Provider(&'static str),
+    Filter(Filter),
+    Toggle(Filter, usize),
     Back,
     Refresh,
     Create,
@@ -25,7 +32,7 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct AgentSettings {
-    pub(super) filter: Option<&'static str>,
+    pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
     status: Option<Configuration>,
     error: Option<String>,
@@ -52,7 +59,20 @@ impl AgentSettings {
                 let Some(status) = &self.status else { return };
                 Configure::Provider { provider: provider.into(), enabled: !status.providers.contains_key(provider) }
             }
-            Action::Toggle(provider, index) => {
+            Action::Share(i) => {
+                let Some(dest) = self.status.as_ref().and_then(|s| s.destinations.get(i)) else { return };
+                Configure::Share { machine: dest.machine.clone(), enabled: !dest.enabled }
+            }
+            Action::Toggle(Filter::Machine(i), index) => {
+                let Some(dest) = self.status.as_ref().and_then(|s| s.destinations.get(i)) else { return };
+                let Some(name) = source.and_then(|f| f.skills.get(index)) else { return };
+                Configure::MachineSkill {
+                    machine: dest.machine.clone(),
+                    name: name.clone(),
+                    enabled: dest.excluded.contains(name),
+                }
+            }
+            Action::Toggle(Filter::Provider(provider), index) => {
                 let Some(name) = source.and_then(|f| f.skills.get(index)) else { return };
                 let Some(excluded) = self.status.as_ref().and_then(|s| s.providers.get(provider)) else { return };
                 Configure::Skill { provider: provider.into(), name: name.clone(), enabled: excluded.contains(name) }
@@ -116,7 +136,7 @@ impl AgentSettings {
         self.pending = None;
         match answer {
             Answer::Response(Response::Machines(MachinesResponse::Configuration(status))) => {
-                self.status = Some(status.clone())
+                self.status = Some(status.as_ref().clone())
             }
             Answer::Response(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
                 self.error = Some(shown_reason(app, why))
@@ -154,7 +174,54 @@ impl AgentSettings {
             lines.push(choice(Action::Use, "Use existing folder", "Keep files where they are", false));
             return;
         };
-        if let Some(provider) = self.filter
+        if let Some(machine) = &status.received_from {
+            lines.push(Line::Heading(format!("Offline copy from {}", one_line(app, machine))));
+            lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
+            lines.push(choice(Action::Refresh, "Refresh", "Check for changes", false));
+            lines.push(Line::Said("Manage sharing on the source machine.".into()));
+            if let Some(doc) = &folder.instructions {
+                lines.push(Line::Said(format!("Instructions · {}", one_line(app, doc))));
+            }
+            for (provider, excluded) in &status.providers {
+                lines.push(Line::Heading(super::provider_name(provider).to_string()));
+                for name in &folder.skills {
+                    if !excluded.contains(name) {
+                        lines.push(Line::Said(one_line(app, name)))
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(filter @ Filter::Machine(i)) = self.filter
+            && let Some(dest) = status.destinations.get(i)
+        {
+            lines.push(Line::Heading(format!("Share with {}", one_line(app, &dest.machine))));
+            lines.push(choice(Action::Back, "Back", "Agent configuration", false));
+            lines.extend(wrapped(app,"The selected instructions, docs/ and included skill folders go to this machine over the encrypted link. It uses the same providers and keeps an offline copy.",width).into_iter().map(Line::Said));
+            lines.push(choice(
+                Action::Share(i),
+                if dest.enabled { "Stop sharing" } else { "Start sharing" },
+                &one_line(app, &dest.status),
+                dest.enabled,
+            ));
+            lines.push(choice(Action::Refresh, "Refresh", "Check sync", false));
+            lines.push(Line::Heading("Skills on this machine".into()));
+            lines.push(Line::Said("New skills are included automatically.".into()));
+            for (index, name) in folder.skills.iter().enumerate() {
+                let available = status.providers.values().any(|excluded| !excluded.contains(name));
+                let included = !dest.excluded.contains(name);
+                let label = if !included {
+                    "Excluded"
+                } else if !available {
+                    "No provider"
+                } else {
+                    "Included"
+                };
+                lines.push(choice(Action::Toggle(filter, index), &one_line(app, name), label, included && available));
+            }
+            return;
+        }
+        if let Some(filter @ Filter::Provider(provider)) = self.filter
             && let Some(excluded) = status.providers.get(provider)
         {
             lines.push(Line::Heading(format!("Skills for {}", super::provider_name(provider))));
@@ -162,7 +229,7 @@ impl AgentSettings {
             for (i, name) in folder.skills.iter().enumerate() {
                 let enabled = !excluded.contains(name);
                 lines.push(choice(
-                    Action::Toggle(provider, i),
+                    Action::Toggle(filter, i),
                     &one_line(app, name),
                     if enabled { "Included" } else { "Excluded" },
                     enabled,
@@ -209,10 +276,21 @@ impl AgentSettings {
             if let Some(excluded) = enabled {
                 let count = folder.skills.iter().filter(|s| !excluded.contains(*s)).count();
                 lines.push(choice(
-                    Action::Filter(provider),
+                    Action::Filter(Filter::Provider(provider)),
                     &format!("{name} skills"),
                     &format!("{count} of {} included", folder.skills.len()),
                     false,
+                ));
+            }
+        }
+        if !status.destinations.is_empty() {
+            lines.push(Line::Heading("Linked machines".into()));
+            for (i, dest) in status.destinations.iter().enumerate() {
+                lines.push(choice(
+                    Action::Filter(Filter::Machine(i)),
+                    &one_line(app, &dest.machine),
+                    &one_line(app, &dest.status),
+                    dest.enabled,
                 ));
             }
         }
