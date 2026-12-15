@@ -272,7 +272,11 @@ async fn checkout(caller: &Caller, thread: &Thread, folder: Option<&str>) -> Res
         return Ok(path);
     }
     let held = caller.held()?;
-    let independent = held.mode == RuntimeMode::FullAccess && !held.plan;
+    let (_, running) = thread.runs_on();
+    let independent = held.mode == RuntimeMode::FullAccess
+        && !held.plan
+        && !running.plan
+        && running.runtime_mode.is_none_or(|mode| mode == RuntimeMode::FullAccess);
     // Git must still recognize this exact checkout. In Full Access its own repository can vouch for it.
     let repository = if independent { &path } else { &home };
     if caller.daemon.git().owns_checkout(repository, &path).await {
