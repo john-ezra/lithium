@@ -35,9 +35,16 @@ impl Scratch {
     }
 }
 
-fn told() -> (impl Fn(bool) + Send + 'static, mpsc::Receiver<bool>) {
+fn told() -> (impl Fn(Update) + Send + 'static, mpsc::Receiver<bool>) {
     let (tell, told) = mpsc::channel();
-    (move |running| tell.send(running).unwrap(), told)
+    (
+        move |update| match update {
+            Update::Started(_) => tell.send(true).unwrap(),
+            Update::Ended(_, _) => tell.send(false).unwrap(),
+            Update::Activity(..) => {}
+        },
+        told,
+    )
 }
 
 struct Watching {

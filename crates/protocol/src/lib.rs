@@ -77,7 +77,10 @@ pub use schedule::{
 pub use search::{Found, FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
 pub use stream::{At, End, Ended, Point, Source, Sourced, StreamLine, StreamNumbers, Streamed, Streamer, Subscription};
-pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
+pub use terminal::{
+    Bytes, Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalEvent, TerminalHint,
+    TerminalId, TerminalNumber, TerminalSize,
+};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -888,10 +891,12 @@ pub enum ThreadEvent {
     HeadChanged {
         head: Option<Head>,
     },
-    /// Whether the thread's terminal of that number runs.
+    /// The terminal and its current reports. A result may outlive the shell.
     Terminal {
         number: TerminalNumber,
         running: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<TerminalActivity>,
     },
     SettingsChanged {
         settings: Settings,
@@ -1276,6 +1281,8 @@ pub struct Thread {
     /// The numbers of the terminals that run, in order. No daemon that stops leaves a terminal running, so a thread the
     /// daemon has just come back with has none.
     pub terminals: Vec<TerminalNumber>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_activity: Vec<(TerminalNumber, TerminalActivity)>,
     /// As the provider last said. Kept, so after a restart it holds what the agent last ran on until the provider says
     /// otherwise.
     pub settings: Settings,
@@ -2154,6 +2161,7 @@ impl Thread {
             head: None,
             worktree: false,
             terminals: Vec::new(),
+            terminal_activity: Vec::new(),
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
             context: None,
@@ -2284,11 +2292,17 @@ impl Thread {
                 }
             }
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
-            ThreadEvent::Terminal { number, running } => match (self.terminals.binary_search(number), running) {
-                (Err(at), true) => self.terminals.insert(at, *number),
-                (Ok(at), false) => drop(self.terminals.remove(at)),
-                _ => {}
-            },
+            ThreadEvent::Terminal { number, running, activity } => {
+                match (self.terminals.binary_search(number), running) {
+                    (Err(at), true) => self.terminals.insert(at, *number),
+                    (Ok(at), false) => drop(self.terminals.remove(at)),
+                    _ => {}
+                }
+                self.terminal_activity.retain(|(n, _)| n != number);
+                if let Some(activity) = activity {
+                    self.terminal_activity.push((*number, activity.clone()));
+                }
+            }
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
@@ -2723,7 +2737,7 @@ mod tests {
 
     #[test]
     fn a_thread_has_each_terminal_from_when_it_starts_until_its_shell_exits() {
-        let told = |number, running| ThreadEvent::Terminal { number: TerminalNumber(number), running };
+        let told = |number, running| ThreadEvent::Terminal { number: TerminalNumber(number), running, activity: None };
 
         assert_eq!(thread(&[]).terminals, []);
         assert_eq!(thread(&[told(2, true), told(1, true)]).terminals, [TerminalNumber(1), TerminalNumber(2)]);

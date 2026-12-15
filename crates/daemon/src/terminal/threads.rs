@@ -52,8 +52,10 @@ impl ThreadTerminals {
         let folder = thread.folder();
         // Weak, so that the terminal does not keep a deleted thread.
         let thread = Arc::downgrade(thread);
-        let told = move |running| {
-            thread.upgrade().into_iter().for_each(|thread| thread.terminals().running(number, running));
+        let told = move |update| {
+            if let Some(thread) = thread.upgrade() {
+                thread.terminals().update(number, update);
+            }
         };
         Some(match self.terminals.start(id, Path::new(&folder), size, self.histories.of(id, number), told) {
             Ok(terminal) => {

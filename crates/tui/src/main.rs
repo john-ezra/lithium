@@ -49,6 +49,7 @@ mod opener;
 mod page;
 mod panes;
 mod picture;
+mod program_status;
 mod projects;
 mod pull_request;
 mod question;

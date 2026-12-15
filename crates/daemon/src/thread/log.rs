@@ -5,8 +5,8 @@
 use super::{ListChange, ListSender};
 use crate::store::{Activity, Journal, RecordFailure, Store, WholeLines};
 use lithium_protocol::{
-    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, Source, TerminalNumber, Thread as Snapshot,
-    ThreadEvent, ThreadId, ThreadSummary,
+    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, Source, TerminalActivity, TerminalNumber,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::io;
 use tokio::sync::broadcast;
@@ -43,7 +43,7 @@ pub(super) struct Log {
 /// only while the daemon runs, or its source says it again.
 pub(super) enum Shown {
     Head(Option<Head>),
-    Terminal { number: TerminalNumber, running: bool },
+    Terminal { number: TerminalNumber, running: bool, activity: Option<TerminalActivity> },
     Commands(Vec<BackgroundCommand>),
     Limits(Limits),
     Context(ContextUsage),
@@ -57,7 +57,7 @@ impl From<Shown> for ThreadEvent {
     fn from(shown: Shown) -> Self {
         match shown {
             Shown::Head(head) => Self::HeadChanged { head },
-            Shown::Terminal { number, running } => Self::Terminal { number, running },
+            Shown::Terminal { number, running, activity } => Self::Terminal { number, running, activity },
             Shown::Commands(commands) => Self::Commands { commands },
             Shown::Limits(limits) => Self::LimitsChanged { limits },
             Shown::Context(context) => Self::ContextChanged { context },

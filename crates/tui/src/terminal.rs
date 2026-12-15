@@ -10,10 +10,12 @@ use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
-use crate::list::ThreadStanding;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
-use lithium_client::data::{TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState};
+use lithium_client::data::{
+    Foreground, ProgramKind, ProgramState, TerminalEvent, TerminalHint, TerminalId, TerminalNumber, TerminalSize,
+    Thread, ThreadId, ThreadState,
+};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
@@ -23,6 +25,44 @@ use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
 use std::cell::Cell;
 use std::rc::Rc;
+
+pub(crate) fn status(hint: TerminalHint) -> String {
+    let word = match hint.program {
+        Some(ProgramState::Idle) => "program idle",
+        Some(ProgramState::Working) => "working",
+        Some(ProgramState::Blocked(Some(ProgramKind::Permission))) => "needs permission",
+        Some(ProgramState::Blocked(Some(ProgramKind::Question))) => "has a question",
+        Some(ProgramState::Blocked(Some(ProgramKind::Auth))) => "needs sign-in",
+        Some(ProgramState::Blocked(None)) => "blocked",
+        Some(ProgramState::Done) => "result ready",
+        Some(ProgramState::Error) => "program failed",
+        None => match hint.shell {
+            Foreground::Running => "command running",
+            Foreground::Exited(Some(code)) => return format!("command exited {code}"),
+            Foreground::Exited(None) => "command ended",
+            Foreground::Prompt => "at prompt",
+            Foreground::Unknown => "activity unknown",
+        },
+    };
+    hint.progress.map_or_else(|| word.to_owned(), |percent| format!("{word} {percent}%"))
+}
+
+pub(crate) fn label(hint: TerminalHint) -> String {
+    format!("terminal {} · {}", hint.number.0, status(hint))
+}
+
+/// Program-controlled text belongs in a labelled detail, away from any keys or approval prompts.
+pub(crate) fn detail(app: &App, thread: &Thread, hint: TerminalHint) -> Option<String> {
+    let activity = thread.reports(hint.number)?;
+    let report = activity.primary()?;
+    let source = activity.app(report).or_else(|| (!report.id.is_empty()).then_some(report.id.as_str()));
+    let text = [source, report.title.as_deref(), report.message.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (!text.is_empty()).then(|| one_line(app, &text))
+}
 
 pub struct BarKeys {
     pub back: Option<String>,
@@ -411,19 +451,19 @@ impl TerminalPage {
         emulator.write(osc(10, theme.foreground) + &osc(11, theme.background) + &osc(12, theme.cursor));
     }
 
-    pub fn draw(&self, app: &App, folder: &str, stands: ThreadStanding, down: Option<&str>, keys: &BarKeys, lit: bool) {
+    pub fn draw(&self, app: &App, folder: &str, thread: &Thread, down: Option<&str>, keys: &BarKeys, lit: bool) {
         let theme = app.theme();
         // `None` while its pane waits for room or for the daemon to open it.
         let shown = self.shown.as_ref();
         let closing = shown.is_some_and(|shown| shown.closing.is_some());
-        let asking = matches!(stands, ThreadStanding::In(ThreadState::Asking)) && down.is_none();
+        let asking = thread.state() == ThreadState::Asking && down.is_none();
         let word = match (shown.map(|shown| &shown.stage), down) {
             (_, Some(down)) => down.to_owned(),
             (_, None) if asking => "asking".to_owned(),
             (Some(Stage::Ended { unseen }), None) => {
                 if *unseen { "ended while disconnected" } else { "shell exited" }.to_owned()
             }
-            (_, None) => stands.word(&theme).0.to_owned(),
+            (_, None) => status(thread.terminal_hint(self.number)),
         };
         let close = keys.close.as_ref().filter(|_| shown.is_some_and(TerminalSession::may_run) && down.is_none());
         let name = self.name();
@@ -608,7 +648,7 @@ impl CompanionPane for TerminalPage {
             several: drawing.terminals > 1,
         };
         let (down, lit) = (model.down(model.on()), model.has_keys());
-        TerminalPage::draw(self, app, &folder, ThreadStanding::of(&thread), down, &keys, lit);
+        TerminalPage::draw(self, app, &folder, &thread, down, &keys, lit);
     }
 
     fn released(&mut self, around: &mut PaneSurroundings) {
@@ -1072,7 +1112,9 @@ mod tests {
     fn terminals_shown_together_each_open_at_the_size_they_share_and_hidden_together_are_only_left() {
         let (app, sent) = showing(200, 30, earlier());
         for number in [1, 2] {
-            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
+            app.proxy()
+                .send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true, activity: None }))
+                .unwrap();
         }
         settled(&app);
         app.press("alt+t");
@@ -1099,7 +1141,9 @@ mod tests {
     fn closing_one_of_several_terminals_gives_the_keys_to_the_terminal_after_it_and_not_the_message_box() {
         let (app, sent) = showing(300, 30, earlier());
         for number in [1, 2, 3] {
-            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
+            app.proxy()
+                .send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true, activity: None }))
+                .unwrap();
         }
         settled(&app);
         app.press("alt+t");

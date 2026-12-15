@@ -8,6 +8,7 @@ mod kept;
 mod pty;
 mod screen;
 mod shell;
+mod status;
 mod threads;
 
 pub(crate) use kept::{Histories, HistoryFile};
@@ -15,7 +16,7 @@ pub(crate) use shell::{Shell, login_shell};
 pub(crate) use threads::{TerminalOpening, ThreadTerminals};
 
 use crate::child::group::Groups;
-use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
+use lithium_protocol::{Bytes, TerminalActivity, TerminalEvent, TerminalId, TerminalSize, ThreadId};
 use pty::WakePipe;
 use screen::Screen;
 use std::ffi::OsString;
@@ -34,6 +35,12 @@ const READ_AT_ONCE: usize = 16 * 1024;
 const TYPED_WAITING: usize = 1 << 20;
 
 const OUTPUT_BACKLOG: usize = 64;
+
+pub(crate) enum Update {
+    Started(TerminalId),
+    Activity(TerminalId, TerminalActivity),
+    Ended(TerminalId, TerminalActivity),
+}
 
 #[derive(Clone)]
 pub struct Terminals {
@@ -80,7 +87,7 @@ impl Terminals {
     }
 
     /// Takes up the history `kept` holds, and keeps its own there. `told` is called holding nothing of the terminal, so
-    /// its `false` may come after another terminal started in its place has told `true`. Must be called inside a Tokio
+    /// its end may come after another terminal started in its place. Must be called inside a Tokio
     /// runtime.
     pub(crate) fn start(
         &self,
@@ -88,7 +95,7 @@ impl Terminals {
         folder: &Path,
         size: TerminalSize,
         kept: HistoryFile,
-        told: impl Fn(bool) + Send + 'static,
+        told: impl Fn(Update) + Send + 'static,
     ) -> io::Result<Terminal> {
         let size = screen::fitted(size);
         let id = TerminalId(self.next.fetch_add(1, Ordering::Relaxed));
@@ -105,6 +112,7 @@ impl Terminals {
         let (ends, asked) = oneshot::channel::<()>();
         let live = Live {
             screen: Screen::new(size),
+            reports: status::Reports::default(),
             events: broadcast::channel(OUTPUT_BACKLOG).0,
             typed: Vec::new(),
             asked: None,
@@ -324,6 +332,7 @@ enum Stage {
 }
 
 struct Live {
+    reports: status::Reports,
     screen: Screen,
     events: broadcast::Sender<TerminalEvent>,
     typed: Vec<u8>,
@@ -380,8 +389,8 @@ impl Shared {
 
 /// A wait that fails ends the shell's session first, as only a terminal whose session has ended has ended. The master
 /// closes as this returns, which hangs up the terminal on any process that left the session but kept it.
-fn relay(shared: &Shared, master: File, wake: &WakePipe, told: impl Fn(bool), size: TerminalSize, groups: &Groups) {
-    told(true);
+fn relay(shared: &Shared, master: File, wake: &WakePipe, told: impl Fn(Update), size: TerminalSize, groups: &Groups) {
+    told(Update::Started(shared.id));
     take_up(shared, size);
     let mut keeping = HistoryBuffer { unwritten: Vec::new(), in_file: None, due: None };
     let mut buffer = vec![0; READ_AT_ONCE];
@@ -407,7 +416,7 @@ fn relay(shared: &Shared, master: File, wake: &WakePipe, told: impl Fn(bool), si
             }
         };
         if ready.read {
-            open = read(shared, &master, &mut buffer, &mut keeping) != ReadOutcome::Closed;
+            open = read(shared, &master, &mut buffer, &mut keeping, &told) != ReadOutcome::Closed;
         }
         if ready.write
             && let Stage::Running(live) = &mut shared.lock().stage
@@ -419,7 +428,7 @@ fn relay(shared: &Shared, master: File, wake: &WakePipe, told: impl Fn(bool), si
     // What was written as the session ended, which the terminal holds a bounded amount of, unless a process that left
     // the session goes on writing.
     for _ in 0..OUTPUT_BACKLOG {
-        if !open || read(shared, &master, &mut buffer, &mut keeping) != ReadOutcome::Some {
+        if !open || read(shared, &master, &mut buffer, &mut keeping, &told) != ReadOutcome::Some {
             break;
         }
     }
@@ -441,7 +450,7 @@ fn relay(shared: &Shared, master: File, wake: &WakePipe, told: impl Fn(bool), si
     drop(state);
     // Told once the terminal is taken to have ended, so that whatever acts on it, as a client that opens the thread's
     // terminal again once told none runs, finds it so, and holding nothing of the terminal.
-    told(false);
+    told(Update::Ended(shared.id, live.reports.ended()));
 }
 
 /// At the size the terminal started at, before the shell's first output is read, so that what it writes follows the
@@ -527,7 +536,13 @@ enum ReadOutcome {
     Closed,
 }
 
-fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut HistoryBuffer) -> ReadOutcome {
+fn read(
+    shared: &Shared,
+    mut master: &File,
+    buffer: &mut [u8],
+    keeping: &mut HistoryBuffer,
+    told: &impl Fn(Update),
+) -> ReadOutcome {
     let (mut filled, mut closed) = (0, false);
     while filled < buffer.len() {
         match master.read(&mut buffer[filled..]) {
@@ -548,14 +563,19 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut His
         break;
     }
     // The one place output leaves the relay, which hands on only what ends where the screen's state does.
-    if filled > 0
-        && let Stage::Running(live) | Stage::Closing(live) = &mut shared.lock().stage
-    {
-        let handed = live.screen.feed(&buffer[..filled]);
+    if filled > 0 {
+        let mut state = shared.lock();
+        let (Stage::Running(live) | Stage::Closing(live)) = &mut state.stage else { unreachable!() };
+        let mut handed = live.screen.feed(&buffer[..filled]);
+        live.reports.observe(&mut handed, &mut live.typed);
         // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
         keeping.took(&handed);
         if !handed.is_empty() {
             let _ = live.events.send(TerminalEvent::Output { bytes: Bytes(handed) });
+        }
+        if let Some(activity) = live.reports.change() {
+            drop(state);
+            told(Update::Activity(shared.id, activity));
         }
     }
     match (filled, closed) {

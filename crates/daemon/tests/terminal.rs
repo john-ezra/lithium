@@ -81,7 +81,7 @@ impl TerminalScreen {
             return self.take_streamed(line.read().expect("a terminal's stream"));
         }
         match line.read::<ThreadUpdate, ()>() {
-            Ok(Streamed::Item(ThreadUpdate::Event { event: ThreadEvent::Terminal { number, running } }))
+            Ok(Streamed::Item(ThreadUpdate::Event { event: ThreadEvent::Terminal { number, running, .. } }))
                 if number == self.number =>
             {
                 self.running = Some(running);
@@ -188,6 +188,49 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
 
         type_in(&mut client, thread, "exit\r").await;
         shown.until(&mut client, |shown| shown.ended && shown.running == Some(false)).await;
+    });
+    run.stop();
+}
+
+#[test]
+fn a_program_wait_survives_reconnecting_but_cannot_hold_a_task_or_create_an_approval() {
+    use lithium_protocol::{Foreground, ProgramKind, ProgramState};
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    run.block_on(async {
+        let (mut shell, thread) = Client::with_thread(&path.0, "test", &folder(&path)).await;
+        let mut viewer = Client::join(&path.0).await;
+        let mut seen = viewer.open(thread.id).await;
+        shell.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        let mut screen = TerminalScreen::new(thread.id);
+        screen.until(&mut shell, |s| s.screens == 1 && s.running == Some(true)).await;
+        let run = concat!(
+            r"printf '\033]133;C\007\033]7501;state=working:app=build\007'; ",
+            r"printf '\033]7501;id=tests/unit:state=blocked:kind=permission\033\\'; read answer; ",
+            r"printf '\033]7501;state=done\007\033]133;D;0\007\033]133;A\007'",
+            "\r"
+        );
+        type_in(&mut shell, thread.id, run).await;
+        viewer.follow_until(&mut seen, |t| t.terminal_hint(ONE).blocked()).await;
+        drop(viewer);
+
+        let mut viewer = Client::join(&path.0).await;
+        let mut fresh = viewer.open(thread.id).await;
+        assert_eq!(fresh.terminal_activity, seen.terminal_activity);
+        let active = fresh.reports(ONE).unwrap();
+        let report = active.primary().unwrap();
+        assert_eq!(report.state, ProgramState::Blocked(Some(ProgramKind::Permission)));
+        assert_eq!(active.app(report), Some("build"));
+        assert_eq!(active.shell, Foreground::Running);
+        assert_eq!(fresh.pending_requests(), 0);
+        assert!(fresh.settled());
+
+        type_in(&mut shell, thread.id, "continue\r").await;
+        viewer.follow_until(&mut fresh, |t| t.terminal_hint(ONE).shell == Foreground::Exited(Some(0))).await;
+        assert_eq!(fresh.terminal_hint(ONE).program, Some(ProgramState::Done));
+        type_in(&mut shell, thread.id, "exit\r").await;
+        viewer.follow_until(&mut fresh, |t| t.terminals.is_empty()).await;
+        assert_eq!(fresh.terminal_hint(ONE).program, Some(ProgramState::Done));
     });
     run.stop();
 }

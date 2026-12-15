@@ -1283,16 +1283,18 @@ mod tests {
         let (one, two) = (TerminalNumber(1), TerminalNumber(2));
 
         // The first of number 1 says it ended after the second of that number began.
-        thread.terminals().running(one, true);
-        thread.terminals().running(two, true);
-        thread.terminals().running(one, true);
-        thread.terminals().running(one, false);
+        use crate::terminal::Update::{Ended, Started};
+        use lithium_protocol::TerminalId;
+        thread.terminals().update(one, Started(TerminalId(1)));
+        thread.terminals().update(two, Started(TerminalId(2)));
+        thread.terminals().update(one, Started(TerminalId(3)));
+        thread.terminals().update(one, Ended(TerminalId(1), Default::default()));
         let after_one = thread.subscribe().unwrap().0.terminals;
-        thread.terminals().running(one, false);
+        thread.terminals().update(one, Ended(TerminalId(3), Default::default()));
 
         assert_eq!(after_one, [one, two], "the thread said a terminal ended while another of its number ran");
         let told: Vec<ThreadEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        let running = |number, running| ThreadEvent::Terminal { number, running };
+        let running = |number, running| ThreadEvent::Terminal { number, running, activity: None };
         assert_eq!(told, [running(one, true), running(two, true), running(one, false)]);
     }
 

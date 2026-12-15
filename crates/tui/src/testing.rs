@@ -201,6 +201,7 @@ pub(crate) fn earlier() -> Thread {
         head: None,
         worktree: false,
         terminals: Vec::new(),
+        terminal_activity: Default::default(),
         settings: Default::default(),
         limits: lithium_protocol::Limits::NotYetKnown,
         selection: None,

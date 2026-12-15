@@ -245,6 +245,7 @@ pub fn build(
             clicks: clicks.clone(),
             pressed: None,
             notifications,
+            host_status: crate::program_status::Host::default(),
             visibility,
             keys,
             asked: HashMap::new(),
@@ -646,6 +647,7 @@ struct Screen {
     clicks: Clicks,
     pressed: Option<(MouseButton, Option<Click>, (u16, u16))>,
     notifications: Notifications,
+    host_status: crate::program_status::Host,
     visibility: visibility::StoredVisibility,
     keys: Rc<RefCell<Keys>>,
     /// What was asked of a daemon and awaits its answer, by the ticket the answer comes back under.
@@ -2320,6 +2322,7 @@ impl Screen {
     /// Changes only the turning marks: those in the list without drawing its rows again, and the details' by drawing
     /// them again only while they show one.
     fn spin(&mut self, app: &App) {
+        self.host_status.refresh(app, &self.daemons);
         self.turn = self.turn.wrapping_add(1);
         if let Some(conversation) = self.page_conversation() {
             conversation.borrow().spin(self.turn);

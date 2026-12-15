@@ -21,6 +21,121 @@ pub struct TerminalId(pub u64);
 #[serde(transparent)]
 pub struct TerminalNumber(pub u32);
 
+/// Last live reports for one instance of a shell. Program text is for display only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalActivity {
+    pub shell: Foreground,
+    pub records: Vec<ProgramReport>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Foreground {
+    #[default]
+    Unknown,
+    Prompt,
+    Running,
+    Exited(Option<i32>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramReport {
+    pub id: String,
+    pub state: ProgramState,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub progress: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramState {
+    Idle,
+    Working,
+    Blocked(Option<ProgramKind>),
+    Done,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+/// A thread list or agent can identify the terminal and the reason without receiving program-supplied text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalHint {
+    pub number: TerminalNumber,
+    pub shell: Foreground,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ProgramState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+}
+
+impl TerminalHint {
+    pub fn blocked(self) -> bool {
+        matches!(self.program, Some(ProgramState::Blocked(_)))
+    }
+
+    pub fn working(self) -> bool {
+        self.program == Some(ProgramState::Working) || (self.program.is_none() && self.shell == Foreground::Running)
+    }
+}
+
+impl TerminalActivity {
+    pub fn primary(&self) -> Option<&ProgramReport> {
+        // Prefer the most recent of equally urgent reports, even when its parent is idle.
+        self.records.iter().max_by_key(|record| match record.state {
+            ProgramState::Idle => 0,
+            ProgramState::Done => 1,
+            ProgramState::Error => 2,
+            ProgramState::Working => 3,
+            ProgramState::Blocked(_) => 4,
+        })
+    }
+
+    pub fn app<'a>(&'a self, record: &'a ProgramReport) -> Option<&'a str> {
+        if record.app.is_some() {
+            return record.app.as_deref();
+        }
+        let mut id = record.id.as_str();
+        while !id.is_empty() {
+            id = id.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if let Some(name) = self.records.iter().find(|r| r.id == id).and_then(|r| r.app.as_deref()) {
+                return Some(name);
+            }
+        }
+        None
+    }
+}
+
+impl crate::Thread {
+    pub fn reports(&self, number: TerminalNumber) -> Option<&TerminalActivity> {
+        self.terminal_activity.iter().find(|(n, _)| *n == number).map(|(_, activity)| activity)
+    }
+
+    pub fn terminal_hint(&self, number: TerminalNumber) -> TerminalHint {
+        let activity = self.reports(number);
+        let primary = activity.and_then(TerminalActivity::primary);
+        TerminalHint {
+            number,
+            shell: activity.map(|a| a.shell).unwrap_or_default(),
+            program: primary.map(|p| p.state),
+            progress: primary.and_then(|p| p.progress),
+        }
+    }
+
+    pub fn terminal_hints(&self) -> impl Iterator<Item = TerminalHint> + '_ {
+        let ended = self.terminal_activity.iter().map(|(n, _)| n).filter(|n| self.terminals.binary_search(n).is_err());
+        self.terminals.iter().chain(ended).map(|&n| self.terminal_hint(n))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSize {
     pub cols: u16,
