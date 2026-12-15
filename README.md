@@ -2,11 +2,15 @@
 
 **One home for all your coding agents, across all your machines.**
 
-Work with Claude Code, Codex, and Antigravity through one interface. Whichever agent you choose, you use the same tools to [review changes](#check-your-agents-work), run commands, and manage pull requests.
+Work with Claude Code, Codex, and Antigravity in one terminal interface. Whichever agent you choose, you use the same tools to [review changes](#check-your-agents-work), run commands, and manage pull requests.
 
-Agents can delegate work across providers, even on a single machine. Tell Claude Code, "Ask Codex to review your changes before you open a pull request." Codex reports back to Claude Code, and you can follow both conversations side by side.
+![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.png)
+
+Agents can delegate work across providers, even on a single machine. Tell Codex, "Ask Claude Code to review your changes before you open a pull request." Claude Code reports back to Codex, and you can follow both conversations side by side.
 
 Switch computers in the middle of a task. Open the same conversation on another connected machine and pick up where you left off. The agent keeps working, with the same files and terminals, right where it started.
+
+A mobile app and native desktop apps are planned.
 
 [Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md)
 
@@ -20,8 +24,10 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## Check your agent's work
 
+![A conversation and terminal showing lap times beside a diff with a comment on line 16.](docs/CODE-REVIEW.png)
+
 - **Diff view.** Press `Alt+C` to see what changed in a single turn or across the whole thread. Compare the old and new code side by side or in one column.
-- **Line comments.** Mark lines in the diff and ask, "What if the file already exists?" Your next message to the agent includes both the question and the code.
+- **Line comments.** Mark lines in the diff and ask, "What if two samples have the same distance?" Your next message to the agent includes both the question and the code.
 - **GitHub pull request viewer.** Press `Alt+P` to see a linked pull request's diff and CI results. Reply to reviewers, rerun failed checks, or merge without leaving the thread.
 - **Files and images.** Open a file at the line your agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), or enlarge a screenshot in the conversation.
 - **Built-in terminals.** Run tests beside the diff in the same checkout your agent uses, even on another machine.
