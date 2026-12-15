@@ -27,6 +27,7 @@ use std::rc::Rc;
 pub struct DetailsContent<'a> {
     /// None for a thread yet to start.
     pub thread: Option<&'a Thread>,
+    pub current: bool,
     /// Each in the message box's words.
     pub runs_on: Option<(String, String)>,
     pub agents: Lineage,
@@ -214,6 +215,9 @@ impl Details {
 
 fn stands(agent: &Agent) -> ThreadStanding {
     match agent.state {
+        "unknown" => ThreadStanding::Unconfirmed,
+        "waiting" => ThreadStanding::In(ThreadState::Waiting),
+        "background" => ThreadStanding::Running,
         "asking" => ThreadStanding::In(ThreadState::Asking),
         "running" | "starting" => ThreadStanding::In(ThreadState::Working),
         "failed" => ThreadStanding::In(ThreadState::Failed),
@@ -293,6 +297,7 @@ impl Pen<'_> {
         let before = [
             Some(self.title(thread)),
             self.panes(&said.panes),
+            thread.filter(|_| said.current).and_then(|thread| self.commands(thread)),
             said.runs_on.as_ref().and_then(|(model, mode)| self.runs_on(model, mode)),
             thread.map(|thread| self.context(thread.context)),
             match thread {
@@ -303,7 +308,7 @@ impl Pen<'_> {
             thread.zip(said.skills).and_then(|(thread, skills)| self.skills(&thread.folder, skills)),
         ];
         let agents = self.agents(&said.agents, said.previous_open, said.turn);
-        let after = thread.map(|thread| [self.todos(thread), self.commands(thread)]).into_iter().flatten().flatten();
+        let after = thread.and_then(|thread| self.todos(thread));
         before.into_iter().flatten().chain(agents).chain(after).collect()
     }
 
@@ -465,7 +470,8 @@ impl Pen<'_> {
             let gap = room.saturating_sub(columns(self.app, &title) + beside);
             let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
             // The thread delegated or forked from is told from the tasks by the word the agents' view gives it.
-            let word = related.then_some(agent.state);
+            let word = (related || matches!(agent.state, "unknown" | "waiting" | "background" | "asking"))
+                .then_some(agent.state);
             let runs_on = one_line(self.app, &agent.runs_on);
             let under = word.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
             let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
@@ -526,9 +532,16 @@ impl Pen<'_> {
     fn commands(&self, thread: &Thread) -> Option<Section> {
         let theme = self.theme;
         let entry = |command: &BackgroundCommand| {
-            vec![vec![cut_end(self.app, &one_line(self.app, &command.text), self.inside).fg(theme.foreground)]]
+            let label = if command.awaited { "waiting on " } else { "background " };
+            let room = self.inside.saturating_sub(label.len());
+            vec![vec![
+                label.fg(theme.muted),
+                cut_end(self.app, &one_line(self.app, &command.text), room).fg(theme.foreground),
+            ]]
         };
-        let entries: Vec<Vec<Line>> = thread.commands.iter().map(entry).collect();
+        let mut commands = thread.commands.iter().collect::<Vec<_>>();
+        commands.sort_by_key(|command| !command.awaited);
+        let entries: Vec<Vec<Line>> = commands.into_iter().map(entry).collect();
         let running = format!("{} running", entries.len()).fg(theme.muted);
         let head = vec![self.heading("Commands", Some(running))];
         (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))

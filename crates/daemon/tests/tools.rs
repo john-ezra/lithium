@@ -554,6 +554,50 @@ async fn a_task_whose_child_waits_for_a_background_command_ends_with_what_the_ch
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_remote_task_reports_the_same_wait_as_its_child_and_only_delivers_the_build_result() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, mut there, project) = reaching(&path, &far).await;
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let target = json!({"environmentId":"Mac mini", "projectId":project.id.0, "agent":"claude"});
+    let task = bridge.delegate(json!({"title":"Prepare release","task":BUILD,"target":target})).await;
+    let child = ThreadId(task["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap());
+    let mut held = there.open(child).await;
+    there.follow_until(&mut held, |t| t.commands.len() == 2).await;
+    let mut child_bridge = Bridged::start(&server(&far).await);
+    child_bridge.initialize().await;
+    let marked =
+        child_bridge.ask("tools/call", json!({"name":"background_wait","arguments":{"taskIds":["build"]}})).await;
+    assert_eq!(marked["result"]["structuredContent"]["matched"], json!(["build"]));
+    let release = |gate: &str| std::fs::write(options_file(&far).with_extension(gate), "").unwrap();
+    release("marked");
+    there.follow_until(&mut held, |t| t.running_turn.is_none()).await;
+    let call = |name: &str, arguments| json!({"name":name,"arguments":arguments});
+    let detail =
+        bridge.ask("tools/call", call("thread_read", json!({"environmentId":"Mac mini","threadId":child.0}))).await;
+    let status = bridge.ask("tools/call", call("task_status", json!({"taskId":1}))).await;
+    let detail = &detail["result"]["structuredContent"]["thread"];
+    let status = &status["result"]["structuredContent"];
+    interrupt(&mut client, &mut thread).await;
+    release("built");
+    client.follow_until(&mut thread, |t| told(t, 1).is_some()).await;
+    assert_eq!(
+        thread.task(1).unwrap().ended.as_ref().unwrap().result,
+        Attachment::Inline { media_type: "text/markdown".into(), text: "Built.".into() }
+    );
+    assert_eq!(detail["status"], "waiting");
+    assert_eq!(status["status"], detail["status"]);
+    assert_eq!(status["workState"], "waiting_for_command");
+    assert_eq!(status["activity"], detail["activity"]);
+    assert_eq!(status["activityCurrent"], true);
+    let commands = detail["activity"]["commands"].as_array().unwrap();
+    let awaited = |id: &str| commands.iter().find(|c| c["id"] == id).unwrap()["awaited"].as_bool().unwrap();
+    assert!(awaited("build"));
+    assert!(!awaited("serve"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_result_says_its_child_ran_another_model_only_where_the_providers_list_does_not_give_it_for_the_one_asked() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);

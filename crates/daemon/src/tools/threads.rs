@@ -46,7 +46,7 @@ const REQUEST_LIMIT: usize = 256;
 pub(super) const LIST: Tool = Tool {
     name: "thread_list",
     title: "List threads",
-    description: "Lists threads not archived, newest first, in one project, this thread's unless `projectId` names \
+    description: "Lists threads with live activity, excluding archived threads, newest first, in one project, this thread's unless `projectId` names \
                   another, or with `allProjects`. Page with `cursor`.",
     input: || {
         json!({
@@ -76,7 +76,8 @@ pub(super) const READ: Tool = Tool {
     description: "Reads any thread by id, of this machine or of the one `environmentId` names. View `messages` \
                   (default) or `activity` (all items). Newest first; older: \
                   `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off \
-                  text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered.",
+                  text: `itemId`, `textOffset=nextTextOffset`. Includes live activity and awaited commands. \
+                  Reading a child's final result marks it delivered.",
     input: || {
         json!({
             "type": "object",
@@ -234,7 +235,7 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             chars: count(&arguments, "maxCharsPerItem", ITEM_CHARS.0, ITEM_CHARS.1)?,
         };
         let machine = text(&arguments, "environmentId", usize::MAX)?;
-        let (said, result) = match &machine {
+        let (mut said, result) = match &machine {
             Some(machine) => {
                 let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
                 let thread = delegation::remote::read(&caller.daemon.machines, machine, id).await.map_err(refused)?;
@@ -249,6 +250,9 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                 target.read(|thread| read_page(thread, &page)).ok_or_else(gone)??
             }
         };
+        if let Some(machine) = machine.as_deref() {
+            said["thread"]["environmentId"] = json!(machine);
+        }
         // Reading a child's final result counts as telling its parent of it.
         if let Some(result) = result
             && let Some(parent) = caller.daemon.thread(caller.thread)

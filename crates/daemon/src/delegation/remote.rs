@@ -476,6 +476,7 @@ pub(crate) async fn follow(
             Err(ReachFailure { reason, lasting: true }) => break (machine, (TaskStatus::Failed, reason)),
             Err(ReachFailure { lasting: false, .. }) => {}
         }
+        parent.tasks().progress(task, "Connection lost, waiting to reconnect".to_owned());
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LONGEST_RETRY);
     };
@@ -499,10 +500,12 @@ async fn watch(mut far: RemoteDaemon, mut thread: FarThread, parent: &Thread, ta
     if parent.tasks().disposed(task) && far.send(request::Stop { thread: thread.thread.id }).await.is_err() {
         return Followed::Dropped;
     }
+    let mut progress = super::Progress(parent.tasks().get(task).and_then(|task| task.progress));
     loop {
         if thread.thread.settled() {
             return Followed::Settled(Box::new((far, thread)));
         }
+        progress.show(parent, task, &thread.thread);
         tokio::select! {
             line = far.next() => match line {
                 Ok(Some(line)) => match thread.take(&line) {

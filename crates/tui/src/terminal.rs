@@ -647,8 +647,8 @@ impl CompanionPane for TerminalPage {
             close: bindings.key_of(Command::TerminalClose, works),
             several: drawing.terminals > 1,
         };
-        let (down, lit) = (model.down(model.on()), model.has_keys());
-        TerminalPage::draw(self, app, &folder, &thread, down, &keys, lit);
+        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some("refreshing"));
+        TerminalPage::draw(self, app, &folder, &thread, down, &keys, model.has_keys());
     }
 
     fn released(&mut self, around: &mut PaneSurroundings) {

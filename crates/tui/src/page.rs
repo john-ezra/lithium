@@ -246,12 +246,43 @@ pub struct PageFacts {
     /// Whether the page waits to learn whether there is a project, before asking for one.
     pub awaiting_projects: bool,
     pub asking: Asking,
+    pub child: Option<(Machine, String)>,
     /// The link to the page's daemon, while it is down.
     pub down: Option<Disconnected>,
     /// What the projects list says of each machine it could not list.
     pub not_listed: Vec<String>,
     /// Whether the details column says all the session row would.
     pub detailed: bool,
+}
+
+fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
+    let mut parts = Vec::new();
+    match ThreadStanding::of(thread) {
+        ThreadStanding::Running => {}
+        ThreadStanding::In(ThreadState::Idle) if facts.child.is_some() => {}
+        ThreadStanding::In(ThreadState::Waiting) => {
+            if thread.running_turn.is_some() || thread.awaits_a_command() || facts.child.is_none() {
+                let reason = thread.wait_reason().unwrap_or_else(|| "waiting".to_owned());
+                parts.push(one_line(app, &reason));
+            }
+        }
+        own => parts.push(own.word(&app.theme()).0.to_owned()),
+    }
+    if let Some((link, watch)) =
+        thread.pull_requests.iter().find_map(|link| Some((link, link.watching().filter(|watch| watch.holds())?)))
+    {
+        let reason = if watch.until_merged { "merge" } else { "checks" };
+        parts.push(format!("PR #{} {reason}", link.number));
+    }
+    if let Some((machine, label)) = &facts.child {
+        let place = if *machine != model.on() {
+            format!(" on {}", one_line(app, &model.machine_name(*machine)))
+        } else {
+            String::new()
+        };
+        parts.push(format!("{}{place}", one_line(app, label)));
+    }
+    parts.join(" · ")
 }
 
 impl PageFacts {
@@ -637,13 +668,7 @@ impl Page {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = match ThreadStanding::of(&thread) {
-                    _ if rewinding => REWINDING,
-                    // The count of commands beside it says so in full.
-                    ThreadStanding::Running => "",
-                    stands => stands.word(&theme).0,
-                };
-                let state = state.to_owned();
+                let state = if rewinding { REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
                 let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let badge = issues::badge(&thread.issues);
@@ -678,7 +703,8 @@ impl Page {
             }
             PageContents::New(_) => None,
         };
-        let status_color = match (&*self.shown, facts.down.is_some()) {
+        let catching_up = model.shown().is_some_and(|at| !model.follows(at));
+        let status_color = match (&*self.shown, facts.down.is_some() || catching_up) {
             (_, true) => theme.warning,
             (PageContents::Thread(conversation), false) if !rewinding => {
                 ThreadStanding::of(&conversation.borrow().thread()).word(&theme).1
@@ -687,6 +713,7 @@ impl Page {
         };
         let status = match &facts.down {
             Some(disconnected) => feature::down_word(disconnected).to_owned(),
+            None if catching_up => "refreshing".to_owned(),
             None => {
                 let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
                 let terminal = match terminals {
@@ -703,7 +730,8 @@ impl Page {
             false => status,
         };
         let margins = usize::from(LEFT + RIGHT);
-        let status = cut_end(app, &status, width.saturating_sub(margins));
+        let room = width.saturating_sub(margins);
+        let status = cut_end(app, &status, room.saturating_sub((room / 4).min(20)));
         let agent = model.offered(on).map_or_else(|| agent.clone(), |offered| offered.name_of(&agent).to_owned());
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { "new thread" } else { &title };

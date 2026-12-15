@@ -216,6 +216,19 @@ impl Log {
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
         let (thread, summary) = (&self.thread, &self.summary);
+        // A command can become awaited without changing the count or the turn's state.
+        let activity_changed = || {
+            (matches!(
+                event,
+                ThreadEvent::Commands { .. }
+                    | ThreadEvent::PullRequestWatched { .. }
+                    | ThreadEvent::PullRequestUnlinked { .. }
+                    | ThreadEvent::PullRequestLinked { .. }
+            ) || matches!(
+                summary.state,
+                lithium_protocol::ThreadState::Asking | lithium_protocol::ThreadState::Waiting
+            )) && thread.activity() != *summary.activity
+        };
         if thread.state() != summary.state
             || thread.project != summary.project
             || thread.title() != summary.title
@@ -226,6 +239,7 @@ impl Log {
             || thread.pull_request_badge() != summary.pull_request
             || thread.tasks_running() != summary.tasks_running
             || thread.commands_running() != summary.commands_running
+            || activity_changed()
             || thread.listed_allows() != summary.allowed
             || self.activity.sent_or_made() != summary.active
             || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))

@@ -955,6 +955,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         pull_request: None,
         tasks_running: 0,
         commands_running: 0,
+        activity: Default::default(),
         remote_children: Vec::new(),
         active: None,
         allowed: listed_allows(state, unseen),
