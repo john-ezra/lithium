@@ -312,6 +312,8 @@ pub struct Turn {
     from_user: mpsc::UnboundedReceiver<FromUser>,
     opening: ItemId,
     chose: Option<Selection>,
+    /// The message carries a choice or an unattended limit, even when it matches the thread's saved mode.
+    pub(crate) has_selection: bool,
     attached: Vec<Attached>,
     set_aside: bool,
     /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
@@ -400,20 +402,41 @@ impl Turn {
         account: Account,
         opening: &TurnOpener,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
-        let attached = match opening {
-            TurnOpener::Message(message) => attached(&store, &message.attachments),
-            TurnOpener::Woke(_) => Vec::new(),
+        let (attached, has_selection) = match opening {
+            TurnOpener::Message(message) => (attached(&store, &message.attachments), message.selection.is_some()),
+            TurnOpener::Woke(_) => (Vec::new(), false),
         };
         let (opening, from_user, interrupted, chose) = record.begin(opening)?;
-        let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
+        let turn = Self {
+            record,
+            store,
+            account,
+            from_user,
+            opening,
+            chose,
+            has_selection,
+            attached,
+            set_aside: false,
+            todos: None,
+        };
         Some((turn, interrupted))
     }
 
     pub(crate) fn left_running(record: TurnRecord, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        let (chose, attached, set_aside, todos) = (None, Vec::new(), false, None);
-        Some(Self { record, store, account, from_user, opening, chose, attached, set_aside, todos })
+        Some(Self {
+            record,
+            store,
+            account,
+            from_user,
+            opening,
+            chose: None,
+            has_selection: false,
+            attached: Vec::new(),
+            set_aside: false,
+            todos: None,
+        })
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is

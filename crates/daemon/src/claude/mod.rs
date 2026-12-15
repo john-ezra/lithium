@@ -598,11 +598,15 @@ impl LiveAdapter {
 
     /// A permission mode is taken only as a query starts, and Claude goes into plan mode by itself where its leaving
     /// plan is denied. An effort, once set, is cleared only by a new query.
-    fn runs(&self, on: &SessionSettings) -> bool {
+    fn runs(&self, on: &SessionSettings, has_selection: bool) -> bool {
         let clears_effort = self.on.effort.is_some() && on.effort.is_none();
+        // An ordinary follow-up keeps a session grant. A fresh choice can narrow it again, even to the mode
+        // the query originally started in. Leave a stricter fallback from Claude alone.
+        let narrows = has_selection && runtime_mode(self.mode()) > runtime_mode(on.mode);
         self.on.instructions == on.instructions
             && self.on.mode == on.mode
-            && (self.said.as_deref() != Some(PLAN) || on.mode == PLAN)
+            && (self.mode() != PLAN || on.mode == PLAN)
+            && !narrows
             && !clears_effort
     }
 
@@ -971,11 +975,12 @@ impl ClaudeAgent {
             && kept.caught_up().await
         {
             // Replacing the program would end what it runs in the background.
-            if !kept.runs(&on) && kept.background {
+            let reuse = kept.runs(&on, turn.has_selection);
+            if !reuse && kept.background {
                 self.kept = Some(kept);
                 return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
             }
-            if kept.runs(&on)
+            if reuse
                 && let Some(model) = kept.set_model(&on.model).await
                 && let Some(flags) = kept.set_flags(&on).await
             {
