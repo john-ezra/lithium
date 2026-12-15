@@ -231,6 +231,7 @@ pub fn build(
             relisted: (Machine::HERE, Revision::default()),
             avoided: None,
             drafts_shown: HashMap::new(),
+            reading: HashMap::new(),
             history: Vec::new(),
             history_at: 0,
             stepping: None,
@@ -624,6 +625,7 @@ struct Screen {
     avoided: Option<Vec<Machine>>,
     /// What each box on screen last showed of its draft.
     drafts_shown: HashMap<DraftOf, String>,
+    reading: HashMap<SendId, f64>,
     /// `history_at` is where the page is among them; `stepping` is where back or forward goes, until that thread shows.
     history: Vec<ThreadAt>,
     history_at: usize,
@@ -1305,6 +1307,9 @@ impl Screen {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
                 self.columns.details > 0 && previous()
             }
+            Command::NextProject | Command::PreviousProject | Command::NextThread | Command::PreviousThread => {
+                !self.starting() && self.stack().panes_have_the_screen()
+            }
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::ThreadActionsCurrent => self.shown_id().is_some_and(|thread| self.list.has_row(thread)),
@@ -1352,6 +1357,24 @@ impl Screen {
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.marks.all(app);
+            }
+            Command::NextProject | Command::PreviousProject => {
+                if let Some(project) = self.list.adjacent_project(
+                    self.on,
+                    self.here().2.or_else(|| self.new_project()),
+                    command == Command::PreviousProject,
+                ) {
+                    self.resume_project(app, project);
+                }
+            }
+            Command::NextThread | Command::PreviousThread => {
+                if let Some(project) = self.here().2.or_else(|| self.new_project()) {
+                    let threads = self.list.project_threads(project);
+                    let index = threads.iter().position(|(id, _)| Some(*id) == self.shown_id());
+                    if let Some(next) = crate::list::cycle(threads.len(), index, command == Command::PreviousThread) {
+                        self.open(app, threads[next].0);
+                    }
+                }
             }
             Command::Back | Command::Forward => {
                 if let Some(to) = self.step_to(command == Command::Back) {
@@ -1673,6 +1696,7 @@ impl Screen {
                         self.run(app, command);
                     }
                 }
+                Ask::ResumeProject(project) => self.resume_project(app, project),
                 Ask::Found { thread, find } => {
                     self.find_after = find.map(|(query, item)| (thread, query, item));
                     self.open(app, thread);
@@ -3344,6 +3368,12 @@ impl Screen {
     }
 
     fn restore_panes(&mut self, app: &App) {
+        if let PageContents::Thread(conversation) = &*self.page.shown {
+            let conversation = conversation.borrow();
+            if let Some(top) = conversation.thread().started_by.and_then(|id| self.reading.get(&id)) {
+                conversation.resume_reading(app, *top);
+            }
+        }
         self.panes = self.remembered_panes();
         // So that each companion engaged has its room.
         self.frame(app);
@@ -3643,6 +3673,16 @@ impl Screen {
             }
         };
         self.explicit_draft = false;
+        if let PageContents::Thread(conversation) = &*self.page.shown {
+            let conversation = conversation.borrow();
+            if let Some(id) = conversation.thread().started_by {
+                if let Some(top) = conversation.reading_position() {
+                    self.reading.insert(id, top);
+                } else {
+                    self.reading.remove(&id);
+                }
+            }
+        }
         self.page.show(leave, shown);
         self.page.fit_lane();
         self.on = machine;
@@ -3803,11 +3843,17 @@ impl Screen {
         if !self.focused || covered || !self.reachable() {
             return;
         }
-        let (id, ended, unseen) = {
+        let (id, start, ended, unseen) = {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
-            (thread.id, thread.ended, thread.unseen())
+            (thread.id, thread.started_by, thread.ended, thread.unseen())
         };
+        if let Some(start) = start
+            && !self.interface.last_threads().contains(&start)
+            && let Some(starts) = self.list.project_starts(ThreadAt::new(self.on, id))
+        {
+            self.interface.remember(&starts, Some(start));
+        }
         if self.visited == ended {
             return;
         }
@@ -3868,6 +3914,7 @@ impl Screen {
 
     fn list_chose(&mut self, app: &App, chosen: Option<ListChoice>) {
         match chosen {
+            Some(ListChoice::Resume(project)) => self.resume_project(app, project),
             Some(ListChoice::Open(id)) => self.open(app, id),
             Some(ListChoice::Draft(id)) => self.open_draft(app, id),
             Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
@@ -3875,6 +3922,17 @@ impl Screen {
             None => {}
         }
         self.list_changed(app);
+    }
+
+    fn resume_project(&mut self, app: &App, project: ProjectAt) {
+        let threads = self.list.project_threads(project);
+        let remembered = self.interface.last_threads();
+        let last = threads.iter().find(|(_, start)| start.is_some_and(|id| remembered.contains(&id)));
+        if let Some((id, _)) = last.or_else(|| threads.first()) {
+            self.open(app, *id);
+        } else if let Some(folder) = self.list.on(project.machine).project(project.id).map(|p| p.folder.clone()) {
+            self.new_with(app, project.machine, folder, None);
+        }
     }
 
     /// A thread the connection does not follow yet is not asked to look, as the daemon may no longer have it; opening
@@ -4177,6 +4235,8 @@ impl Screen {
     /// Of a thread deleted.
     fn forget(&mut self, started_by: SendId) {
         self.interface.keep_panes(started_by, None);
+        self.interface.remember(&[started_by], None);
+        self.reading.remove(&started_by);
     }
 
     /// The library put the new thread's first message back in its box.
@@ -4805,6 +4865,27 @@ mod tests {
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
     use std::time::Duration;
+
+    #[test]
+    fn a_title_on_another_machine_opens_there_even_when_its_thread_number_matches_the_one_shown() {
+        let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let threads = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)];
+        let projects = projects_of(&threads);
+        let list = WholeList { projects, threads, ..Default::default() };
+        app.proxy().send(FromMachine { machine: mini, said: list }).unwrap();
+        settled(&app);
+        app.press("alt+k");
+        app.type_text("Port the app");
+        app.advance(search::PAUSE);
+        let frame = settled(&app);
+        app.press("enter");
+        assert_eq!(
+            sent.borrow().last(),
+            Some(&(mini, ClientMessage::Open(request::Open { thread: THREAD }))),
+            "{frame}"
+        );
+    }
 
     #[test]
     fn a_typed_message_goes_to_the_daemon_whole_and_the_box_empties() {

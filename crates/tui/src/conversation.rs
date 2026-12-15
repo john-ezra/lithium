@@ -2541,6 +2541,16 @@ impl Conversation {
         self.given.conversation > 0 && self.scroll.scroll_position().1 < f64::from(below)
     }
 
+    pub fn reading_position(&self) -> Option<f64> {
+        self.away_from_end().then(|| self.scroll.scroll_position().1)
+    }
+
+    pub fn resume_reading(&self, app: &App, top: f64) {
+        self.once_laid_out(app, move |conversation, _| {
+            conversation.scroll.scroll_to(0.0, top);
+        });
+    }
+
     pub fn scrolls(&self) -> bool {
         self.given.conversation > 0 && self.scroll.content_view().rect().height > self.scroll.rect().height
     }

@@ -455,6 +455,7 @@ pub enum Ask {
     /// The command runs where it works: in the list, or else on the page, whichever a dialog or column showing over them
     /// covers, though one that works anywhere runs over what covers them.
     Run(Command),
+    ResumeProject(ProjectAt),
     /// The page shows the thread, opening it, and where `find` names a message, find shows the words there.
     Found {
         thread: ThreadAt,

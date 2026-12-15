@@ -3,7 +3,8 @@
 //! in `update_channel` the local release choice (Stable by default),
 //! in `readable_line_length` whether a thread keeps to the lane, in `panes` the panes of each thread that has
 //! companions, under the identifier of the start that made it, and in `last_project` the project the user last sent a
-//! message in. A missing column key means its column shows, a missing `every_project` means only projects with active
+//! message in. `last_threads` stores one start ID per project visited, like the keys in `panes`.
+//! A missing column key means its column shows, a missing `every_project` means only projects with active
 //! threads are listed, and a missing `readable_line_length` means a thread keeps to the lane. A file that is missing,
 //! cannot be read, or is not that shape means all of those, and that no thread has panes and no project was used. A
 //! thread's panes that cannot be read are taken as none, and so is a last project. It is read as the interface starts
@@ -40,6 +41,8 @@ struct InterfaceFile {
     panes: Map<String, Value>,
     #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
     last_project: Option<LastProject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    last_threads: Vec<SendId>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -80,6 +83,7 @@ impl Default for InterfaceFile {
             readable_line_length: true,
             panes: Map::new(),
             last_project: None,
+            last_threads: Vec::new(),
             rest: Map::new(),
         }
     }
@@ -193,6 +197,22 @@ impl Interface {
             self.kept.set_panes(&thread, panes.as_ref());
             self.write(|kept| kept.set_panes(&thread, panes.as_ref()));
         }
+    }
+
+    pub fn last_threads(&self) -> &[SendId] {
+        &self.kept.last_threads
+    }
+
+    pub fn remember(&mut self, starts: &[SendId], current: Option<SendId>) {
+        let change = |file: &mut InterfaceFile| {
+            file.last_threads.retain(|id| !starts.contains(id));
+            file.last_threads.extend(current);
+        };
+        if current.is_none() && !self.kept.last_threads.iter().any(|id| starts.contains(id)) {
+            return;
+        }
+        change(&mut self.kept);
+        self.write(change);
     }
 
     pub fn last_project(&self) -> Option<&LastProject> {

@@ -180,7 +180,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
-    interface.json       the update channel, which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used
+    interface.json       the update channel, which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, the last open thread visited per project, and the project last used
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
@@ -219,6 +219,8 @@ Markdown files open in Preview. A skill's YAML metadata stays visible above the 
 Links to a specific line and Find (Ctrl+F) open Source so you can see the exact text. After searching, press Esc to end Find and P to return to Preview. Files over 4 MiB open in Source only.
 
 ## Keys
+
+Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches thread titles on linked machines from the list already on hand. Message search stays on the current machine.
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
 
@@ -282,6 +284,8 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
+| Previous or next project | `navigation.previousProject`, `navigation.nextProject` | Alt+[, Alt+] | The page, its panes and the list |
+| Previous or next open thread in this project | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
 | Go back | `navigation.back` | Alt+- | The page and the list |
 | Go forward | `navigation.forward` | Alt+= | The page and the list |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
