@@ -19,7 +19,7 @@ use crate::page;
 use crate::theme::{self, Themed};
 use crate::tray::Tray;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{ItemId, ItemKind, Thread};
+use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf};
 use opentui::input::KeyEvent;
@@ -283,9 +283,13 @@ impl CompanionPane for ChildPane {
         let named = [one_line(app, title), one_line(app, &agent)].into_iter().filter(|part| !part.is_empty());
         let named = named.collect::<Vec<_>>().join(" · ");
         let status = match (model.down(self.id.machine), thread.as_deref()) {
-            (Some(down), _) => down,
-            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0,
-            (None, None) => "",
+            (Some(down), _) => down.to_owned(),
+            (None, Some(_)) if !model.follows(self.id) => "refreshing".to_owned(),
+            (None, Some(thread)) if thread.state() == ThreadState::Waiting => {
+                thread.wait_reason().map(|reason| one_line(app, &reason)).unwrap_or_else(|| "waiting".to_owned())
+            }
+            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0.to_owned(),
+            (None, None) => String::new(),
         };
         let draft = self.draft(model);
         let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
@@ -326,7 +330,7 @@ impl CompanionPane for ChildPane {
         // The pane fits it to its rows.
         drop(thread);
         drop(conversation);
-        ChildPane::draw(self, app, &named, status, model.has_keys(), hints, &draft);
+        ChildPane::draw(self, app, &named, &status, model.has_keys(), hints, &draft);
     }
 }
 

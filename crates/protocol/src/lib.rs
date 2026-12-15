@@ -20,6 +20,7 @@
 //! never by what it held.
 
 mod account;
+pub mod activity;
 mod allows;
 mod attachment;
 mod browse;
@@ -669,6 +670,8 @@ pub struct ThreadSummary {
     /// How many of [`Thread::commands`] run.
     #[serde(default)]
     pub commands_running: u32,
+    #[serde(default, skip_serializing_if = "activity::ThreadActivity::is_empty")]
+    pub activity: Box<activity::ThreadActivity>,
     /// As [`Thread::remote_children`] gives them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChild>,
@@ -2643,6 +2646,7 @@ impl Thread {
             pull_request: self.pull_request_badge(),
             tasks_running: self.tasks_running(),
             commands_running: self.commands_running(),
+            activity: Box::new(self.activity()),
             remote_children: self
                 .remote_children()
                 .map(|(machine, thread)| RemoteChild { machine: machine.to_owned(), thread })

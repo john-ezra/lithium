@@ -24,7 +24,7 @@ use lithium_client::data::{
     Action, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge, PullRequestStanding,
     RemovableWorktree, SendId, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary, UncommittedCounts,
 };
-use lithium_client::family::Family;
+use lithium_client::family::{Activity, ActivityKind, Family};
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
@@ -353,6 +353,7 @@ impl Row<'_> {
 #[derive(Clone, Copy)]
 pub enum ThreadStanding {
     Deleting,
+    Unconfirmed,
     Done,
     /// Its agent has nothing left to do and a command it left running still runs, which no [`ThreadState`] tells: the
     /// daemon holds a thread only for a command its agent said it waits for.
@@ -364,6 +365,7 @@ impl ThreadStanding {
     pub fn word(self, theme: &Theme) -> (&'static str, Color) {
         match self {
             ThreadStanding::Deleting => ("deleting", theme.muted),
+            ThreadStanding::Unconfirmed => ("unknown", theme.warning),
             ThreadStanding::Done => ("done", theme.success),
             ThreadStanding::Running => ("running", theme.muted),
             ThreadStanding::In(state) => state_word(state, theme),
@@ -374,6 +376,7 @@ impl ThreadStanding {
     pub fn mark(self, turn: usize) -> &'static str {
         match self {
             ThreadStanding::Deleting => "·",
+            ThreadStanding::Unconfirmed => "?",
             ThreadStanding::Done => "●",
             ThreadStanding::In(ThreadState::Working) => SPINNER[turn % SPINNER.len()],
             ThreadStanding::In(ThreadState::Asking) => "◆",
@@ -532,7 +535,8 @@ impl OnMachine<'_> {
     }
 
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
-        self.list.row_stands(&self.copy, &self.list.family(), self.machine, thread).word(theme)
+        let activity = self.list.family().activity(&self.copy, self.at(thread.id));
+        self.list.row_stands(&self.copy, activity, self.machine, thread).word(theme)
     }
 
     pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
@@ -875,8 +879,8 @@ impl List {
         }
     }
 
-    pub fn asking_besides(&self, besides: Option<ThreadAt>) -> usize {
-        let (list, family) = (self.copy.read(), self.family());
+    pub fn asking_besides(&self, besides: Option<ThreadAt>, family: &Family) -> usize {
+        let list = self.copy.read();
         let on_page = |mut at: ThreadAt| loop {
             match family.parent(at) {
                 _ if Some(at) == besides => break true,
@@ -886,14 +890,14 @@ impl List {
         };
         let asks = |at: &ThreadAt| {
             !on_page(*at)
-                && !self.down.contains_key(&at.machine)
+                && list.listed.contains(&at.machine)
                 && list.threads.get(at).is_some_and(|thread| thread.state == ThreadState::Asking)
         };
         let rows = list.threads.keys().filter(|at| family.parent(**at).is_none());
         rows.filter(|row| family.members(**row).iter().any(asks)).count()
     }
 
-    fn family(&self) -> Family {
+    pub fn family(&self) -> Family {
         Family::of(&self.copy.read().threads, &self.machines)
     }
 
@@ -1210,19 +1214,23 @@ impl List {
     fn row_stands(
         &self,
         list: &ThreadList,
-        family: &Family,
+        activity: Activity,
         machine: Machine,
         thread: &ThreadSummary,
     ) -> ThreadStanding {
         let at = ThreadAt::new(machine, thread.id);
-        match thread.state {
+        match activity.kind() {
             _ if self.deleting.contains_key(&at) => ThreadStanding::Deleting,
-            _ if asks(list, family, at) => ThreadStanding::In(ThreadState::Asking),
-            ThreadState::Idle if thread.unseen => ThreadStanding::Done,
-            ThreadState::Failed if thread.unseen => ThreadStanding::In(ThreadState::Failed),
-            ThreadState::Failed if thread.tasks_running > 0 => ThreadStanding::In(ThreadState::Waiting),
-            ThreadState::Idle | ThreadState::Failed => ThreadStanding::at_rest(thread.commands_running),
-            state => ThreadStanding::In(state),
+            Some(ActivityKind::Asking) => ThreadStanding::In(ThreadState::Asking),
+            _ if !list.listed.contains(&machine) => ThreadStanding::Unconfirmed,
+            _ if thread.state == ThreadState::Failed && thread.unseen => ThreadStanding::In(ThreadState::Failed),
+            _ if thread.state == ThreadState::Working => ThreadStanding::In(ThreadState::Working),
+            Some(ActivityKind::Unconfirmed) => ThreadStanding::Unconfirmed,
+            Some(ActivityKind::Waiting) => ThreadStanding::In(ThreadState::Waiting),
+            Some(ActivityKind::Working) => ThreadStanding::In(ThreadState::Working),
+            Some(ActivityKind::Running) => ThreadStanding::Running,
+            None if thread.unseen => ThreadStanding::Done,
+            None => ThreadStanding::In(ThreadState::Idle),
         }
     }
 
@@ -1543,7 +1551,12 @@ impl List {
         let list = self.copy.read();
         let rows = self.rows(&list);
         let asking = rows.iter().find_map(|row| match row.spot() {
-            Spot::Thread(at) if Some(Spot::Thread(at)) != shown && asks(&list, &family, at) => Some(Spot::Thread(at)),
+            Spot::Thread(at)
+                if Some(Spot::Thread(at)) != shown
+                    && family.activity(&list, at).kind() == Some(ActivityKind::Asking) =>
+            {
+                Some(Spot::Thread(at))
+            }
             _ => None,
         });
         let before = self.cursor.filter(|cursor| rows.iter().any(|row| row.spot() == *cursor));
@@ -1572,11 +1585,11 @@ impl List {
     pub fn row_threads<'a>(
         &self,
         list: &'a ThreadList,
-    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary, bool)> + use<'a> {
+    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary, Activity)> + use<'a> {
         let family = self.family();
         list.threads.iter().filter_map(move |(at, thread)| {
             let row = family.parent(*at).is_none() && thread.place.archived.is_none();
-            row.then(|| (*at, thread, asks(list, &family, *at)))
+            row.then(|| (*at, thread, family.activity(list, *at)))
         })
     }
 
@@ -2225,7 +2238,8 @@ impl List {
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
         let heading = if self.column && self.keyboard { theme.accent } else { theme.foreground };
         let (link, asks, between) = (theme.error, theme.warning, theme.muted);
-        let asking = self.asking_besides(None);
+        let (list, family) = (self.copy.read(), self.family());
+        let asking = self.asking_besides(None, &family);
         let mut down: Vec<(Machine, &str)> = self.down.iter().map(|(machine, down)| (*machine, *down)).collect();
         down.sort_unstable();
         let down = down.into_iter().map(|(machine, down)| match self.machines.paired_name(machine) {
@@ -2252,7 +2266,6 @@ impl List {
         self.rows.clear();
         self.spinning.clear();
         let open = self.row_shown(self.here);
-        let (list, family) = (self.copy.read(), self.family());
         let rows = rows(self, &list, &family, self.archive, open, self.settled_open);
         self.seen = Seen { rows: rows.iter().map(Row::spot).collect(), chosen: self.chosen_of(&list) };
         let empty = match () {
@@ -2344,14 +2357,15 @@ impl List {
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Thread { machine, thread, project } => {
-                    let stands = self.row_stands(&list, &family, *machine, thread);
+                    let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
+                    let stands = self.row_stands(&list, activity, *machine, thread);
                     let (word, color) = stands.word(&theme);
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(self.turn), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
                     };
                     let mut room = across.saturating_sub(state_columns);
-                    let (tasks, commands) = (thread.tasks_running, thread.commands_running);
+                    let (tasks, commands) = (activity.tasks, activity.commands);
                     let fits = |badge: &String| !badge.is_empty() && room >= TITLE_LEAST + 2 + columns(app, badge);
                     let badges = [running_badge(tasks, commands, narrow), running_badge(tasks, commands, true)];
                     let running = badges.into_iter().find(fits).unwrap_or_default();
@@ -2384,11 +2398,15 @@ impl List {
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || (!narrow && shows(&branch));
                     let shows_agent = !narrow && shows_branch && shows(&agent_name);
+                    let unread = thread.unseen
+                        && !matches!(stands, ThreadStanding::Done | ThreadStanding::In(ThreadState::Failed));
+                    let room = room.saturating_sub(if unread { 2 } else { 0 });
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
-                    let title = Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None);
+                    let title = if unread { vec!["● ".fg(theme.success), title] } else { vec![title] };
+                    let title = Text::new(app, title).grow(1.0).wrap(WrapMode::None);
                     if is_open {
                         title.bold();
                     }
@@ -2811,11 +2829,6 @@ fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
 fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-}
-
-fn asks(list: &ThreadList, family: &Family, id: ThreadAt) -> bool {
-    let own = list.threads.get(&id).is_some_and(|thread| thread.state == ThreadState::Asking);
-    own || family.children(id).iter().any(|child| asks(list, family, *child))
 }
 
 /// What settling or un-settling it, as the one command does, asks of its daemon to allow.

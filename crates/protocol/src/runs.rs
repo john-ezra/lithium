@@ -84,6 +84,10 @@ impl Thread {
     }
 
     pub fn status(&self) -> Option<RunStatus> {
+        // A tool waiting on another thread still runs, but the thread has no other work to advance.
+        if self.running_turn.is_some() && self.state() == ThreadState::Waiting {
+            return Some(RunStatus::Waiting);
+        }
         let runs = self.runs();
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
         let queued = || runs.iter().find(|run| run.status == RunStatus::Queued);
@@ -114,6 +118,8 @@ impl Thread {
             "projectId": self.project.0,
             "title": self.title(),
             "status": self.status().map_or("idle", RunStatus::name),
+            "activity": self.activity(),
+            "activityCurrent": true,
             "blockedOnThreadWait": self.running_turn.is_some() && self.state() == ThreadState::Waiting,
             "providerInstanceId": self.agent,
             "model": model.or(self.settings.model.as_deref()),

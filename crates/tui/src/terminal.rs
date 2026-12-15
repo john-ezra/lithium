@@ -607,7 +607,8 @@ impl CompanionPane for TerminalPage {
             close: bindings.key_of(Command::TerminalClose, works),
             several: drawing.terminals > 1,
         };
-        let (down, lit) = (model.down(model.on()), model.has_keys());
+        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some("refreshing"));
+        let lit = model.has_keys();
         TerminalPage::draw(self, app, &folder, ThreadStanding::of(&thread), down, &keys, lit);
     }
 
