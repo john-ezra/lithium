@@ -406,8 +406,9 @@ impl Roster {
         }
     }
 
-    /// Discard introductions that depend on a forgotten member and have no witness on the updated
-    /// side of the exchange. Direct pairings made here while offline remain ours to vouch for.
+    /// Discard introductions that depend on a forgotten member unless the updated side of the exchange
+    /// holds them as members. A removal record there is no witness, since the forgotten member can have
+    /// planted it. Direct pairings made here while offline remain ours to vouch for.
     fn withdraw_introductions(&mut self, theirs: &Shared, peer: PublicKey) {
         let newly_seen: BTreeSet<_> = theirs
             .members
@@ -421,7 +422,7 @@ impl Roster {
         }
         self.members.retain(|kept| {
             let key = &kept.entry.key;
-            if *key == peer || theirs.members.iter().any(|entry| entry.key == *key) {
+            if *key == peer || theirs.members.iter().any(|entry| entry.key == *key && !entry.removed) {
                 return true;
             }
             if self.via.get(key).is_some_and(|via| !via.is_disjoint(&newly_seen)) {
@@ -588,6 +589,31 @@ mod tests {
         laptop.join(b, MemberName::Found("Back".into()), None).unwrap();
         exchange((&mut laptop, c), (&mut desk, a));
         assert_eq!(members(&desk), [2, 3].into());
+    }
+
+    #[test]
+    fn a_removal_record_a_forgotten_machine_planted_cannot_admit_its_key() {
+        let (a, b, c, d) = (key(1), key(2), key(3), key(4));
+        let (mut desk, mut lost, mut laptop) = (Roster::default(), Roster::default(), Roster::default());
+        desk.join(b, MemberName::Found("Lost".into()), None).unwrap();
+        lost.join(a, MemberName::Found("Desk".into()), None).unwrap();
+        desk.join(c, MemberName::Found("Laptop".into()), None).unwrap();
+        laptop.join(a, MemberName::Found("Desk".into()), None).unwrap();
+        // While still a member, it records a removal of its other key, which no list of machines shows.
+        let planted = lost.entry_mut(d);
+        (planted.removed, planted.removals) = (true, [[7; 16]].into());
+        exchange((&mut lost, b), (&mut desk, a));
+        exchange((&mut desk, a), (&mut laptop, c));
+
+        desk.remove(b).unwrap();
+        lost.join(d, MemberName::Found("Other".into()), None).unwrap();
+        exchange((&mut lost, b), (&mut laptop, c));
+        assert_eq!(members(&laptop), [1, 2, 4].into());
+        for _ in 0..2 {
+            exchange((&mut laptop, c), (&mut desk, a));
+        }
+
+        assert_eq!([members(&desk), members(&laptop)], [[3].into(), [1].into()]);
     }
 
     #[test]
