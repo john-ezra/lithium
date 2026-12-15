@@ -4,20 +4,23 @@
 
 Work with Claude Code, Codex, and Antigravity through one interface. Whichever agent you choose, you use the same tools to review changes, run commands, and manage pull requests.
 
+Agents can delegate work across providers, even on a single machine. Tell Claude Code, "Ask Codex to review your changes before you open a pull request." Codex reports back to Claude Code, and you can follow both conversations side by side.
+
 Switch computers in the middle of a task. Open the same conversation on another connected machine and pick up where you left off. The agent keeps working, with the same files and terminals, right where it started.
 
 [Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md)
 
 ## Put your machines to work together
 
-Say your installer breaks on macOS. You have the repository on a Linux desktop and a Mac mini. Ask Codex on the desktop to fix the installer, push a branch, and have Claude Code on the Mac check out that branch and test it.
+Your installer fails on macOS. You have a copy of the repository on your Linux desktop and another on your Mac mini.
 
-From your laptop, you can follow both agents, comment on the diff, and merge the pull request. Your laptop doesn't even need Git.
+- **Linux desktop.** Codex pushes a fix to a branch and asks Claude Code to test it on the Mac.
+- **Mac mini.** Claude Code checks out the branch, runs the installer, and reports back to Codex.
+- **Laptop.** You can follow both agents, comment on the diff, and merge the pull request. Your laptop doesn't even need Git.
 
 ## On one machine or several
 
 - **Work in parallel.** Give each conversation its own Git worktree so two agents can edit the same repository independently. Lithium can run your setup command in each new worktree.
-- **Get a second opinion.** Ask one agent to bring in another, even from a different provider. Open the reviewer's conversation beside the original to see what it checked.
 - **Review in context.** Comment on a line of a diff. Your next message carries the code and your feedback together. Follow GitHub checks, reply to reviewers, and merge from the same thread.
 
 A background service on each machine keeps work running when you close Lithium's terminal interface. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.
