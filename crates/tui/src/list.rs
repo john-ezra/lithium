@@ -2369,10 +2369,13 @@ impl List {
                 }
                 Row::Thread { machine, thread, project } => {
                     let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
-                    let stands = self.row_stands(&list, activity, *machine, thread);
+                    // Reading a reply reveals whatever still runs. The dot itself never joins the spinner.
+                    let stands = if narrow && thread.unseen {
+                        ThreadStanding::Done
+                    } else {
+                        self.row_stands(&list, activity, *machine, thread)
+                    };
                     let (word, color) = stands.word(&theme);
-                    let unread = thread.unseen && (stands.turns() || matches!(stands, ThreadStanding::TerminalOpen));
-                    let color = if unread { theme.success } else { color };
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(self.turn), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
