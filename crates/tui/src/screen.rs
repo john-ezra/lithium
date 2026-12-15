@@ -50,6 +50,7 @@ use lithium_client::data::{
     BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
     ThreadSummary, Upload,
 };
+use lithium_client::group::GroupKey;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
@@ -1359,16 +1360,14 @@ impl Screen {
                 self.marks.all(app);
             }
             Command::NextProject | Command::PreviousProject => {
-                if let Some(project) = self.list.adjacent_project(
-                    self.on,
-                    self.here().2.or_else(|| self.new_project()),
-                    command == Command::PreviousProject,
-                ) {
+                if let Some(project) =
+                    self.list.adjacent_project(self.current_group(), command == Command::PreviousProject)
+                {
                     self.resume_project(app, project);
                 }
             }
             Command::NextThread | Command::PreviousThread => {
-                if let Some(project) = self.here().2.or_else(|| self.new_project()) {
+                if let Some(project) = self.current_group() {
                     let threads = self.list.project_threads(project);
                     let index = threads.iter().position(|(id, _)| Some(*id) == self.shown_id());
                     if let Some(next) = crate::list::cycle(threads.len(), index, command == Command::PreviousThread) {
@@ -2177,7 +2176,7 @@ impl Screen {
     fn start_waits(&self, app: &App) -> Option<String> {
         let new = self.new_shown()?;
         if self.avoids(self.on) {
-            return Some("Choose a machine set to Both to start a conversation.".to_owned());
+            return Some(crate::list::NO_START_ON_MACHINE.to_owned());
         }
         if new.handoff.is_none() && self.list.is_checkout(self.on, &new.folder) {
             return Some(crate::list::NO_START_IN_CHECKOUT.to_owned());
@@ -3371,7 +3370,7 @@ impl Screen {
         if let PageContents::Thread(conversation) = &*self.page.shown {
             let conversation = conversation.borrow();
             if let Some(top) = conversation.thread().started_by.and_then(|id| self.reading.get(&id)) {
-                conversation.resume_reading(app, *top);
+                conversation.resume_reading(*top);
             }
         }
         self.panes = self.remembered_panes();
@@ -3849,7 +3848,7 @@ impl Screen {
             (thread.id, thread.started_by, thread.ended, thread.unseen())
         };
         if let Some(start) = start
-            && !self.interface.last_threads().contains(&start)
+            && self.interface.last_threads().last() != Some(&start)
             && let Some(starts) = self.list.project_starts(ThreadAt::new(self.on, id))
         {
             self.interface.remember(&starts, Some(start));
@@ -3924,14 +3923,22 @@ impl Screen {
         self.list_changed(app);
     }
 
-    fn resume_project(&mut self, app: &App, project: ProjectAt) {
+    fn current_group(&self) -> Option<GroupKey> {
+        self.list.key_of(self.here().2.or_else(|| self.new_project())?)
+    }
+
+    fn resume_project(&mut self, app: &App, project: GroupKey) {
         let threads = self.list.project_threads(project);
+        // Two machines may have listed their threads before the repository identity grouped them.
         let remembered = self.interface.last_threads();
-        let last = threads.iter().find(|(_, start)| start.is_some_and(|id| remembered.contains(&id)));
+        let last = remembered.iter().rev().find_map(|id| threads.iter().find(|(_, start)| *start == Some(*id)));
         if let Some((id, _)) = last.or_else(|| threads.first()) {
             self.open(app, *id);
-        } else if let Some(folder) = self.list.on(project.machine).project(project.id).map(|p| p.folder.clone()) {
-            self.new_with(app, project.machine, folder, None);
+        } else {
+            match self.list.start_in_group(project, self.on, &self.daemons.avoided()) {
+                Ok((machine, folder)) => self.new_with(app, machine, folder, None),
+                Err(reason) => self.refuse_open(app, reason),
+            }
         }
     }
 

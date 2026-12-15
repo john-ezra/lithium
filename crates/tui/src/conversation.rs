@@ -148,6 +148,7 @@ pub struct Conversation {
     /// On screen with the keyboard. The answer keys' moment counts only while it is.
     showing: bool,
     given: page::Rows,
+    resume_at: Cell<Option<f64>>,
     room: Room,
     /// The room as the conversation was last drawn in it.
     width: u16,
@@ -273,6 +274,7 @@ impl Conversation {
                 reachable,
                 showing: false,
                 given: page::Rows::default(),
+                resume_at: Cell::new(None),
                 width: room.width(),
                 filled: room.filled(),
                 room: room.clone(),
@@ -583,6 +585,17 @@ impl Conversation {
             self.refit(app);
         }
         let was = self.in_view();
+        // A zoomed companion can cover a newly opened conversation for several thread switches.
+        if self.resume_at.get().is_some() && rows.conversation > 0 {
+            self.once_laid_out(app, |conversation, _| {
+                if conversation.scroll.rect().height > 0.0
+                    && let Some(top) = conversation.resume_at.take()
+                    && conversation.finding.is_none()
+                {
+                    conversation.scroll.scroll_to(0.0, top);
+                }
+            });
+        }
         self.given = rows;
         let gap = u16::from(rows.conversation >= CLEAR_FROM);
         let reserved = if self.activity.state.is_some() { 1 + gap } else { 0 };
@@ -2542,13 +2555,11 @@ impl Conversation {
     }
 
     pub fn reading_position(&self) -> Option<f64> {
-        self.away_from_end().then(|| self.scroll.scroll_position().1)
+        self.resume_at.get().or_else(|| self.away_from_end().then(|| self.scroll.scroll_position().1))
     }
 
-    pub fn resume_reading(&self, app: &App, top: f64) {
-        self.once_laid_out(app, move |conversation, _| {
-            conversation.scroll.scroll_to(0.0, top);
-        });
+    pub fn resume_reading(&self, top: f64) {
+        self.resume_at.set(Some(top));
     }
 
     pub fn scrolls(&self) -> bool {

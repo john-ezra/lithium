@@ -284,7 +284,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
-| Previous or next project | `navigation.previousProject`, `navigation.nextProject` | Alt+[, Alt+] | The page, its panes and the list |
+| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
 | Previous or next open thread in this project | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
 | Go back | `navigation.back` | Alt+- | The page and the list |
 | Go forward | `navigation.forward` | Alt+= | The page and the list |

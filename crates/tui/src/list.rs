@@ -50,7 +50,7 @@ use std::time::Duration;
 pub enum ListChoice {
     Draft(DraftId),
     Open(ThreadAt),
-    Resume(ProjectAt),
+    Resume(GroupKey),
     LeftArchive,
     /// The command runs as every feature's does, through the shell: the list's own, or another's its key ran.
     Run(Command),
@@ -312,6 +312,8 @@ const REMOVES: &[&str] =
     &["This removes only the project entry, not the files on disk.", "This action cannot be undone."];
 const REMOVES_CHECKOUT: &[&str] =
     &["This removes only the checkout's entry, not the files on disk or the project.", "This action cannot be undone."];
+
+pub const NO_START_ON_MACHINE: &str = "Choose a machine set to Both to start a conversation.";
 
 pub const NO_START_IN_CHECKOUT: &str =
     "No thread starts in a checkout, which only takes the work agents delegate to its machine. Choose a project.";
@@ -922,7 +924,7 @@ impl List {
         self.cursor = self.key_of(id).map(Spot::Project);
     }
 
-    fn key_of(&self, id: ProjectAt) -> Option<GroupKey> {
+    pub fn key_of(&self, id: ProjectAt) -> Option<GroupKey> {
         self.copy.read().projects.get(&id).map(|project| self.grouping.key_of(id, &project.folder))
     }
 
@@ -1135,9 +1137,9 @@ impl List {
     fn in_project<'a>(
         &self,
         list: &'a ThreadList,
-        id: ProjectAt,
+        key: GroupKey,
     ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
-        let group = self.key_of(id).and_then(|key| self.group(list, key));
+        let group = self.group(list, key);
         list.threads.iter().filter_map(move |(at, thread)| {
             let member =
                 group.as_ref()?.members().any(|(project, _)| project == ProjectAt::new(at.machine, thread.project));
@@ -1152,15 +1154,16 @@ impl List {
         if thread.place.archived.is_some() || thread.place.settled.is_some() || self.family().parent(at).is_some() {
             return None;
         }
-        let starts = self.in_project(&list, project).filter_map(|(_, t)| t.started_by).collect::<Vec<_>>();
+        let starts =
+            self.in_project(&list, self.key_of(project)?).filter_map(|(_, t)| t.started_by).collect::<Vec<_>>();
         (!starts.is_empty()).then_some(starts)
     }
 
-    pub fn project_threads(&self, id: ProjectAt) -> Vec<(ThreadAt, Option<SendId>)> {
+    pub fn project_threads(&self, key: GroupKey) -> Vec<(ThreadAt, Option<SendId>)> {
         let list = self.copy.read();
         let family = self.family();
         let mut threads: Vec<_> = self
-            .in_project(&list, id)
+            .in_project(&list, key)
             .filter(|(at, thread)| {
                 family.parent(*at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
             })
@@ -1169,12 +1172,33 @@ impl List {
         threads.into_iter().map(|(at, t)| (at, t.started_by)).collect()
     }
 
-    pub fn adjacent_project(&self, on: Machine, here: Option<ProjectAt>, previous: bool) -> Option<ProjectAt> {
-        let current = here.and_then(|id| self.key_of(id));
-        let projects = self.pickable(on, None);
-        let index = projects.iter().position(|p| Some(p.key) == current);
-        let next = cycle(projects.len(), index, previous)?;
-        Some(projects[next].at)
+    pub fn adjacent_project(&self, current: Option<GroupKey>, previous: bool) -> Option<GroupKey> {
+        let projects: Vec<_> = self
+            .order()
+            .into_iter()
+            .filter_map(|spot| match spot {
+                Spot::Project(key) => Some(key),
+                _ => None,
+            })
+            .collect();
+        let index = projects.iter().position(|key| Some(*key) == current);
+        Some(projects[cycle(projects.len(), index, previous)?])
+    }
+
+    pub fn start_in_group(
+        &self,
+        key: GroupKey,
+        on: Machine,
+        avoided: &[Machine],
+    ) -> Result<(Machine, String), &'static str> {
+        let list = self.copy.read();
+        let group = self.group(&list, key).ok_or("Project unavailable.")?;
+        let (at, project) = group.starts_on(on, avoided).ok_or(if group.homes().is_empty() {
+            NO_START_IN_CHECKOUT
+        } else {
+            NO_START_ON_MACHINE
+        })?;
+        Ok((at.machine, project.folder.clone()))
     }
 
     fn row_stands(
@@ -1601,9 +1625,7 @@ impl List {
             return match self.chosen(app) {
                 Some(Spot::Draft(id)) => Some(ListChoice::Draft(id)),
                 Some(Spot::Thread(id)) => Some(ListChoice::Open(id)),
-                Some(Spot::Project(_)) => {
-                    self.chosen_project().map(ListChoice::Resume).or(Some(ListChoice::Run(Command::NewThread)))
-                }
+                Some(Spot::Project(key)) => Some(ListChoice::Resume(key)),
                 Some(Spot::Settled) => {
                     self.settled_open = !self.settled_open;
                     None
@@ -3066,7 +3088,7 @@ impl List {
     /// Where a new thread from the row chosen starts: in the project of the thread or project chosen, and with neither,
     /// in the page's folder. A project several machines have is not taken on a machine of `avoided`. The page takes
     /// one asked for in a checkout to its project's home.
-    fn starts_in(&self, chosen: Option<Spot>, on: Machine, avoided: &[Machine]) -> Option<(Machine, String)> {
+    fn starts_in(&mut self, chosen: Option<Spot>, on: Machine, avoided: &[Machine]) -> Option<(Machine, String)> {
         match chosen {
             Some(Spot::Draft(id)) if id != self.current => {
                 let draft = self.draft(id)?;
@@ -3079,13 +3101,13 @@ impl List {
                 let project = list.projects.get(&ProjectAt::new(id.machine, thread.project));
                 Some((id.machine, project.map_or(&thread.folder, |project| &project.folder).clone()))
             }
-            Some(Spot::Project(key)) => {
-                let list = self.copy.read();
-                let group = self.group(&list, key)?;
-                // Checkouts with no project to be seen have nowhere to start one, which whoever asked then says.
-                let (id, project) = group.starts_on(on, avoided).or_else(|| group.checkouts().first().copied())?;
-                Some((id.machine, project.folder.clone()))
-            }
+            Some(Spot::Project(key)) => match self.start_in_group(key, on, avoided) {
+                Ok(home) => Some(home),
+                Err(reason) => {
+                    self.tell(reason.to_owned());
+                    None
+                }
+            },
             Some(Spot::Settled) => None,
             None => Some((self.page.machine, self.page.folder.clone())),
         }

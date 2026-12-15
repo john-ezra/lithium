@@ -15,8 +15,9 @@ use lithium_client::data::{
     self, FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId, WHOLE_WORD, fold_search_query,
     match_class, score_search_terms, score_thread,
 };
+use lithium_client::group::GroupKey;
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use opentui::input::KeyEvent;
@@ -131,7 +132,7 @@ pub struct OfferedCommand {
 pub enum SearchChoice {
     Run(Command),
     Settings(settings::Section),
-    Project(ProjectAt),
+    Project(GroupKey),
     Open(ThreadAt),
     Find { thread: ThreadId, item: ItemId, find: String },
     Back,
@@ -158,7 +159,7 @@ enum Choice {
 enum ChoiceKey {
     Command(Command),
     Section(settings::Section),
-    Project(ProjectAt),
+    Project(GroupKey),
     Thread(ThreadAt),
     Message(ThreadId, ItemId),
     Key(usize, usize),
@@ -352,7 +353,7 @@ impl Search {
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
                 Some(Choice::Command(at)) => Some(SearchChoice::Run(self.offered[*at].command)),
                 Some(Choice::Section(section)) => Some(SearchChoice::Settings(*section)),
-                Some(Choice::Project(project)) => Some(SearchChoice::Project(project.at)),
+                Some(Choice::Project(project)) => Some(SearchChoice::Project(project.key)),
                 Some(Choice::Thread(thread, _)) => Some(SearchChoice::Open(*thread)),
                 Some(Choice::Message(found)) => {
                     let find = found.find.clone();
@@ -369,7 +370,7 @@ impl Search {
         match choice {
             Choice::Command(at) => ChoiceKey::Command(self.offered[*at].command),
             Choice::Section(section) => ChoiceKey::Section(*section),
-            Choice::Project(project) => ChoiceKey::Project(project.at),
+            Choice::Project(project) => ChoiceKey::Project(project.key),
             Choice::Thread(thread, _) => ChoiceKey::Thread(*thread),
             Choice::Message(found) => ChoiceKey::Message(found.thread, found.item),
             Choice::Key(section, at) => ChoiceKey::Key(*section, *at),

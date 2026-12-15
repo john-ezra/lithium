@@ -17,6 +17,7 @@ use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::data::{
     Action, BranchList, CommandList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread, ThreadId,
 };
+use lithium_client::group::GroupKey;
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
@@ -455,7 +456,7 @@ pub enum Ask {
     /// The command runs where it works: in the list, or else on the page, whichever a dialog or column showing over them
     /// covers, though one that works anywhere runs over what covers them.
     Run(Command),
-    ResumeProject(ProjectAt),
+    ResumeProject(GroupKey),
     /// The page shows the thread, opening it, and where `find` names a message, find shows the words there.
     Found {
         thread: ThreadAt,

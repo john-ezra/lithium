@@ -199,6 +199,7 @@ impl Interface {
         }
     }
 
+    /// Most recently visited last, so a late machine listing cannot take precedence.
     pub fn last_threads(&self) -> &[SendId] {
         &self.kept.last_threads
     }

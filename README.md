@@ -82,7 +82,7 @@ If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/
 
 Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboard protocol, including under tmux), `Ctrl+Alt+X` to stop the agent, and `Alt+C` to see changes.
 
-Use `Alt+[` and `Alt+]` to switch projects and `Alt+PageUp` and `Alt+PageDown` to switch threads within a project. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
+Use `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` to switch between projects shown in the sidebar and `Alt+PageUp` and `Alt+PageDown` to switch threads within a project. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
 
 `Alt+K` searches thread titles across machines and shows available commands. `Alt+/` or `F1` shows [all keys](docs/TECHNICAL.md#keys).
 
