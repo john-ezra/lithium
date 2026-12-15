@@ -1,7 +1,7 @@
 //! A short view of the work behind a thread's status. A reply can be ready with commands still running.
 //! The live thread retains the full lists. Keep workspace updates and agent tool replies bounded.
 
-use crate::{ItemKind, ItemState, Thread, ThreadId, ThreadState};
+use crate::{ItemKind, ItemState, TerminalHint, Thread, ThreadId, ThreadState};
 use serde::{Deserialize, Serialize};
 
 const PREVIEWS: usize = 12;
@@ -19,6 +19,8 @@ pub struct ThreadActivity {
     pub tasks: Vec<TaskActivity>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watches: Vec<WatchActivity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub terminals: Vec<TerminalHint>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
 }
@@ -96,6 +98,9 @@ impl Thread {
             .map(|c| CommandActivity { id: c.id.clone(), description: preview(&c.text), awaited: c.awaited })
             .collect();
         activity.more = self.commands.len() > PREVIEWS;
+        let mut terminals = self.terminal_hints();
+        activity.terminals = terminals.by_ref().take(PREVIEWS).collect();
+        activity.more |= terminals.next().is_some();
         for task in self.tasks.iter().filter(|t| t.ended.is_none()) {
             if activity.tasks.len() == PREVIEWS {
                 activity.more = true;

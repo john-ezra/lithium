@@ -78,10 +78,13 @@ pub struct Activity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActivityKind {
+    TerminalOpen,
+    TerminalWorking,
     Running,
     Working,
     Waiting,
     Unconfirmed,
+    TerminalBlocked,
     Asking,
 }
 
@@ -94,10 +97,13 @@ impl Activity {
         use ActivityKind::*;
         let kind = match thread.state {
             ThreadState::Asking => Some(Asking),
+            _ if thread.activity.terminals.iter().any(|t| t.blocked()) => Some(TerminalBlocked),
             ThreadState::Waiting => Some(Waiting),
             ThreadState::Working => Some(Working),
             _ if thread.tasks_running > 0 => Some(Waiting),
             _ if thread.commands_running > 0 => Some(Running),
+            _ if thread.activity.terminals.iter().any(|t| t.working()) => Some(TerminalWorking),
+            _ if thread.activity.terminals.iter().any(|t| t.unknown()) => Some(TerminalOpen),
             _ => None,
         };
         if current {

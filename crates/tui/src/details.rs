@@ -217,7 +217,8 @@ fn stands(agent: &Agent) -> ThreadStanding {
     match agent.state {
         "unknown" => ThreadStanding::Unconfirmed,
         "waiting" => ThreadStanding::In(ThreadState::Waiting),
-        "background" => ThreadStanding::Running,
+        "terminal blocked" => ThreadStanding::TerminalBlocked,
+        "background" | "terminal running" => ThreadStanding::Running,
         "asking" => ThreadStanding::In(ThreadState::Asking),
         "running" | "starting" => ThreadStanding::In(ThreadState::Working),
         "failed" => ThreadStanding::In(ThreadState::Failed),
@@ -298,6 +299,7 @@ impl Pen<'_> {
             Some(self.title(thread)),
             self.panes(&said.panes),
             thread.filter(|_| said.current).and_then(|thread| self.commands(thread)),
+            thread.filter(|_| said.current).and_then(|thread| self.terminals(thread)),
             said.runs_on.as_ref().and_then(|(model, mode)| self.runs_on(model, mode)),
             thread.map(|thread| self.context(thread.context)),
             match thread {
@@ -470,8 +472,12 @@ impl Pen<'_> {
             let gap = room.saturating_sub(columns(self.app, &title) + beside);
             let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
             // The thread delegated or forked from is told from the tasks by the word the agents' view gives it.
-            let word = (related || matches!(agent.state, "unknown" | "waiting" | "background" | "asking"))
-                .then_some(agent.state);
+            let word = (related
+                || matches!(
+                    agent.state,
+                    "unknown" | "waiting" | "background" | "asking" | "terminal blocked" | "terminal running"
+                ))
+            .then_some(agent.state);
             let runs_on = one_line(self.app, &agent.runs_on);
             let under = word.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
             let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
@@ -527,6 +533,23 @@ impl Pen<'_> {
         let head = vec![self.heading(todos::HEADING, Some(todos::count(todos, theme)))];
         let listed = Section::listed(head, todos.iter().map(entry).collect(), usize::MAX);
         Some(Section { indent: MARK_COLUMNS, ..listed })
+    }
+
+    fn terminals(&self, thread: &Thread) -> Option<Section> {
+        let entries: Vec<_> = thread
+            .terminal_hints()
+            .map(|hint| {
+                let color = if hint.blocked() { self.theme.warning } else { self.theme.foreground };
+                let title = format!("{} · {}", hint.number.0, crate::terminal::status(hint));
+                let mut lines = vec![vec![cut_end(self.app, &title, self.inside).fg(color)]];
+                if let Some(text) = crate::terminal::detail(self.app, thread, hint) {
+                    lines.push(self.muted(&text));
+                }
+                lines
+            })
+            .collect();
+        let head = vec![self.heading("Terminals", None)];
+        (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))
     }
 
     fn commands(&self, thread: &Thread) -> Option<Section> {

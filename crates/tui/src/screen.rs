@@ -2152,6 +2152,11 @@ impl Screen {
                 let name = if child.title.is_empty() { &child.agent } else { &child.title };
                 use lithium_client::family::ActivityKind;
                 let reason = match kind {
+                    ActivityKind::TerminalOpen => "terminal open",
+                    ActivityKind::TerminalWorking | ActivityKind::TerminalBlocked => {
+                        let terminal = crate::terminal::label(*child.activity.terminals.first()?);
+                        return Some((at.machine, format!("{terminal} · {name}")));
+                    }
                     ActivityKind::Asking => "asking",
                     ActivityKind::Unconfirmed => "status unknown",
                     ActivityKind::Waiting => child.activity.waiting_on.as_deref().unwrap_or("waiting"),
@@ -3149,14 +3154,18 @@ impl Screen {
             let at = reached.of(task);
             let child = at.and_then(|at| listed.threads.get(&at));
             let current = at.is_some_and(|at| listed.listed.contains(&at.machine));
-            let active = child.is_some_and(|c| crate::list::runs(c.state) || c.commands_running > 0);
+            let terminal = child.and_then(|c| c.activity.terminals.first()).copied();
+            let active = child.is_some_and(|c| crate::list::runs(c.state) || c.commands_running > 0)
+                || terminal.is_some_and(|t| t.working() || t.blocked());
             let runs = task.ended.is_none();
             let state = match child {
                 _ if !current && (runs || active) => "unknown",
                 Some(c) if c.state == ThreadState::Asking => "asking",
+                _ if terminal.is_some_and(|t| t.blocked()) => "terminal blocked",
                 Some(c) if c.state == ThreadState::Waiting => "waiting",
                 Some(c) if c.state == ThreadState::Working => "running",
                 Some(c) if c.commands_running > 0 => "background",
+                _ if terminal.is_some_and(|t| t.working()) => "terminal running",
                 _ => task.ended.as_ref().map_or(if child.is_some() { "running" } else { "starting" }, |end| {
                     conversation::outcome(end.status)
                 }),

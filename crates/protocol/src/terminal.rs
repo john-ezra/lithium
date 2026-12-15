@@ -96,6 +96,10 @@ impl TerminalHint {
             .map_or(0, ProgramState::priority)
     }
 
+    pub fn unknown(self) -> bool {
+        self.program.is_none() && self.shell == Foreground::Unknown
+    }
+
     pub fn blocked(self) -> bool {
         matches!(self.program, Some(ProgramState::Blocked(_)))
     }

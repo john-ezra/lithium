@@ -224,6 +224,10 @@ fn a_program_wait_survives_reconnecting_but_cannot_hold_a_task_or_create_an_appr
         assert_eq!(active.shell, Foreground::Running);
         assert_eq!(fresh.pending_requests(), 0);
         assert!(fresh.settled());
+        let mut list = Client::join(&path.0).await;
+        let listed = list.list().await;
+        assert_eq!(listed[0].activity.terminals, [fresh.terminal_hint(ONE)]);
+        assert!(!fresh.listed()["activity"].to_string().contains("build"));
 
         type_in(&mut shell, thread.id, "continue\r").await;
         viewer.follow_until(&mut fresh, |t| t.terminal_hint(ONE).shell == Foreground::Exited(Some(0))).await;

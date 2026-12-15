@@ -221,6 +221,7 @@ impl Log {
             (matches!(
                 event,
                 ThreadEvent::Commands { .. }
+                    | ThreadEvent::Terminal { .. }
                     | ThreadEvent::PullRequestWatched { .. }
                     | ThreadEvent::PullRequestUnlinked { .. }
                     | ThreadEvent::PullRequestLinked { .. }

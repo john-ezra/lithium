@@ -257,9 +257,10 @@ pub struct PageFacts {
 
 fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
     let mut parts = Vec::new();
+    let terminal = thread.terminal_hints().next();
     match ThreadStanding::of(thread) {
-        ThreadStanding::Running => {}
-        ThreadStanding::In(ThreadState::Idle) if facts.child.is_some() => {}
+        ThreadStanding::Running | ThreadStanding::TerminalBlocked => {}
+        ThreadStanding::In(ThreadState::Idle) if facts.child.is_some() || terminal.is_some() => {}
         ThreadStanding::In(ThreadState::Waiting) => {
             if thread.running_turn.is_some() || thread.awaits_a_command() || facts.child.is_none() {
                 let reason = thread.wait_reason().unwrap_or_else(|| "waiting".to_owned());
@@ -281,6 +282,18 @@ fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -
             String::new()
         };
         parts.push(format!("{}{place}", one_line(app, label)));
+    }
+    if let Some(hint) = terminal {
+        let mut label = if hint.unknown() && thread.terminals.len() == 1 {
+            "terminal open".to_owned()
+        } else {
+            crate::terminal::label(hint)
+        };
+        let others = thread.terminals.len().saturating_sub(usize::from(thread.terminals.contains(&hint.number)));
+        if others > 0 {
+            label.push_str(&format!(" · {others} more open"));
+        }
+        parts.push(label);
     }
     parts.join(" · ")
 }
@@ -688,10 +701,6 @@ impl Page {
         };
         let alone = model.alone();
         let project = if alone { Some(NO_PROJECT.to_owned()) } else { project };
-        let terminals = match &*self.shown {
-            PageContents::Thread(conversation) => conversation.borrow().thread().terminals.len(),
-            PageContents::New(_) => 0,
-        };
         let commands = match &*self.shown {
             PageContents::Thread(conversation) => conversation.borrow().thread().commands_running(),
             PageContents::New(_) => 0,
@@ -716,13 +725,8 @@ impl Page {
             None if catching_up => "refreshing".to_owned(),
             None => {
                 let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
-                let terminal = match terminals {
-                    0 => None,
-                    1 => Some("terminal open".to_owned()),
-                    terminals => Some(format!("{terminals} terminals open")),
-                };
                 let state = Some(state).filter(|state| !state.is_empty());
-                [state, running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                [state, running].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             }
         };
         let status = match model.several_machines() {

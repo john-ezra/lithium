@@ -354,6 +354,8 @@ impl Row<'_> {
 pub enum ThreadStanding {
     Deleting,
     Unconfirmed,
+    TerminalBlocked,
+    TerminalOpen,
     Done,
     /// Its agent has nothing left to do and a command it left running still runs, which no [`ThreadState`] tells: the
     /// daemon holds a thread only for a command its agent said it waits for.
@@ -366,6 +368,8 @@ impl ThreadStanding {
         match self {
             ThreadStanding::Deleting => ("deleting", theme.muted),
             ThreadStanding::Unconfirmed => ("unknown", theme.warning),
+            ThreadStanding::TerminalBlocked => ("terminal", theme.warning),
+            ThreadStanding::TerminalOpen => ("open", theme.muted),
             ThreadStanding::Done => ("done", theme.success),
             ThreadStanding::Running => ("running", theme.muted),
             ThreadStanding::In(state) => state_word(state, theme),
@@ -377,6 +381,8 @@ impl ThreadStanding {
         match self {
             ThreadStanding::Deleting => "·",
             ThreadStanding::Unconfirmed => "?",
+            ThreadStanding::TerminalBlocked => "!",
+            ThreadStanding::TerminalOpen => "$",
             ThreadStanding::Done => "●",
             ThreadStanding::In(ThreadState::Working) => SPINNER[turn % SPINNER.len()],
             ThreadStanding::In(ThreadState::Asking) => "◆",
@@ -396,13 +402,12 @@ impl ThreadStanding {
     /// How a thread stands by its own state alone, as its page tells it.
     pub fn of(thread: &Thread) -> Self {
         match thread.state() {
-            ThreadState::Idle => Self::at_rest(thread.commands_running()),
+            ThreadState::Idle if thread.terminal_hints().any(|t| t.blocked()) => Self::TerminalBlocked,
+            ThreadState::Idle if thread.commands_running() > 0 || thread.terminal_hints().any(|t| t.working()) => {
+                Self::Running
+            }
             state => ThreadStanding::In(state),
         }
-    }
-
-    fn at_rest(commands: u32) -> Self {
-        if commands > 0 { ThreadStanding::Running } else { ThreadStanding::In(ThreadState::Idle) }
     }
 }
 
@@ -1222,13 +1227,15 @@ impl List {
         match activity.kind() {
             _ if self.deleting.contains_key(&at) => ThreadStanding::Deleting,
             Some(ActivityKind::Asking) => ThreadStanding::In(ThreadState::Asking),
+            Some(ActivityKind::TerminalBlocked) => ThreadStanding::TerminalBlocked,
             _ if !list.listed.contains(&machine) => ThreadStanding::Unconfirmed,
             _ if thread.state == ThreadState::Failed && thread.unseen => ThreadStanding::In(ThreadState::Failed),
             _ if thread.state == ThreadState::Working => ThreadStanding::In(ThreadState::Working),
             Some(ActivityKind::Unconfirmed) => ThreadStanding::Unconfirmed,
             Some(ActivityKind::Waiting) => ThreadStanding::In(ThreadState::Waiting),
             Some(ActivityKind::Working) => ThreadStanding::In(ThreadState::Working),
-            Some(ActivityKind::Running) => ThreadStanding::Running,
+            Some(ActivityKind::Running | ActivityKind::TerminalWorking) => ThreadStanding::Running,
+            Some(ActivityKind::TerminalOpen) => ThreadStanding::TerminalOpen,
             None if thread.unseen => ThreadStanding::Done,
             None => ThreadStanding::In(ThreadState::Idle),
         }

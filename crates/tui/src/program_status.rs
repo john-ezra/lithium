@@ -71,6 +71,7 @@ fn overall(list: &ThreadList) -> ProgramState {
             unknown |= busy;
             continue;
         }
+        unknown |= terminals.iter().any(|t| t.unknown());
         if thread.state == ThreadState::Asking {
             blocked(thread.activity.input.map(|kind| match kind {
                 InputNeeded::Permission => ProgramKind::Permission,
