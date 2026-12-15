@@ -247,3 +247,23 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     let now = configure(Configure::Use(moved.display().to_string())).await;
     assert_eq!(now.instructions.as_deref(), Some("personal.md"));
 }
+
+#[tokio::test]
+async fn a_provider_still_excludes_private_skills_after_being_turned_off_and_back_on() {
+    use lithium_protocol::configuration::Configure;
+    let daemon = Daemon::new();
+    let set = async |action| match daemon.ask(MachinesRequest::Configure { action }).await {
+        MachinesAnswer::Configuration { status } => status,
+        other => panic!("{other:?}"),
+    };
+    let folder = set(Configure::Create).await.source.unwrap();
+    let skill = Path::new(&folder.path).join("skills/private");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "Private").unwrap();
+    let provider = |enabled| Configure::Provider { provider: "codex".into(), enabled };
+    set(provider(true)).await;
+    set(Configure::Skill { provider: "codex".into(), name: "private".into(), enabled: false }).await;
+    set(provider(false)).await;
+    let status = set(provider(true)).await;
+    assert!(status.providers["codex"].contains("private"));
+}

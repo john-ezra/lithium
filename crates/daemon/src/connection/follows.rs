@@ -127,6 +127,7 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
             choosing: daemon.agents().choosing(),
             accounts: daemon.accounts().listed(daemon.agents()),
         },
+        ListChange::ConfigurationChanged => WorkspaceUpdate::ConfigurationChanged,
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
         ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
         ListChange::LinearChanged => WorkspaceUpdate::LinearChanged,

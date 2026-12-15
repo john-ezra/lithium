@@ -8,11 +8,16 @@ use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Provider(&'static str),
+    Filter(&'static str),
+    Toggle(&'static str, usize),
+    Back,
     Refresh,
     Create,
     Use,
     Submit,
     Instructions(usize),
+    Clear,
     Edit,
     Skill(usize),
     Disconnect,
@@ -20,6 +25,7 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct AgentSettings {
+    pub(super) filter: Option<&'static str>,
     pending: Option<Ticket>,
     status: Option<Configuration>,
     error: Option<String>,
@@ -34,6 +40,23 @@ impl AgentSettings {
         self.error = None;
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
+            Action::Back => {
+                self.filter = None;
+                return;
+            }
+            Action::Filter(provider) => {
+                self.filter = Some(provider);
+                return;
+            }
+            Action::Provider(provider) => {
+                let Some(status) = &self.status else { return };
+                Configure::Provider { provider: provider.into(), enabled: !status.providers.contains_key(provider) }
+            }
+            Action::Toggle(provider, index) => {
+                let Some(name) = source.and_then(|f| f.skills.get(index)) else { return };
+                let Some(excluded) = self.status.as_ref().and_then(|s| s.providers.get(provider)) else { return };
+                Configure::Skill { provider: provider.into(), name: name.clone(), enabled: excluded.contains(name) }
+            }
             Action::Refresh => Configure::Status,
             Action::Create => Configure::Create,
             Action::Disconnect => Configure::Disconnect,
@@ -45,6 +68,7 @@ impl AgentSettings {
                 let Some(path) = self.input.take() else { return };
                 Configure::Use(path)
             }
+            Action::Clear => Configure::Instructions(None),
             Action::Instructions(index) => {
                 let Some(folder) = source else { return };
                 let Some(name) = folder.documents.get(index) else { return };
@@ -130,12 +154,32 @@ impl AgentSettings {
             lines.push(choice(Action::Use, "Use existing folder", "Keep files where they are", false));
             return;
         };
+        if let Some(provider) = self.filter
+            && let Some(excluded) = status.providers.get(provider)
+        {
+            lines.push(Line::Heading(format!("Skills for {}", super::provider_name(provider))));
+            lines.push(Line::Said("New skills are included automatically.".into()));
+            for (i, name) in folder.skills.iter().enumerate() {
+                let enabled = !excluded.contains(name);
+                lines.push(choice(
+                    Action::Toggle(provider, i),
+                    &one_line(app, name),
+                    if enabled { "Included" } else { "Excluded" },
+                    enabled,
+                ));
+            }
+            lines.push(choice(Action::Back, "Back", "Agent configuration", false));
+            return;
+        }
         lines.push(Line::Heading("Source on this machine".into()));
         lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
         lines.push(choice(Action::Refresh, "Refresh", "Check files", false));
         lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
         lines.push(choice(Action::Disconnect, "Disconnect", "Keep source files", false));
         lines.push(Line::Heading("Shared instructions".into()));
+        if folder.instructions.is_none() && !status.notices.is_empty() {
+            lines.push(choice(Action::Clear, "Clear instructions", "Use skills alone", false));
+        }
         if folder.documents.is_empty() {
             lines.push(Line::Said("Add AGENTS.md to the source folder and refresh.".into()));
         }
@@ -150,6 +194,27 @@ impl AgentSettings {
         }
         if folder.instructions.is_some() {
             lines.push(choice(Action::Edit, "Edit instructions", "Open in editor", false));
+        }
+        lines.push(Line::Heading("Use in Lithium sessions".into()));
+        lines.push(Line::Said("Share instructions and skill descriptions with selected providers.".into()));
+        for provider in ["claude", "codex", "antigravity"] {
+            let name = super::provider_name(provider);
+            let enabled = status.providers.get(provider);
+            lines.push(choice(
+                Action::Provider(provider),
+                name,
+                if enabled.is_some() { "On" } else { "Off" },
+                enabled.is_some(),
+            ));
+            if let Some(excluded) = enabled {
+                let count = folder.skills.iter().filter(|s| !excluded.contains(*s)).count();
+                lines.push(choice(
+                    Action::Filter(provider),
+                    &format!("{name} skills"),
+                    &format!("{count} of {} included", folder.skills.len()),
+                    false,
+                ));
+            }
         }
         lines.push(Line::Heading(format!("Skills · {}", folder.skills.len())));
         if folder.skills.is_empty() {

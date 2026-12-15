@@ -142,6 +142,7 @@ impl WeakListSender {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListChange {
+    ConfigurationChanged,
     Listed(ThreadSummary),
     Unlisted(ThreadId),
     Project(Project),

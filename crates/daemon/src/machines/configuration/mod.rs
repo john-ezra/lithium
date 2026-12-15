@@ -1,4 +1,6 @@
+mod session;
 mod source;
+pub(crate) use session::Library;
 
 use super::{Machines, lock};
 use crate::store;
@@ -11,7 +13,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub(super) struct Configuration {
+pub(crate) struct Configuration {
     file: PathBuf,
     default: PathBuf,
     writing: Mutex<()>,
@@ -19,6 +21,10 @@ pub(super) struct Configuration {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Settings {
+    #[serde(default)]
+    providers: lithium_protocol::configuration::Providers,
+    #[serde(default)]
+    enabled: std::collections::BTreeSet<String>,
     source: Option<PathBuf>,
     instructions: Option<String>,
 }
@@ -35,6 +41,7 @@ impl Machines {
             .await
             .map_err(|_| "Agent configuration interrupted")?
             .map_err(|e| e.to_string())?;
+        self.list.send(crate::thread::ListChange::ConfigurationChanged);
         Ok(MachinesAnswer::Configuration { status })
     }
 }
@@ -78,6 +85,25 @@ impl Configuration {
                 selecting = true;
             }
             Configure::Instructions(name) => settings.instructions = name,
+            Configure::Provider { provider, enabled } => {
+                if enabled {
+                    settings.enabled.insert(provider.clone());
+                    settings.providers.entry(provider).or_default();
+                } else {
+                    settings.enabled.remove(&provider);
+                }
+            }
+            Configure::Skill { provider, name, enabled } => {
+                let excluded = settings
+                    .providers
+                    .get_mut(&provider)
+                    .ok_or_else(|| io::Error::other("Enable this provider first."))?;
+                if enabled {
+                    excluded.remove(&name);
+                } else {
+                    excluded.insert(name);
+                }
+            }
             Configure::Disconnect => settings = Settings::default(),
             Configure::Status => {}
         }
@@ -112,9 +138,14 @@ impl Configuration {
             }
             source = Some(folder);
         }
+        if before.source != settings.source {
+            settings.enabled.clear();
+        }
+        let mut providers = settings.providers.clone();
+        providers.retain(|name, _| settings.enabled.contains(name));
         if before != settings {
             store::replace(&self.file, &encode(&Saved::V1(settings)))?;
         }
-        Ok(Status { default_folder: self.default.display().to_string(), source, notices })
+        Ok(Status { default_folder: self.default.display().to_string(), source, providers, notices })
     }
 }

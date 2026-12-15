@@ -65,6 +65,7 @@ impl Daemons {
             WorkspaceUpdate::NewThreads { mode, agent } => {
                 self.offered_mut(machine, |offered| (offered.default_mode, offered.last_agent) = (mode, agent));
             }
+            WorkspaceUpdate::ConfigurationChanged => self.commands.forget(machine),
             WorkspaceUpdate::Commands { agent, folder, commands } => {
                 self.listed_commands(FolderAt { machine, folder }, agent, commands);
             }

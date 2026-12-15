@@ -228,6 +228,14 @@ Choose a top-level Markdown file for shared instructions. Lithium initially sele
 
 To move the source, move the folder yourself and choose Change folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
 
+### Use in Lithium sessions
+
+Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder turns sharing off until you enable it again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
+
+At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) and a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
+
+Lithium leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
+
 ## Skills loaded
 
 The details column shows loaded skills by default. It lists each skill once across the thread, including earlier turns after compaction, even when tool calls are hidden in chat. Click a skill with a known path or select it with the arrow keys and press Enter to read its current `SKILL.md` beside the thread. Dimmed names have no known path.

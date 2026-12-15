@@ -1,7 +1,7 @@
 //! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
 //! by it alone, and is set on a member only by asking it.
 
-mod configuration;
+pub(crate) mod configuration;
 mod exchange;
 mod files;
 mod kind;
@@ -53,7 +53,7 @@ const PAIRED_WITHIN: Duration = Duration::from_secs(10);
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct Machines {
-    configuration: configuration::Configuration,
+    pub(crate) configuration: Arc<configuration::Configuration>,
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
     // Keep the launch link before an upgrade moves it away from the running binary.
@@ -133,7 +133,7 @@ struct Code {
 impl Machines {
     pub(crate) fn new(store: &crate::store::Store, list: ListSender, endpoint: &str) -> Self {
         let machines = Self {
-            configuration: configuration::Configuration::new(store.home()),
+            configuration: Arc::new(configuration::Configuration::new(store.home())),
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
             launcher: crate::service::launcher(),
