@@ -149,7 +149,7 @@ Use an interval of at least one minute (`everyMs` of 60000). A task that continu
 
 Pass `repository` as `owner/name`. Lithium takes the host from the thread’s Git remote when available. To link or watch a pull request on another host, sign in to that host with `gh` first. Watches report who commented and link to the discussion. Use `pull_request_read` with `"include":["comments","threads"]` for the text.
 
-For `pull_request_list` and `pull_request_create`, `folder` can name the root of a project on this machine, a worktree of the thread’s repository, an initialized submodule or its worktree. Relative paths start at the thread’s folder.
+For `pull_request_list` and `pull_request_create`, pass the Git checkout root as `folder`. Relative paths start at the thread’s folder. In Full Access outside Plan mode, the checkout can belong to an independent repository you haven’t added to Lithium. In other modes, use a project on this machine, a worktree of the thread’s repository, an initialized submodule or its worktree.
 
 To change where an open pull request will merge, pass the target branch name as `base` to `pull_request_update`. For example, `{"repository":"owner/repo","number":7,"base":"dev"}` moves PR #7 to `dev`. Name the repository receiving the contribution, even when the source branch is in a fork. Omit `base` to keep the current target.
 
