@@ -821,6 +821,9 @@ impl Screen {
         }
         self.touch(app);
         self.refused.visible(false);
+        if (self.controls.active() || self.controls.drag.is_some()) && key.matches("ctrl+c") {
+            return false;
+        }
         if self.controls.drag.is_some() {
             if key.matches("escape") {
                 self.cancel_drag(app);
@@ -3587,15 +3590,15 @@ impl Screen {
 
     fn offer_files(&self, app: &App, offers: &mut Vec<Offer>) {
         let PageContents::Thread(conversation) = &*self.page.shown else { return };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
         let mut seen = std::collections::HashSet::new();
-        for link in conversation.borrow().reply_links().into_iter().rev() {
-            if let Target::File { path, .. } = link.target
-                && seen.insert(path.clone())
-            {
-                let companion = Companion::File(FileId::of(&path));
-                if !self.panes.shows(companion) {
-                    offers.push(Offer { companion, name: one_line(app, &path), aside: Aside::Kind("file") });
-                }
+        for link in conversation.reply_links().into_iter().rev() {
+            let Target::File { path, .. } = link.target else { continue };
+            let id = FileId::of(&links::named(&thread.folder, &path));
+            let companion = Companion::File(id);
+            if seen.insert(id) && !self.panes.shows(companion) {
+                offers.push(Offer { companion, name: one_line(app, &path), aside: Aside::Kind("file") });
             }
         }
     }

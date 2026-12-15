@@ -162,10 +162,11 @@ impl Screen {
             rows.push(("Open in…".into(), Choose));
         }
         if !self.panes.companions().is_empty() {
+            rows.extend([("Move to edge…".into(), Move), ("Swap with…".into(), Swap)]);
+            if self.works(app, Command::ResizePane(PaneDirection::Right)) {
+                rows.push(("Resize".into(), Resize));
+            }
             rows.extend([
-                ("Move to edge…".into(), Move),
-                ("Swap with…".into(), Swap),
-                ("Resize".into(), Resize),
                 ("Rotate split".into(), Rotate),
                 ("Equalize panes".into(), Equalize),
                 command(Command::ZoomPane),
