@@ -15,36 +15,20 @@ const LISTING_LIMIT: Duration = Duration::from_secs(10);
 /// sit below a project. Codex applies --disable after --enable and --config.
 const ISOLATED: [&str; 3] = ["--disable=plugins", "--disable=apps", "--config=project_root_markers=[]"];
 
-/// Codex's built-in read-only profile still lets commands read the whole disk, so the writer takes the shell away
-/// and names a profile that denies every file and the network. Codex's model catalog still hands its models a
-/// JavaScript tool, a wait, a sleep and a message tool, which that profile leaves with nothing to read or change.
-/// Codex refuses to start on a feature name it does not know, so a name it retires stops the writer rather than
-/// leaving a tool on. The CLI itself takes the prompt, schema and any attached images before the model has a turn.
+/// Codex's built-in read-only profile still lets commands read the whole disk, so the writer names a profile that
+/// denies every file and the network. That profile is the barrier: the tools Codex's model catalog still hands its
+/// models are left with nothing to read or change. The switches cover only what the profile cannot, the programs
+/// of the user's that run outside it and the web search that runs at the provider, and take the shell and the
+/// agents away besides. Codex refuses to start on a feature or setting it does not know, so each name here is one
+/// more that a Codex release could break text generation by dropping. The CLI itself takes the prompt, schema and
+/// any attached images before the model has a turn.
 const WRITER: &[&str] = &[
     "--ephemeral",
     "--skip-git-repo-check",
-    "--ignore-rules",
     "--disable=hooks",
     "--disable=shell_tool",
-    "--disable=shell_snapshot",
-    "--disable=view_image",
-    "--disable=image_generation",
-    "--disable=multi_agent_v2",
-    "--disable=goals",
-    "--disable=request_permissions_tool",
-    "--disable=memories",
-    "--disable=code_mode",
-    "--disable=code_mode_only",
-    "--disable=config_tools",
-    "--disable=browser_use",
-    "--disable=computer_use",
     "--config=agents.enabled=false",
     "--config=web_search=disabled",
-    "--config=skills.include_instructions=false",
-    "--config=project_doc_max_bytes=0",
-    "--config=include_environment_context=false",
-    "--config=tools.experimental_request_user_input.enabled=false",
-    "--config=tools.update_plan.enabled=false",
     "--config=notify=[]",
     "--config=approval_policy=never",
     r#"--config=permissions.lithium_writer={filesystem={":root"="deny"},network={enabled=false}}"#,
