@@ -565,6 +565,8 @@ It runs the daemon's storage through two loads and reports the bytes written to 
 
 ### Following Codex
 
+When you choose Codex for text generation, Lithium runs `codex exec` in an empty temporary folder for titles, branch names, commit messages and pull request text. This requires named permission profiles and tool switches, tested with Codex CLI 0.177.4. If `codex mcp list --json` fails, Lithium stops before sending the prompt because it cannot tell which servers to disable.
+
 ```sh
 bin/codex-schema
 bin/codex-schema --check

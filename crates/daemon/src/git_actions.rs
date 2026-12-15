@@ -11,7 +11,7 @@ use lithium_protocol::{
     Ended, Failure, GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState,
     Streamed, Thread as Snapshot,
 };
-use prompts::{CommitAsked, PrAsked, Style};
+use prompts::{CommitAsked, PrAsked};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -32,7 +32,7 @@ const THREAD_GIVEN: usize = 16_000;
 pub(crate) async fn act(acting: ActionContext, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, String> {
     let ActionContext { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
-    let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
+    let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, subjects: None };
     let done = match act {
         GitAct::Pull => action.pull().await,
         GitAct::Run { action: run, message, feature_branch, files } => {
@@ -128,7 +128,7 @@ pub(crate) async fn open_given(
     given: NewPullRequest<'_>,
 ) -> Result<CreatedPullRequest, String> {
     let ActionContext { git, thread, heads, writer } = acting;
-    let mut action = Action { git: &git, folder, thread: &thread, writer: &writer, style: None };
+    let mut action = Action { git: &git, folder, thread: &thread, writer: &writer, subjects: None };
     let opened = action.push_and_open(given).await;
     heads.read();
     opened
@@ -145,7 +145,7 @@ struct Action<'a> {
     folder: &'a Path,
     thread: &'a Thread,
     writer: &'a Writer,
-    style: Option<Style>,
+    subjects: Option<Vec<String>>,
 }
 
 impl Action<'_> {
@@ -254,10 +254,15 @@ impl Action<'_> {
             let branch = with_branch.then(|| feature_branch_name(&subject));
             return Ok(Some(Suggestion { subject, body, branch }));
         }
-        self.read_style().await;
-        let style = self.style.as_ref().expect("the style was just read");
-        let asked = CommitAsked { branch, summary: &staged.summary, patch: &staged.patch, with_branch, style };
-        let written = self.writer.write(self.folder, &prompts::commit_message(&asked)).await?;
+        let asked = CommitAsked {
+            branch,
+            summary: &staged.summary,
+            patch: &staged.patch,
+            with_branch,
+            subjects: self.recent_subjects().await,
+        };
+        let asked = prompts::commit_message(&asked);
+        let written = self.writer.write(self.folder, &asked).await?;
         let said = |key: &str| written.get(key).and_then(|value| value.as_str()).unwrap_or_default().to_owned();
         let subject = said("subject");
         let subject = subject.trim().lines().next().unwrap_or_default().trim().trim_end_matches('.').trim();
@@ -358,8 +363,6 @@ impl Action<'_> {
         let thread = self.thread.snapshot().map(|snapshot| conversation(&snapshot)).filter(|text| !text.is_empty());
         let (agent, settings) = self.thread.runs_on();
         let made_by = settings.model.as_deref().map(str::to_owned).map(|model| (model, harness(&agent)));
-        self.read_style().await;
-        let style = self.style.as_ref().expect("the style was just read");
         let asked = PrAsked {
             base: &base,
             head: &branch,
@@ -368,7 +371,7 @@ impl Action<'_> {
             patch: &range.patch,
             thread: thread.as_deref(),
             made_by: made_by.as_ref().map(|(model, harness)| (model.as_str(), *harness)),
-            style,
+            subjects: self.recent_subjects().await,
         };
         let asked: WriteRequest = prompts::pull_request(&asked);
         let written = self.writer.write(self.folder, &asked).await?;
@@ -436,14 +439,11 @@ impl Action<'_> {
         base.to_owned()
     }
 
-    async fn read_style(&mut self) {
-        if self.style.is_none() {
-            let subjects = self.git.recent_subjects(self.folder).await;
-            let top = self.git.top(self.folder).await;
-            let agents = top.as_deref().and_then(|top| prompts::instructions(top, "AGENTS.md"));
-            self.style =
-                Some(Style { subjects, instructions: agents.map(|text| ("AGENTS.md", text)).into_iter().collect() });
+    async fn recent_subjects(&mut self) -> &[String] {
+        if self.subjects.is_none() {
+            self.subjects = Some(self.git.recent_subjects(self.folder).await);
         }
+        self.subjects.as_deref().unwrap_or_default()
     }
 }
 
@@ -633,7 +633,7 @@ mod tests {
         git(&clone, &["remote", "set-head", "origin", "main"]);
         git(&clone, &["switch", "--quiet", "-c", "work", "--track", "origin/main"]);
         std::fs::write(clone.join("a.txt"), "Hello\n").unwrap();
-        std::fs::write(clone.join("b.txt"), "Left out\n").unwrap();
+        std::fs::write(clone.join("AGENTS.md"), "Left out\n").unwrap();
         let first = git(&remote, &["rev-parse", "main"]);
 
         program(
@@ -641,6 +641,7 @@ mod tests {
             "codex",
             concat!(
                 "#!/bin/sh\nout=\"\"; previous=\"\"\n",
+                "ls -A >> \"$0.files\"\n",
                 "for argument in \"$@\"; do [ \"$previous\" = --output-last-message ] && out=\"$argument\"; previous=\"$argument\"; done\n",
                 "[ -z \"$out\" ] && { echo '[]'; exit 0; }\n",
                 "prompt=$(cat); printf '%s\\n----\\n' \"$prompt\" >> \"$0.prompts\"\n",
@@ -696,9 +697,10 @@ mod tests {
         assert_eq!(git(&remote, &["rev-parse", "main"]), first, "the push went to main");
         assert_eq!(git(&remote, &["log", "-1", "--format=%s", "work"]), "Add the greeting");
         assert_eq!(git(&remote, &["ls-tree", "--name-only", "work"]), "README.md\na.txt");
-        assert_eq!(git(&clone, &["status", "--porcelain"]), "?? b.txt");
+        assert_eq!(git(&clone, &["status", "--porcelain"]), "?? AGENTS.md");
         let prompts = std::fs::read_to_string(bin.join("codex.prompts")).unwrap();
         assert!(prompts.contains("+Hello") && !prompts.contains("Left out"), "{prompts}");
+        assert!(std::fs::read(bin.join("codex.files")).unwrap().is_empty());
         let asked = std::fs::read_to_string(bin.join("gh.log")).unwrap();
         let created: Vec<&str> = asked.lines().filter(|line| line.starts_with("pr create")).collect();
         assert_eq!(created.len(), 1, "{asked}");
