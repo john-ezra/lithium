@@ -13,6 +13,10 @@ use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
+    pub fn configure_agents(&self, action: crate::data::Configure) -> Ticket {
+        self.ask_group(MachinesRequest::Configure { action })
+    }
+
     pub fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
         self.ask_group(MachinesRequest::Startup { machine, enabled })
     }

@@ -3,6 +3,7 @@
 //! it, nor what only finds the daemon on this machine.
 
 pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
+pub use lithium_protocol::configuration::{AgentFolder, Configuration, Configure};
 pub use lithium_protocol::machines::{
     Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
     UnusedCode,

@@ -33,6 +33,7 @@
 //!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
 //!   request with nothing changed.
 
+use crate::configuration::{Configuration, Configure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -114,6 +115,8 @@ pub enum ConnectionHello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    /// The source directory belongs to the local daemon.
+    Configure { action: Configure },
     /// Read with None or set the named machine's startup at login. No running daemon is stopped.
     Startup { machine: Option<String>, enabled: Option<bool> },
     /// A machine manages its own release. None names this machine.
@@ -161,6 +164,9 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Configuration {
+        status: Configuration,
+    },
     Startup {
         enabled: bool,
         uses_linger: bool,

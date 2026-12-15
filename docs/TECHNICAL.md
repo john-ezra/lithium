@@ -179,12 +179,14 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
 
 ```
 ~/.lithium/
+  agents/                optional default folder for agent instructions, skills and supporting documents
   userdata/              the state directory, private to the user
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
+    agent-configuration.json  the chosen source folder and instructions
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -217,6 +219,14 @@ Each program's log is its standard error. Neither writes conversation content th
 | `VISUAL`, `EDITOR` | The editor a file named in a thread opens in, the first of them that is set, else `vi`. The interface gives it `+<line>` and the file's path, as `less` does, and hands it the terminal until it ends. |
 
 A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says. The interface takes `VISUAL` and `EDITOR` from the shell it runs in.
+
+## Agent configuration
+
+Open Settings (Alt+,) and choose Agent configuration on the machine where you edit your files. Create configuration adds `AGENTS.md`, `skills/` and `docs/` under `$LITHIUM_HOME/agents` (normally `~/.lithium/agents`). Existing files stay intact. Use existing folder takes an absolute path or a path beginning with `~/`. It reads the directory in place.
+
+Choose a top-level Markdown file for shared instructions. Lithium initially selects `GLOBAL-AGENTS.md` if present, then `AGENTS.md` if present. Select the same file again to clear it. Edit instructions opens the selected file in your editor. Each skill lives in `skills/<name>/SKILL.md`. Select a skill to edit it. Refresh lists changes to the folder. The list skips hidden entries and symbolic links.
+
+To move the source, move the folder yourself and choose Change folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
 
 ## Skills loaded
 

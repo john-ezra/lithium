@@ -226,3 +226,24 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     let member = &target.list().await[0];
     assert!(!member.connected && member.last_connected.is_none());
 }
+
+#[tokio::test]
+async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
+    use lithium_protocol::configuration::Configure;
+    let daemon = Daemon::new();
+    let folder = daemon.directory.beside("instructions");
+    let moved = daemon.directory.beside("moved");
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["AGENTS.md", "personal.md"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let configure = async |action| match daemon.ask(MachinesRequest::Configure { action }).await {
+        MachinesAnswer::Configuration { status } => status.source.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    configure(Configure::Use(folder.display().to_string())).await;
+    configure(Configure::Instructions(Some("personal.md".into()))).await;
+    std::fs::rename(folder, &moved).unwrap();
+    let now = configure(Configure::Use(moved.display().to_string())).await;
+    assert_eq!(now.instructions.as_deref(), Some("personal.md"));
+}

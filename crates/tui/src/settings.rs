@@ -1,4 +1,6 @@
+mod configuration;
 mod updates;
+use configuration::{Action as ConfigAction, AgentSettings};
 
 use crate::accounts::provider_name;
 use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
@@ -35,6 +37,7 @@ pub enum Section {
     Updates,
     Keybindings,
     Providers,
+    Configuration,
     Threads,
     ScheduledTasks,
     Projects,
@@ -45,7 +48,7 @@ pub enum Section {
 
 const GROUPS: [(Option<&str>, &[Section]); 5] = [
     (None, &[Section::General, Section::Updates, Section::Keybindings]),
-    (Some("Agents"), &[Section::Providers, Section::Threads, Section::ScheduledTasks]),
+    (Some("Agents"), &[Section::Providers, Section::Configuration, Section::Threads, Section::ScheduledTasks]),
     (Some("Code"), &[Section::Projects, Section::SourceControl]),
     (Some("Connections"), &[Section::Environments]),
     (None, &[Section::Archive]),
@@ -71,6 +74,7 @@ impl Section {
             Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
+            Section::Configuration => "Agent configuration",
             Section::Threads => "Threads",
             Section::ScheduledTasks => "Scheduled tasks",
             Section::Projects => "Projects",
@@ -85,6 +89,7 @@ impl Section {
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
             Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Every key",
+            Section::Configuration => "Shared instructions and skills",
             Section::Providers => "Providers by machine, launch options and text generation",
             Section::Threads => "Permissions for new threads",
             Section::ScheduledTasks => "Prompts that run on a schedule",
@@ -121,6 +126,7 @@ impl Section {
             ],
             Section::Updates => &["update channel", "stable", "dev", "version"],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
+            Section::Configuration => &["instructions", "skills", "AGENTS.md", "CLAUDE.md", "GEMINI.md"],
             Section::Providers => &[
                 "enable",
                 "disable",
@@ -162,7 +168,12 @@ impl Section {
             Section::SourceControl => Some(SeparatePage::Linear),
             Section::Environments => Some(SeparatePage::Machines),
             Section::Archive => Some(SeparatePage::Archived),
-            Section::General | Section::Updates | Section::Providers | Section::Threads | Section::Projects => None,
+            Section::General
+            | Section::Configuration
+            | Section::Updates
+            | Section::Providers
+            | Section::Threads
+            | Section::Projects => None,
         }
     }
 
@@ -178,6 +189,7 @@ pub enum Act {
     Visibility(Visibility),
     LoadedSkills(bool),
     Manage(Manage),
+    Configure(ConfigAction),
     Readable(bool),
     EveryProject(bool),
     Provider(Machine, usize),
@@ -205,6 +217,7 @@ impl Act {
             Act::Theme(_)
             | Act::Notify(_)
             | Act::Visibility(_)
+            | Act::Configure(_)
             | Act::Manage(_)
             | Act::LoadedSkills(_)
             | Act::Readable(_)
@@ -314,6 +327,7 @@ pub struct Settings {
     keys: Text,
     pub named: KeysLine,
     pub updates: Updates,
+    pub configuration: AgentSettings,
     page: Option<Section>,
     at: Section,
     cursor: Option<Act>,
@@ -353,6 +367,7 @@ impl Settings {
             keys,
             named,
             updates: Updates::default(),
+            configuration: AgentSettings::default(),
             page: None,
             at: Section::General,
             cursor: None,
@@ -372,6 +387,7 @@ impl Settings {
 
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
+        self.configuration.input = None;
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
         self.said = None;
         self.window.to_first();
@@ -384,6 +400,9 @@ impl Settings {
         }
         (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
+        if section == Section::Configuration {
+            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Refresh)));
+        }
         (section == Section::Updates && self.updates.refresh_on_entry())
             .then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
     }
@@ -417,6 +436,9 @@ impl Settings {
             return None;
         }
         self.said = None;
+        if self.configuration.input.is_some() {
+            return self.configuration.typed(key, back);
+        }
         if let Some(asking) = self.asking.take() {
             if key.matches("ctrl+y") && !asking.armed.get() {
                 self.tell(match asking.act {
@@ -590,6 +612,11 @@ impl Settings {
             ),
             (Some(_), Some(Act::MakeHome { .. })) => self.named.asked(app, HOME_KEYS, usize::from(width)),
             (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
+            (None, _) if self.configuration.input.is_some() => self.named.row(
+                app,
+                vec![Hint::own("enter", "use folder"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
+                usize::from(width),
+            ),
             (None, _) => self.named.row(app, hints.collect(), usize::from(width)),
         });
         let drawn: Vec<ChooserLine> = lines
@@ -674,6 +701,7 @@ impl Settings {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
             }
+            Some(Section::Configuration) => self.configuration.lines(app, &mut lines, inside),
             Some(Section::Updates) => {
                 let confirming_all =
                     matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
@@ -830,6 +858,13 @@ impl Dialog for Settings {
         }
     }
 
+    fn paste(&mut self, _app: &App, text: &str) -> DialogOutcome {
+        if let Some(path) = &mut self.configuration.input {
+            path.extend(text.chars().filter(|c| !c.is_control()));
+        }
+        DialogOutcome::Took
+    }
+
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
         self.put(mark);
@@ -957,7 +992,7 @@ impl Feature for Settings {
             }
             return;
         }
-        if self.updates.heard(ticket, &answer, cx) {
+        if self.configuration.heard(app, ticket, &answer) || self.updates.heard(ticket, &answer, cx) {
             return;
         }
         let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {

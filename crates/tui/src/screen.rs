@@ -2928,6 +2928,12 @@ impl Screen {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
             }
+            Act::Configure(action) => {
+                self.drive(app, DialogKind::Settings, |dialogs, around| {
+                    dialogs.settings.configuration.run(app, action, around);
+                    DialogOutcome::Took
+                });
+            }
             Act::Manage(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
                     dialogs.settings.updates.run(app, action, around);

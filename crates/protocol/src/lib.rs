@@ -25,6 +25,7 @@ mod allows;
 mod attachment;
 mod browse;
 mod choice;
+pub mod configuration;
 mod diff;
 mod frame;
 mod git;
