@@ -15,6 +15,7 @@ pub(crate) use api::{Api, Reason, Refusal};
 
 use crate::projects::now;
 use lithium_protocol::ProjectRepository;
+use lithium_protocol::machines::{RECOVERED_REMOVAL, latest_group_time};
 use lithium_protocol::{Binding, LinearStatus, ProjectId, Team};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +78,32 @@ fn next(stamp: u64) -> u64 {
 }
 
 impl Shared {
+    fn valid_timestamps(&self) -> bool {
+        let latest = latest_group_time().as_millis();
+        [self.stamp, self.reset]
+            .into_iter()
+            .chain(self.repositories.values().map(|choice| choice.stamp))
+            .all(|stamp| u128::from(stamp) <= latest)
+    }
+
+    // Earlier daemons could persist impossible times. Leave a suspect key inactive like a legacy
+    // conflict, and keep a disconnect or a cleared selection ahead of stale copies.
+    fn repair_timestamps(&mut self) {
+        let latest = latest_group_time().as_millis();
+        let removed = RECOVERED_REMOVAL.as_millis() as u64;
+        if u128::from(self.stamp) > latest {
+            self.stamp = if self.key.is_none() { removed } else { CONFLICT };
+        }
+        if u128::from(self.reset) > latest {
+            self.reset = self.stamp;
+        }
+        for choice in self.repositories.values_mut() {
+            if u128::from(choice.stamp) > latest {
+                choice.stamp = if choice.teams.is_empty() { removed } else { LEGACY };
+            }
+        }
+    }
+
     fn generation(&self) -> (u64, bool, &Option<String>) {
         (self.stamp, self.key.is_none(), &self.key)
     }
@@ -176,11 +203,18 @@ impl Linear {
             Err(_) => return Err(unreadable()),
             Ok(bytes) => bytes,
         };
-        let kept: LinearFile = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
-        (kept.format == FORMAT && matches!(kept.version, 1 | VERSION)).then_some(kept).ok_or_else(unreadable)
+        let mut kept: LinearFile = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
+        if kept.format != FORMAT || !matches!(kept.version, 1 | VERSION) {
+            return Err(unreadable());
+        }
+        kept.shared.repair_timestamps();
+        Ok(kept)
     }
 
     fn write(&self, kept: &LinearFile) -> Result<(), String> {
+        if !kept.shared.valid_timestamps() {
+            return Err("The Linear change is too far ahead of this machine's clock.".to_owned());
+        }
         crate::store::replace(&self.file, &lithium_protocol::encode(kept))
             .map_err(|_| "The credential could not be stored.".to_owned())
     }
@@ -215,6 +249,9 @@ impl Linear {
     }
 
     pub(crate) fn merge(&self, other: Shared) -> Result<bool, String> {
+        if !other.valid_timestamps() {
+            return Ok(false);
+        }
         let _writing = self.writing.lock().expect("the file's writer is consistent");
         let mut kept = self.read()?;
         if kept.shared.stamp == CONFLICT && other.stamp <= CONFLICT {
@@ -364,4 +401,14 @@ fn probed(viewer: &Value) -> LinearStatus {
             .collect(),
         bindings: Vec::new(),
     }
+}
+
+#[test]
+fn an_impossible_group_time_cannot_replace_the_active_linear_account() {
+    let directory = crate::store::tests::TestDirectory::new();
+    let linear = Linear::new(directory.beside("linear.json"), ENDPOINT.into());
+    let connection = |stamp, key: &str| Shared { stamp, key: Some(key.into()), ..Shared::default() };
+    linear.merge(connection(now(), "original")).unwrap();
+    linear.merge(connection(u64::MAX, "other")).unwrap();
+    assert!(linear.connected(&[]).is_ok_and(|account| account.key == "original"));
 }
