@@ -565,7 +565,9 @@ It runs the daemon's storage through two loads and reports the bytes written to 
 
 ### Following Codex
 
-When you choose Codex for text generation, Lithium runs `codex exec` in an empty temporary folder for titles, branch names, commit messages and pull request text. This requires named permission profiles and tool switches, tested with Codex CLI 0.177.4. If `codex mcp list --json` fails, Lithium stops before sending the prompt because it cannot tell which servers to disable.
+When you choose Codex for text generation, Lithium runs `codex exec` in an empty temporary folder for titles, branch names, commit messages and pull request text. It takes Codex's shell away, switches off hooks, plugins, apps and your MCP servers, and names a permission profile that denies every file and the network. Codex still hands its models a JavaScript tool, a wait, a sleep and a message tool, which that profile leaves with nothing to read or change. Your own `AGENTS.md` in Codex's home folder still applies, and a `$name` in the text still brings in a skill of yours by that name.
+
+The switches are in `crates/daemon/src/writer/codex.rs`, tested with Codex CLI 0.177.4. Codex refuses to start on a feature name it does not know, so when a release retires one, text generation fails with Codex's own error until the name is removed there, rather than running with a tool left on. If `codex mcp list --json` fails, Lithium stops before sending the prompt because it cannot tell which servers to disable.
 
 ```sh
 bin/codex-schema

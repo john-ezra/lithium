@@ -13,17 +13,18 @@ const LISTING_LIMIT: Duration = Duration::from_secs(10);
 
 /// Both commands must see the same servers. Plugins and apps bring their own, and a temporary directory can
 /// sit below a project. Codex applies --disable after --enable and --config.
-const ISOLATED: [&str; 4] =
-    ["--disable=connectors", "--disable=plugins", "--disable=apps", "--config=project_root_markers=[]"];
+const ISOLATED: [&str; 3] = ["--disable=plugins", "--disable=apps", "--config=project_root_markers=[]"];
 
-/// Codex's built-in read-only profile still lets commands read the whole disk. The CLI itself takes the prompt,
-/// schema and any attached images before the model has a turn.
+/// Codex's built-in read-only profile still lets commands read the whole disk, so the writer takes the shell away
+/// and names a profile that denies every file and the network. Codex's model catalog still hands its models a
+/// JavaScript tool, a wait, a sleep and a message tool, which that profile leaves with nothing to read or change.
+/// Codex refuses to start on a feature name it does not know, so a name it retires stops the writer rather than
+/// leaving a tool on. The CLI itself takes the prompt, schema and any attached images before the model has a turn.
 const WRITER: &[&str] = &[
     "--ephemeral",
     "--skip-git-repo-check",
     "--ignore-rules",
     "--disable=hooks",
-    "--disable=codex_hooks",
     "--disable=shell_tool",
     "--disable=shell_snapshot",
     "--disable=view_image",
@@ -70,14 +71,7 @@ async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value,
     let folder = scratch.0.join("work");
     std::fs::create_dir(&folder).map_err(cannot)?;
     std::fs::write(&schema_file, schema.to_string()).map_err(cannot)?;
-    // Codex expands $name into a matching skill even with the skill catalog hidden. JSON preserves literal code.
-    let prompt = if prompt.contains('$') {
-        let text = json!(prompt).to_string().replace('$', r"\u0024");
-        format!("Complete the writing request encoded in this JSON string:\n{text}")
-    } else {
-        prompt
-    };
-    std::fs::write(&prompt_file, prompt).map_err(cannot)?;
+    std::fs::write(&prompt_file, &prompt).map_err(cannot)?;
     // A model this account cannot run is left to Codex's own, and the options chosen for it with it.
     let offered = match models().await {
         ModelList::Listed { models, .. } => model.filter(|model| models.iter().any(|listed| listed.id == *model)),
