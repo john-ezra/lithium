@@ -314,7 +314,6 @@ mod tests {
             prompt: "Name it.".to_owned(),
             schema: serde_json::json!({}),
             images: Vec::new(),
-            apart: false,
             model: None,
             options: Options::new(),
             models: unlisted,

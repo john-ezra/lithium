@@ -312,8 +312,7 @@ impl Claude {
                 let Some(here) = here else {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
-                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-                let options = match claude.agent(&here, Conversation::New).options(&on, None) {
+                let options = match claude.lookup(&here) {
                     Ok(options) => options,
                     Err(reason) => return unlisted(&reason),
                 };
@@ -343,18 +342,25 @@ impl Claude {
         })
     }
 
-    async fn limits(&self) -> Option<Vec<Limit>> {
-        let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some())?;
+    /// Even asking which commands exist starts a session. No lookup needs to run hooks or connect to tool servers.
+    fn lookup(&self, folder: &Path) -> Result<Value, String> {
         let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-        let mut options = self.agent(&here, Conversation::New).options(&on, None).ok()?;
+        let mut options = self.agent(folder, Conversation::New).options(&on, None)?;
         options["persistSession"] = json!(false);
-        options["settings"] = json!({"disableAllHooks": true});
+        // The SDK's settings option replaces a preset's --settings, which can choose the user's endpoint.
+        options["managedSettings"] = json!({"disableAllHooks": true});
         options["mcpServers"] = json!({});
         options["strictMcpConfig"] = json!(true);
         if let Some(environment) = options["env"].as_object_mut() {
             // Claude Code finds the claude.ai account's tool servers apart from any setting.
             environment.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), json!("false"));
         }
+        Ok(options)
+    }
+
+    async fn limits(&self) -> Option<Vec<Limit>> {
+        let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some())?;
+        let options = self.lookup(&here).ok()?;
         let adapter = (self.launch)(None, None).await.ok()?;
         let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
         kept.adapter.send(&options);
@@ -369,8 +375,7 @@ impl Claude {
         Arc::new(move |folder: &Path| {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
-                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-                let options = match claude.agent(&folder, Conversation::New).options(&on, None) {
+                let options = match claude.lookup(&folder) {
                     Ok(options) => options,
                     Err(reason) => return CommandList::Unavailable { reason },
                 };
@@ -891,9 +896,9 @@ impl ClaudeAgent {
         let mut options = json!({
             "cwd": self.folder,
             "includePartialMessages": true,
-            // As `claude` itself behaves in the folder.
             "systemPrompt": {"type": "preset", "preset": "claude_code", "append": appended},
-            "settingSources": ["user", "project", "local"],
+            // The SDK skips the folder trust prompt shown by interactive Claude Code.
+            "settingSources": launch::sources(&setup.arguments),
             // Claude Code asks, through the adapter's permission callback, before whatever its settings and its mode do
             // not allow, and puts its questions to the user there too.
             "permissionMode": on.mode,

@@ -26,8 +26,6 @@ pub struct WriteInput {
     pub schema: Value,
     /// Shown to it only where it takes images.
     pub images: Vec<Attached>,
-    /// Writes in a folder of its own rather than the thread's.
-    pub apart: bool,
     /// `None` for the provider's own default.
     pub model: Option<String>,
     pub options: Options,
@@ -52,7 +50,6 @@ pub(crate) struct WriteRequest {
     pub(crate) prompt: String,
     pub(crate) keys: &'static [(&'static str, Kind)],
     pub(crate) images: Vec<Attached>,
-    pub(crate) apart: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,7 +61,7 @@ pub(crate) enum Kind {
 
 impl WriteRequest {
     pub(crate) fn texts(prompt: String, keys: &'static [(&'static str, Kind)]) -> Self {
-        Self { prompt, keys, images: Vec::new(), apart: false }
+        Self { prompt, keys, images: Vec::new() }
     }
 
     fn schema(&self) -> Value {
@@ -126,7 +123,6 @@ impl Writer {
             prompt: asked.prompt.clone(),
             schema: asked.schema(),
             images: asked.images.clone(),
-            apart: asked.apart,
             model: self.chosen.model.clone(),
             options: self.chosen.options.clone(),
             models: Arc::clone(&self.models),

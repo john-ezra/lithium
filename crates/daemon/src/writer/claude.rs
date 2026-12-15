@@ -35,18 +35,20 @@ async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<V
     if writing.options.get("fastMode").is_some_and(|value| value.id == "on") {
         settings["fastMode"] = json!(true);
     }
-    let settings = settings.to_string();
-    let apart = match writing.apart {
-        true => Some(Scratch::new().map_err(|error| format!("Failed to create title directory: {error}"))?),
-        false => None,
-    };
-    let folder = apart.as_ref().map_or(writing.folder.as_path(), |apart| apart.0.as_path());
+    let settings = [
+        "--setting-sources".to_owned(),
+        launch::sources(arguments).join(","),
+        "--settings".to_owned(),
+        settings.to_string(),
+    ];
     let images = image_blocks(&writing).await;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-    let mut ran = attempt(git, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
+    let folder = scratch.0.join("work");
+    std::fs::create_dir(&folder).map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
+    let mut ran = attempt(git, &folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
-        ran = attempt(git, folder, &scratch.0, &writing, &settings, None).await?;
+        ran = attempt(git, &folder, &scratch.0, &writing, &settings, None).await?;
     }
     if !ran.success {
         let detail = error_result(ran.stdout.trim())
@@ -74,7 +76,7 @@ async fn attempt(
     folder: &Path,
     scratch: &Path,
     writing: &WriteInput,
-    settings: &str,
+    settings: &[String],
     images: Option<&[Value]>,
 ) -> Result<CommandOutput, String> {
     let ran = run(git, folder, scratch, writing, settings, images, true).await?;
@@ -89,7 +91,7 @@ async fn run(
     folder: &Path,
     scratch: &Path,
     writing: &WriteInput,
-    settings: &str,
+    settings: &[String],
     images: Option<&[Value]>,
     no_session: bool,
 ) -> Result<CommandOutput, String> {
@@ -119,7 +121,8 @@ async fn run(
     if let Some(effort) = chosen("effort").filter(|effort| *effort != "default") {
         args.extend(["--effort".into(), effort.to_owned()]);
     }
-    args.extend(["--settings".into(), settings.to_owned(), "--tools".into(), String::new()]);
+    args.extend_from_slice(settings);
+    args.extend(["--tools".into(), String::new()]);
     args.push("--disable-slash-commands".into());
     if no_session {
         args.push(NO_SESSION_PERSISTENCE.into());

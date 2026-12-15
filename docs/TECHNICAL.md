@@ -45,6 +45,8 @@ Turning a provider off stops new work, delegation, model discovery and usage pol
 
 Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
 
+Claude sessions use user settings by default. Lithium excludes the folder’s `.claude/settings.json` and `.claude/settings.local.json`, which can run hooks before your first message. Claude also skips automatic loading of project `CLAUDE.md` files, rules and skills. A preset’s `--setting-sources` can also exclude user settings. Files and plugins you explicitly name in a preset still apply, so use paths you trust. Claude writes titles, branch names, commit messages and pull request text in an empty temporary folder.
+
 #### Upgrading from a version without provider switches
 
 Update the daemon and interface together on each machine. Lithium keeps providers used by local threads, remembered choices, scheduled tasks and an explicitly saved text generation model enabled. A provider stays unavailable while its executable is missing. If you only installed a provider, enable it in Settings.

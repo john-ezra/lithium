@@ -77,7 +77,7 @@ fn options(session: Option<&str>) -> Value {
         "thinking": {"type": "adaptive", "display": "summarized"},
         "settings": {"showThinkingSummaries": true},
         "systemPrompt": {"type": "preset", "preset": "claude_code"},
-        "settingSources": ["user", "project", "local"],
+        "settingSources": ["user"],
         "permissionMode": "bypassPermissions",
         "allowDangerouslySkipPermissions": true,
         "pathToClaudeCodeExecutable": PROGRAM,
@@ -2847,6 +2847,20 @@ async fn selecting_auto_leaves_every_request_claude_passes_back_to_the_user() {
         let answered = &given[0][2];
         assert_eq!((&answered["id"], &answered["result"]["behavior"]), (&json!(2), &json!("deny")));
     }
+}
+
+#[tokio::test]
+async fn listing_commands_before_the_first_turn_never_loads_folder_settings() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let list = |id: u64| vec![json!({"type": "call_result", "id": id, "result": []}).to_string()];
+    let claude = scripted(vec![vec![list(1), list(2)]], given.clone());
+
+    let commands = claude.commander()(Path::new(&temp_folder())).await;
+    assert!(matches!(commands, CommandList::Listed { .. }));
+    let given = given.lock().unwrap();
+    let options = &given[0][0];
+    assert_eq!(options["settingSources"], json!(["user"]));
+    assert_eq!(options["managedSettings"]["disableAllHooks"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]

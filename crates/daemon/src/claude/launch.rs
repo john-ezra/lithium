@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 const TAKING_ANY_VALUE: &[&str] = &["append-system-prompt"];
 
 /// The folders go as the SDK's own options, the text added to the prompt goes in the SDK's prompt, which `claude` would
-/// put in place of its own, and the permission mode is the thread's.
+/// put in place of its own, and Lithium limits the setting sources and chooses the thread's permission mode.
 const NOT_PASSED_ON: &[&str] = &[
     "add-dir",
     "plugin-dir",
     "permission-mode",
+    "setting-sources",
     "dangerously-skip-permissions",
     "append-system-prompt",
     "append-system-prompt-file",
@@ -48,6 +49,15 @@ pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<Str
     };
     let texts: Vec<String> = [file, inline].into_iter().flatten().filter(|text| !text.is_empty()).collect();
     Ok((!texts.is_empty()).then(|| texts.join("\n\n")))
+}
+
+/// A launch preset can further restrict the sources. Omitting the SDK option would load all of them.
+pub(crate) fn sources(arguments: &[String]) -> &'static [&'static str] {
+    match flags(arguments).get("setting-sources") {
+        None => &["user"],
+        Some(Value::String(names)) if names.split(',').any(|name| name.trim() == "user") => &["user"],
+        _ => &[],
+    }
 }
 
 pub(super) fn add(options: &mut Value, arguments: &[String]) {

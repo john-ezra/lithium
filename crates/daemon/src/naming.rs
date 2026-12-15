@@ -137,7 +137,7 @@ async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &Title
     let attached = attachments.iter().filter_map(|attachment| Attached::of(daemon.store(), attachment));
     let attached: Vec<Attached> = attached.collect();
     let prompt = title_prompt(&message, &project.title, previous.as_deref(), &attached);
-    let asked = WriteRequest { prompt, keys: TITLE_KEYS, images: attached, apart: true };
+    let asked = WriteRequest { prompt, keys: TITLE_KEYS, images: attached };
     let written = writer.write(Path::new(&folder), &asked).await?;
     let title = sanitized(written["title"].as_str().unwrap_or_default());
     // Some models answer with the schema's key in place of a title.
@@ -414,8 +414,7 @@ pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
 async fn renamed(naming: &BranchNaming, (text, attachments): FirstMessage) -> Result<String, String> {
     let attached = attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
     let attached: Vec<Attached> = attached.collect();
-    let asked =
-        WriteRequest { prompt: branch_prompt(&text, &attached), keys: BRANCH_KEYS, images: attached, apart: false };
+    let asked = WriteRequest { prompt: branch_prompt(&text, &attached), keys: BRANCH_KEYS, images: attached };
     let writing = naming.writer.write(Path::new(&naming.project), &asked);
     let written = tokio::time::timeout(BRANCH_LIMIT, writing)
         .await
