@@ -4,7 +4,7 @@
 
 Work with Claude Code, Codex, and Antigravity in one terminal interface. Whichever agent you choose, you use the same tools to [review changes](#check-your-agents-work), run commands, and manage pull requests.
 
-![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.png)
+![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)
 
 Agents can delegate work across providers, even on a single machine. Tell Codex, "Ask Claude Code to review your changes before you open a pull request." Claude Code reports back to Codex, and you can follow both conversations side by side.
 
@@ -24,7 +24,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## Check your agent's work
 
-![A conversation and terminal showing lap times beside a diff with a comment on line 16.](docs/CODE-REVIEW.png)
+![A conversation and terminal showing lap times beside a diff with a comment on line 16.](docs/CODE-REVIEW.svg)
 
 - **Diff view.** Press `Alt+C` to see what changed in a single turn or across the whole thread. Compare the old and new code side by side or in one column.
 - **Line comments.** Mark lines in the diff and ask, "What if two samples have the same distance?" Your next message to the agent includes both the question and the code.
