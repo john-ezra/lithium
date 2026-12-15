@@ -37,9 +37,9 @@ pub(super) const DELEGATE: Tool = Tool {
 pub(super) const STATUS: Tool = Tool {
     name: "task_status",
     title: "Read a delegated task",
-    description: "Reads a task this thread delegated: whether it still runs, and once it has ended, its result in \
-                  `summary`. Reading an ended task's result counts as being told of it. Do not call it on a running \
-                  task before its end wakes this thread.",
+    description: "Reads a task this thread delegated, including its current activity and any awaited commands. \
+                  Use for a user asking what is happening or for the result after a wake. Do not poll. Reading an \
+                  ended task's result in `summary` counts as being told of it.",
     input: || {
         json!({
             "type": "object",
@@ -168,7 +168,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             true => Some(wait(&caller, &task, timeout(&arguments, WAIT, LONGEST_WAIT)).await),
             false => None,
         };
-        read(&caller, task.id, waited.is_some_and(|ended| !ended)).await
+        read(&caller, task.id, Reading::Launch { timed_out: waited == Some(false) }).await
     })
 }
 
@@ -180,7 +180,7 @@ async fn wait(caller: &Caller, task: &Task, timeout: Duration) -> bool {
 }
 
 fn status(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
-    Box::pin(async move { read(&caller, task_id(&arguments)?, false).await })
+    Box::pin(async move { read(&caller, task_id(&arguments)?, Reading::Status).await })
 }
 
 fn task_id(arguments: &Map<String, Value>) -> Result<u32, Failure> {
@@ -209,20 +209,46 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     })
 }
 
-async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failure> {
+enum Reading {
+    Launch { timed_out: bool },
+    Status,
+}
+
+async fn read(caller: &Caller, id: u32, reading: Reading) -> Result<Value, Failure> {
     let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
     let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
-    let Some(task) = parent.tasks().get(id) else {
+    let Some(mut task) = parent.tasks().get(id) else {
         return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
     };
-    // A child on another machine is read there, by `thread_read`; its questions and approvals are answered there.
-    let local = task.machine.is_none().then(|| caller.daemon.thread(task.child)).flatten();
-    let child = local.and_then(|child| child.snapshot());
+    // Only an explicit status read reaches the remote machine. Launching already opened the child once.
+    let child = match &task.machine {
+        None => caller.daemon.thread(task.child).and_then(|child| child.snapshot()),
+        Some(machine) if matches!(reading, Reading::Status) && task.ended.is_none() => {
+            let reading = remote::read(&caller.daemon.machines, machine, task.child);
+            let answer = tokio::time::timeout(Duration::from_secs(5), reading).await;
+            // A final result delivered during the read takes precedence over the snapshot or a lost link.
+            task = parent.tasks().get(id).ok_or_else(gone)?;
+            match answer {
+                _ if task.ended.is_some() => None,
+                Ok(Ok(child)) => Some(child),
+                Ok(Err(refused)) => return Err(Failure { code: refused.code, message: refused.message }),
+                Err(_) => {
+                    return Err(Failure {
+                        code: "timeout",
+                        message: "Could not confirm the remote task's current activity.".into(),
+                    });
+                }
+            }
+        }
+        Some(_) => None,
+    };
     let open = |kind| {
         let open = |item: &&lithium_protocol::Item| item.kind == kind && item.state == ItemState::Open;
         child.as_ref().and_then(|child| child.items.iter().find(open).map(|item| item.id.0))
     };
-    let (question, approval) = (open(ItemKind::Question), open(ItemKind::PermissionRequest));
+    // A remote request id could name a different approval here.
+    let (question, approval) =
+        (open(ItemKind::Question), open(ItemKind::PermissionRequest).filter(|_| task.machine.is_none()));
     let (status, work, summary) = match &task.ended {
         Some(ended) => {
             parent.tasks().deliver(id);
@@ -234,14 +260,19 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
             let state = child.map(|child| child.state());
             let starting = child.is_some_and(|child| child.items.is_empty());
             let status = match state {
-                Some(ThreadState::Asking) => "waiting",
+                Some(ThreadState::Asking | ThreadState::Waiting) => "waiting",
                 _ if starting => "starting",
                 _ => "running",
             };
-            let waits_for_children = child.is_some_and(|child| {
-                child.running_turn.is_none() && child.waiting.is_empty() && !child.tasks.is_empty()
-            });
-            (status, if waits_for_children { "waiting_for_children" } else { "working" }, None)
+            let work = match state {
+                Some(ThreadState::Asking) => "waiting_for_input",
+                Some(ThreadState::Waiting) if child.is_some_and(|c| c.running_turn.is_some()) => "waiting_for_thread",
+                Some(ThreadState::Waiting) if child.is_some_and(|c| c.awaits_a_command()) => "waiting_for_command",
+                Some(ThreadState::Waiting) => "waiting_for_children",
+                _ if starting => "starting",
+                _ => "working",
+            };
+            (status, work, None)
         }
     };
     let selection = task.selection.as_ref();
@@ -252,6 +283,8 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
         "title": task.title,
         "status": status,
         "workState": work,
+        "activity": child.as_ref().map(|c| c.activity()),
+        "activityCurrent": child.is_some(),
         "agent": task.agent,
         "model": selection.and_then(|selection| selection.model.as_ref()),
         "executedModel": child.as_ref().and_then(|child| child.settings.model.as_deref()),
@@ -260,7 +293,7 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
         "summary": summary,
         "hasPendingQuestion": question.is_some(),
         "pendingApproval": approval.map(|item| json!({"requestId": item})),
-        "waitTimedOut": timed_out,
+        "waitTimedOut": matches!(reading, Reading::Launch { timed_out: true }),
     });
     if task.ended.is_none() {
         said["next"] = json!(NEXT);

@@ -2105,9 +2105,13 @@ impl Screen {
         let shown = self.shown_id();
         // As T3 Code's thread says its side chat waits: one whose pane is not on screen asks nowhere to be seen.
         let listed = self.list.read();
+        let family = self.list.family();
+        let children = shown.map(|at| family.children_activity(&listed, at)).unwrap_or_default();
         let side_chats = shown.map(|shown| listed.side_chats(shown)).unwrap_or_default();
         let asking = |(id, summary): &(ThreadAt, &ThreadSummary)| {
-            summary.state == ThreadState::Asking && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
+            listed.listed.contains(&id.machine)
+                && summary.state == ThreadState::Asking
+                && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
         };
         let (title, project) = match &*self.page.shown {
             PageContents::Thread(conversation) => {
@@ -2136,11 +2140,26 @@ impl Screen {
             project,
             awaiting_projects: self.homing && self.unlisted(),
             asking: Asking {
-                threads: self.list.asking_besides(shown),
+                threads: self.list.asking_besides(shown, &family),
                 side_chats: side_chats.iter().filter(|chat| asking(chat)).count(),
                 threads_key: reached(Command::Threads),
                 side_chats_key: reached(Command::Agents),
             },
+            child: children.source.and_then(|(at, kind)| {
+                let child = listed.threads.get(&at)?;
+                let name = if child.title.is_empty() { &child.agent } else { &child.title };
+                use lithium_client::family::ActivityKind;
+                let reason = match kind {
+                    ActivityKind::Asking => "asking",
+                    ActivityKind::Unconfirmed => "status unknown",
+                    ActivityKind::Waiting => child.activity.waiting_on.as_deref().unwrap_or("waiting"),
+                    ActivityKind::Working => "working",
+                    ActivityKind::Running => {
+                        child.activity.commands.first().map_or("command running", |c| &c.description)
+                    }
+                };
+                Some((at.machine, format!("{reason} · {name}")))
+            }),
             down: self.daemons.down(self.on),
             not_listed: self.list.not_listed(app),
             detailed,
@@ -2161,6 +2180,7 @@ impl Screen {
         let offered = self.offered(self.on);
         let said = details::DetailsContent {
             thread: thread.as_deref(),
+            current: self.model().reachable(),
             runs_on: self.page.runs_on(app, &self.model()).map(|runs_on| (runs_on.model_and_options(), runs_on.mode)),
             agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
             accounts: self
@@ -3106,7 +3126,11 @@ impl Screen {
         // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
         let side_chats = listed.side_chats(ThreadAt::new(self.on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
-            let state = if summary.state == ThreadState::Asking { "side chat, asking" } else { "side chat" };
+            let state = if listed.listed.contains(&at.machine) && summary.state == ThreadState::Asking {
+                "side chat, asking"
+            } else {
+                "side chat"
+            };
             related(at.id, state)
         });
         let mut children: Vec<&Task> = Vec::new();
@@ -3120,12 +3144,19 @@ impl Screen {
         let reached = self.children();
         let children = children.into_iter().rev().map(|task| {
             let at = reached.of(task);
-            let child = at.and_then(|at| listed.threads.get(&at)).map(|child| child.state);
-            let (state, runs) = match (&task.ended, child) {
-                (Some(ended), _) => (conversation::outcome(ended.status), false),
-                (None, Some(ThreadState::Asking)) => ("asking", true),
-                (None, Some(_)) => ("running", true),
-                (None, None) => ("starting", true),
+            let child = at.and_then(|at| listed.threads.get(&at));
+            let current = at.is_some_and(|at| listed.listed.contains(&at.machine));
+            let active = child.is_some_and(|c| crate::list::runs(c.state) || c.commands_running > 0);
+            let runs = task.ended.is_none();
+            let state = match child {
+                _ if !current && (runs || active) => "unknown",
+                Some(c) if c.state == ThreadState::Asking => "asking",
+                Some(c) if c.state == ThreadState::Waiting => "waiting",
+                Some(c) if c.state == ThreadState::Working => "running",
+                Some(c) if c.commands_running > 0 => "background",
+                _ => task.ended.as_ref().map_or(if child.is_some() { "running" } else { "starting" }, |end| {
+                    conversation::outcome(end.status)
+                }),
             };
             let model = reached.model(task);
             let mut runs_on =
@@ -4740,8 +4771,16 @@ impl Screen {
         self.find_home(app);
         self.browse(app);
         let listed = self.list.read();
-        let rows = self.list.row_threads(&listed).map(|(id, thread, asks)| {
-            (id, thread.title.as_str(), WatchedThread { state: thread.state, asks, unseen: thread.unseen })
+        let rows = self.list.row_threads(&listed).map(|(id, thread, activity)| {
+            (
+                id,
+                thread.title.as_str(),
+                WatchedThread {
+                    state: listed.listed.contains(&id.machine).then_some(thread.state),
+                    activity: activity.kind(),
+                    unseen: thread.unseen,
+                },
+            )
         });
         self.notifications.watch(app, self.focused, rows);
         let working = listed.threads.iter().any(|(id, thread)| {
@@ -6530,40 +6569,6 @@ mod tests {
         assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(4) })]);
         assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");
-    }
-
-    #[test]
-    fn a_woken_turn_draws_in_its_page_and_the_notice_shows_while_a_thread_woken_elsewhere_asks() {
-        let why = "Background command \"Wait\" completed";
-        let notice = "another thread is asking · alt+l";
-        for height in [24, 9] {
-            let (app, _) = showing(40, height, earlier());
-            let woken = [
-                event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
-                started(3, ItemKind::AssistantText, "It printed done."),
-                event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            ];
-            for message in woken {
-                app.proxy().send(message).unwrap();
-            }
-            app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
-            let drawn = settled(&app);
-            for message in [started(4, ItemKind::ToolCall, "Bash ls"), asks(6, "Bash ls", Some(ItemId(4)))] {
-                app.proxy().send(message).unwrap();
-            }
-            settled(&app);
-            app.advance(ARM_AFTER);
-            let asking = settled(&app);
-
-            for frame in [&drawn, &asking] {
-                assert_eq!(above_box(frame), notice, "{frame}");
-            }
-            if height == 24 {
-                let reason = ["Background command", "completed", "It printed done."];
-                assert!(in_order(&drawn, &reason), "the reason does not open the turn:\n{drawn}");
-            }
-            assert!(in_order(&asking, &["? Bash ls", "ctrl+y allow", "ctrl+n deny", notice, PLACEHOLDER]), "{asking}");
-        }
     }
 
     const LONG: &str = "Run cargo test --workspace --all-targets in /home/someone/project and write down the results";

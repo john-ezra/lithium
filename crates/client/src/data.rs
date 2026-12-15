@@ -2,6 +2,7 @@
 //! app may name is decided in one place; the daemons' requests, messages, events, framing, and version are not among
 //! it, nor what only finds the daemon on this machine.
 
+pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
 pub use lithium_protocol::machines::{
     Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
     UnusedCode,

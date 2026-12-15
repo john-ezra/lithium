@@ -1086,6 +1086,10 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         pull_request: None,
         tasks_running: 0,
         commands_running: 0,
+        activity: Box::new(lithium_protocol::activity::ThreadActivity {
+            input: (state == ThreadState::Asking).then_some(lithium_protocol::activity::InputNeeded::Permission),
+            ..Default::default()
+        }),
         remote_children: Vec::new(),
         active: None,
         allowed: listed_allows(state),
@@ -1641,9 +1645,13 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
     use ThreadState::{Asking, Failed, Idle, Working};
     assert_eq!(states, [Idle, Failed, Asking, Working], "the first run did not leave each state: {before:#?}");
     let stopped_in = |summary: &ThreadSummary| match summary.state {
-        Asking | Working => {
-            ThreadSummary { state: Failed, unseen: true, allowed: listed_allows(Failed), ..summary.clone() }
-        }
+        Asking | Working => ThreadSummary {
+            state: Failed,
+            unseen: true,
+            activity: Default::default(),
+            allowed: listed_allows(Failed),
+            ..summary.clone()
+        },
         _ => summary.clone(),
     };
     assert_eq!(after, before.iter().map(stopped_in).collect::<Vec<_>>());

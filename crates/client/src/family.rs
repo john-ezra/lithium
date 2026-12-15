@@ -3,7 +3,8 @@
 //! hidden where the parent's view of its agents cannot open it.
 
 use crate::machine::{Machines, ThreadAt};
-use lithium_protocol::ThreadSummary;
+use crate::thread_list::ThreadList;
+use lithium_protocol::{ThreadState, ThreadSummary};
 use std::collections::HashMap;
 
 /// A child is under its parent wherever the parent shows, but for one archived while its parent is not: the archive
@@ -64,5 +65,109 @@ impl Family {
             next.extend(self.children(at));
         }
         members
+    }
+}
+
+/// What the client can confirm for a grouped row. A thread's own state still describes its agent alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    pub tasks: u32,
+    pub commands: u32,
+    pub source: Option<(ThreadAt, ActivityKind)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActivityKind {
+    Running,
+    Working,
+    Waiting,
+    Unconfirmed,
+    Asking,
+}
+
+impl Activity {
+    pub fn kind(&self) -> Option<ActivityKind> {
+        self.source.map(|(_, kind)| kind)
+    }
+
+    fn include(&mut self, at: ThreadAt, thread: &ThreadSummary, current: bool) {
+        use ActivityKind::*;
+        let kind = match thread.state {
+            ThreadState::Asking => Some(Asking),
+            ThreadState::Waiting => Some(Waiting),
+            ThreadState::Working => Some(Working),
+            _ if thread.tasks_running > 0 => Some(Waiting),
+            _ if thread.commands_running > 0 => Some(Running),
+            _ => None,
+        };
+        if current {
+            self.tasks += thread.tasks_running;
+            self.commands += thread.commands_running;
+        }
+        let Some(kind) = kind.map(|kind| if current { kind } else { Unconfirmed }) else { return };
+        // Stable even when two machines report work of the same urgency in a different order.
+        let rank = |at: ThreadAt, kind| (kind, at.machine, at.id.0);
+        if self.source.is_none_or(|(other, before)| rank(at, kind) > rank(other, before)) {
+            self.source = Some((at, kind));
+        }
+    }
+}
+
+impl Family {
+    pub fn activity(&self, list: &ThreadList, top: ThreadAt) -> Activity {
+        let mut activity = Activity::default();
+        self.collect(list, top, &mut activity);
+        activity
+    }
+
+    pub fn children_activity(&self, list: &ThreadList, top: ThreadAt) -> Activity {
+        let mut activity = Activity::default();
+        for child in self.children(top) {
+            self.collect(list, *child, &mut activity);
+        }
+        activity
+    }
+
+    fn collect(&self, list: &ThreadList, at: ThreadAt, activity: &mut Activity) {
+        if let Some(thread) = list.threads.get(&at) {
+            activity.include(at, thread, list.listed.contains(&at.machine));
+        }
+        for child in self.children(at) {
+            self.collect(list, *child, activity);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{Linked, Machine};
+    use lithium_protocol::{RemoteChild, Thread, ThreadId};
+
+    #[test]
+    fn a_grouped_command_and_question_are_current_only_on_the_connection_that_reported_them() {
+        let machines = Machines::new(vec![Linked::both("build")]);
+        let id = ThreadId(1);
+        let top = ThreadAt::new(Machine::HERE, id);
+        let far = machines.named("build").unwrap();
+        let child = ThreadAt::new(far, id);
+        let mut list = ThreadList::default();
+        let mut parent = Thread::new(id, "test", "/").summary();
+        parent.unseen = true;
+        parent.remote_children.push(RemoteChild { machine: "build".into(), thread: id });
+        list.replace(top.machine, &[], &[parent]);
+        let mut job = Thread::new(id, "test", "/").summary();
+        job.commands_running = 1;
+        list.replace(far, &[], &[job.clone()]);
+        let activity = |list: &ThreadList| Family::of(&list.threads, &machines).activity(list, top);
+        assert_eq!(activity(&list).source, Some((child, ActivityKind::Running)));
+        job.state = ThreadState::Asking;
+        list.list(far, &job);
+        assert_eq!(activity(&list).kind(), Some(ActivityKind::Asking));
+        list.dropped(far);
+        assert_eq!(activity(&list).kind(), Some(ActivityKind::Unconfirmed));
+        assert_eq!(activity(&list).commands, 0);
+        list.replace(far, &[], &[Thread::new(id, "test", "/").summary()]);
+        assert_eq!(activity(&list), Activity::default());
     }
 }

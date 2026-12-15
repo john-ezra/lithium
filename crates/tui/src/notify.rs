@@ -4,6 +4,7 @@
 
 use crate::fit::one_line;
 use lithium_client::data::ThreadState;
+use lithium_client::family::ActivityKind;
 use lithium_client::machine::ThreadAt;
 use opentui::native::CapabilityFlags;
 use opentui::prelude::*;
@@ -56,15 +57,16 @@ impl Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchedThread {
-    pub state: ThreadState,
+    pub state: Option<ThreadState>,
     /// Includes a thread under it.
-    pub asks: bool,
+    pub activity: Option<ActivityKind>,
     pub unseen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyReason {
     Completed,
+    Reply,
     Failed,
     Input,
 }
@@ -73,17 +75,24 @@ impl NotifyReason {
     pub fn title(self) -> &'static str {
         match self {
             NotifyReason::Completed => "Thread completed",
+            NotifyReason::Reply => "Reply ready",
             NotifyReason::Failed => "Thread failed",
             NotifyReason::Input => "Input needed",
         }
     }
 
     fn between(before: WatchedThread, now: WatchedThread) -> Option<Self> {
-        let ran = crate::list::runs(before.state);
+        let ran = before.state.is_some_and(crate::list::runs);
         match () {
-            () if now.asks && !before.asks => Some(NotifyReason::Input),
-            () if now.state == ThreadState::Failed && before.state != ThreadState::Failed => Some(NotifyReason::Failed),
-            () if ran && now.state == ThreadState::Idle && now.unseen => Some(NotifyReason::Completed),
+            () if now.activity == Some(ActivityKind::Asking) && before.activity != now.activity => {
+                Some(NotifyReason::Input)
+            }
+            () if now.state == Some(ThreadState::Failed) && before.state.is_some_and(|s| s != ThreadState::Failed) => {
+                Some(NotifyReason::Failed)
+            }
+            () if ran && now.state == Some(ThreadState::Idle) && now.unseen => {
+                Some(if now.activity.is_some() { NotifyReason::Reply } else { NotifyReason::Completed })
+            }
             () => None,
         }
     }

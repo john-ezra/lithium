@@ -218,14 +218,36 @@ pub(crate) fn resume(
     }
 }
 
+/// The child can report a wait even when the parent's client cannot open that machine.
+/// Remember what we sent so streaming a reply doesn't take the parent's lock on every token.
+#[derive(Default)]
+struct Progress(Option<String>);
+
+impl Progress {
+    fn show(&mut self, parent: &Thread, task: u32, child: &Snapshot) {
+        let line = match child.state() {
+            ThreadState::Asking => "Waiting for input".to_owned(),
+            ThreadState::Waiting => child.wait_reason().unwrap_or_else(|| "Waiting for another thread".to_owned()),
+            _ if self.0.is_none() || self.0.as_deref() == Some("Working") => return,
+            _ => "Working".to_owned(),
+        };
+        if self.0.as_ref() != Some(&line) {
+            self.0 = Some(line.clone());
+            parent.tasks().progress(task, line);
+        }
+    }
+}
+
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
     let requested = parent.tasks().get(task).and_then(|task| task.selection?.model);
+    let mut progress = Progress::default();
     let settled = 'followed: loop {
         let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
         loop {
             if snapshot.settled() {
                 break 'followed Some(snapshot);
             }
+            progress.show(&parent, task, &snapshot);
             match events.recv().await {
                 Ok(event) => snapshot.apply(&event),
                 Err(RecvError::Lagged(_)) => continue 'followed,

@@ -21,6 +21,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 ## On one machine or several
 
 - **Work in parallel.** Give each conversation its own Git worktree so two agents can edit the same repository independently. Lithium can run your setup command in each new worktree.
+- **Follow running work.** See which commands an agent is waiting for and which keep running in the background, including on other machines.
 - **Review in context.** Comment on a line of a diff. Your next message carries the code and your feedback together. Follow GitHub checks, reply to reviewers, and merge from the same thread.
 
 A background service on each machine keeps work running when you close Lithium's terminal interface. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.

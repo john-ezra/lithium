@@ -121,7 +121,12 @@ impl Tasks<'_> {
 
     pub(crate) fn progress(&self, task: u32, progress: String) {
         let mut state = self.0.record.peek();
-        if state.log.thread().task(task).is_some_and(|task| task.ended.is_none()) {
+        if state
+            .log
+            .thread()
+            .task(task)
+            .is_some_and(|task| task.ended.is_none() && task.progress.as_ref() != Some(&progress))
+        {
             state.log.show(Shown::TaskProgressed { task, progress });
         }
     }

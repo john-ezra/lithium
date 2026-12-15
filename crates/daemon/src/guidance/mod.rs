@@ -94,6 +94,9 @@ const ORCHESTRATION: [&str; 2] = [
      - Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). \
      Stop a delegate run you replace or no longer need with `task_cancel`, never `thread_interrupt` on a \
      `childThreadId`.\n\
+     - Before handing back, finish any command whose result the task needs or explicitly register the wait if \
+     supported. Servers left running independently do not hold a task open. If asked what is still happening, use \
+     the current activity in thread_read or task_status. Distinguish awaited work from other commands.\n\
      - As a subagent or child, do the work yourself. Start no subagents unless your task says to.",
     "- `thread_launch` makes new top-level threads, only when the user asks for a new thread. \"Subagent\", \
      \"delegate\", and \"parallel\" never mean one. Worktree thread: set `workspaceStrategy`; it starts from the \
@@ -113,6 +116,7 @@ const ORCHESTRATION: [&str; 2] = [
 const BACKGROUND_WAIT: &str = "### Background work you wait on\n\
     \n\
     To wait for a background command you started (tests, a build), call `background_wait` with `taskIds: \
-    [\"<id>\"]` before ending your turn. Do not mark work you leave running, or PRs.";
+    [\"<id>\"]` before ending your turn and check that the IDs matched. If one did not, confirm \
+    the result yourself before handing back. Do not mark work you leave running, or PRs.";
 
 const DEFERRED: &str = "Lithium MCP tools are deferred: load one with ToolSearch before you call it.";
