@@ -516,7 +516,10 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
 
     target.stop();
     let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
-    assert_eq!(target.ask(&MachinesRequest::Reachability), stands(controller, vec![address]));
+    // The local socket can answer before the network listener has bound its address.
+    until("the restarted controller resumed listening with code pairing", || {
+        target.ask(&MachinesRequest::Reachability) == stands(controller, vec![address])
+    });
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
     assert!(linked.opened(start()).await.is_err());
     let machine = Some("Mac mini".to_owned());
