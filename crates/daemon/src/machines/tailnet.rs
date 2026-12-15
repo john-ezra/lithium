@@ -4,16 +4,36 @@
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::roster::{MemberName, TAKEN};
-use super::{Machines, PAIRED_WITHIN, lock, named};
+use super::{HANDSHAKE_WITHIN, Machines, PAIRED_WITHIN, lock, named};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
     GRANTED, HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, REFUSED, TAILNET_PAIRING, TailnetDevice,
 };
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
+
+// Every check ends with its handshake. Limiting starts over that whole interval bounds both
+// simultaneous commands and rapid retries, without reusing one connection's proof for another.
+#[derive(Default)]
+pub(super) struct PairingChecks(Mutex<VecDeque<Instant>>);
+
+impl PairingChecks {
+    fn admit(&self) -> bool {
+        let mut recent = lock(&self.0);
+        let now = Instant::now();
+        recent.retain(|started| now.duration_since(*started) < HANDSHAKE_WITHIN);
+        if recent.len() >= 4 {
+            return false;
+        }
+        recent.push_back(now);
+        true
+    }
+}
 
 impl Machines {
     /// An authenticated roster exchange also happens without an open interface. Discovery never delays it.
@@ -129,6 +149,12 @@ impl Machines {
 
     /// A machine refused is sent nothing.
     pub(super) async fn paired_over_tailnet(&self, mut stream: TcpStream) -> io::Result<()> {
+        let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
+        // The first XX message contains just the caller's ephemeral X25519 key. Wait for the
+        // whole message before asking Tailscale, and for its answer before creating a local key.
+        if first.len() != 32 || !self.pairing_checks.admit() {
+            return Ok(());
+        }
         // A listener at an IPv6 address hears IPv4 connections at addresses mapped into IPv6, which Tailscale knows
         // by their IPv4 form.
         let canonical = |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
@@ -153,13 +179,12 @@ impl Machines {
         let (name, id) = match placed {
             Ok(name) => name,
             Err(why) => {
-                eprintln!("lithiumd: refused a pairing over Tailscale: {why}");
+                self.answered.failed(&source.ip().to_string(), format!("refused a pairing over Tailscale: {why}"));
                 return Ok(());
             }
         };
         let own = self.key().map_err(io::Error::other)?;
         let mut handshake = noise::tailnet_handshake(&own, false)?;
-        let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         read_handshake(&mut handshake, &first)?;
         write_handshake(&mut stream, &mut handshake).await?;
         let third = read_frame(&mut stream, HANDSHAKE_FRAME).await?;

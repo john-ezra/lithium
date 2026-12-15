@@ -30,7 +30,10 @@ impl Daemon {
     }
 
     async fn listen(&mut self) -> SocketAddr {
-        let (serve, _) = mpsc::unbounded_channel();
+        self.listen_for_links(mpsc::unbounded_channel().0).await
+    }
+
+    async fn listen_for_links(&mut self, serve: mpsc::UnboundedSender<DuplexStream>) -> SocketAddr {
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
         let first = place.bind().await;
         let address = first.as_ref().unwrap().1;
@@ -201,4 +204,25 @@ async fn changing_a_members_channel_preserves_its_other_settings_and_the_callers
     assert_eq!(kept, serde_json::json!({"panes":{"kept":1},"update_channel":"dev"}));
     let here = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
     assert!(matches!(caller.ask(here).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_link_does_not_record_a_visit() {
+    let (mut target, caller) = (Daemon::new(), Daemon::new());
+    let (serve, mut links) = mpsc::unbounded_channel();
+    let address = target.listen_for_links(serve).await;
+    let code = target.allow("Laptop").await;
+    assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
+    let (mut stream, mut transport) =
+        link::dial(LINK, address, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
+            .await
+            .map_err(|_| "handshake failed")
+            .unwrap();
+
+    // The original link permits the server to greet the caller before the caller proves it received the reply.
+    let mut server = links.recv().await.unwrap();
+    server.write_all(b"hello").await.unwrap();
+    assert_eq!(noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.unwrap(), b"hello");
+    let member = &target.list().await[0];
+    assert!(!member.connected && member.last_connected.is_none());
 }

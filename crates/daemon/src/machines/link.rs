@@ -3,14 +3,14 @@
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::presence::Snapshot;
 use super::roster::Roster;
-use super::{Machines, files, lock, since_epoch};
+use super::{HANDSHAKE_WITHIN, Machines, files, lock, since_epoch};
 use lithium_protocol::machines::{
     HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, LINK_WITH_REPORTS, MachinesAnswer, QUIET_FOR, SILENT_FOR,
 };
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -43,20 +43,28 @@ enum LinkFormat {
 /// Each authenticated link owns its observations for exactly as long as it is carried.
 struct StandingLink {
     machines: Arc<Machines>,
-    id: u64,
+    key: PublicKey,
+    id: OnceLock<u64>,
 }
 
 impl StandingLink {
-    fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
-        let (id, first) = lock(&machines.seen).open(key);
-        if first {
-            if let Err(error) = machines.connected(key) {
-                eprintln!("lithiumd: cannot keep when another machine last connected: {error}");
-            }
-            machines.changed.send_replace(());
+    fn new(machines: Arc<Machines>, key: PublicKey) -> Self {
+        Self { machines, key, id: OnceLock::new() }
+    }
+
+    // Only the receiving half confirms an incoming link. The first IK message alone can be replayed.
+    fn confirm(&self) -> u64 {
+        if let Some(id) = self.id.get() {
+            return *id;
         }
-        machines.exchange_with(&key, first);
-        Self { machines, id }
+        let (id, first) = lock(&self.machines.seen).open(self.key);
+        self.id.set(id).expect("a link has one receiver");
+        if first && let Err(error) = self.machines.connected(self.key) {
+            eprintln!("lithiumd: cannot keep when another machine last connected: {error}");
+        }
+        self.machines.changed.send_replace(());
+        self.machines.exchange_with(&self.key, first);
+        id
     }
 
     fn snapshot(&self) -> Option<Snapshot> {
@@ -64,10 +72,10 @@ impl StandingLink {
         Some(lock(&self.machines.seen).snapshot(&roster))
     }
 
-    fn heard(&self, report: &[u8]) -> io::Result<()> {
+    fn heard(&self, id: u64, report: &[u8]) -> io::Result<()> {
         let snapshot = serde_json::from_slice(report)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid group availability report"))?;
-        lock(&self.machines.seen).heard(self.id, snapshot);
+        lock(&self.machines.seen).heard(id, snapshot);
         self.machines.changed.send_replace(());
         Ok(())
     }
@@ -75,8 +83,10 @@ impl StandingLink {
 
 impl Drop for StandingLink {
     fn drop(&mut self) {
-        lock(&self.machines.seen).close(self.id);
-        self.machines.changed.send_replace(());
+        if let Some(id) = self.id.get() {
+            lock(&self.machines.seen).close(*id);
+            self.machines.changed.send_replace(());
+        }
     }
 }
 
@@ -231,7 +241,8 @@ impl Machines {
             match dialed {
                 Ok((stream, transport, format)) => {
                     self.dialed.through(name, || format!("linked to {name} again"));
-                    let standing = StandingLink::begin(self.clone(), key);
+                    let standing = StandingLink::new(self.clone(), key);
+                    standing.confirm();
                     return Ok(Channel { stream, transport, cut: Some(cut), standing, format });
                 }
                 Err(Fault::NotAllowed) => {
@@ -258,7 +269,7 @@ impl Machines {
         let revision = self.exchanges.present();
         let accepted = self.accept(first, stream, |roster, caller| roster.is_member(caller)).await?;
         Ok(accepted.map(|(stream, transport, caller)| {
-            let standing = StandingLink::begin(self.clone(), caller);
+            let standing = StandingLink::new(self.clone(), caller);
             let format =
                 if first == LINK_WITH_REPORTS { LinkFormat::Answering { revision } } else { LinkFormat::Original };
             (Channel { stream, transport, cut: None, standing, format }, caller)
@@ -403,6 +414,11 @@ pub(crate) async fn carry(
     let (mut from, mut to) = stream.into_split();
     let sending = async {
         let mut changes = standing.machines.follow();
+        // A reporting caller sends its first snapshot immediately. Only legacy callers may
+        // need the daemon's greeting before they send anything.
+        while reports && standing.id.get().is_none() {
+            changes.changed().await.expect("the link holds the sender");
+        }
         changes.mark_changed();
         let mut sent = None;
         let mut plain = vec![0; LINK_PAYLOAD];
@@ -445,8 +461,12 @@ pub(crate) async fn carry(
     };
     let receiving = async {
         loop {
-            let frame = match tokio::time::timeout(SILENT_FOR, read_frame(&mut from, usize::from(u16::MAX))).await {
+            let within = if standing.id.get().is_some() { SILENT_FOR } else { HANDSHAKE_WITHIN };
+            let frame = match tokio::time::timeout(within, read_frame(&mut from, usize::from(u16::MAX))).await {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    if standing.id.get().is_none() {
+                        return Err(io::ErrorKind::ConnectionReset.into());
+                    }
                     let _ = writer.shutdown().await;
                     return Ok::<_, io::Error>(());
                 }
@@ -454,11 +474,12 @@ pub(crate) async fn carry(
                 Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the other machine fell silent")),
             };
             let plain = noise::open(&mut lock(&transport), &frame)?;
+            let id = standing.confirm();
             let data = match (reports, plain.as_slice()) {
                 (_, []) => continue,
                 (false, data) | (true, [0, data @ ..]) => data,
                 (true, [kind @ (1 | 2), report @ ..]) => {
-                    standing.heard(report)?;
+                    standing.heard(id, report)?;
                     if *kind == 2
                         && let LinkFormat::Calling(peer) = format
                     {

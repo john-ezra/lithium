@@ -77,6 +77,7 @@ pub(crate) struct Machines {
     exchanges: Exchanges,
     dialed: link::Failures,
     answered: link::Failures,
+    pairing_checks: tailnet::PairingChecks,
 }
 
 pub(crate) enum MachinesReply {
@@ -149,6 +150,7 @@ impl Machines {
             exchanges: Exchanges::default(),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
+            pairing_checks: tailnet::PairingChecks::default(),
         };
         if let Err(error) = machines.rewrite(|roster| {
             roster.repair_stamps();
