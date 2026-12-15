@@ -95,7 +95,6 @@ const NOT_BYPASSING: &str =
 
 const BYPASS: &str = "bypassPermissions";
 const PLAN: &str = "plan";
-const AUTO: &str = "auto";
 
 fn permission_mode(selection: &Selection) -> &'static str {
     if selection.plan {
@@ -104,7 +103,7 @@ fn permission_mode(selection: &Selection) -> &'static str {
     match selection.mode {
         RuntimeMode::ApprovalRequired => "default",
         RuntimeMode::AutoAcceptEdits => "acceptEdits",
-        RuntimeMode::Auto => AUTO,
+        RuntimeMode::Auto => "auto",
         RuntimeMode::FullAccess => BYPASS,
     }
 }
@@ -708,11 +707,6 @@ impl LiveAdapter {
             Step::Ask { request, removal: Some(warning), .. } if self.mode() == BYPASS => {
                 eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
                 Some(denial(*request, &removal_denied(warning)))
-            }
-            // In Auto the user chose not to be asked, so what Claude Code would ask is allowed, but not a removal its
-            // check flagged: Auto asks before what is not routine.
-            Step::Ask { request, input, removal: None, .. } if self.on.mode == AUTO => {
-                Some(allowing(*request, input.clone()))
             }
             Step::Refuse { request, why } => {
                 eprintln!("lithiumd: refused a request from Claude's adapter that it could not put to the user");
