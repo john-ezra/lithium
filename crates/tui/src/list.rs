@@ -401,12 +401,16 @@ impl ThreadStanding {
 
     /// How a thread stands by its own state alone, as its page tells it.
     pub fn of(thread: &Thread) -> Self {
-        match thread.state() {
-            ThreadState::Idle if thread.terminal_hints().any(|t| t.blocked()) => Self::TerminalBlocked,
-            ThreadState::Idle if thread.commands_running() > 0 || thread.terminal_hints().any(|t| t.working()) => {
-                Self::Running
-            }
-            state => ThreadStanding::In(state),
+        let state = thread.state();
+        if state != ThreadState::Idle {
+            return Self::In(state);
+        }
+        match thread.terminal_hints().next() {
+            Some(t) if t.blocked() => Self::TerminalBlocked,
+            _ if thread.commands_running() > 0 => Self::Running,
+            Some(t) if t.working() => Self::Running,
+            Some(t) if t.unknown() => Self::TerminalOpen,
+            _ => Self::In(state),
         }
     }
 }
@@ -2367,7 +2371,8 @@ impl List {
                     let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
                     let stands = self.row_stands(&list, activity, *machine, thread);
                     let (word, color) = stands.word(&theme);
-                    let color = if thread.unseen && stands.turns() { theme.success } else { color };
+                    let unread = thread.unseen && (stands.turns() || matches!(stands, ThreadStanding::TerminalOpen));
+                    let color = if unread { theme.success } else { color };
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(self.turn), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),

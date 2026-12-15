@@ -259,7 +259,7 @@ fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -
     let mut parts = Vec::new();
     let terminal = thread.terminal_hints().next();
     match ThreadStanding::of(thread) {
-        ThreadStanding::Running | ThreadStanding::TerminalBlocked => {}
+        ThreadStanding::Running | ThreadStanding::TerminalOpen | ThreadStanding::TerminalBlocked => {}
         ThreadStanding::In(ThreadState::Idle) if facts.child.is_some() || terminal.is_some() => {}
         ThreadStanding::In(ThreadState::Waiting) => {
             if thread.running_turn.is_some() || thread.awaits_a_command() || facts.child.is_none() {
