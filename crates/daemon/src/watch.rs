@@ -28,8 +28,6 @@ const REREAD_MS: u64 = 30 * 60_000;
 
 const LISTED: usize = 10;
 
-const SNIPPET: usize = 200;
-
 enum Change {
     ChecksFailed(Vec<Check>),
     ChecksPassed { count: usize, required: bool },
@@ -369,14 +367,15 @@ fn change_lines(change: &Change, base: &str, commit: &str) -> Vec<String> {
         Change::Remarks(remarks) => [
             vec![format!("- {} new {}:", remarks.len(), if remarks.len() == 1 { "comment" } else { "comments" })],
             listed(remarks, |remark| {
-                let place = remark.path.as_ref().map_or(String::new(), |path| format!(" on {path}"));
-                let body = snippet(&remark.body);
-                let said = match body.is_empty() {
-                    true => remark.review_state.as_deref().unwrap_or("reviewed").to_lowercase(),
-                    false => format!("\"{body}\""),
+                let author = remark.author.as_deref().unwrap_or("someone");
+                let action = match remark.review_state.as_deref() {
+                    Some("APPROVED") => "approved",
+                    Some("CHANGES_REQUESTED") => "requested changes",
+                    Some("DISMISSED") => "had a review dismissed",
+                    _ => "commented",
                 };
                 let url = remark.url.as_ref().map_or(String::new(), |url| format!(" {url}"));
-                format!("  - {}{place}: {said}{url}", remark.author.as_deref().unwrap_or("someone"))
+                format!("  - {author} {action}{url}")
             }),
         ]
         .concat(),
@@ -397,107 +396,6 @@ fn listed<T>(items: &[T], line: impl Fn(&T) -> String) -> Vec<String> {
         lines.push(format!("  - and {} more", items.len() - LISTED));
     }
     lines
-}
-
-/// Without HTML comments and tags, which GitHub only renders.
-fn snippet(body: &str) -> String {
-    let mut text = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(at) = rest.find('<') {
-        text.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let skipped = match rest.strip_prefix("<!--") {
-            Some(after) => after.find("-->").map(|end| 4 + end + 3),
-            None => tag_length(rest),
-        };
-        match skipped {
-            Some(length) => {
-                text.push(' ');
-                rest = &rest[length..];
-            }
-            None => {
-                text.push('<');
-                rest = &rest[1..];
-            }
-        }
-    }
-    text.push_str(rest);
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match text.char_indices().nth(SNIPPET) {
-        Some(_) => {
-            let cut = text.char_indices().nth(SNIPPET - 3).map_or(text.len(), |(at, _)| at);
-            format!("{}...", &text[..cut])
-        }
-        None => text,
-    }
-}
-
-/// Only tags GitHub renders, in lowercase, so that `Vec<T>` is no tag.
-fn tag_length(text: &str) -> Option<usize> {
-    const TAGS: &[&str] = &[
-        "a",
-        "abbr",
-        "b",
-        "blockquote",
-        "br",
-        "caption",
-        "cite",
-        "code",
-        "dd",
-        "del",
-        "details",
-        "div",
-        "dl",
-        "dt",
-        "em",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "hr",
-        "i",
-        "img",
-        "ins",
-        "kbd",
-        "li",
-        "mark",
-        "ol",
-        "p",
-        "picture",
-        "pre",
-        "q",
-        "s",
-        "samp",
-        "small",
-        "source",
-        "span",
-        "strike",
-        "strong",
-        "sub",
-        "summary",
-        "sup",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "tr",
-        "tt",
-        "ul",
-        "var",
-    ];
-    let inner = text.strip_prefix('<')?;
-    let inner = inner.strip_prefix('/').unwrap_or(inner);
-    let name: String = inner.chars().take_while(char::is_ascii_alphanumeric).collect();
-    let after = inner[name.len()..].chars().next()?;
-    if !TAGS.contains(&name.as_str()) || !(after.is_whitespace() || after == '/' || after == '>') {
-        return None;
-    }
-    let end = text[1..].find(['>', '<'])? + 1;
-    (text.as_bytes()[end] == b'>').then_some(end + 1)
 }
 
 fn ended(number: u64, url: &str, read: &PullRequestDetails) -> WatchNotice {
@@ -690,9 +588,13 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
     };
     for (key, target, members) in groups {
         let kept = memory.0.entry(key).or_default();
-        let folder = PathBuf::from(members[0].thread.folder());
         let git = daemon.git();
-        let changed = kept.validators.changed(git, &folder, &target).await.unwrap_or(true);
+        let folders: Vec<_> = members.iter().map(|member| PathBuf::from(member.thread.folder())).collect();
+        let folder = target.folder_for_link(git, folders).await;
+        let changed = match &folder {
+            Ok(folder) => kept.validators.changed(git, folder, &target).await.unwrap_or(true),
+            Err(_) => true,
+        };
         let closing: Vec<Vec<ItemId>> = members.iter().map(closing_calls).collect();
         // A command that merges or closes is followed by a read, which tells whether it did.
         let due = kept.read_at.is_none_or(|at| now.saturating_sub(at) >= REREAD_MS)
@@ -706,7 +608,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         }
         let answered: HashMap<u64, Vec<ItemId>> =
             members.iter().map(|member| member.watch.started).zip(closing).collect();
-        let read = match read(git, &folder, &target).await {
+        let reading = match folder {
+            Ok(folder) => read(git, &folder, &target).await,
+            Err(why) => Err(why),
+        };
+        let read = match reading {
             Ok(read) => read,
             Err(why) => {
                 kept.watches = answered;
@@ -717,7 +623,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
                     kept.failures = 0;
                     for member in &members {
                         let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
-                        tell(member, watch, None, Some(gave_up(member.link.number, &member.link.url)));
+                        tell(member, watch, None, Some(gave_up(member.link.number, &target.url)));
                     }
                 }
                 continue;
@@ -731,11 +637,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
                 let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
                 let answered = answered_before.get(&member.watch.started).map_or(&[][..], Vec::as_slice);
                 let by_agent = unanswered(&closing_calls(member), answered);
-                let news = (!by_agent).then(|| ended(member.link.number, &member.link.url, &read));
+                let news = (!by_agent).then(|| ended(member.link.number, &target.url, &read));
                 tell(member, watch, Some(snapshot.clone()), news);
                 continue;
             }
-            let (watch, news) = weigh(&member.watch, &read, member.link.number, &member.link.url, now);
+            let (watch, news) = weigh(&member.watch, &read, member.link.number, &target.url, now);
             tell(member, watch, Some(snapshot.clone()), news);
         }
     }

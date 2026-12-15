@@ -1,9 +1,9 @@
 //! A link's making waits for nothing of GitHub: [`crate::sync`] reads a newly linked pull request once it is linked.
 
 use super::Caller;
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid};
-use crate::github::Target;
+use crate::github::{Target, remote_host};
 use crate::pull_requests::agent_link;
 use crate::thread::Thread;
 use lithium_protocol::{LinkSource, PullRequestLink, PullRequestState, ThreadId};
@@ -29,8 +29,8 @@ pub(super) const LINK_MANY: Tool = Tool {
     name: "link_pull_requests",
     title: "Link pull requests to thread",
     description: "Keeps several pull requests with a thread, this one unless `threadId` names another, by their `urls`. \
-                  Use it instead of one `link_pull_request` per pull request. Addresses that are not pull requests \
-                  come back in `invalidUrls`.",
+                  Use it instead of one `link_pull_request` per pull request. Invalid or unauthorized addresses come \
+                  back in `invalidUrls`.",
     input: || {
         json!({
             "type": "object",
@@ -134,21 +134,13 @@ pub(super) struct LinkArguments {
 
 impl LinkArguments {
     pub(super) fn thread(&self, caller: &Caller) -> Result<Arc<Thread>, Failure> {
-        thread_of(caller, self.thread_id)
+        caller.acting_on(self.thread_id.map_or(caller.thread, ThreadId))
     }
-}
-
-fn thread_of(caller: &Caller, id: Option<u64>) -> Result<Arc<Thread>, Failure> {
-    let id = id.map_or(caller.thread, ThreadId);
-    caller.daemon.thread(id).ok_or_else(|| match id == caller.thread {
-        true => Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() },
-        false => Failure { code: "thread_not_found", message: format!("Lithium has no thread {}.", id.0) },
-    })
 }
 
 pub(super) async fn target(caller: &Caller, thread: &Thread, named: &LinkArguments) -> Result<Target, Failure> {
     if let Some(url) = &named.url {
-        return Target::parse(url)
+        return Target::link(url)
             .ok_or_else(|| invalid("This is not a recognised pull request URL. Pass repository and number instead."));
     }
     let (Some(repository), Some(number)) = (&named.repository, named.number) else {
@@ -156,21 +148,19 @@ pub(super) async fn target(caller: &Caller, thread: &Thread, named: &LinkArgumen
     };
     let host = match &named.host {
         Some(host) => host.clone(),
-        None => remote_host(caller, Path::new(&thread.folder()))
+        None => remote_host(caller.daemon.git(), Path::new(&thread.folder()))
             .await
             .ok_or_else(|| invalid("This thread's project has no recognised remote. Pass host or url."))?,
     };
     Target::of(&host, repository, number).ok_or_else(|| invalid("Pass repository as owner/repo, without the host."))
 }
 
-async fn remote_host(caller: &Caller, folder: &Path) -> Option<String> {
-    let git = caller.daemon.git();
-    let remote = git.primary_remote(folder).await?;
-    let url = git.setting(folder, &format!("remote.{remote}.url")).await?;
-    let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest);
-    let host = rest.split([':', '/']).next()?.to_lowercase();
-    (!host.is_empty() && host.contains('.')).then_some(host)
+pub(super) async fn for_link(caller: &Caller, thread: &Thread, named: &LinkArguments) -> Result<Target, Failure> {
+    let target = target(caller, thread, named).await?;
+    if !target.allowed(caller.daemon.git(), Path::new(&thread.folder())).await {
+        return Err(invalid("Use this thread's remote host or a host where GitHub CLI is signed in."));
+    }
+    Ok(target)
 }
 
 /// A child thread's link asks for its report, since its parent learns of the pull request from that.
@@ -183,8 +173,8 @@ fn next_for(thread: &Thread, said: &mut Value) {
 fn link(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let named: LinkArguments = arguments(arguments_given)?;
-        let thread = thread_of(&caller, named.thread_id)?;
-        let target = target(&caller, &thread, &named).await?;
+        let thread = named.thread(&caller)?;
+        let target = for_link(&caller, &thread, &named).await?;
         let already = thread.pull_requests().link(agent_link(&target)).map_err(kept_not)?;
         let mut said = identity(&target);
         said["alreadyLinked"] = json!(already);
@@ -203,13 +193,27 @@ struct Many {
 fn link_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let many: Many = arguments(arguments_given)?;
-        let thread = thread_of(&caller, many.thread_id)?;
+        let thread = caller.acting_on(many.thread_id.map_or(caller.thread, ThreadId))?;
         let (mut targets, mut invalid_urls): (Vec<Target>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut hosts = std::collections::HashMap::new();
+        let folder = thread.folder();
         for url in many.urls {
-            match Target::parse(&url) {
-                None => invalid_urls.push(url),
-                Some(target) if !targets.iter().any(|seen| same(seen, &target)) => targets.push(target),
-                Some(_) => {}
+            let Some(target) = Target::link(&url) else {
+                invalid_urls.push(url);
+                continue;
+            };
+            let allowed = match hosts.get(&target.host) {
+                Some(allowed) => *allowed,
+                None => {
+                    let allowed = target.allowed(caller.daemon.git(), Path::new(&folder)).await;
+                    hosts.insert(target.host.clone(), allowed);
+                    allowed
+                }
+            };
+            if !allowed {
+                invalid_urls.push(url);
+            } else if !targets.iter().any(|seen| same(seen, &target)) {
+                targets.push(target);
             }
         }
         let (mut linked, mut already) = (Vec::new(), Vec::new());
@@ -252,7 +256,7 @@ fn by_repository(targets: &[&Target]) -> Vec<Value> {
 fn unlink(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let named: LinkArguments = arguments(arguments_given)?;
-        let thread = thread_of(&caller, named.thread_id)?;
+        let thread = named.thread(&caller)?;
         let target = target(&caller, &thread, &named).await?;
         let was = thread.pull_requests().unlink(&target.host, &target.repository(), target.number).map_err(kept_not)?;
         Ok(json!({"host": target.host, "repository": target.repository(), "number": target.number, "wasLinked": was}))
@@ -269,7 +273,7 @@ struct ByState {
 fn unlink_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let by_state: ByState = arguments(arguments_given)?;
-        let thread = thread_of(&caller, by_state.thread_id)?;
+        let thread = caller.acting_on(by_state.thread_id.map_or(caller.thread, ThreadId))?;
         let links = thread.pull_requests().links();
         let matching: Vec<(&PullRequestLink, PullRequestState)> = (links.iter())
             .filter_map(|link| Some((link, link.snapshot.as_ref()?.state)))
@@ -312,7 +316,7 @@ struct ListArguments {
 fn list(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let listing: ListArguments = arguments(arguments_given)?;
-        let thread = thread_of(&caller, listing.thread_id)?;
+        let thread = caller.thread(listing.thread_id.map_or(caller.thread, ThreadId))?;
         let from = match &listing.cursor {
             Some(cursor) => cursor
                 .parse::<usize>()

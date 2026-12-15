@@ -36,8 +36,13 @@ pub(crate) async fn locate(
     if let Some(number) = number {
         let number = number.to_string();
         let mut asked = vec!["view", number.as_str(), "--json", "url"];
+        let qualified;
         if let Some(repository) = repository {
-            asked.extend(["--repo", repository]);
+            qualified = match super::remote_host(git, folder).await {
+                Some(host) => format!("{host}/{repository}"),
+                None => repository.to_owned(),
+            };
+            asked.extend(["--repo", &qualified]);
         }
         let said: Value = json_of(&pr(git, folder, &asked, None).await.map_err(LocateFailure::Failed)?)
             .map_err(LocateFailure::Failed)?;

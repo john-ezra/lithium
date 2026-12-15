@@ -183,8 +183,7 @@ struct SyncedPullRequest {
 
 struct Group {
     target: Target,
-    /// The folder of the first thread that links it, which `gh` reads it from.
-    folder: PathBuf,
+    folders: Vec<PathBuf>,
     /// For each link, whether its thread is settled, and how it last read the pull request.
     links: Vec<(bool, Option<PullRequestState>)>,
 }
@@ -227,9 +226,13 @@ async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, SyncedPullRequest
             let read = link.snapshot.map(|read| read.state);
             let group = groups.entry((link.host, link.repository, link.number)).or_insert_with(|| Group {
                 target,
-                folder: PathBuf::from(thread.folder()),
+                folders: Vec::new(),
                 links: Vec::new(),
             });
+            let folder = PathBuf::from(thread.folder());
+            if !group.folders.contains(&folder) {
+                group.folders.push(folder);
+            }
             group.links.push((place.settled.is_some(), read));
         }
     }
@@ -252,7 +255,7 @@ async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, SyncedPullRequest
         if reads.len() == READS_AT_ONCE {
             read.extend(reads.join_next().await.and_then(Result::ok));
         }
-        reads.spawn(summarised(daemon.git().clone(), group.folder.clone(), group.target.clone(), key.clone()));
+        reads.spawn(summarised(daemon.git().clone(), group.folders.clone(), group.target.clone(), key.clone()));
     }
     while let Some(ended) = reads.join_next().await {
         read.extend(ended.ok());
@@ -281,8 +284,12 @@ async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, SyncedPullRequest
     }
 }
 
-async fn summarised(git: Git, folder: PathBuf, target: Target, key: Key) -> (Key, Result<Summary, String>) {
-    (key, pulls::summary(&git, &folder, &target).await)
+async fn summarised(git: Git, folders: Vec<PathBuf>, target: Target, key: Key) -> (Key, Result<Summary, String>) {
+    let result = match target.folder_for_link(&git, folders).await {
+        Ok(folder) => pulls::summary(&git, &folder, &target).await,
+        Err(why) => Err(why),
+    };
+    (key, result)
 }
 
 fn due(kept: &SyncedPullRequest, group: &Group, now: u64) -> bool {

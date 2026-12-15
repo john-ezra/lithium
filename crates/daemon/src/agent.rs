@@ -400,11 +400,11 @@ impl Turn {
         account: Account,
         opening: &TurnOpener,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
-        let (chose, attached) = match opening {
-            TurnOpener::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
-            TurnOpener::Woke(_) => (None, Vec::new()),
+        let attached = match opening {
+            TurnOpener::Message(message) => attached(&store, &message.attachments),
+            TurnOpener::Woke(_) => Vec::new(),
         };
-        let (opening, from_user, interrupted) = record.begin(opening)?;
+        let (opening, from_user, interrupted, chose) = record.begin(opening)?;
         let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
         Some((turn, interrupted))
     }

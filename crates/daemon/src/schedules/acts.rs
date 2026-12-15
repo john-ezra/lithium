@@ -74,7 +74,9 @@ pub(crate) async fn holds_worktrees(daemon: &Daemon, id: ProjectId) -> bool {
 
 pub(crate) fn check(schedule: &Schedule) -> Result<(), String> {
     match schedule {
-        Schedule::Interval { every_ms: 0 } => Err("`everyMs` must be more than 0.".to_owned()),
+        Schedule::Interval { every_ms } if *every_ms < lithium_protocol::SHORTEST_INTERVAL => {
+            Err(format!("`everyMs` must be at least {} (one minute).", lithium_protocol::SHORTEST_INTERVAL))
+        }
         Schedule::FixedTime { time_of_day, .. } if time::time_of_day_of(time_of_day).is_none() => {
             Err("`timeOfDay` must be a local time as HH:MM, such as 09:30.".to_owned())
         }

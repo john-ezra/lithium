@@ -655,15 +655,8 @@ fn set_state(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     })
 }
 
-fn thread_of(
-    caller: &Caller,
-    arguments: &Map<String, Value>,
-) -> Result<std::sync::Arc<crate::thread::Thread>, Failure> {
-    let id = number(arguments, "threadId")?.map_or(caller.thread, ThreadId);
-    caller
-        .daemon
-        .thread(id)
-        .ok_or_else(|| Failure { code: "issue_thread_not_found", message: format!("Thread {} was not found.", id.0) })
+fn thread_id(caller: &Caller, arguments: &Map<String, Value>) -> Result<ThreadId, Failure> {
+    Ok(number(arguments, "threadId")?.map_or(caller.thread, ThreadId))
 }
 
 fn with_project(mut arguments: Map<String, Value>, thread: &crate::thread::Thread) -> Map<String, Value> {
@@ -679,7 +672,7 @@ fn link_failed() -> Failure {
 
 fn link(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let thread = thread_of(&caller, &arguments)?;
+        let thread = caller.acting_on(thread_id(&caller, &arguments)?)?;
         let arguments = with_project(arguments, &thread);
         let context = Context::of(&caller, &arguments).await?;
         let read = caller.daemon.linear().run(move |linear| {
@@ -717,7 +710,7 @@ fn link(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 
 fn unlink(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let thread = thread_of(&caller, &arguments)?;
+        let thread = caller.acting_on(thread_id(&caller, &arguments)?)?;
         let arguments = with_project(arguments, &thread);
         let context = Context::of(&caller, &arguments).await?;
         let resolved = caller.daemon.linear().run(move |linear| resolve(linear, &context, &arguments));
@@ -736,7 +729,7 @@ fn unlink(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 
 fn list_thread(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let thread = thread_of(&caller, &arguments)?;
+        let thread = caller.thread(thread_id(&caller, &arguments)?)?;
         let issues: Vec<Value> = thread
             .issues().links()
             .into_iter()

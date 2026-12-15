@@ -130,7 +130,10 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         thread.send(SentMessage {
             text: task.prompt.clone(),
             send_id: sent,
-            selection: None,
+            selection: thread.saved_selection().map(|current| match &task.selection {
+                Some(limit) => crate::thread::limited(current, limit),
+                None => current,
+            }),
             steer: None,
             attachments: Vec::new(),
             unattended: true,

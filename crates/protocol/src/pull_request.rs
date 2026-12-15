@@ -57,17 +57,27 @@ impl PullRequestAddress {
     /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
     pub fn parse(url: &str) -> Option<Self> {
         let rest = url.trim().strip_prefix("https://")?;
-        let mut parts = rest.split(['/', '?', '#']);
+        let mut parts = rest.split(['?', '#']).next()?.split('/');
         let (host, owner, name, pull, number) =
             (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
         let number = number.parse().ok().filter(|number| *number > 0)?;
-        let named =
-            |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-        if pull != "pull" || host.is_empty() || !named(owner) || !named(name) {
+        if pull != "pull" || !Self::valid_host(host) || !Self::named(owner) || !Self::named(name) {
             return None;
         }
         let (host, owner, name) = (host.to_lowercase(), owner.to_lowercase(), name.to_lowercase());
         Some(Self { host, owner, name, number })
+    }
+
+    fn named(part: &str) -> bool {
+        !matches!(part, "" | "." | "..") && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    }
+
+    pub fn valid_repository(repository: &str) -> bool {
+        repository.split_once('/').is_some_and(|(owner, name)| Self::named(owner) && Self::named(name))
+    }
+
+    pub fn valid_host(host: &str) -> bool {
+        host.split('.').all(|label| !label.is_empty() && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
     }
 
     /// `owner/name`.

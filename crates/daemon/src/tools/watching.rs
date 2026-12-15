@@ -1,7 +1,7 @@
 //! A child thread is offered neither tool: its parent owns the pull request.
 
 use super::Caller;
-use super::links::{LinkArguments, kept_not, target, target_input};
+use super::links::{LinkArguments, for_link, kept_not, target, target_input};
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use super::pull_requests::{arguments, identity, invalid};
 use crate::pull_requests::{self as acting, NotWatched};
@@ -63,7 +63,7 @@ fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> CallFuture 
         let until = until.map_err(|_| invalid("Pass until as \"checks\" or \"merged\"."))?;
         let named: LinkArguments = arguments(arguments_given)?;
         let thread = named.thread(&caller)?;
-        let target = target(&caller, &thread, &named).await?;
+        let target = for_link(&caller, &thread, &named).await?;
         let until_merged = until.map(|until| matches!(until, Until::Merged));
         let watched = acting::watch(&caller.daemon, &thread, &target, until_merged).await.map_err(refused)?;
         let mut said = identity(&target);
@@ -160,6 +160,7 @@ esac
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         git(&folder, &["init", "--quiet"]);
+        git(&folder, &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
         std::fs::write(bin.join("gh"), GH).unwrap();
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(bin.join("pull.json"), pull("OPEN", running(), json!([]))).unwrap();
@@ -177,6 +178,38 @@ esac
     fn summaries(thread: &Thread) -> Vec<String> {
         let (snapshot, _) = thread.subscribe().unwrap();
         snapshot.watch_wakes.iter().map(|wake| wake.summary.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_host_cannot_be_watched_or_linked_for_polling() {
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
+        let (daemon, thread, _, bin) = watching(&directory, agents).await;
+        let caller = Caller { daemon, thread: thread.id() };
+        let url = "https://other.example/owner/repo/pull/8";
+        let _ = (WATCH.call)(caller.clone(), json!({"url": url}).as_object().unwrap().clone()).await;
+        let many = json!({"urls": [URL, url]});
+        let _ = (super::super::links::LINK_MANY.call)(caller, many.as_object().unwrap().clone()).await;
+
+        let calls = std::fs::read_to_string(bin.join("gh.log")).unwrap();
+        assert!(!calls.lines().any(|line| line.starts_with("api ") && line.contains("other.example")), "{calls}");
+        assert_eq!(thread.pull_requests().links().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restricted_thread_cannot_stop_a_broader_threads_watch() {
+        let directory = TestDirectory::new();
+        let agents =
+            Agents::new().register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister());
+        let (daemon, thread, _, _) = watching(&directory, agents).await;
+        let other = daemon.start(SendId::new().unwrap(), None, &thread.folder(), None, None).await.unwrap();
+        other.select(lithium_protocol::Selection { plan: true, ..Default::default() });
+        let caller = Caller { daemon, thread: other.id() };
+        let args = json!({"url": URL, "threadId": thread.id().0});
+        let result = (UNWATCH.call)(caller, args.as_object().unwrap().clone()).await;
+
+        assert!(thread.pull_requests().links()[0].watching().is_some());
+        assert_eq!(result.err().map(|error| error.code), Some("interaction_mode_escalation_denied"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -203,7 +236,7 @@ esac
         let waiting = snapshot.waiting.iter().map(|message| (message.id, message.text.as_str()));
         let items = snapshot.items.iter().map(|item| (item.id, item.text.as_str()));
         let text: String = waiting.chain(items).filter(|(id, _)| snapshot.is_wake(*id)).map(|(_, text)| text).collect();
-        assert!(text.contains("  - build") && text.contains("reviewer: \"Please rename this.\""), "{text}");
+        assert!(text.contains("reviewer") && !text.contains("Please rename this."), "{text}");
         assert_eq!(reads(), 2, "the start read and the first look's alone");
     }
 

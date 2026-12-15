@@ -203,10 +203,9 @@ impl Caller {
     fn acting_on(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
         let thread = self.thread(id)?;
         let held = self.held()?;
-        if id != self.thread
-            && let Some(target) = thread.selection()
-            && let Err(refusal) = delegation::within(&held, target.mode, target.plan)
-        {
+        // An action can outlast a scheduled turn's temporary restriction, even on the caller's thread.
+        let target = thread.saved_selection().unwrap_or_default();
+        if let Err(refusal) = delegation::within(&held, target.mode, target.plan) {
             let message = format!(
                 "Thread {} runs in {}{}, broader than this thread's {}{}. The user can act on it directly.",
                 id.0,

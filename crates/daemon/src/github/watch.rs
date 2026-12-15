@@ -27,10 +27,8 @@ pub(crate) struct PullRequestDetails {
 pub(crate) struct Remark {
     pub(crate) id: String,
     pub(crate) author: Option<String>,
-    pub(crate) body: String,
     /// When it was last edited, or else written, in milliseconds since the Unix epoch.
     pub(crate) at: u64,
-    pub(crate) path: Option<String>,
     pub(crate) review_state: Option<String>,
     pub(crate) url: Option<String>,
 }
@@ -41,7 +39,7 @@ pub(crate) struct QueueRemoval {
     pub(crate) reason: Option<String>,
 }
 
-const REMARK_FIELDS: &str = "id url body createdAt lastEditedAt isMinimized author { login }";
+const REMARK_FIELDS: &str = "id url createdAt lastEditedAt isMinimized author { login }";
 
 pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<PullRequestDetails, String> {
     let query = format!(
@@ -56,8 +54,8 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
             commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100) {{
               nodes {{ {CHECK_FIELDS} }} }} }} }} }} }}
             comments(last: 100) {{ nodes {{ {REMARK_FIELDS} }} }}
-            reviews(last: 100) {{ nodes {{ {REMARK_FIELDS} state submittedAt }} }}
-            reviewThreads(last: 100) {{ nodes {{ path comments(last: 100) {{ nodes {{ {REMARK_FIELDS} }} }} }} }}
+            reviews(last: 100) {{ nodes {{ {REMARK_FIELDS} body state submittedAt }} }}
+            reviewThreads(last: 100) {{ nodes {{ comments(last: 100) {{ nodes {{ {REMARK_FIELDS} }} }} }} }}
           }} }}
         }}"
     );
@@ -75,14 +73,12 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
     }
     let text = |value: &Value| value.as_str().map(str::to_owned);
     let nodes = |value: &Value| value["nodes"].as_array().cloned().unwrap_or_default();
-    let remark = |node: &Value, path: Option<String>, review_state: Option<String>, written: &str| {
+    let remark = |node: &Value, review_state: Option<String>, written: &str| {
         let at = text(&node["lastEditedAt"]).or_else(|| text(&node[written])).and_then(|at| millis(&at))?;
         Some(Remark {
             id: text(&node["id"])?,
             author: text(&node["author"]["login"]),
-            body: text(&node["body"]).unwrap_or_default(),
             at,
-            path,
             review_state,
             url: text(&node["url"]),
         })
@@ -92,7 +88,7 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
     let mut remarks: Vec<Remark> = nodes(&pull["comments"])
         .iter()
         .filter(|node| shown(node))
-        .filter_map(|node| remark(node, None, None, "createdAt"))
+        .filter_map(|node| remark(node, None, "createdAt"))
         .collect();
     // A review of line comments alone says nothing itself: its comments come with their threads.
     let worded = |review: &&Value| {
@@ -105,14 +101,11 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
             .iter()
             .filter(|node| shown(node))
             .filter(worded)
-            .filter_map(|node| remark(node, None, text(&node["state"]), "submittedAt")),
+            .filter_map(|node| remark(node, text(&node["state"]), "submittedAt")),
     );
     for thread in nodes(&pull["reviewThreads"]) {
-        let path = text(&thread["path"]);
         let comments = nodes(&thread["comments"]);
-        remarks.extend(
-            comments.iter().filter(|node| shown(node)).filter_map(|node| remark(node, path.clone(), None, "createdAt")),
-        );
+        remarks.extend(comments.iter().filter(|node| shown(node)).filter_map(|node| remark(node, None, "createdAt")));
     }
     remarks.sort_by_key(|remark| remark.at);
     let contexts = &pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];

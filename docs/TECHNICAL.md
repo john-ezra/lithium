@@ -141,7 +141,15 @@ By default the agent starts beside it. With "Wait for it to finish before the ag
 
 A worktree an agent asks for, for a task it delegates or a thread it launches, runs the command only where that agent works in full access and not in plan mode. A scheduled task's worktree follows the task's own permissions the same way. A daemon stopped while the command runs ends it. When the daemon starts again, it runs the command again only where the agent was still waiting for it.
 
+### Scheduled tasks
+
+Use an interval of at least one minute (`everyMs` of 60000). A task that continues in a thread uses that thread’s current model. It runs with the more restrictive of the permissions in effect when it was scheduled and when it runs. Plan mode applies if either requires it.
+
 ### GitHub pull requests
+
+Pass `repository` as `owner/name`. Lithium takes the host from the thread’s Git remote when available. To link or watch a pull request on another host, sign in to that host with `gh` first. Watches report who commented and link to the discussion. Use `pull_request_read` with `"include":["comments","threads"]` for the text.
+
+For `pull_request_list` and `pull_request_create`, `folder` can name the root of a project on this machine, a worktree of the thread’s repository, an initialized submodule or its worktree. Relative paths start at the thread’s folder.
 
 To change where an open pull request will merge, pass the target branch name as `base` to `pull_request_update`. For example, `{"repository":"owner/repo","number":7,"base":"dev"}` moves PR #7 to `dev`. Name the repository receiving the contribution, even when the source branch is in a fork. Omit `base` to keep the current target.
 

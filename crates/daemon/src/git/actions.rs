@@ -324,6 +324,49 @@ impl Git {
         lines.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
     }
 
+    /// Prove the relationship from Git's records before running any command in a proposed checkout.
+    pub(crate) async fn owns_checkout(&self, home: &Path, folder: &Path) -> bool {
+        let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let Ok(common) = self.run(home, Purpose::Read, PRINTED, common).await else { return false };
+        if common.code != Some(0) || !Path::new(common.value()).is_absolute() {
+            return false;
+        }
+        let common = Path::new(common.value());
+        let dot_git = folder.join(".git");
+        if dot_git == common {
+            return true;
+        }
+        // Linked worktrees and initialized submodules point into the owning repository. A copied
+        // pointer is insufficient: Git must also name this exact folder as a checkout.
+        if !dot_git.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        let resolve = [OsStr::new("rev-parse"), OsStr::new("--resolve-git-dir"), dot_git.as_os_str()];
+        let Ok(git) = self.run(home, Purpose::Read, PRINTED, resolve).await else { return false };
+        if git.code != Some(0) {
+            return false;
+        }
+        let Ok(directory) = std::fs::canonicalize(git.value()) else { return false };
+        if directory != common
+            && !directory.starts_with(common.join("worktrees"))
+            && !directory.starts_with(common.join("modules"))
+        {
+            return false;
+        }
+        // Git lists a submodule's main checkout by its Git directory. Its core.worktree gives the actual root.
+        if self.top(&directory).await.as_deref() == Some(folder) {
+            return true;
+        }
+        let list = ["worktree", "list", "--porcelain", "-z"];
+        let Ok(listed) = self.run(&directory, Purpose::Read, PRINTED, list).await else { return false };
+        listed.code == Some(0)
+            && listed
+                .stdout
+                .split('\0')
+                .filter_map(|entry| entry.strip_prefix("worktree "))
+                .any(|path| Path::new(path) == folder)
+    }
+
     pub(crate) async fn top(&self, folder: &Path) -> Option<PathBuf> {
         let top = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "--show-toplevel"]).await.ok()?;
         (top.code == Some(0)).then(|| PathBuf::from(top.value()))

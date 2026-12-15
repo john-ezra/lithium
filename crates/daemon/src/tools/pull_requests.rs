@@ -8,7 +8,7 @@ use crate::github::pulls::{self, Check, Detail, LocateFailure, PullRequestQuery}
 use crate::pull_requests::{self as acting, Update};
 use crate::sync;
 use crate::thread::Thread;
-use lithium_protocol::MergeMethod;
+use lithium_protocol::{MergeMethod, PullRequestAddress};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -44,8 +44,8 @@ pub(super) const READ: Tool = Tool {
 };
 
 fn checkout_schema() -> Value {
-    json!({"type": "string", "minLength": 1, "description": "Root of another Git checkout or worktree, \
-        absolute or relative to the thread's folder. Defaults to the thread's folder."})
+    json!({"type": "string", "minLength": 1, "description": "Root of a known project, this repository's worktree, \
+        or an initialized submodule or its worktree. Absolute or relative to the thread's folder (the default)."})
 }
 
 pub(super) const LIST: Tool = Tool {
@@ -259,15 +259,23 @@ fn inactive() -> Failure {
     Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() }
 }
 
-fn checkout(thread: &Thread, folder: Option<&str>) -> Result<PathBuf, Failure> {
+async fn checkout(caller: &Caller, thread: &Thread, folder: Option<&str>) -> Result<PathBuf, Failure> {
     let home = PathBuf::from(thread.folder());
     let Some(folder) = folder else { return Ok(home) };
-    let path = home.join(folder);
-    // Git would otherwise walk up from an empty submodule to the enclosing repository.
+    let refused =
+        || invalid("Pass the root of a known project or a checkout of this thread's repository or its submodules.");
+    let path = std::fs::canonicalize(home.join(folder)).map_err(|_| refused())?;
     if folder.trim().is_empty() || !path.join(".git").exists() {
-        return Err(invalid("Pass the root of a Git checkout or worktree as `folder`."));
+        return Err(refused());
     }
-    Ok(path)
+    if path == home
+        || caller.daemon.projects().knows_folder(&path)
+        || caller.daemon.git().owns_checkout(&home, &path).await
+    {
+        Ok(path)
+    } else {
+        Err(refused())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +285,9 @@ struct PullRequestRef<'a> {
 }
 
 async fn locate(caller: &Caller, named: PullRequestRef<'_>) -> Result<(PathBuf, Target), Failure> {
+    if named.repository.is_some_and(|repository| !PullRequestAddress::valid_repository(repository)) {
+        return Err(invalid("Pass repository as owner/name, without the host."));
+    }
     let folder = PathBuf::from(thread_of(caller)?.folder());
     let git = caller.daemon.git();
     let branch = match named.number {
@@ -539,7 +550,7 @@ fn list(caller: Caller, given: Map<String, Value>) -> CallFuture {
             None => 0,
         };
         let thread = thread_of(&caller)?;
-        let folder = checkout(&thread, asked.folder.as_deref())?;
+        let folder = checkout(&caller, &thread, asked.folder.as_deref()).await?;
         let listing = PullRequestQuery { state, involvement, query: asked.query.as_deref(), most: from + limit + 1 };
         let listed = pulls::list(caller.daemon.git(), &folder, &listing).await.map_err(failed)?;
         let more = listed.len() > from + limit;
@@ -574,7 +585,7 @@ fn create(caller: Caller, given: Map<String, Value>) -> CallFuture {
             ));
         }
         let acting = caller.daemon.acting(caller.thread).ok_or_else(inactive)?;
-        let folder = checkout(&acting.thread, asked.folder.as_deref())?;
+        let folder = checkout(&caller, &acting.thread, asked.folder.as_deref()).await?;
         let delegated = acting.thread.delegated_from().is_some();
         let given = NewPullRequest {
             title: asked.title.trim(),
@@ -1001,12 +1012,39 @@ esac
         assert_eq!(shown.pull_requests[0].snapshot, Some(snapshot(PullRequestState::Merged)));
     }
 
+    #[tokio::test]
+    async fn a_repository_argument_cannot_send_the_cli_to_another_host() {
+        let directory = TestDirectory::new();
+        let (caller, _, _, bin) = served(&directory).await;
+        let result = call(&READ, &caller, json!({"repository": "other.example/owner/repo", "number": 7})).await;
+
+        assert!(!asked(&bin).contains("other.example"), "{}", asked(&bin));
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_nested_clone_cannot_be_used_to_push_to_an_unrelated_repository() {
+        let home = TestDirectory::new();
+        let (caller, thread, _, _) = served(&home).await;
+        let (remote, clone) = repository(&PathBuf::from(thread.folder()).join("other"));
+        let arguments = json!({"folder": clone, "title": "Add the greeting", "body": ""});
+        let result = call(&CREATE, &caller, arguments).await;
+
+        assert_eq!(git(&remote, &["branch", "--list", "work"]), "");
+        assert!(result.is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_named_checkout_pushes_only_to_its_own_repository() {
+    async fn a_submodule_worktree_pushes_only_to_its_own_repository() {
         let home = TestDirectory::new();
         let (caller, thread, home_remote, _) = served(&home).await;
         let (other_remote, clone) = repository(&home.beside("other"));
-        let checkout = PathBuf::from(thread.folder()).join("other worktree");
+        let root = PathBuf::from(thread.folder());
+        let checkout = root.join("other worktree");
+        std::fs::rename(clone, root.join("module")).unwrap();
+        let clone = root.join("module");
+        git(&root, &["submodule", "add", other_remote.to_str().unwrap(), "module"]);
+        git(&root, &["submodule", "absorbgitdirs"]);
         git(&clone, &["switch", "main"]);
         git(&clone, &["worktree", "add", checkout.to_str().unwrap(), "work"]);
 

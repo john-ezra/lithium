@@ -32,7 +32,7 @@ pub(super) const SCHEDULE: Tool = Tool {
                     "anyOf": [
                         {"type": "object", "properties": {
                             "type": {"const": "interval"},
-                            "everyMs": {"type": "integer", "minimum": 1},
+                            "everyMs": {"type": "integer", "minimum": lithium_protocol::SHORTEST_INTERVAL},
                         }, "required": ["type", "everyMs"]},
                         {"type": "object", "properties": {
                             "type": {"const": "fixed_time"},
@@ -287,7 +287,7 @@ fn permitted(caller: &Caller, parent: &Thread, id: ScheduleId) -> Result<Schedul
     let not_found = || Failure { code: "task_not_found", message: format!("Scheduled task {} was not found.", id.0) };
     let task = caller.daemon.schedules().get(id).ok_or_else(not_found)?;
     let held = parent.selection().unwrap_or_default();
-    let bound = task.thread.and_then(|thread| caller.daemon.thread(thread)).and_then(|thread| thread.selection());
+    let bound = task.thread.and_then(|thread| caller.daemon.thread(thread)).and_then(|thread| thread.saved_selection());
     for runs_on in [Some(task.selection.clone().unwrap_or_default()), bound].into_iter().flatten() {
         within(&held, runs_on.mode, runs_on.plan)
             .map_err(|refusal| Failure { code: refusal.code, message: refusal.message })?;
@@ -323,11 +323,10 @@ fn schedule_of(given: &Value) -> Result<Schedule, Failure> {
     };
     let schedule = match object.get("type").and_then(Value::as_str) {
         Some("interval") => {
-            let every_ms = object.get("everyMs").and_then(Value::as_u64).filter(|every| *every > 0);
+            let every_ms = object.get("everyMs").and_then(Value::as_u64);
             Schedule::Interval {
-                every_ms: every_ms.ok_or_else(|| {
-                    invalid("`everyMs` must be a whole number of milliseconds, more than 0.".to_owned())
-                })?,
+                every_ms: every_ms
+                    .ok_or_else(|| invalid("`everyMs` must be a whole number of milliseconds.".to_owned()))?,
             }
         }
         Some("fixed_time") => {
@@ -387,5 +386,83 @@ fn status_name(status: RunStatus) -> &'static str {
         RunStatus::Running => "running",
         RunStatus::Succeeded => "succeeded",
         RunStatus::Failed => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Agents;
+    use crate::agent::{Agent, Turn, TurnFuture, TurnStart};
+    use crate::daemon::Daemon;
+    use crate::git::Git;
+    use crate::store::{Store, tests::TestDirectory};
+    use crate::terminal::Terminals;
+    use crate::test_agent::TestAgent;
+    use crate::thread::SentMessage;
+    use lithium_protocol::{Selection, SendId, ThreadEvent};
+    use tokio::sync::{Notify, mpsc};
+
+    struct Report(mpsc::UnboundedSender<Selection>, Arc<Notify>);
+
+    impl Agent for Report {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                turn.handing_over()?;
+                turn.taken_up();
+                let selected = turn.selection();
+                if selected.plan {
+                    turn.settings(lithium_protocol::Settings {
+                        mode: lithium_protocol::Setting::new("plan"),
+                        plan: true,
+                        ..Default::default()
+                    });
+                }
+                self.0.send(selected).unwrap();
+                self.1.notified().await;
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bound_run_keeps_both_permission_limits_for_its_turn_only() {
+        let home = TestDirectory::new();
+        let store = Store::open(&home.0).unwrap();
+        let (send, mut seen) = mpsc::unbounded_channel();
+        let finish = Arc::new(Notify::new());
+        let proceed = finish.clone();
+        let agents = Agents::new().register_choosing(
+            "test",
+            move |_, _| Box::new(Report(send.clone(), proceed.clone())),
+            TestAgent::lister(),
+        );
+        let daemon = Arc::new(
+            Daemon::open(store, agents, Git::with_settings("/dev/null"), Terminals::with_shell(["/bin/false"]))
+                .unwrap(),
+        );
+        let thread = daemon.start(SendId::new().unwrap(), None, home.0.to_str().unwrap(), None, None).await.unwrap();
+        let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
+        thread.select(Selection { mode: RuntimeMode::ApprovalRequired, plan: true, ..Selection::default() });
+        thread.send(SentMessage::typed("Schedule a check")).unwrap();
+        seen.recv().await.unwrap();
+        let args = json!({"prompt":"Check", "schedule":{"type":"interval","everyMs":60_000}});
+        let made =
+            (SCHEDULE.call)(caller.clone(), args.as_object().unwrap().clone()).await.map_err(|e| e.message).unwrap();
+        let id = ScheduleId(made["scheduledTaskId"].as_u64().unwrap());
+        let current = Selection { model: Some("second".to_owned()), ..Selection::default() };
+        thread.select(current.clone());
+        let task = daemon.schedules().get(id).unwrap();
+        schedules::run(&daemon, task, Trigger::Manual).await.unwrap();
+        finish.notify_one();
+
+        let expected = Selection { mode: RuntimeMode::ApprovalRequired, plan: true, ..current.clone() };
+        assert_eq!(seen.recv().await.unwrap(), expected);
+        assert_eq!(caller.held().map_err(|e| e.message).unwrap(), expected);
+        let mut events = thread.events().unwrap();
+        finish.notify_one();
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+        assert_eq!(thread.selection(), Some(current));
+        assert!(!thread.subscribe().unwrap().0.settings.plan);
     }
 }

@@ -12,7 +12,7 @@ use lithium_protocol::{PullRequestAddress, PullRequestSnapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -325,6 +325,13 @@ pub(crate) struct Target {
     pub(crate) url: String,
 }
 
+pub(crate) async fn remote_host(git: &Git, folder: &Path) -> Option<String> {
+    let remote = git.repository(folder).await?;
+    let (authority, _) = remote.split_once('/')?;
+    let host = authority.split(':').next()?;
+    PullRequestAddress::valid_host(host).then(|| host.to_owned())
+}
+
 impl Target {
     /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
     pub(crate) fn parse(url: &str) -> Option<Self> {
@@ -332,11 +339,43 @@ impl Target {
         Some(Self { host, owner, name, number, url: url.trim().to_owned() })
     }
 
+    /// A link keeps only the address, since the watch includes it in messages to the agent.
+    pub(crate) fn link(url: &str) -> Option<Self> {
+        let mut target = Self::parse(url)?;
+        target.url = format!("https://{}/{}/pull/{}", target.host, target.repository(), target.number);
+        Some(target)
+    }
+
     /// `None` where `repository` is not `owner/name`.
     pub(crate) fn of(host: &str, repository: &str, number: u64) -> Option<Self> {
-        let (owner, name) = repository.trim().split_once('/')?;
-        let url = format!("https://{}/{owner}/{name}/pull/{number}", host.trim()).to_lowercase();
-        Self::parse(&url)
+        if !PullRequestAddress::valid_host(host) || !PullRequestAddress::valid_repository(repository) {
+            return None;
+        }
+        Self::parse(&format!("https://{host}/{repository}/pull/{number}").to_ascii_lowercase())
+    }
+
+    /// A saved link can outlive the remote or sign-in that allowed it.
+    pub(crate) async fn folder_for_link(
+        &self,
+        git: &Git,
+        folders: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<PathBuf, String> {
+        for folder in folders {
+            if self.allowed(git, &folder).await {
+                return Ok(folder);
+            }
+        }
+        Err("No linked folder has this remote host and GitHub CLI is not signed in to it.".to_owned())
+    }
+
+    pub(crate) async fn allowed(&self, git: &Git, folder: &Path) -> bool {
+        if remote_host(git, folder).await.as_deref() == Some(&self.host) {
+            return true;
+        }
+        // Ask for the local account name only. An authentication check would contact the host.
+        gh(git, folder, &["config", "get", "user", "--host", &self.host])
+            .await
+            .is_ok_and(|user| !user.trim().is_empty())
     }
 
     pub(crate) fn repository(&self) -> String {

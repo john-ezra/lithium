@@ -119,6 +119,10 @@ impl Projects {
         (projects, then())
     }
 
+    pub(crate) fn knows_folder(&self, folder: &Path) -> bool {
+        self.lock().projects.iter().any(|project| Path::new(&project.folder) == folder)
+    }
+
     pub(crate) fn get(&self, id: ProjectId) -> Option<Project> {
         let held = self.lock();
         held.projects.iter().find(|project| project.id == id).map(|kept| self.listed_as(kept))
