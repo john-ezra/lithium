@@ -64,6 +64,8 @@ pub struct RequestRows {
     /// The rows of the line that show with the keys or not at all.
     pub lead: u16,
     pub glance: u16,
+    /// The fewest rows that can show the details or one page of them.
+    pub minimum_glance: u16,
     /// None while they cannot act.
     pub keys: u16,
     /// Whether, while its keys act, it stands in the message box's place, as a question does.
@@ -107,17 +109,26 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
     let footer = if wants.footer { FOOTER_ROWS } else { 0 };
     let answers = |left: &mut Left, rows: &mut Rows| {
+        // An approval and the details its keys act on must fit together.
         if let Some(request) = wants.request.filter(|request| request.keys > 0)
-            && left.take_whole(request.keys.saturating_add(request.lead)) > 0
+            && left.take_whole(request.keys.saturating_add(request.lead).saturating_add(request.minimum_glance)) > 0
         {
             rows.keys = request.keys;
             rows.line = request.lead;
+            rows.glance = request.minimum_glance + left.take(request.glance - request.minimum_glance);
         }
     };
     if wants.request.is_some_and(|request| request.replaces) {
         answers(&mut left, &mut rows);
     }
-    if rows.keys == 0 {
+    if wants.request.is_some_and(|request| request.glance > 0) {
+        // Keep a draft visible while Enter can send it. Only the footer gives way to a long approval.
+        rows.message = left.take_whole(BOX_ROWS + 1).min(1);
+        answers(&mut left, &mut rows);
+        if rows.message > 0 {
+            rows.footer = left.take_whole(footer);
+        }
+    } else if rows.keys == 0 {
         rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
         rows.footer = if rows.message > 0 { footer } else { 0 };
         answers(&mut left, &mut rows);
@@ -134,7 +145,9 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
         rows.message += left.take(wants.message.saturating_sub(1));
     }
     rows.conversation = left.take(CONVERSATION_LEAST);
-    rows.glance = left.take(wants.request.map_or(0, |request| request.glance));
+    if rows.keys == 0 {
+        rows.glance = left.take(wants.request.map_or(0, |request| request.glance));
+    }
     rows.conversation += left.take(u16::MAX);
     if rows.line > 0 && rows.conversation > 1 {
         rows.gap = 1;
@@ -1100,7 +1113,7 @@ impl Page {
         let menu = if self.find.is_open() { 0 } else { self.message_box.menu.wants() };
         let wants = WantedRows {
             session,
-            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
+            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow_mut().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
             goal,

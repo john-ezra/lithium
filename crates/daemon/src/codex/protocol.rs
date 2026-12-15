@@ -857,7 +857,7 @@ pub struct ElicitationParams {
     /// For a form, what it asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_schema: Option<Value>,
-    /// Such as whether it may be allowed for the session.
+    /// Codex includes the tool arguments and any persistence options here.
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
@@ -867,6 +867,11 @@ pub struct ElicitationParams {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct CommandApprovalParams {
+    /// Older servers omit the kind for an ordinary command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub additional_permissions: Option<Value>,
     /// The call may run more than the command asked about.
     pub item_id: String,
     #[serde(default)]
@@ -920,10 +925,11 @@ pub struct PermissionsApprovalParams {
     pub permissions: Value,
 }
 
-/// Definition `v2/RequestPermissionProfile`.
+/// Definitions `v2/RequestPermissionProfile` and `AdditionalPermissionProfile`. An unknown field makes the
+/// display fall back to the original profile, so extra access cannot silently disappear.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PermissionProfile {
     #[serde(default)]
     pub file_system: Option<FileSystemPermissions>,
@@ -934,7 +940,7 @@ pub struct PermissionProfile {
 /// Definition `v2/AdditionalFileSystemPermissions`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileSystemPermissions {
     #[serde(default)]
     pub read: Option<Vec<String>>,
@@ -947,6 +953,7 @@ pub struct FileSystemPermissions {
 /// Definition `v2/AdditionalNetworkPermissions`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
 pub struct NetworkPermissions {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -955,6 +962,7 @@ pub struct NetworkPermissions {
 /// Definition `v2/FileSystemSandboxEntry`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
 pub struct FileSystemEntry {
     pub access: Access,
     pub path: FileSystemPath,
@@ -2175,6 +2183,8 @@ mod tests {
             .map(|protocol| {
                 let context = NetworkContext { host: "crates.io".to_owned(), protocol: protocol.to_owned() };
                 ServerRequest::Command(CommandApprovalParams {
+                    kind: some("command"),
+                    additional_permissions: Some(json!({"fileSystem": {"write": ["/work/out"]}})),
                     item_id: "item".to_owned(),
                     command: some("ls"),
                     cwd: some("/work"),
@@ -2219,6 +2229,7 @@ mod tests {
             }),
             network: Some(NetworkPermissions { enabled: Some(true) }),
         };
+        read.push(("AdditionalPermissionProfile", value(&profile), typed::<PermissionProfile>));
         read.push(("v2/RequestPermissionProfile", value(profile), typed::<PermissionProfile>));
         let form = json!({"type": "object", "properties": {"approve": {"type": "string", "enum": ["accept", "always"]}},
             "required": ["approve"]});

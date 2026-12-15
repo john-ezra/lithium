@@ -185,16 +185,23 @@ fn questions(asked: &QuestionsParams) -> UserPrompt {
 
 fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Question {
     let text = match (
+        asked.kind.as_deref(),
         translator.and_then(|translator| translator.call(&asked.item_id)),
         asked.command.as_deref().and_then(first_line),
     ) {
-        (Some((title, _)), _) => title.to_owned(),
-        (None, Some(command)) => format!("Run {command}"),
-        (None, None) => "Run a command".to_owned(),
+        (Some("writeStdin"), ..) => "Send input to a running command".to_owned(),
+        (Some("humanCommand"), ..) => "Review a command".to_owned(),
+        (_, Some((title, _)), _) => title.to_owned(),
+        (_, None, Some(command)) => format!("Run {command}"),
+        (_, None, None) => "Run a command".to_owned(),
     };
     let network =
         asked.network_approval_context.as_ref().map(|reach| format!("{} over {}", reach.host, reach.protocol));
-    let mut detail = lines(&[("command", asked.command.as_deref()), ("cwd", asked.cwd.as_deref())]);
+    let mut detail = lines(&[("kind", asked.kind.as_deref())]);
+    if let Some(extra) = &asked.additional_permissions {
+        detail.push(format!("extra access: {}", access_lines(extra).join(", ")));
+    }
+    detail.extend(lines(&[("command", asked.command.as_deref()), ("cwd", asked.cwd.as_deref())]));
     detail.extend(network.map(|network| format!("network: {network}")));
     detail.extend(because(asked.reason.as_deref()));
     Question { call: Some(asked.item_id.clone()), text, detail, asked: RequestKind::Decision(RequestMethod::Command) }
@@ -216,10 +223,7 @@ fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams
 }
 
 fn permissions(asked: &PermissionsApprovalParams) -> Question {
-    let mut detail = match serde_json::from_value::<PermissionProfile>(asked.permissions.clone()) {
-        Ok(profile) => grants(&profile),
-        Err(_) => vec![format!("permissions: {}", asked.permissions)],
-    };
+    let mut detail = access_lines(&asked.permissions);
     detail.extend(lines(&[("cwd", asked.cwd.as_deref())]));
     detail.extend(because(asked.reason.as_deref()));
     let text = "Let Codex have more access for this turn".to_owned();
@@ -235,7 +239,24 @@ fn elicitation(asked: &ElicitationParams) -> Question {
         Some(message) => message.to_owned(),
         None => format!("Allow the tool server {}", asked.server_name),
     };
-    let detail = lines(&[("server", Some(&asked.server_name)), ("message", asked.message.as_deref())]);
+    let meta = asked.meta.as_ref().unwrap_or(&Value::Null);
+    let tool = meta["tool_name"].as_str();
+    let mut detail = match tool {
+        Some(tool) if session.is_some() => {
+            vec![format!("Session approval covers all calls to {tool} on {}", asked.server_name)]
+        }
+        Some(tool) => vec![format!("tool: {tool} on {}", asked.server_name)],
+        None => vec![format!("server: {}", asked.server_name)],
+    };
+    // The display template can leave out arguments. Never show the rest of the metadata, which may name an account.
+    if !meta["tool_params"].is_null() {
+        detail.push(format!("arguments: {}", meta["tool_params"]));
+    } else if !meta["tool_params_display"].is_null() {
+        detail.push(format!("Codex supplied only a display summary of the arguments: {}", meta["tool_params_display"]));
+    } else {
+        detail.push("Codex supplied no tool arguments".to_owned());
+    }
+    detail.extend(lines(&[("message", asked.message.as_deref())]));
     Question { call: None, text, detail, asked: RequestKind::Elicitation { once, session } }
 }
 
@@ -351,8 +372,11 @@ fn allows_once(choice: &str) -> bool {
     (rest.is_empty() || once) && !keeps(&choice)
 }
 
-/// Each path once, however many times Codex lists it.
-fn grants(profile: &PermissionProfile) -> Vec<String> {
+/// Show the profile as sent if we cannot describe all its grants.
+fn access_lines(permissions: &Value) -> Vec<String> {
+    let Ok(profile) = serde_json::from_value::<PermissionProfile>(permissions.clone()) else {
+        return vec![permissions.to_string()];
+    };
     let mut grants = Vec::new();
     if let Some(files) = &profile.file_system {
         for (access, paths) in [("read", &files.read), ("write", &files.write)] {
@@ -372,6 +396,9 @@ fn grants(profile: &PermissionProfile) -> Vec<String> {
     }
     let mut seen = HashSet::new();
     grants.retain(|grant| seen.insert(grant.clone()));
+    if grants.is_empty() {
+        grants.push(permissions.to_string());
+    }
     grants
 }
 

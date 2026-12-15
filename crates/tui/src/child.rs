@@ -192,7 +192,7 @@ impl ChildPane {
                 let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
                 let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
                 let typed = typed.clamp(1, WRITING_LINES);
-                let wants = self.conversation().and_then(|conversation| conversation.borrow().wants(app));
+                let wants = self.conversation().and_then(|conversation| conversation.borrow_mut().wants(app));
                 let wants = page::WantedRows { request: wants, message: typed + tray, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
             }

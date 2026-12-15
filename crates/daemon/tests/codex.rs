@@ -1123,9 +1123,25 @@ async fn a_tool_servers_request_the_user_allows_is_answered_with_its_form_filled
 
     let (thread, given) = answering(exchanges, &["Check the task"], Some(Answer::Allow)).await;
 
-    let detail = "server: lithium\nmessage: Allow the lithium MCP server to run tool \"task_status\"?";
-    assert_eq!(request_shown(&thread), ("Allow the lithium MCP server to run tool \"task_status\"?", detail));
+    let (title, detail) = request_shown(&thread);
+    assert!(title.contains("task_status") && detail.contains("lithium"), "{title} {detail}");
     assert_eq!(given[2..], [accepted]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_approval_shows_the_arguments_codex_will_send() {
+    let mut request = tool_server_asks(0, json!({"type": "object", "properties": {}}));
+    request["params"]["message"] = json!(r#"Allow the lithium MCP server to run tool "thread_send"?"#);
+    request["params"]["_meta"] = json!({
+        "codex_approval_kind": "mcp_tool_call", "tool_name": "thread_send",
+        "tool_params": {"message": "Review the diff", "threadId": 73},
+        "tool_params_display": [{"name": "message", "value": "Review the diff", "display_name": "Message"}]
+    });
+    let denied = json!({"id": 0, "result": {"action": "decline"}});
+    let (thread, _) = put(vec![], request, Some(Answer::Deny), denied).await;
+
+    let (_, detail) = request_shown(&thread);
+    assert!(["message", "Review the diff", "threadId", "73"].iter().all(|part| detail.contains(part)), "{detail}");
 }
 
 fn rate_limits(snapshot: Value) -> Value {
@@ -1410,6 +1426,19 @@ async fn a_request_to_reach_a_host_shows_the_host_and_the_protocol() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_command_approval_shows_the_action_and_any_extra_access() {
+    let request = asks_command(json!({
+        "kind": "writeStdin", "command": "yes", "cwd": "/work",
+        "additionalPermissions": {"fileSystem": {"write": ["/out"]}, "network": {"enabled": true}}
+    }));
+    let (thread, _) = put(vec![], request, Some(Answer::Deny), decided(0, "decline")).await;
+
+    let (_, detail) = request_shown(&thread);
+    assert!(detail.contains("writeStdin"), "{detail}");
+    assert!(detail.contains("/out") && detail.contains("network"), "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_line_of_what_a_request_would_run_is_shown() {
     let request = asks_command(json!({"command": "\necho first\necho second", "cwd": "/work"}));
 
@@ -1601,13 +1630,14 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
         let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
         assert_eq!(windows.iter().map(|LimitReading { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
     }
-    let request = after.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
-    let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
-    assert_eq!(
-        text,
-        "command: /usr/bin/bash -lc \"printf 'hi\\\\n' > note.txt\"\ncwd: /tmp/codex-replay/work\nreason: \
-         May I create note.txt in the current folder? The sandbox is read-only."
-    );
+    let (_, detail) = request_shown(&after);
+    for value in [
+        r#"/usr/bin/bash -lc "printf 'hi\\n' > note.txt""#,
+        "/tmp/codex-replay/work",
+        "May I create note.txt in the current folder? The sandbox is read-only.",
+    ] {
+        assert!(detail.contains(value), "missing {value:?} after restart: {detail}");
+    }
     let conversation = "00000000-0000-7000-8000-000000000001";
     assert_eq!(
         *given.lock().unwrap(),
