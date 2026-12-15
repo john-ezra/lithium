@@ -2,6 +2,8 @@
 //! thread followed. While the link to a machine is down nothing is sent to it or kept to send later: what is typed
 //! stays in the box.
 
+mod arrange;
+
 use crate::agents::{self, Agent, Lineage};
 use crate::asked::{Instance, PendingRequest};
 use crate::attach::{self, PasteOutcome};
@@ -172,7 +174,7 @@ pub fn build(
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
     let refused_text = Text::new(app, "").wrap(WrapMode::None);
     let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
-    let main = View::new(app).row().grow(1.0).child(&rules).child(&page.view);
+    let main = View::new(app).row().grow(1.0).child(&rules).child(&page.view.absolute());
     companions.mount(&main);
     main.add(&refused);
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
@@ -180,6 +182,7 @@ pub fn build(
     // Added last, over everything, as they ask only while it has the keyboard.
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
+    let controls = arrange::Controls::new(app, &clicks);
     let message = page.message_box.message.clone();
     let touched = now();
     let screen = Rc::new_cyclic(|this: &Weak<RefCell<Screen>>| {
@@ -203,6 +206,7 @@ pub fn build(
             list,
             new_in: None,
             explicit_draft: false,
+            controls,
             panes: Panes::default(),
             laid: frame::PaneLayout::default(),
             companions,
@@ -418,6 +422,9 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
+            if screen.controls.active() {
+                return;
+            }
             match screen.stack().keys() {
                 Layer::Pane(companion) => {
                     screen.with_panes(cx.app(), |companions, around| {
@@ -585,6 +592,7 @@ struct Screen {
     new_in: Option<ProjectAt>,
     /// A user-created thread appears even when empty. The initial blank page does not.
     explicit_draft: bool,
+    controls: arrange::Controls,
     panes: Panes,
     laid: frame::PaneLayout,
     companions: Companions,
@@ -813,6 +821,16 @@ impl Screen {
         }
         self.touch(app);
         self.refused.visible(false);
+        if self.controls.drag.is_some() {
+            if key.matches("escape") {
+                self.cancel_drag(app);
+            }
+            return true;
+        }
+        if self.controls.active() {
+            self.control_key(app, key);
+            return true;
+        }
         for (layer, ahead) in self.stack().walk() {
             for ahead in ahead {
                 match self.command_key(app, key, |command| ahead.holds(keys::entry_of(command))) {
@@ -919,6 +937,9 @@ impl Screen {
     /// text, which is the left button's to select. What it gives back is the key a click stands for.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
         self.touch(app);
+        if self.control_mouse(app, event) {
+            return None;
+        }
         if self.stack().keys() == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
         }
@@ -1093,6 +1114,14 @@ impl Screen {
 
     /// Does what a left click on a thread's row does, but opens what can be done to the thread rather than the thread.
     fn right_click(&mut self, app: &App, event: &MouseEvent, on: Option<Click>) {
+        if !self.stack().covered()
+            && let Some(pane) = self.pane_at(event)
+            && self.laid.area(pane).is_some_and(|area| area.y == event.y)
+            && self.works(app, Command::PaneMenu)
+        {
+            self.keys_to(app, pane);
+            return self.pane_menu(app);
+        }
         let Some(Click::Row(row)) = on.filter(|_| !self.starting()) else { return };
         if !self.list.mark_thread(row) {
             return;
@@ -1311,7 +1340,13 @@ impl Screen {
             Command::Threads => self.stack().place() == CommandPlace::List || !self.starting(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Jump(row) => !self.starting() && self.list.has_nth_thread(row, self.jumps_from()),
-            Command::SplitRight | Command::SplitDown => self.stack().panes_have_the_screen() && self.has_views(),
+            Command::ChoosePane => self.has_views() && matches!(self.stack().companion(), Some(Companion::Launcher(_))),
+            Command::PaneMenu => {
+                self.stack().panes_have_the_screen() && (self.has_views() || !self.panes.companions().is_empty())
+            }
+            Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown => {
+                self.stack().panes_have_the_screen() && self.has_views()
+            }
             // In the terminal its key closes the shell, and the thread's pane is never closed.
             Command::ClosePane => {
                 self.stack().companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_)))
@@ -1378,8 +1413,12 @@ impl Screen {
                     }
                 }
             }
-            Command::SplitRight => self.split(app, Axis::Across),
-            Command::SplitDown => self.split(app, Axis::Down),
+            Command::ChoosePane => self.choose_contents(app),
+            Command::PaneMenu => self.pane_menu(app),
+            Command::SplitLeft => self.split(app, PaneDirection::Left),
+            Command::SplitUp => self.split(app, PaneDirection::Up),
+            Command::SplitRight => self.split(app, PaneDirection::Right),
+            Command::SplitDown => self.split(app, PaneDirection::Down),
             Command::ClosePane => {
                 if let Some(companion) = self.stack().companion() {
                     self.close_companion(app, companion);
@@ -1387,7 +1426,9 @@ impl Screen {
             }
             Command::ResizePane(toward) => {
                 let (middle, height) = self.panes_room(app);
+                let before = self.panes.clone();
                 if self.panes.resize(toward, RESIZE_STEP, middle, height) {
+                    self.controls.undo = Some(before);
                     self.reveal(app);
                 }
             }
@@ -2112,15 +2153,30 @@ impl Screen {
 
     /// Whatever has the keys, so that the rows stay as they are under a view that takes them.
     fn panes_said(&self) -> Vec<details::PaneEntry> {
+        let hidden = match &*self.page.shown {
+            PageContents::Thread(conversation) => conversation
+                .borrow()
+                .thread()
+                .terminals
+                .iter()
+                .filter(|n| !self.panes.shows(Companion::Terminal(**n)))
+                .count(),
+            _ => 0,
+        };
         let views = self.has_views();
         let rows = [
-            (Command::SplitRight, "New pane", self.panes.shows(Companion::Launcher), views),
+            (Command::PaneMenu, "Pane menu", false, views),
+            (Command::SplitRight, "New pane", self.panes.vacant().is_some(), views),
             (Command::Changes, "Changes", self.panes.shows(Companion::Changes), self.has_changes()),
             (Command::Terminal, "Terminal", !self.companions.terminals().is_empty(), views),
         ];
         let bindings = self.keys.borrow();
         let said = rows.into_iter().filter(|row| row.3).map(|(command, name, open, _)| details::PaneEntry {
-            name,
+            name: if command == Command::Terminal && hidden > 0 {
+                format!("Terminal · {hidden} hidden")
+            } else {
+                name.to_owned()
+            },
             command,
             key: bindings.key_of(command, |other| other == command),
             open,
@@ -2432,7 +2488,8 @@ impl Screen {
         let beside = self.columns.threads > 0;
         let thread = self.laid.area(Pane::Thread).unwrap_or_default();
         // A companion that covers the thread's pane leaves it its bar and its session row.
-        self.page.place(thread.width, height, self.thread_covered().then_some(thread.height));
+        self.page.view.position(Edge::Left, thread.x).position(Edge::Top, thread.y);
+        self.page.place(thread.width, if self.thread_covered() { height } else { thread.height }, thread.height);
         for companion in self.companions.every() {
             let (view, room) = self.companion_view(companion);
             match self.laid.area(Pane::Companion(companion)) {
@@ -3147,7 +3204,7 @@ impl Screen {
             Companion::PullRequest(id) => self.open_pull_request(app, id),
             Companion::File(id) => self.open_file(app, id, None),
             // Opened by splitting a pane, which it then fills.
-            Companion::Launcher => {}
+            Companion::Launcher(_) => {}
         }
     }
 
@@ -3367,7 +3424,9 @@ impl Screen {
         let kept = (!kept.companions().is_empty()).then_some(kept);
         drop(thread);
         drop(conversation);
-        self.interface.keep_panes(started_by, kept.as_ref());
+        if self.controls.drag.is_none() {
+            self.interface.keep_panes(started_by, kept.as_ref());
+        }
     }
 
     /// A child's pane opened before the copy of its thread was held shows it once it is, and only then: its
@@ -3448,10 +3507,13 @@ impl Screen {
     /// Laid out and drawn once all are placed, so that none is sized or opened for a layout between two of them.
     fn open_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
+        self.controls.reset();
+        let mut beside = Pane::Thread;
         for companion in companions {
-            if let Some(replaced) = self.panes.open(companion, middle, height) {
+            if let Some(replaced) = self.panes.open(beside, companion, middle, height) {
                 self.release_companion(app, replaced);
             }
+            beside = Pane::Companion(companion);
         }
         self.reveal(app);
     }
@@ -3471,10 +3533,15 @@ impl Screen {
     /// Gone as closing it takes it, the keys it had going to the pane beside it, and nothing over the page touched.
     fn take_away(&mut self, app: &App, companion: Companion) {
         let (middle, height) = self.panes_room(app);
-        let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
         if !self.panes.close(companion, middle, height) {
             return;
         }
+        self.controls.reset();
+        self.release_replaced(app, companion);
+    }
+
+    fn release_replaced(&mut self, app: &App, companion: Companion) {
+        let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
         self.release_companion(app, companion);
         if let Companion::Child(id) = companion
             && unused
@@ -3491,29 +3558,46 @@ impl Screen {
         self.with_panes(app, |companions, around| companions.release(companion, around));
     }
 
-    fn split(&mut self, app: &App, axis: Axis) {
+    fn split(&mut self, app: &App, toward: PaneDirection) {
         let (middle, height) = self.panes_room(app);
-        let refused = match () {
-            () if self.panes.shows(Companion::Launcher) => "Choose what the new pane shows first.".to_owned(),
-            () if self.offers(app).is_empty() => "Everything the new pane could show shows already.".to_owned(),
-            () => match self.panes.split(axis, Companion::Launcher, middle, height) {
-                Ok(()) => {
-                    self.engage(app, Companion::Launcher);
-                    return self.reveal(app);
-                }
-                Err(Axis::Across) => {
-                    format!("No room to split this pane: each pane keeps {} columns.", frame::COMPANION_LEAST)
-                }
-                Err(Axis::Down) => {
-                    format!("No room to split this pane: each pane keeps {} rows.", frame::COMPANION_ROWS)
-                }
-            },
+        let before = self.panes.clone();
+        let spare = self.share(app, false).details;
+        let split = self.panes.split(toward, middle, height).or_else(|axis| {
+            if spare > 0 && axis == Axis::Across { self.panes.split(toward, middle + spare, height) } else { Err(axis) }
+        });
+        let refused = match split {
+            Ok(empty) => {
+                self.controls.undo = Some(before);
+                self.engage(app, empty);
+                return self.reveal(app);
+            }
+            Err(Axis::Across) => format!("Split needs {} columns.", 2 * frame::COMPANION_LEAST + frame::RULE),
+            Err(Axis::Down) => format!("Split needs {} rows.", 2 * frame::COMPANION_ROWS + frame::RULE),
         };
+        self.refuse_layout(app, &refused);
+    }
+
+    fn refuse_layout(&mut self, app: &App, refused: &str) {
         let Some(Area { x, y, width, .. }) = self.laid.area(self.panes.keys()) else { return };
         let theme = app.theme();
         let said = cut_end(app, &format!(" {refused}"), usize::from(width));
         self.refused_text.fg(theme.error).set_text(said);
         self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
+    }
+
+    fn offer_files(&self, app: &App, offers: &mut Vec<Offer>) {
+        let PageContents::Thread(conversation) = &*self.page.shown else { return };
+        let mut seen = std::collections::HashSet::new();
+        for link in conversation.borrow().reply_links().into_iter().rev() {
+            if let Target::File { path, .. } = link.target
+                && seen.insert(path.clone())
+            {
+                let companion = Companion::File(FileId::of(&path));
+                if !self.panes.shows(companion) {
+                    offers.push(Offer { companion, name: one_line(app, &path), aside: Aside::Kind("file") });
+                }
+            }
+        }
     }
 
     /// After the views, the terminals that run hidden, the thread's pull requests in the order linked, then its children
@@ -3535,7 +3619,13 @@ impl Screen {
             let thread = conversation.thread();
             if self.works(app, Command::Terminal) {
                 for &number in &thread.terminals {
-                    let (companion, name) = (Companion::Terminal(number), format!("Terminal {}", number.0));
+                    let companion = Companion::Terminal(number);
+                    let name = format!(
+                        "Terminal {} · {} · {}",
+                        number.0,
+                        one_line(app, &self.machines.name(self.on)),
+                        one_line(app, &thread.folder)
+                    );
                     others.push(Offer { companion, name, aside: Aside::Kind("running") });
                 }
             }
@@ -3618,6 +3708,7 @@ impl Screen {
         if about && let Some(kind) = self.cover.take_dialog() {
             self.hide(app, kind);
         }
+        self.controls.reset();
         let companions = self.panes.close_all();
         for companion in &companions {
             self.release_companion(app, *companion);
@@ -3752,7 +3843,7 @@ impl Screen {
         PaneDrawFacts {
             keys: self.keys.clone(),
             works: works.collect(),
-            offers: if self.panes.shows(Companion::Launcher) { self.offers(app) } else { Vec::new() },
+            offers: if self.panes.vacant().is_some() { self.offers(app) } else { Vec::new() },
             terminals: self.companions.terminals().len(),
             named: self.companions.children().iter().map(|(id, pane)| (*id, pane.named(&self.list, self.on))).collect(),
         }
@@ -3971,6 +4062,7 @@ impl Screen {
             let (middle, height) = self.panes_room(app);
             for number in gone {
                 if self.panes.close(Companion::Terminal(number), middle, height) {
+                    self.controls.reset();
                     self.release_companion(app, Companion::Terminal(number));
                 }
             }
@@ -4623,7 +4715,13 @@ impl Screen {
     }
 
     fn redraw(&mut self, app: &App) {
+        if self.controls.drag.is_some() {
+            self.controls.reset();
+        }
         self.frame(app);
+        if self.controls.active() {
+            self.draw_controls(app);
+        }
         self.marks.all(app);
     }
 

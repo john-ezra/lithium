@@ -87,7 +87,7 @@ impl Area {
 /// With the lines between the panes.
 pub fn least(node: &Node) -> (u16, u16) {
     match node {
-        Node::Pane(Pane::Thread) => (THREAD_LEAST, 0),
+        Node::Pane(Pane::Thread) => (THREAD_LEAST, COMPANION_ROWS),
         Node::Pane(Pane::Companion(_)) => (COMPANION_LEAST, COMPANION_ROWS),
         Node::Split(axis, parts) => {
             let (mut along, mut across) = (RULE * (parts.len() as u16 - 1), 0);
@@ -215,7 +215,7 @@ fn place(node: &Node, area: Area, placed: &mut Vec<(Pane, Area)>) {
 }
 
 /// Parts their share would give less than their least get that least, and the rest is shared again among the others.
-/// What rounding leaves goes a cell each to the first parts, so that the thread's pane, which leads, takes it.
+/// What rounding leaves goes a cell each to the first parts, in reading order.
 pub fn sizes(axis: Axis, parts: &[(Node, u16)], width: u16, height: u16) -> Vec<u16> {
     let length = if axis == Axis::Across { width } else { height };
     let length = u32::from(length.saturating_sub(RULE * (parts.len() as u16 - 1)));

@@ -218,6 +218,16 @@ Markdown files open in Preview. A skill's YAML metadata stays visible above the 
 
 Links to a specific line and Find (Ctrl+F) open Source so you can see the exact text. After searching, press Esc to end Find and P to return to Preview. Files over 4 MiB open in Source only.
 
+## Thread workspaces
+
+Press Alt+R, right-click a pane header or choose Pane menu in Details. Use the arrows and Enter or type to narrow the menu. Try splitting the conversation below, then splitting the empty pane to the right. Fill each pane when ready. Press `/` in an empty pane to search, including files named in replies. Opening a file, pull request, agent or side chat uses its existing pane, the focused empty pane, another empty pane or a new pane beside the conversation. Open in lets you pick a destination. Change contents replaces the view in a pane. The conversation stays open.
+
+Move to edge gives a pane a whole side of the workspace. Swap exchanges two views. Rotate switches the nearest split between rows and columns. Drag a divider to resize, press Esc to cancel a drag or double-click to balance its two sides. In Resize, arrows move one cell and Shift+arrows move five. Enter finishes and Esc cancels. This also works when the outer terminal takes Ctrl+Alt+arrows. Equalize balances all splits. Undo arrangement restores the previous layout while the same views are open.
+
+Each pane needs 45 columns and 11 rows, plus a cell between panes. If the window shrinks, the focused pane fills the center until there is room again. Alt+O cycles the panes even then. The interface remembers each thread's panes, their proportions, focus and zoom on this machine.
+
+Alt+T hides or shows all of the thread's terminals. Hide terminal in the pane menu hides just one. The shell keeps running when hidden, when switching threads and when leaving the interface. Choose a running terminal in an empty pane to return to it. Replacing a live terminal offers to keep it running or end it. Alt+X in a running terminal asks before ending it and removing its history.
+
 ## Keys
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
@@ -228,7 +238,7 @@ In the model picker, press F on a model to add it to favorites or remove it.
 
 Type `/handoff` in an idle thread to request a briefing for a fresh thread. Open Agents to move between the two threads.
 
-A command's key is Alt and one key, and Ctrl+Alt with the same key is that command's other form. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
+Alt and Ctrl+Alt can run different commands. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
 
 Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and it answers what is asked: Ctrl+Y says yes, Ctrl+N no, Ctrl+S yes for the session, and Ctrl+W yes with the worktree or the files as well. Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
@@ -262,8 +272,11 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Choose branch | `composer.branch` | Alt+J | A new thread's page and the list |
 | Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page and the list |
 | Toggle terminal | `terminal.toggle` | Alt+T | The page and the list |
-| Split pane left and right | `pane.splitRight` | Alt+\ | The page, the panes beside it, and the list |
-| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
+| Pane menu | `pane.menu` | Alt+R | A thread, its panes and the list |
+| Search pane contents | `pane.choose` | / | An empty pane |
+| Split left or above | `pane.splitLeft`, `pane.splitUp` | Unbound | A thread, its panes and the list |
+| Split right | `pane.splitRight` | Alt+\ | The page, the panes beside it, and the list |
+| Split below | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
 | Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
 | New terminal | `terminal.new` | Alt+N | The terminal |
 | Close terminal | `terminal.close` | Alt+X | The terminal |

@@ -567,10 +567,9 @@ impl Page {
 
     /// The thread's pane is `width` wide on a screen `height` tall. A pane beside that covers it leaves the page only
     /// the rows of its bar and its session row, `covered_to`.
-    pub fn place(&self, width: u16, height: u16, covered_to: Option<u16>) {
+    pub fn place(&self, width: u16, height: u16, page_height: u16) {
         self.room.set(width, height);
         self.fit_lane();
-        let page_height = covered_to.map_or(Length::Auto, Length::from);
         self.view.grow(0.0).width(width).height(page_height);
     }
 

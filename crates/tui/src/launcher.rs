@@ -5,7 +5,7 @@ use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::feature::{Ask, Context, Keyed, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
-use crate::keys::{Hint, Reach};
+use crate::keys::{Command, Hint, Reach};
 use crate::panes::Companion;
 use crate::window::Window;
 use opentui::input::KeyEvent;
@@ -65,12 +65,13 @@ impl Launcher {
         Self { view, bar, title, list, room: room.clone(), offered: Vec::new(), mark: 0, window }
     }
 
-    pub fn draw(&mut self, app: &App, offers: Vec<Offer>, lit: bool) {
+    pub fn draw(&mut self, app: &App, offers: Vec<Offer>, lit: bool, search: Option<String>) {
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
         self.bar.bg(fill);
-        self.title.fg(words).set_text(cut_end(app, "New pane", usize::from(width).saturating_sub(2)));
+        let title = search.map_or_else(|| "New pane".to_owned(), |key| format!("New pane    {key} search"));
+        self.title.fg(words).set_text(cut_end(app, &title, usize::from(width).saturating_sub(2)));
         self.mark = self.mark.min(offers.len().saturating_sub(1));
         let longest = offers.iter().map(|offer| columns(app, &offer.name) + 1 + offer.aside.said().len());
         let row = (longest.max().unwrap_or_default() + 2).clamp(ROW, usize::from(width).saturating_sub(2).max(ROW));
@@ -139,7 +140,7 @@ impl CompanionPane for Launcher {
     fn key(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         match Launcher::key(self, key) {
             Some(LauncherChoice::Back) => around.close(),
-            Some(LauncherChoice::Chose(chosen)) if chosen != Companion::Launcher => {
+            Some(LauncherChoice::Chose(chosen)) => {
                 around.queue(Ask::OpenPane(chosen));
             }
             _ => {}
@@ -152,7 +153,13 @@ impl CompanionPane for Launcher {
     }
 
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
-        Launcher::draw(self, app, drawing.offers.clone(), model.has_keys());
+        Launcher::draw(
+            self,
+            app,
+            drawing.offers.clone(),
+            model.has_keys(),
+            drawing.key(Command::ChoosePane).map(|hint| hint.key.into_owned()),
+        );
     }
 }
 

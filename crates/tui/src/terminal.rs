@@ -1128,4 +1128,23 @@ mod tests {
         assert_eq!(sent.borrow()[..], [to_two]);
         assert!(!boxed(&typed).contains('x'), "{typed}");
     }
+
+    #[test]
+    fn replacing_a_terminal_only_ends_its_session_after_confirmation() {
+        let (app, sent) = opened(30);
+        app.press("alt+r");
+        app.type_text("change contents");
+        app.press("enter");
+        app.type_text("changes");
+        app.press("enter");
+        app.type_text("end terminal");
+        app.press("enter");
+        app.press("ctrl+y");
+        app.advance(crate::conversation::ARM_AFTER);
+        let closed = || sent.borrow().iter().filter(|msg| matches!(msg, ClientMessage::CloseTerminal(_))).count();
+        assert_eq!(closed(), 0);
+        app.press("ctrl+y");
+        settled(&app);
+        assert_eq!(closed(), 1);
+    }
 }

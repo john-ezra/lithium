@@ -44,7 +44,7 @@ pub struct DetailsContent<'a> {
 }
 
 pub struct PaneEntry {
-    pub name: &'static str,
+    pub name: String,
     pub command: Command,
     /// `None` where no key is bound to it.
     pub key: Option<String>,
@@ -339,7 +339,7 @@ impl Pen<'_> {
     fn panes(&self, panes: &[PaneEntry]) -> Option<Section> {
         let theme = self.theme;
         let entry = |pane: &PaneEntry| {
-            let name = pane.name.fg(if pane.open { theme.accent } else { theme.foreground });
+            let name = pane.name.clone().fg(if pane.open { theme.accent } else { theme.foreground });
             vec![self.spread(name, pane.key.clone().map(|key| key.fg(theme.muted)))]
         };
         let entries: Vec<Vec<Line>> = panes.iter().map(entry).collect();

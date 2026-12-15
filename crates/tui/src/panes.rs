@@ -1,5 +1,4 @@
-//! The threads and details columns only show and choose, and are never a pane. The thread's pane is the first part of
-//! the split at the root, which splits only side by side, so that the thread keeps the whole height.
+//! A split owns its geometry. Moving a view between leaves keeps its live content and input intact.
 
 use crate::frame;
 use crate::pull_request::PullRequestId;
@@ -16,14 +15,23 @@ use serde::{Deserialize, Serialize};
 pub enum Companion<Child = ThreadAt> {
     Changes,
     Terminal(TerminalNumber),
-    /// A new pane, which offers what it can show.
-    Launcher,
     /// A thread delegated from the one shown, to read, or a side chat of its, to write to.
     Child(Child),
     /// One of the thread's pull requests.
     PullRequest(PullRequestId),
     /// A file the thread names.
     File(FileId),
+    /// A new pane, which offers what it can show.
+    #[serde(untagged)]
+    Launcher(Slot),
+}
+
+/// The first empty pane retains the original on-disk name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slot {
+    Launcher,
+    Empty(u32),
 }
 
 impl<Child> Companion<Child> {
@@ -31,7 +39,7 @@ impl<Child> Companion<Child> {
         Some(match self {
             Companion::Changes => Companion::Changes,
             Companion::Terminal(number) => Companion::Terminal(number),
-            Companion::Launcher => Companion::Launcher,
+            Companion::Launcher(slot) => Companion::Launcher(slot),
             Companion::Child(child) => Companion::Child(name(child)?),
             Companion::PullRequest(id) => Companion::PullRequest(id),
             Companion::File(id) => Companion::File(id),
@@ -72,7 +80,7 @@ pub enum PaneDirection {
 }
 
 impl PaneDirection {
-    fn axis(self) -> Axis {
+    pub fn axis(self) -> Axis {
         match self {
             PaneDirection::Left | PaneDirection::Right => Axis::Across,
             PaneDirection::Up | PaneDirection::Down => Axis::Down,
@@ -127,13 +135,17 @@ impl Node {
     /// As tmux does, in a node laid out `width` by `height`: the pane's own room is halved, beside it in the split that
     /// holds it where that is along `axis`, or else in a split of their own in its place, and no other pane changes
     /// size.
-    fn split(&mut self, pane: Pane, axis: Axis, with: Pane, width: u16, height: u16) -> bool {
+    fn split(&mut self, pane: Pane, toward: PaneDirection, with: Pane, width: u16, height: u16) -> bool {
+        let axis = toward.axis();
+        let after = usize::from(matches!(toward, PaneDirection::Right | PaneDirection::Down));
         let Node::Split(along, parts) = self else {
             if *self != Node::Pane(pane) {
                 return false;
             }
             let (kept, new) = halves(if axis == Axis::Across { width } else { height });
-            *self = Node::Split(axis, vec![(Node::Pane(pane), kept), (Node::Pane(with), new)]);
+            let mut parts = vec![(Node::Pane(pane), kept)];
+            parts.insert(after, (Node::Pane(with), new));
+            *self = Node::Split(axis, parts);
             return true;
         };
         let Some(at) = parts.iter().position(|(part, _)| part.holds(pane)) else { return false };
@@ -141,11 +153,11 @@ impl Node {
             let sizes = settle(*along, parts, width, height);
             let (kept, new) = halves(sizes[at]);
             parts[at].1 = kept;
-            parts.insert(at + 1, (Node::Pane(with), new));
+            parts.insert(at + after, (Node::Pane(with), new));
             return true;
         }
         let (part_width, part_height) = within(*along, frame::sizes(*along, parts, width, height)[at], width, height);
-        parts[at].0.split(pane, axis, with, part_width, part_height)
+        parts[at].0.split(pane, toward, with, part_width, part_height)
     }
 
     /// As tmux does, in a node laid out `width` by `height`: its room and the line beside it go to the part before it,
@@ -176,6 +188,43 @@ impl Node {
             }
             Node::Pane(_) => false,
             Node::Split(_, parts) => parts.iter_mut().any(|(part, _)| part.replace(pane, with)),
+        }
+    }
+
+    fn each(&mut self, f: &mut impl FnMut(&mut Pane)) {
+        match self {
+            Node::Pane(pane) => f(pane),
+            Node::Split(_, parts) => {
+                for (part, _) in parts {
+                    part.each(f);
+                }
+            }
+        }
+    }
+
+    fn equalize(&mut self) {
+        if let Node::Split(_, parts) = self {
+            for (part, share) in parts {
+                *share = 1;
+                part.equalize();
+            }
+        }
+    }
+
+    fn rotate(&mut self, pane: Pane) {
+        let Node::Split(axis, parts) = self else { return };
+        if let Some((child, _)) = parts.iter_mut().find(|(part, _)| part.holds(pane)) {
+            if *child == Node::Pane(pane) {
+                *axis = match axis {
+                    Axis::Down => Axis::Across,
+                    Axis::Across => Axis::Down,
+                };
+                for (_, share) in parts {
+                    *share = 1;
+                }
+            } else {
+                child.rotate(pane);
+            }
         }
     }
 
@@ -294,43 +343,87 @@ impl Panes {
         self.tree.holds(Pane::Companion(companion))
     }
 
-    /// The panes split in a middle `width` by `height`, none zoomed. As tmux's split-window does, it refuses where the
-    /// room of the pane that has the keys cannot hold both at their least, which `Err` says the axis of.
-    pub fn split(&mut self, axis: Axis, with: Companion, width: u16, height: u16) -> Result<(), Axis> {
-        let axis = self.axis_of_split(axis);
-        let along = |area: frame::Area| if axis == Axis::Across { area.width } else { area.height };
-        let least = |pane| frame::least_along(axis, &Node::Pane(pane));
-        let needs = least(self.keys) + frame::RULE + least(Pane::Companion(with));
+    pub fn vacant(&self) -> Option<Companion> {
+        if let Pane::Companion(empty @ Companion::Launcher(_)) = self.keys {
+            return Some(empty);
+        }
+        self.companions().into_iter().find(|c| matches!(c, Companion::Launcher(_)))
+    }
+
+    pub fn split(&mut self, toward: PaneDirection, width: u16, height: u16) -> Result<Companion, Axis> {
+        let axis = toward.axis();
         let room = frame::placed(&self.tree, width, height).into_iter().find(|(pane, _)| *pane == self.keys);
+        let along = |area: frame::Area| if axis == Axis::Across { area.width } else { area.height };
+        let needs = 2 * frame::least_along(axis, &Node::Pane(self.keys)) + frame::RULE;
         if !frame::fits(&self.tree, width, height) || room.is_none_or(|(_, area)| along(area) < needs) {
             return Err(axis);
         }
-        self.tree.split(self.keys, axis, Pane::Companion(with), width, height);
-        (self.keys, self.zoomed) = (Pane::Companion(with), false);
-        Ok(())
+        let slot = std::iter::once(Slot::Launcher)
+            .chain((1..).map(Slot::Empty))
+            .map(Companion::Launcher)
+            .find(|slot| !self.shows(*slot))
+            .expect("finite layout");
+        let with = Pane::Companion(slot);
+        self.tree.split(self.keys, toward, with, width, height);
+        (self.keys, self.zoomed) = (with, false);
+        Ok(slot)
     }
 
-    /// The thread's pane splits only side by side, so that it keeps the whole height.
-    fn axis_of_split(&self, axis: Axis) -> Axis {
-        if self.keys == Pane::Thread { Axis::Across } else { axis }
+    pub fn replace(&mut self, old: Companion, new: Companion) {
+        self.tree.replace(Pane::Companion(old), Pane::Companion(new));
+        (self.keys, self.zoomed) = (Pane::Companion(new), false);
     }
 
-    /// In the new pane that offers what to show, if one is open; else beside the pane that has the keys, in a middle
-    /// `width` by `height`, whatever room it has. The pane it takes the place of, if any.
-    pub fn open(&mut self, companion: Companion, width: u16, height: u16) -> Option<Companion> {
+    /// Open beside the conversation. If the layout no longer fits, the frame temporarily shows the new pane alone.
+    pub fn open(&mut self, beside: Pane, companion: Companion, width: u16, height: u16) -> Option<Companion> {
+        let with = Pane::Companion(companion);
         if self.shows(companion) {
+            self.give(with);
             return None;
         }
-        let with = Pane::Companion(companion);
-        let replaced = self.tree.replace(Pane::Companion(Companion::Launcher), with);
-        if !replaced {
-            self.tree.split(self.keys, self.axis_of_split(Axis::Across), with, width, height);
+        if let Some(empty) = self.vacant() {
+            self.replace(empty, companion);
+            return Some(empty);
         }
+        self.tree.split(beside, PaneDirection::Right, with, width, height);
         (self.keys, self.zoomed) = (with, false);
-        replaced.then_some(Companion::Launcher)
+        None
     }
 
-    /// In a middle `width` by `height`, none zoomed.
+    pub fn swap(&mut self, target: Pane) {
+        let source = self.keys;
+        self.tree.each(&mut |pane| {
+            if *pane == source {
+                *pane = target;
+            } else if *pane == target {
+                *pane = source;
+            }
+        });
+        self.zoomed = false;
+    }
+
+    /// Move to the outside edge, spanning the whole workspace on that side.
+    pub fn move_to(&mut self, toward: PaneDirection, width: u16, height: u16) {
+        if self.tree.take(self.keys, width, height).is_none() {
+            return;
+        }
+        let mut parts = vec![(self.tree.clone(), 1)];
+        let at = usize::from(matches!(toward, PaneDirection::Right | PaneDirection::Down));
+        parts.insert(at, (Node::Pane(self.keys), 1));
+        self.tree = Node::Split(toward.axis(), parts);
+        self.zoomed = false;
+    }
+
+    pub fn equalize(&mut self) {
+        self.tree.equalize();
+        self.zoomed = false;
+    }
+
+    pub fn rotate(&mut self) {
+        self.tree.rotate(self.keys);
+        self.zoomed = false;
+    }
+
     pub fn close(&mut self, companion: Companion, width: u16, height: u16) -> bool {
         let Some(beside) = self.tree.take(Pane::Companion(companion), width, height) else { return false };
         if self.keys == Pane::Companion(companion) {
@@ -371,5 +464,62 @@ impl Panes {
     pub fn resize(&mut self, toward: PaneDirection, cells: u16, width: u16, height: u16) -> bool {
         let unzoomed = std::mem::take(&mut self.zoomed);
         self.tree.resize(self.keys, toward, cells, width, height) == Some(true) || unzoomed
+    }
+}
+
+/// A pointer always measures from the layout at button-down. Returning to the
+/// original coordinate restores the original shares, even after hitting a limit.
+#[derive(Clone)]
+pub struct Divider {
+    pub original: Panes,
+    pub start: (u16, u16),
+    size: (u16, u16),
+}
+
+impl Divider {
+    pub fn at(panes: &Panes, start: (u16, u16), size: (u16, u16)) -> Option<Self> {
+        let divider = Self { original: panes.clone(), start, size };
+        divider.adjust(Some(start)).map(|_| divider)
+    }
+
+    /// With no destination, divide this pair's room evenly.
+    pub fn adjust(&self, to: Option<(u16, u16)>) -> Option<Panes> {
+        let mut panes = self.original.clone();
+        let (mut width, mut height) = self.size;
+        let (mut x, mut y) = self.start;
+        let mut node = &mut panes.tree;
+        while let Node::Split(axis, parts) = node {
+            let sizes = frame::sizes(*axis, parts, width, height);
+            let pos = if *axis == Axis::Across { &mut x } else { &mut y };
+            let mut at = 0;
+            while *pos > *sizes.get(at)? {
+                *pos -= sizes[at] + frame::RULE;
+                at += 1;
+            }
+            if *pos == sizes[at] {
+                let right = *sizes.get(at + 1)?;
+                let total = sizes[at] + right;
+                let left = match to {
+                    None => total.div_ceil(2),
+                    Some((a, b)) => {
+                        let (from, to) = if *axis == Axis::Across { (self.start.0, a) } else { (self.start.1, b) };
+                        sizes[at].saturating_add(to.saturating_sub(from)).saturating_sub(from.saturating_sub(to))
+                    }
+                };
+                let left = left.clamp(
+                    frame::least_along(*axis, &parts[at].0),
+                    total - frame::least_along(*axis, &parts[at + 1].0),
+                );
+                if left != sizes[at] {
+                    settle(*axis, parts, width, height);
+                    parts[at].1 = left;
+                    parts[at + 1].1 = total - left;
+                }
+                return Some(panes);
+            }
+            (width, height) = within(*axis, sizes[at], width, height);
+            node = &mut parts[at].0;
+        }
+        None
     }
 }

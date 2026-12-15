@@ -202,7 +202,7 @@ pub struct Companions {
     kept: HashMap<Companion, u64>,
     openings: u64,
     changes: Changes,
-    launcher: Launcher,
+    launchers: HashMap<crate::panes::Slot, Launcher>,
     /// One for each terminal's pane open.
     terminals: BTreeMap<TerminalNumber, TerminalPage>,
     /// One for each child's pane open.
@@ -224,13 +224,12 @@ pub struct Companions {
 impl Companions {
     pub fn new(app: &App, height: u16, keys: &Rc<RefCell<Keys>>, clicks: &Clicks, home: Option<String>) -> Self {
         let changes = Changes::new(app, &Room::new(0, height), KeysLine::new(keys, clicks), clicks);
-        let launcher = Launcher::new(app, &Room::new(0, height), clicks);
         Self {
             opened: HashMap::new(),
             kept: HashMap::new(),
             openings: 0,
             changes,
-            launcher,
+            launchers: HashMap::new(),
             terminals: BTreeMap::new(),
             children: HashMap::new(),
             pull_requests: HashMap::new(),
@@ -245,16 +244,14 @@ impl Companions {
 
     /// The views that are always there go in now, and every other as it opens.
     pub fn mount(&mut self, main: &View) {
-        for view in [&self.changes.view, &self.launcher.view] {
-            main.add(&view.absolute());
-        }
+        main.add(&self.changes.view.absolute());
         self.main = Some(main.clone());
     }
 
     pub fn get(&self, companion: Companion) -> Option<&dyn CompanionPane> {
         match companion {
             Companion::Changes => Some(&self.changes),
-            Companion::Launcher => Some(&self.launcher),
+            Companion::Launcher(slot) => self.launchers.get(&slot).map(|pane| pane as &dyn CompanionPane),
             Companion::Terminal(number) => self.terminals.get(&number).map(|page| page as &dyn CompanionPane),
             Companion::Child(id) => self.children.get(&id).map(|pane| pane as &dyn CompanionPane),
             Companion::PullRequest(id) => self.pull_requests.get(&id).map(|pane| pane as &dyn CompanionPane),
@@ -265,7 +262,7 @@ impl Companions {
     pub fn get_mut(&mut self, companion: Companion) -> Option<&mut dyn CompanionPane> {
         match companion {
             Companion::Changes => Some(&mut self.changes),
-            Companion::Launcher => Some(&mut self.launcher),
+            Companion::Launcher(slot) => self.launchers.get_mut(&slot).map(|pane| pane as &mut dyn CompanionPane),
             Companion::Terminal(number) => self.terminals.get_mut(&number).map(|page| page as &mut dyn CompanionPane),
             Companion::Child(id) => self.children.get_mut(&id).map(|pane| pane as &mut dyn CompanionPane),
             Companion::PullRequest(id) => self.pull_requests.get_mut(&id).map(|pane| pane as &mut dyn CompanionPane),
@@ -326,7 +323,7 @@ impl Companions {
     /// pull requests open, and the files. A pull request pane closed is kept apart, in `pull_requests_closed`, and is not
     /// among them.
     pub fn every(&self) -> Vec<Companion> {
-        let views = [Companion::Changes, Companion::Launcher].into_iter();
+        let views = std::iter::once(Companion::Changes).chain(self.launchers.keys().copied().map(Companion::Launcher));
         let terminals = self.terminals.keys().map(|number| Companion::Terminal(*number));
         let children = self.children.keys().map(|id| Companion::Child(*id));
         let pull_requests = self.pull_requests.keys().map(|id| Companion::PullRequest(*id));
@@ -344,7 +341,13 @@ impl Companions {
         });
         self.opened.insert(companion, serial);
         let view = match companion {
-            Companion::Changes | Companion::Launcher => None,
+            Companion::Changes => None,
+            Companion::Launcher(slot) => {
+                let pane = Launcher::new(app, &Room::default(), &self.clicks);
+                let view = pane.view.clone();
+                self.launchers.insert(slot, pane);
+                Some(view)
+            }
             Companion::Child(id) => {
                 let pane = ChildPane::new(app, id, named(), &self.clicks);
                 let view = pane.view.clone();
@@ -393,7 +396,8 @@ impl Companions {
                 self.pull_requests_closed.insert(id, pane);
                 view
             }),
-            Companion::Changes | Companion::Launcher => None,
+            Companion::Changes => None,
+            Companion::Launcher(slot) => self.launchers.remove(&slot).map(|pane| pane.view),
         };
         if let Some(view) = gone {
             view.detach();

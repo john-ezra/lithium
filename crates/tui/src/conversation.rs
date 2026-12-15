@@ -2410,16 +2410,7 @@ impl Conversation {
         markdown.inline_hook(move |spans, context| links::linked(&linking, id, spans, context.source));
     }
 
-    /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
-    /// whether it begins, which it does not where no reply names any.
-    pub fn choose_links(&mut self, app: &App) -> bool {
-        if self.links.is_some() {
-            self.end_links();
-            return false;
-        }
-        if self.marked.is_some() {
-            self.mark(app, None);
-        }
+    pub fn reply_links(&self) -> Vec<FoundLink> {
         let mut found = Vec::new();
         for item in &self.thread.read().items {
             let reply = item.kind == ItemKind::AssistantText && item.state != ItemState::Open && !self.hidden(item.id);
@@ -2432,6 +2423,20 @@ impl Conversation {
             markdown.rerun_inline_hook(|_| true);
             found.extend(self.linking.borrow_mut().counted());
         }
+        found
+    }
+
+    /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
+    /// whether it begins, which it does not where no reply names any.
+    pub fn choose_links(&mut self, app: &App) -> bool {
+        if self.links.is_some() {
+            self.end_links();
+            return false;
+        }
+        if self.marked.is_some() {
+            self.mark(app, None);
+        }
+        let found = self.reply_links();
         let (top, rows) = (self.scroll.scroll_position().1, f64::from(self.scroll.rect().height));
         let in_sight = |link: &FoundLink| self.link_row(app, link).is_some_and(|row| row >= top && row < top + rows);
         let Some(at) = found.iter().rposition(in_sight).or(found.len().checked_sub(1)) else { return false };
