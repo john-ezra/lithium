@@ -650,14 +650,10 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     let call = Some(thread.items[2].id);
     assert_eq!(
         request.request,
-        Some(Request { call, answer: Some(Answer::Allow), takes: AcceptedAnswers { session: false, words: true } })
+        Some(Request { call, answer: Some(Answer::Allow), takes: AcceptedAnswers { session: true, words: true } })
     );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
-    assert_eq!(
-        text,
-        "command: printf 'codex app-server approval fixture' > .codex-probe-write-action.txt\ndescription: Write \
-         exact text to .codex-probe-write-action.txt"
-    );
+    assert!(text.contains("printf 'codex app-server approval fixture' > .codex-probe-write-action.txt"), "{text}");
     assert_eq!(asked.attachments, request.attachments, "the request was asked without its input");
 }
 
@@ -673,7 +669,7 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
     let call = Some(thread.items[1].id);
     assert_eq!(
         thread.items[2].request,
-        Some(Request { call, answer: Some(Answer::Deny), takes: AcceptedAnswers { session: false, words: true } })
+        Some(Request { call, answer: Some(Answer::Deny), takes: AcceptedAnswers { session: true, words: true } })
     );
 }
 
@@ -690,15 +686,23 @@ async fn a_request_denied_with_words_tells_claude_the_words() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn claude_session_approval_keeps_only_a_scoped_rule_for_the_requested_tool() {
-    let rule = |destination| {
-        json!({"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}], "behavior": "allow",
-            "destination": destination})
+async fn claude_session_approval_applies_only_the_offered_changes_for_this_session() {
+    let changes = |destination| {
+        json!([
+            {"type": "addRules", "behavior": "allow", "destination": destination, "rules": [
+                {"toolName": "Bash", "ruleContent": "npm test:*"},
+                {"toolName": "Read", "ruleContent": "/tests/**"},
+                {"toolName": "Glob"},
+            ]},
+            {"type": "addDirectories", "directories": ["/work/lib"], "destination": destination},
+        ])
     };
+    let offered = changes("localSettings");
     for (options, session) in [
         (json!({}), false),
-        (json!({"suggestions": [{"type": "addRules", "behavior": "allow", "rules": [{"toolName": "Bash"}]}]}), false),
-        (json!({"suggestions": [rule("localSettings")]}), true),
+        (json!({"suggestions": offered, "matchedAskRule": {"toolName": "Bash"}}), false),
+        (json!({"suggestions": offered, "suppressAlwaysAllowRule": true}), false),
+        (json!({"suggestions": offered}), true),
     ] {
         let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "npm test"},
             "options": options});
@@ -714,7 +718,9 @@ async fn claude_session_approval_keeps_only_a_scoped_rule_for_the_requested_tool
         assert_eq!(asked.request.as_ref().unwrap().takes.session, session, "{options}");
         if session {
             let [Attachment::Inline { text, .. }] = &asked.attachments[..] else { panic!("{asked:#?}") };
-            assert!(text.contains("npm test:*"), "{text}");
+            for scope in ["npm test:*", "/tests/**", "Glob", "/work/lib"] {
+                assert!(text.contains(scope), "{text}");
+            }
         }
         let answer = if session { Answer::AllowForSession } else { Answer::Allow };
         client.send(request::Answer { thread: thread.id, item: asked.id, answer }).await;
@@ -722,8 +728,39 @@ async fn claude_session_approval_keeps_only_a_scoped_rule_for_the_requested_tool
 
         let result = given.lock().unwrap()[0][2]["result"].clone();
         assert_eq!(result["behavior"], "allow");
-        assert_eq!(result.get("updatedPermissions").cloned(), session.then(|| json!([rule("session")])));
+        assert_eq!(result.get("updatedPermissions").cloned(), session.then(|| changes("session")));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_approval_again_after_a_session_mode_change_restores_it() {
+    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Write", "input": {"file_path": "a"},
+        "options": {"suggestions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}});
+    let changed = json!({"type": "system", "subtype": "status", "permissionMode": "acceptEdits"});
+    let mut approved = reply("One");
+    approved[0] = changed.to_string();
+    let first = vec![vec![begins().to_string(), request.to_string()], approved, reply("Two"), reply("Still editing")];
+    let path = SocketPath::new();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(vec![first, vec![reply("Asking")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let asking = chosen(None, RuntimeMode::ApprovalRequired, false);
+    client.say_on(thread.id, "Edit", Some(asking.clone())).await;
+    client.follow_until(&mut thread, |t| t.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    let item = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
+    client.send(request::Answer { thread: thread.id, item, answer: Answer::AllowForSession }).await;
+    client.settle(&mut thread).await;
+    assert_eq!(thread.settings.runtime_mode, Some(RuntimeMode::AutoAcceptEdits));
+    client.exchange_on(&mut thread, "Continue", None).await;
+    exchange_on(&mut client, &mut thread, asking, "Ask first").await;
+    let replies: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == AssistantText).collect();
+    assert_eq!(
+        replies,
+        [(AssistantText, "One", false), (AssistantText, "Two", false), (AssistantText, "Asking", false)]
+    );
+    let launches = given.lock().unwrap();
+    let last = launches.iter().find(|lines| lines[1]["message"] == user("Ask first")["message"]).unwrap();
+    assert_eq!(last[0]["permissionMode"], "default");
 }
 
 fn partial() -> Vec<String> {

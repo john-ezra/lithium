@@ -26,7 +26,7 @@ pub enum Step {
     Windows(Vec<(String, u64)>),
     /// Tokens the conversation fills after Claude Code compacted it, of the window of the model Claude last ran on.
     UsedAfterCompaction(u64),
-    /// `call` is absent when the turn does not hold the call. `for_session` holds only the scoped rule shown
+    /// `call` is absent when the turn does not hold the call. `for_session` holds the proposed changes shown
     /// in `detail`. `removal` is Claude Code's warning on a dangerous removal, by no rule of the user's.
     Ask {
         key: Key,
@@ -938,17 +938,10 @@ impl Translator {
             }
             Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
-                let options = options.unwrap_or_default();
+                let mut options = options.unwrap_or_default();
                 let removal = options.removal(&tool_name);
-                let rule = options.session_rule(&tool_name);
-                let scope = rule.map(|rule| format!("Session rule: {tool_name}({rule})"));
+                let (scope, for_session) = options.session_changes().unzip();
                 let detail = input.detail(scope);
-                let for_session = rule.map(|rule| {
-                    json!([{
-                        "type": "addRules", "behavior": "allow", "destination": "session",
-                        "rules": [{"toolName": tool_name, "ruleContent": rule}],
-                    }])
-                });
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
                 let call = call_id.as_ref().map(|call| self.tools[call]);
                 self.requests.insert(id, (key, call_id));
@@ -1417,26 +1410,25 @@ struct RequestOptions {
     matched_ask_rule: Option<serde_json::Value>,
     /// The permission updates Claude Code suggests would allow it again.
     #[serde(default, deserialize_with = "lenient")]
-    suggestions: Option<[serde_json::Value; 1]>,
+    suggestions: Option<Vec<serde_json::Value>>,
     /// Set for a check that asks every time.
     #[serde(default, deserialize_with = "lenient")]
     suppress_always_allow_rule: Option<bool>,
 }
 
 impl RequestOptions {
-    /// An SDK suggestion can also change mode, add a directory or allow an entire tool. Offer only a
-    /// single rule we can show in full, and never override an explicit ask.
-    fn session_rule(&self, tool: &str) -> Option<&str> {
+    // Keep the SDK's whole proposal together. Dropping a rule or inventing a fallback can change its scope.
+    fn session_changes(&mut self) -> Option<(String, serde_json::Value)> {
         if self.suppress_always_allow_rule == Some(true) || self.matched_ask_rule.is_some() {
             return None;
         }
-        let [suggestion] = self.suggestions.as_ref()?;
-        if suggestion["type"] != "addRules" || suggestion["behavior"] != "allow" {
-            return None;
+        let mut updates = self.suggestions.take().filter(|updates| !updates.is_empty())?;
+        let mut lines = vec!["If allowed for this session".to_owned()];
+        for update in &mut updates {
+            lines.push(session_change(update)?);
+            update["destination"] = json!("session");
         }
-        let [rule] = suggestion["rules"].as_array()?.as_slice() else { return None };
-        let content = rule["ruleContent"].as_str()?;
-        (rule["toolName"] == tool && content.chars().any(|c| c != '*' && !c.is_whitespace())).then_some(content)
+        Some((lines.join("\n"), serde_json::Value::Array(updates)))
     }
 
     /// The SDK does not say which check asked, so the warning is known by its words.
@@ -1454,6 +1446,37 @@ impl RequestOptions {
             || reason == "This shell -c script runs rm and could not be checked"
             || reason == "A permission rule denies a command in this shell -c script";
         (tool == "Bash" && self.matched_ask_rule.is_none() && flagged).then(|| reason.to_owned())
+    }
+}
+
+fn session_change(update: &serde_json::Value) -> Option<String> {
+    let kind = update["type"].as_str()?;
+    match kind {
+        "setMode" => Some(format!("Change permission mode to {}", mode_words(update["mode"].as_str()?.to_owned()))),
+        "addDirectories" | "removeDirectories" => {
+            let action = if kind == "addDirectories" { "Add" } else { "Remove" };
+            let paths = update["directories"].as_array()?;
+            let paths = paths.iter().map(|path| path.as_str()).collect::<Option<Vec<_>>>()?;
+            Some(format!("{action} directories: {}", paths.join(", ")))
+        }
+        "addRules" | "replaceRules" | "removeRules" => {
+            let action = match kind {
+                "addRules" => "Add",
+                "replaceRules" => "Replace",
+                _ => "Remove",
+            };
+            let behavior = update["behavior"].as_str()?;
+            let mut lines = vec![format!("{action} {behavior} rules:")];
+            for rule in update["rules"].as_array()? {
+                let tool = rule["toolName"].as_str()?;
+                lines.push(match rule.get("ruleContent") {
+                    None => format!("  {tool} (all calls)"),
+                    Some(content) => format!("  {tool}({})", content.as_str()?),
+                });
+            }
+            Some(lines.join("\n"))
+        }
+        _ => None,
     }
 }
 
