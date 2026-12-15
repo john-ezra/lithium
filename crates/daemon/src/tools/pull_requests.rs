@@ -8,7 +8,7 @@ use crate::github::pulls::{self, Check, Detail, LocateFailure, PullRequestQuery}
 use crate::pull_requests::{self as acting, Update};
 use crate::sync;
 use crate::thread::Thread;
-use lithium_protocol::{MergeMethod, PullRequestAddress};
+use lithium_protocol::{MergeMethod, PullRequestAddress, RuntimeMode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -44,8 +44,9 @@ pub(super) const READ: Tool = Tool {
 };
 
 fn checkout_schema() -> Value {
-    json!({"type": "string", "minLength": 1, "description": "Root of a known project, this repository's worktree, \
-        or an initialized submodule or its worktree. Absolute or relative to the thread's folder (the default)."})
+    json!({"type": "string", "minLength": 1, "description": "Git checkout root, absolute or relative to this thread's \
+        folder (the default). Independent checkouts require Full Access outside Plan mode. Otherwise use a known \
+        project, this repository's worktree, an initialized submodule or its worktree."})
 }
 
 pub(super) const LIST: Tool = Tool {
@@ -262,19 +263,31 @@ fn inactive() -> Failure {
 async fn checkout(caller: &Caller, thread: &Thread, folder: Option<&str>) -> Result<PathBuf, Failure> {
     let home = PathBuf::from(thread.folder());
     let Some(folder) = folder else { return Ok(home) };
-    let refused =
-        || invalid("Pass the root of a known project or a checkout of this thread's repository or its submodules.");
-    let path = std::fs::canonicalize(home.join(folder)).map_err(|_| refused())?;
+    let invalid_root = || invalid("Pass the root of a Git checkout or worktree as `folder`.");
+    let path = std::fs::canonicalize(home.join(folder)).map_err(|_| invalid_root())?;
     if folder.trim().is_empty() || !path.join(".git").exists() {
-        return Err(refused());
+        return Err(invalid_root());
     }
-    if path == home
-        || caller.daemon.projects().knows_folder(&path)
-        || caller.daemon.git().owns_checkout(&home, &path).await
-    {
+    if path == home || caller.daemon.projects().knows_folder(&path) {
+        return Ok(path);
+    }
+    let held = caller.held()?;
+    let (_, running) = thread.runs_on();
+    let independent = held.mode == RuntimeMode::FullAccess
+        && !held.plan
+        && !running.plan
+        && running.runtime_mode.is_none_or(|mode| mode == RuntimeMode::FullAccess);
+    // Git must still recognize this exact checkout. In Full Access its own repository can vouch for it.
+    let repository = if independent { &path } else { &home };
+    if caller.daemon.git().owns_checkout(repository, &path).await {
         Ok(path)
+    } else if independent {
+        Err(invalid_root())
     } else {
-        Err(refused())
+        Err(invalid(
+            "Independent checkouts need Full Access outside Plan mode. Use a known project or a checkout of \
+             this thread's repository or its submodules.",
+        ))
     }
 }
 
@@ -914,7 +927,8 @@ esac
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
+        let agents =
+            Agents::new().register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister());
         let store = Store::open(&directory.0).unwrap();
         let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
         let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None, None).await.unwrap();
@@ -1023,9 +1037,21 @@ esac
     }
 
     #[tokio::test]
-    async fn a_nested_clone_cannot_be_used_to_push_to_an_unrelated_repository() {
+    async fn full_access_pushes_only_the_independent_checkout_named_by_the_caller() {
+        let home = TestDirectory::new();
+        let (caller, _, home_remote, _) = served(&home).await;
+        let (remote, clone) = repository(&home.beside("other"));
+        let arguments = json!({"folder": clone, "title": "Add the greeting", "body": ""});
+        call(&CREATE, &caller, arguments).await.map_err(|failure| failure.message).unwrap();
+        assert_eq!(git(&remote, &["log", "-1", "--format=%s", "work"]), "Greet");
+        assert_eq!(git(&home_remote, &["branch", "--list", "work"]), "");
+    }
+
+    #[tokio::test]
+    async fn planning_cannot_push_to_an_independent_checkout() {
         let home = TestDirectory::new();
         let (caller, thread, _, _) = served(&home).await;
+        thread.select(lithium_protocol::Selection { plan: true, ..Default::default() });
         let (remote, clone) = repository(&PathBuf::from(thread.folder()).join("other"));
         let arguments = json!({"folder": clone, "title": "Add the greeting", "body": ""});
         let result = call(&CREATE, &caller, arguments).await;
@@ -1038,6 +1064,7 @@ esac
     async fn a_submodule_worktree_pushes_only_to_its_own_repository() {
         let home = TestDirectory::new();
         let (caller, thread, home_remote, _) = served(&home).await;
+        thread.select(lithium_protocol::Selection { mode: RuntimeMode::ApprovalRequired, ..Default::default() });
         let (other_remote, clone) = repository(&home.beside("other"));
         let root = PathBuf::from(thread.folder());
         let checkout = root.join("other worktree");
