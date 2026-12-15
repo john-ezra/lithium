@@ -2360,6 +2360,7 @@ impl List {
                     let activity = family.activity(&list, ThreadAt::new(*machine, thread.id));
                     let stands = self.row_stands(&list, activity, *machine, thread);
                     let (word, color) = stands.word(&theme);
+                    let color = if thread.unseen && stands.turns() { theme.success } else { color };
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(self.turn), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
@@ -2398,15 +2399,11 @@ impl List {
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || (!narrow && shows(&branch));
                     let shows_agent = !narrow && shows_branch && shows(&agent_name);
-                    let unread = thread.unseen
-                        && !matches!(stands, ThreadStanding::Done | ThreadStanding::In(ThreadState::Failed));
-                    let room = room.saturating_sub(if unread { 2 } else { 0 });
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
-                    let title = if unread { vec!["● ".fg(theme.success), title] } else { vec![title] };
-                    let title = Text::new(app, title).grow(1.0).wrap(WrapMode::None);
+                    let title = Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None);
                     if is_open {
                         title.bold();
                     }
