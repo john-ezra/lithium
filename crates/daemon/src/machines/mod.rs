@@ -354,7 +354,7 @@ impl Machines {
         let (key, told_at) = self.change(|roster| {
             let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
             let (key, told_at) = (entry.key, if local.off { Vec::new() } else { entry.dialed_at() });
-            roster.remove(key);
+            roster.remove(key)?;
             Ok((key, told_at))
         })?;
         self.tell_removed(key, told_at);
@@ -394,6 +394,7 @@ impl Machines {
             let before = self.roster()?;
             let mut roster = before.clone();
             let value = change(&mut roster)?;
+            roster.mark_removals()?;
             self.say_own(&mut roster)?;
             let changed = roster != before;
             if changed {

@@ -475,6 +475,10 @@ A task already delegated runs to its end whatever kind is set afterwards.
 
 Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as whether it is switched off. An agent link that Lithium 0.20.0 or earlier kept there is ignored. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine starts as a controller with listening disabled. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
 
+Version 2 of `group.json` also records which members relayed a new pairing and a random ID for each removal. Members exchange these over encrypted group connections. A forgotten machine receives only its own removal notice. An offline member can still trust it until the next exchange. Refresh the machines page after reconnecting.
+
+When upgrading an existing group, update all its members and let them sync before pairing a forgotten machine again. Check the membership list, since the older files do not say how each machine joined. Lithium reads version 1 and writes version 2 on the next change. Earlier daemons cannot read version 2.
+
 Alongside group membership, paired daemons share changes in live connections over their encrypted links. They identify machines by the public keys they already share. A report can pass through several members. Each daemon holds reports in memory and discards what it learned through a link when that link closes. The reports contain no thread, project, local name or switch. A daemon that predates reports can still connect with a compatible thread protocol.
 
 ## Working on Lithium

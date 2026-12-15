@@ -312,6 +312,12 @@ impl Machines {
         caller: PublicKey,
         serve: &mpsc::UnboundedSender<DuplexStream>,
     ) {
+        // Forget may have run during the handshake. Register under the same lock so either
+        // this check refuses the link or the removal finds it among the links to end.
+        let _writing = lock(&self.writing);
+        if !self.roster().is_ok_and(|roster| roster.is_member(&caller)) {
+            return;
+        }
         let (here, served) = tokio::io::duplex(BETWEEN);
         if serve.send(served).is_err() {
             return;

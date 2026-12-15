@@ -19,6 +19,8 @@ pub(super) const REACHES: &str = "reaches.json";
 pub(super) const ALLOWED: &str = "allowed.json";
 
 const VERSION: u32 = 1;
+// An earlier daemon would silently drop removal evidence on its next write.
+const GROUP_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -84,14 +86,17 @@ pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
 
 /// Where none is kept yet, what the lists of an earlier Lithium make of it.
 pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
-    match read::<GroupFile>(directory, GROUP, "lithium-group")? {
-        Some(file) => Ok(file.roster),
-        None => read_before(directory),
+    let Some((version, text)) = read_text(directory, GROUP, "lithium-group")? else {
+        return read_before(directory);
+    };
+    if !matches!(version, VERSION | GROUP_VERSION) {
+        return Err(unreadable(GROUP, format!("has unsupported group version {version}")));
     }
+    decode::<GroupFile>(&text).map(|file| file.roster).map_err(|error| unreadable(GROUP, format!("is {error}")))
 }
 
 pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
-    let file = GroupFile { format: "lithium-group".to_owned(), version: VERSION, roster: roster.clone() };
+    let file = GroupFile { format: "lithium-group".to_owned(), version: GROUP_VERSION, roster: roster.clone() };
     crate::store::replace(&directory.join(GROUP), &encode(&file))
 }
 

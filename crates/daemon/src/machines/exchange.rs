@@ -132,11 +132,11 @@ impl Machines {
 
     /// Every member where `all`, or else each that has yet to be given the present roster.
     pub(crate) fn exchange_with_all(&self, all: bool) {
-        self.ask_exchanges(|_| true, all);
+        self.ask_exchanges(|_| all);
     }
 
     pub(super) fn exchange_with(&self, key: &PublicKey, force: bool) {
-        self.ask_exchanges(|member| member == key, force);
+        self.ask_exchanges(|member| force && member == key);
     }
 
     pub(crate) fn linear_changed(&self) {
@@ -170,12 +170,12 @@ impl Machines {
         }
     }
 
-    fn ask_exchanges(&self, which: impl Fn(&PublicKey) -> bool, all: bool) {
+    fn ask_exchanges(&self, force: impl Fn(&PublicKey) -> bool) {
         let Ok(roster) = self.roster() else { return };
         let present = self.exchanges.present();
         let given = lock(&self.exchanges.given).clone();
         for (entry, local) in roster.members() {
-            let due = which(&entry.key) && (all || given.get(&entry.key) != Some(&present));
+            let due = force(&entry.key) || given.get(&entry.key) != Some(&present);
             let addresses = entry.dialed_at();
             if due && !local.off && !addresses.is_empty() {
                 let _ = self.exchanges.asks.send(Due { key: entry.key, addresses });
@@ -264,18 +264,13 @@ impl Machines {
     }
 
     /// Holds that member as given the present roster only where it answered with that roster whole.
-    pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<(), String> {
+    pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<Roster, String> {
         let own = self.key()?.public();
-        let taken = self.rewrite(|roster| {
-            if roster.is_member(&key) {
-                roster.merge(members.clone(), &own)?;
-            }
-            Ok(())
-        })?;
+        let taken = self.rewrite(|roster| roster.merge(members.clone(), &own, key))?;
         if taken.roster.holds_exactly(&members) {
             self.exchanges.give(key, taken.present);
         }
-        Ok(())
+        Ok(taken.roster)
     }
 
     /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
@@ -338,17 +333,7 @@ impl Machines {
 
     /// To a machine removed here, answers its own entry alone and takes nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
-        let own = self.key()?.public();
-        let taken = self.rewrite(|roster| {
-            if roster.is_member(&caller) {
-                roster.merge(members, &own)?;
-            }
-            Ok(())
-        })?;
-        if taken.roster.is_member(&caller) {
-            self.exchanges.give(caller, taken.present);
-        }
-        Ok(taken.roster.told_to(&caller))
+        Ok(self.take(caller, members)?.told_to(&caller))
     }
 }
 

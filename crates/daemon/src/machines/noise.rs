@@ -52,10 +52,14 @@ pub(super) fn pre_shared_key(code: &PairingCode) -> [u8; 32] {
 }
 
 pub(super) fn new_code() -> io::Result<PairingCode> {
+    random_id().map(PairingCode::from_bytes)
+}
+
+pub(super) fn random_id() -> io::Result<[u8; 16]> {
     let mut bytes = [0; 16];
     let mut random = DefaultResolver.resolve_rng().expect("the build resolves a source of randomness");
     random.try_fill_bytes(&mut bytes).map_err(failed)?;
-    Ok(PairingCode::from_bytes(bytes))
+    Ok(bytes)
 }
 
 fn pattern() -> snow::params::NoiseParams {
