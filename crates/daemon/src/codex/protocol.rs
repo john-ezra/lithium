@@ -879,6 +879,9 @@ pub struct CommandApprovalParams {
     /// The hosts Codex offers to let the command reach, or not, from then on, each as Codex writes it.
     #[serde(default)]
     pub proposed_network_policy_amendments: Option<Vec<Value>>,
+    /// When present Codex limits the choices for this specific request.
+    #[serde(default)]
+    pub available_decisions: Option<Vec<Value>>,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -1011,7 +1014,7 @@ pub struct DecisionResponse {
 #[serde(rename_all = "camelCase")]
 pub enum Decision {
     Accept,
-    /// Codex then runs the same command or makes the same edit again in this session without asking.
+    /// Codex remembers matching commands, edits to the same files or access to the network destination.
     AcceptForSession,
     /// Codex does without it, and carries on with the turn.
     Decline,
@@ -2179,6 +2182,7 @@ mod tests {
                     command: some("ls"),
                     cwd: some("/work"),
                     network_approval_context: Some(context),
+                    available_decisions: Some(vec![json!("accept"), json!("decline")]),
                     proposed_network_policy_amendments: Some(vec![json!({"action": "allow", "host": "crates.io"})]),
                     reason: reason(),
                 })

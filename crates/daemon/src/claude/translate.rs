@@ -9,7 +9,7 @@ use lithium_protocol::{
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::{Map, json};
+use serde_json::json;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -26,9 +26,8 @@ pub enum Step {
     Windows(Vec<(String, u64)>),
     /// Tokens the conversation fills after Claude Code compacted it, of the window of the model Claude last ran on.
     UsedAfterCompaction(u64),
-    /// `detail` is none when the input has no fields, `call` when the turn does not hold the call, and `for_session`
-    /// when Claude Code offers nothing that would allow it again. `removal` is Claude Code's warning on a command its
-    /// check of removals flags as dangerous, by no rule of the user's.
+    /// `call` is absent when the turn does not hold the call. `for_session` holds only the scoped rule shown
+    /// in `detail`. `removal` is Claude Code's warning on a dangerous removal, by no rule of the user's.
     Ask {
         key: Key,
         request: u64,
@@ -939,14 +938,22 @@ impl Translator {
             }
             Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
-                let mut options = options.unwrap_or_default();
+                let options = options.unwrap_or_default();
                 let removal = options.removal(&tool_name);
-                let for_session = options.for_session(&tool_name);
+                let rule = options.session_rule(&tool_name);
+                let scope = rule.map(|rule| format!("Session rule: {tool_name}({rule})"));
+                let detail = input.detail(scope);
+                let for_session = rule.map(|rule| {
+                    json!([{
+                        "type": "addRules", "behavior": "allow", "destination": "session",
+                        "rules": [{"toolName": tool_name, "ruleContent": rule}],
+                    }])
+                });
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
                 let call = call_id.as_ref().map(|call| self.tools[call]);
                 self.requests.insert(id, (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
-                let (text, detail) = (title.unwrap_or_else(|| input.summary(tool_name)), input.detail());
+                let text = title.unwrap_or_else(|| input.summary(tool_name));
                 let input = input.into_value();
                 steps.push(Step::Ask { key, request: id, text, detail, input, call, removal, for_session });
             }
@@ -1410,33 +1417,26 @@ struct RequestOptions {
     matched_ask_rule: Option<serde_json::Value>,
     /// The permission updates Claude Code suggests would allow it again.
     #[serde(default, deserialize_with = "lenient")]
-    suggestions: Option<Each<Map<String, serde_json::Value>>>,
+    suggestions: Option<[serde_json::Value; 1]>,
     /// Set for a check that asks every time.
     #[serde(default, deserialize_with = "lenient")]
     suppress_always_allow_rule: Option<bool>,
 }
 
 impl RequestOptions {
-    fn for_session(&mut self, tool: &str) -> Option<serde_json::Value> {
-        if self.suppress_always_allow_rule == Some(true) {
+    /// An SDK suggestion can also change mode, add a directory or allow an entire tool. Offer only a
+    /// single rule we can show in full, and never override an explicit ask.
+    fn session_rule(&self, tool: &str) -> Option<&str> {
+        if self.suppress_always_allow_rule == Some(true) || self.matched_ask_rule.is_some() {
             return None;
         }
-        let suggested = self.suggestions.take().into_iter().flat_map(Each::readable);
-        let kept: Vec<_> = suggested
-            .map(|mut suggestion| {
-                suggestion.insert("destination".to_owned(), json!("session"));
-                suggestion
-            })
-            .collect();
-        Some(match kept.is_empty() {
-            true => json!([{
-                "type": "addRules",
-                "rules": [{"toolName": tool}],
-                "behavior": "allow",
-                "destination": "session",
-            }]),
-            false => json!(kept),
-        })
+        let [suggestion] = self.suggestions.as_ref()?;
+        if suggestion["type"] != "addRules" || suggestion["behavior"] != "allow" {
+            return None;
+        }
+        let [rule] = suggestion["rules"].as_array()?.as_slice() else { return None };
+        let content = rule["ruleContent"].as_str()?;
+        (rule["toolName"] == tool && content.chars().any(|c| c != '*' && !c.is_whitespace())).then_some(content)
     }
 
     /// The SDK does not say which check asked, so the warning is known by its words.
@@ -1758,8 +1758,13 @@ impl Input {
         }
     }
 
-    fn detail(&self) -> Option<String> {
-        Some(self.0.lines()).filter(|detail| !detail.is_empty())
+    fn detail(&self, scope: Option<String>) -> Option<String> {
+        let input = self.0.lines();
+        match (scope, input.is_empty()) {
+            (scope, true) => scope,
+            (None, false) => Some(input),
+            (Some(scope), false) => Some(format!("{scope}\n{input}")),
+        }
     }
 
     fn given(&self, name: &str) -> ItemInput {

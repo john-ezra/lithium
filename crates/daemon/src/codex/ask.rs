@@ -21,7 +21,9 @@ pub struct Question {
 }
 
 pub enum RequestKind {
-    Decision(RequestMethod),
+    Decision {
+        session: bool,
+    },
     Permissions(Value),
     /// Allowing gives `once` as the answer, and allowing for the session gives `session`, where the server offers that.
     Elicitation {
@@ -33,11 +35,10 @@ pub enum RequestKind {
 }
 
 impl RequestKind {
-    /// Codex offers allowing for the session for every request but a tool server's, and a tool server only where it
-    /// says so.
     pub fn takes(&self) -> AcceptedAnswers {
         let session = match self {
-            Self::Decision(_) | Self::Permissions(_) => true,
+            Self::Decision { session } => *session,
+            Self::Permissions(_) => true,
             Self::Elicitation { session, .. } => session.is_some(),
             Self::Questions(_) => false,
         };
@@ -50,9 +51,9 @@ impl RequestKind {
         let denied = matches!(answer, Answer::Deny | Answer::DenyWith(_));
         let session = *answer == Answer::AllowForSession;
         match self {
-            Self::Decision(_) if denied => decision(Decision::Decline),
-            Self::Decision(_) if session => decision(Decision::AcceptForSession),
-            Self::Decision(_) => decision(Decision::Accept),
+            Self::Decision { .. } if denied => decision(Decision::Decline),
+            Self::Decision { session: true } if session => decision(Decision::AcceptForSession),
+            Self::Decision { .. } => decision(Decision::Accept),
             Self::Permissions(_) if denied => access(&Value::Object(Map::new()), Scope::Turn),
             Self::Permissions(asked) => access(asked, if session { Scope::Session } else { Scope::Turn }),
             Self::Elicitation { .. } if denied => elicited(ElicitationAction::Decline, None, None),
@@ -76,40 +77,6 @@ impl RequestKind {
         };
         Some(json!(QuestionsResponse { answers: asked.iter().zip(replies).map(answer).collect() }))
     }
-
-    pub fn kept_for_session(&self) -> Option<RequestMethod> {
-        match self {
-            Self::Decision(kind) => Some(*kind),
-            Self::Permissions(_) | Self::Elicitation { .. } | Self::Questions(_) => None,
-        }
-    }
-}
-
-/// Allowed in `mode`, and forgotten when the mode changes.
-#[derive(Default)]
-pub struct SessionAllowance {
-    mode: Option<RuntimeMode>,
-    kinds: Vec<RequestMethod>,
-}
-
-impl SessionAllowance {
-    pub fn unasked(&mut self, kind: RequestMethod, mode: RuntimeMode) -> Option<Value> {
-        self.take_mode(mode);
-        self.kinds.contains(&kind).then(|| RequestKind::Decision(kind).result(&Answer::AllowForSession))
-    }
-
-    pub fn keep(&mut self, asked: &RequestKind, mode: RuntimeMode) {
-        self.take_mode(mode);
-        if let Some(kind) = asked.kept_for_session().filter(|kind| !self.kinds.contains(kind)) {
-            self.kinds.push(kind);
-        }
-    }
-
-    fn take_mode(&mut self, mode: RuntimeMode) {
-        if self.mode.replace(mode) != Some(mode) {
-            self.kinds.clear();
-        }
-    }
 }
 
 fn elicited(action: ElicitationAction, content: Option<Value>, meta: Option<Value>) -> Value {
@@ -119,7 +86,7 @@ fn elicited(action: ElicitationAction, content: Option<Value>, meta: Option<Valu
 /// A tool server's is cancelled, as nobody refused it.
 pub fn denial(kind: RequestMethod) -> Value {
     let asked = match kind {
-        RequestMethod::Command | RequestMethod::FileChange => RequestKind::Decision(kind),
+        RequestMethod::Command | RequestMethod::FileChange => RequestKind::Decision { session: false },
         RequestMethod::Permissions => RequestKind::Permissions(Value::Null),
         RequestMethod::Elicitation => return elicited(ElicitationAction::Cancel, None, None),
         RequestMethod::Questions => RequestKind::Questions(Vec::new()),
@@ -197,7 +164,14 @@ fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Qu
     let mut detail = lines(&[("command", asked.command.as_deref()), ("cwd", asked.cwd.as_deref())]);
     detail.extend(network.map(|network| format!("network: {network}")));
     detail.extend(because(asked.reason.as_deref()));
-    Question { call: Some(asked.item_id.clone()), text, detail, asked: RequestKind::Decision(RequestMethod::Command) }
+    let session = asked
+        .available_decisions
+        .as_ref()
+        .is_none_or(|choices| choices.iter().any(|choice| choice == "acceptForSession"));
+    if session && asked.network_approval_context.is_some() {
+        detail.insert(0, "Session approval covers this network destination for other commands too".to_owned());
+    }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: RequestKind::Decision { session } }
 }
 
 fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams) -> Question {
@@ -205,14 +179,13 @@ fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams
         Some((title, changes)) => (title.to_owned(), changes.to_vec()),
         None => ("Edit files".to_owned(), Vec::new()),
     };
-    detail.extend(lines(&[("grant root", asked.grant_root.as_deref())]));
+    let scope = match &asked.grant_root {
+        Some(root) => format!("Requested write access for the session: {root}"),
+        None => "Session approval covers future edits to the same files".to_owned(),
+    };
+    detail.insert(0, scope);
     detail.extend(because(asked.reason.as_deref()));
-    Question {
-        call: Some(asked.item_id.clone()),
-        text,
-        detail,
-        asked: RequestKind::Decision(RequestMethod::FileChange),
-    }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: RequestKind::Decision { session: true } }
 }
 
 fn permissions(asked: &PermissionsApprovalParams) -> Question {

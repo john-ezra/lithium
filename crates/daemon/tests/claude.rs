@@ -650,7 +650,7 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     let call = Some(thread.items[2].id);
     assert_eq!(
         request.request,
-        Some(Request { call, answer: Some(Answer::Allow), takes: AcceptedAnswers { session: true, words: true } })
+        Some(Request { call, answer: Some(Answer::Allow), takes: AcceptedAnswers { session: false, words: true } })
     );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(
@@ -673,7 +673,7 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
     let call = Some(thread.items[1].id);
     assert_eq!(
         thread.items[2].request,
-        Some(Request { call, answer: Some(Answer::Deny), takes: AcceptedAnswers { session: true, words: true } })
+        Some(Request { call, answer: Some(Answer::Deny), takes: AcceptedAnswers { session: false, words: true } })
     );
 }
 
@@ -690,39 +690,40 @@ async fn a_request_denied_with_words_tells_claude_the_words() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_allowed_for_the_session_keeps_what_claude_code_suggests_for_the_session_alone() {
+async fn claude_session_approval_keeps_only_a_scoped_rule_for_the_requested_tool() {
     let rule = |destination| {
-        json!({"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test"}], "behavior": "allow",
+        json!({"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}], "behavior": "allow",
             "destination": destination})
     };
-    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "npm test"},
-        "options": {"suggestions": [rule("localSettings")]}});
-    let mut turn = reply("Ran it.");
-    let ended = turn.split_off(1);
-    turn.push(request.to_string());
-    let given = Arc::new(Mutex::new(Vec::new()));
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    for (options, session) in [
+        (json!({}), false),
+        (json!({"suggestions": [{"type": "addRules", "behavior": "allow", "rules": [{"toolName": "Bash"}]}]}), false),
+        (json!({"suggestions": [rule("localSettings")]}), true),
+    ] {
+        let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "npm test"},
+            "options": options});
+        let turn = vec![begins().to_string(), request.to_string()];
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![turn, reply("Ran it.").split_off(1)]], given.clone()));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    let send_id = SendId::new().unwrap();
-    client
-        .send(request::Send {
-            thread: thread.id,
-            text: "Test".to_owned(),
-            send_id,
-            selection: None,
-            steer: None,
-            attachments: Vec::new(),
-        })
-        .await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
-    let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
-    client.send(request::Answer { thread: thread.id, item: asked, answer: Answer::AllowForSession }).await;
-    client.settle(&mut thread).await;
+        client.say_on(thread.id, "Test", None).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
+        let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
+        assert_eq!(asked.request.as_ref().unwrap().takes.session, session, "{options}");
+        if session {
+            let [Attachment::Inline { text, .. }] = &asked.attachments[..] else { panic!("{asked:#?}") };
+            assert!(text.contains("npm test:*"), "{text}");
+        }
+        let answer = if session { Answer::AllowForSession } else { Answer::Allow };
+        client.send(request::Answer { thread: thread.id, item: asked.id, answer }).await;
+        client.settle(&mut thread).await;
 
-    let result = given.lock().unwrap()[0][2]["result"].clone();
-    assert_eq!((&result["behavior"], &result["updatedPermissions"]), (&json!("allow"), &json!([rule("session")])));
+        let result = given.lock().unwrap()[0][2]["result"].clone();
+        assert_eq!(result["behavior"], "allow");
+        assert_eq!(result.get("updatedPermissions").cloned(), session.then(|| json!([rule("session")])));
+    }
 }
 
 fn partial() -> Vec<String> {

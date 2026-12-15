@@ -21,7 +21,7 @@ use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, ToolToken};
-use ask::{Question, RequestKind, SessionAllowance, UserPrompt};
+use ask::{Question, RequestKind, UserPrompt};
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
     Answer, BackgroundCommand, Goal, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings,
@@ -271,7 +271,6 @@ impl Codex {
             forking,
             history,
             server: None,
-            allowed: SessionAllowance::default(),
             thread: None,
             turns: Vec::new(),
             subagents: None,
@@ -290,7 +289,6 @@ pub struct CodexAgent {
     history: Option<String>,
     /// Kept only while it is known to be well.
     server: Option<Server>,
-    allowed: SessionAllowance,
     thread: Option<ThreadId>,
     /// Each by the item that opened it, oldest first, with Codex's id for the first turn of its own it started, if
     /// Codex took the message up.
@@ -875,7 +873,6 @@ impl CodexAgent {
             named: None,
             items: item::Open::default(),
             asked: HashMap::new(),
-            allowed: &mut self.allowed,
             interrupted: false,
             interrupt: None,
             steering: Vec::new(),
@@ -1035,7 +1032,6 @@ struct Following<'t> {
     named: Option<String>,
     items: item::Open<String>,
     asked: HashMap<RequestId, (OpenItem, RequestKind)>,
-    allowed: &'t mut SessionAllowance,
     interrupted: bool,
     interrupt: Option<RequestId>,
     steering: Vec<RequestId>,
@@ -1376,9 +1372,6 @@ impl Following<'_> {
             }
             FromUser::Answer { request, answer } => {
                 if let Some((id, asked)) = self.take_asked(request) {
-                    if answer == Answer::AllowForSession {
-                        self.allowed.keep(&asked, self.turn.selection().mode);
-                    }
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(&answer)));
                 }
             }
@@ -1466,7 +1459,7 @@ impl Following<'_> {
             false => self.server.natives.translator(conversation),
         };
         let mode = self.turn.selection().mode;
-        if let Some(answer) = ask::unasked(&request, mode).or_else(|| self.allowed.unasked(kind, mode)) {
+        if let Some(answer) = ask::unasked(&request, mode) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
         let (item, asked) = match ask::put(translator, &request) {
