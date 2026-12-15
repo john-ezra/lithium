@@ -300,7 +300,7 @@ enum Line {
     Choice { mark: Mark, name: String, said: String, chosen: bool },
 }
 
-/// A question that only ctrl+y answers: [`Act::Remove`], or [`Act::MakeHome`].
+/// A question that only ctrl+y answers.
 struct Asking {
     act: Act,
     armed: Rc<Cell<bool>>,
@@ -458,7 +458,12 @@ impl Settings {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
                             Some(why) => self.tell(&why),
-                            None => self.asking = Some(Asking { act, armed: dialog::armed_after(app) }),
+                            None => {
+                                if let Act::Manage(Manage::Install(only)) = act {
+                                    self.updates.select(only);
+                                }
+                                self.asking = Some(Asking { act, armed: dialog::armed_after(app) });
+                            }
                         }
                         None
                     }
@@ -669,7 +674,11 @@ impl Settings {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
             }
-            Some(Section::Updates) => self.updates.lines(app, &mut lines, inside),
+            Some(Section::Updates) => {
+                let confirming_all =
+                    matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
+                self.updates.lines(app, &mut lines, inside, confirming_all);
+            }
             Some(Section::Providers) => {
                 for host in &held.providers {
                     lines.push(Line::Heading(host.name.clone()));
@@ -897,6 +906,9 @@ impl Feature for Settings {
     fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
         if !cx.model().has_keys() {
             return false;
+        }
+        if self.page == Some(Section::Updates) {
+            self.updates.follow_group(cx);
         }
         let on = cx.model().on();
         let writer = cx.model().offered(on).and_then(|offered| Some(offered.writer?.writer.agent));

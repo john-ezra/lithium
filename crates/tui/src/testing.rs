@@ -338,6 +338,7 @@ fn built(
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
     FOLLOWINGS.with_borrow_mut(Vec::clear);
+    MACHINE_REQUESTS.with_borrow_mut(Vec::clear);
     LINES.with_borrow_mut(Vec::clear);
     UNANSWERED.with_borrow_mut(Vec::clear);
     let shown = match &start {
@@ -613,7 +614,13 @@ impl Transport for Sent {
 
     fn reconnected(&mut self, _: Machine) {}
 
-    fn ask_machines(&mut self, _: u64, _: MachinesRequest) {}
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
+        MACHINE_REQUESTS.with_borrow_mut(|all| all.push((request, asked)));
+    }
+}
+
+pub(crate) fn machine_requests() -> Vec<(u64, MachinesRequest)> {
+    MACHINE_REQUESTS.with_borrow(Clone::clone)
 }
 
 /// The next item of the stream the request sent under `stream` opened, numbered one more than the last a test sent of
@@ -654,6 +661,7 @@ thread_local! {
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, RequestId)>> = const { RefCell::new(Vec::new()) };
+    static MACHINE_REQUESTS: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static FOLLOWINGS: RefCell<Vec<RequestId>> = const { RefCell::new(Vec::new()) };
     /// Of each stream a test sent items of, the number of the last. Kept as another app is built, as no two apps have a
     /// stream in common.
