@@ -102,9 +102,9 @@ jobs:
   package:
     needs: version
     permissions:
-      contents: write
+      contents: read
     if: needs.version.outputs.draft != ''
-    strategy:
+    strategy: &platforms
       matrix:
         include:
           - platform: linux-x64
@@ -147,15 +147,42 @@ jobs:
           "$name/bin/lithium" --help
           test "$("$name/bin/lithiumd" --version)" = "lithiumd $VERSION"
 
+      - name: Save the tested archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.version.outputs.draft }}-${{ matrix.platform }}
+          path: |
+            target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz
+            target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # The build runs candidate code. Only a fresh runner may write its files to the draft.
+  upload:
+    needs: [version, package]
+    strategy: *platforms
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
       - name: Add the verified files to the draft
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRAFT: ${{ needs.version.outputs.draft }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
         run: |
-          archive="target/dist/lithium-$VERSION-$PLATFORM.tar.gz"
-          gh release upload "v$VERSION" "$archive" "$archive.sha256"
+          gh run download "$GITHUB_RUN_ID" --name "$DRAFT-$PLATFORM" --dir files
+          archive="lithium-$VERSION-$PLATFORM.tar.gz"
+          (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
+          gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256"
 
   sign:
-    needs: [version, package]
+    needs: [version, upload]
     runs-on: macos-15
     permissions:
       contents: write
@@ -202,7 +229,7 @@ jobs:
         run: gh release upload "v$VERSION" "signed/$NAME.tar.gz" "signed/$NAME.tar.gz.sha256" --clobber
 
   publish:
-    needs: [version, package, sign]
+    needs: [version, package, upload, sign]
     if: always() && needs.version.outputs.draft != ''
     runs-on: ubuntu-24.04
     permissions:
