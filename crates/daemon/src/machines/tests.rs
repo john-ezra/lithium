@@ -239,7 +239,9 @@ async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_fil
     fs::write(home.join("skills/review/SKILL.md"), "my skill").unwrap();
     fs::write(home.join("userdata/AGENTS.md"), "private").unwrap();
     let action = Configure::CreateAt(home.display().to_string());
-    let MachinesAnswer::Configuration { status } = daemon.ask(MachinesRequest::Configure { action }).await else {
+    let MachinesAnswer::Configuration { status } =
+        daemon.ask(MachinesRequest::Configure { machine: None, action }).await
+    else {
         panic!("Cannot set up in an existing Lithium home");
     };
     let folder = status.source.unwrap();
@@ -258,7 +260,10 @@ async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     let alias = daemon.directory.beside("documents");
     std::os::unix::fs::symlink(&daemon.directory.0, &alias).unwrap();
     let action = Configure::Use(alias.display().to_string());
-    assert!(matches!(daemon.ask(MachinesRequest::Configure { action }).await, MachinesAnswer::Refused { .. }));
+    assert!(matches!(
+        daemon.ask(MachinesRequest::Configure { machine: None, action }).await,
+        MachinesAnswer::Refused { .. }
+    ));
 }
 
 #[tokio::test]
@@ -268,7 +273,7 @@ async fn a_redirected_library_cannot_expose_private_instructions() {
     let daemon = Daemon::new();
     let parent = daemon.directory.beside("documents");
     let library = parent.join("library");
-    let set = async |action| match daemon.ask(MachinesRequest::Configure { action }).await {
+    let set = async |action| match daemon.ask(MachinesRequest::Configure { machine: None, action }).await {
         MachinesAnswer::Configuration { status } => status.source.unwrap(),
         other => panic!("{other:?}"),
     };
@@ -292,7 +297,7 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     for name in ["AGENTS.md", "personal.md"] {
         std::fs::write(folder.join(name), name).unwrap();
     }
-    let configure = async |action| match daemon.ask(MachinesRequest::Configure { action }).await {
+    let configure = async |action| match daemon.ask(MachinesRequest::Configure { machine: None, action }).await {
         MachinesAnswer::Configuration { status } => status.source.unwrap(),
         other => panic!("{other:?}"),
     };

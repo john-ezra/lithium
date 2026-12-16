@@ -189,11 +189,18 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
-            MachinesRequest::PersonalSkills => tokio::task::spawn_blocking(personal_skills::preview)
-                .await
-                .unwrap_or_else(|_| Err("Skill inspection interrupted".into()))
-                .map(|inventory| MachinesAnswer::PersonalSkills { inventory }),
-            MachinesRequest::Configure { action } => self.configure(action).await,
+            MachinesRequest::PersonalSkills { machine: None } => {
+                personal_skills::preview().await.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
+            }
+            MachinesRequest::PersonalSkills { machine: Some(name) } => {
+                self.remote_configuration(&name, &exchange::Request::PersonalSkills).await
+            }
+            MachinesRequest::Configure { machine: None, action } => {
+                self.configure(action).await.map(|status| MachinesAnswer::Configuration { status })
+            }
+            MachinesRequest::Configure { machine: Some(name), action } => {
+                self.remote_configuration(&name, &exchange::Request::Configure { action }).await
+            }
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),

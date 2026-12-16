@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 impl Daemon {
     async fn configure(&self, action: Configure) -> Box<Configuration> {
-        match self.ask(MachinesRequest::Configure { action }).await {
+        match self.ask(MachinesRequest::Configure { machine: None, action }).await {
             MachinesAnswer::Configuration { status } => status,
             _ => panic!("Could not configure library"),
         }
@@ -31,6 +31,25 @@ impl Daemon {
         let (key, addresses) = self.machines.settings_target(name).unwrap();
         self.machines.clone().exchange(key, addresses).await;
     }
+}
+
+#[tokio::test]
+async fn choosing_a_library_on_a_member_leaves_the_callers_library_in_place() {
+    let (target, caller, _) = paired().await;
+    let here = caller.create_library().await;
+    let there = target.directory.beside("agent config");
+    fs::create_dir(&there).unwrap();
+    let action = Configure::Use(there.display().to_string());
+    let request = MachinesRequest::Configure { machine: Some("Mac mini".into()), action };
+    assert!(matches!(caller.ask(request).await, MachinesAnswer::Configuration { .. }));
+    assert_eq!(
+        PathBuf::from(caller.configure(Configure::Status).await.source.unwrap().path),
+        here.canonicalize().unwrap()
+    );
+    assert_eq!(
+        PathBuf::from(target.configure(Configure::Status).await.source.unwrap().path),
+        there.canonicalize().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -97,7 +116,10 @@ async fn an_edited_merge_cannot_be_published_with_approval_of_an_earlier_draft()
     let preview = desk.configure(choice).await.conflict.unwrap().preview.unwrap();
     fs::write(&proposal, "unseen").unwrap();
     let action = resolve(Resolve::Accept(preview));
-    assert!(matches!(desk.ask(MachinesRequest::Configure { action }).await, MachinesAnswer::Refused { .. }));
+    assert!(matches!(
+        desk.ask(MachinesRequest::Configure { machine: None, action }).await,
+        MachinesAnswer::Refused { .. }
+    ));
     assert_eq!(fs::read_to_string(left).unwrap(), "desk");
     assert_eq!(fs::read_to_string(proposal).unwrap(), "unseen");
 }
@@ -196,7 +218,7 @@ async fn an_interrupted_transfer_cannot_install_just_one_of_the_competing_versio
     assert_eq!(fs::read_to_string(&live).unwrap(), "base");
     let reopened =
         std::sync::Arc::new(super::Machines::new(&late.store, super::ListSender::new(8), crate::linear::ENDPOINT));
-    super::said_of(&reopened, MachinesRequest::Configure { action: Configure::Status }).await;
+    super::said_of(&reopened, MachinesRequest::Configure { machine: None, action: Configure::Status }).await;
     assert_eq!(fs::read_to_string(&live).unwrap(), "base");
     late.sync("relay").await;
     assert_eq!(fs::read_to_string(&live).unwrap(), "base");

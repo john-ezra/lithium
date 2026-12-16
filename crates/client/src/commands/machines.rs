@@ -13,12 +13,12 @@ use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
-    pub fn personal_skills(&self) -> Ticket {
-        self.ask_group(MachinesRequest::PersonalSkills)
+    pub fn personal_skills(&self, machine: Option<String>) -> Ticket {
+        self.ask_group(MachinesRequest::PersonalSkills { machine })
     }
 
-    pub fn configure_agents(&self, action: crate::data::Configure) -> Ticket {
-        self.ask_group(MachinesRequest::Configure { action })
+    pub fn configure_agents(&self, machine: Option<String>, action: crate::data::Configure) -> Ticket {
+        self.ask_group(MachinesRequest::Configure { machine, action })
     }
 
     pub fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Ticket {

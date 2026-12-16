@@ -6,8 +6,9 @@ use super::configuration::peers::Packet;
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
-use super::{Machines, NOT_A_MEMBER, lock};
+use super::{Machines, NOT_A_MEMBER, lock, personal_skills};
 use crate::linear;
+use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,10 @@ const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
+    PersonalSkills,
+    Configure {
+        action: Configure,
+    },
     Library {
         packet: Box<Packet>,
     },
@@ -49,6 +54,12 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
+    PersonalSkills {
+        result: Result<PersonalSkills, String>,
+    },
+    Configuration {
+        result: Result<Box<Configuration>, String>,
+    },
     Library {
         packet: Box<Packet>,
     },
@@ -335,7 +346,16 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
-            if matches!(request, Some(Request::Release { .. } | Request::Startup { .. } | Request::SetKind { .. })) {
+            if matches!(
+                request,
+                Some(
+                    Request::Release { .. }
+                        | Request::Startup { .. }
+                        | Request::SetKind { .. }
+                        | Request::Configure { .. }
+                        | Request::PersonalSkills
+                )
+            ) {
                 let allowed = self.roster().is_ok_and(|roster| {
                     roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
                 });
@@ -344,6 +364,12 @@ impl Machines {
                 }
             }
             let answered = match request {
+                Some(Request::PersonalSkills) => {
+                    Ok(Answer::PersonalSkills { result: personal_skills::preview().await })
+                }
+                Some(Request::Configure { action }) => {
+                    Ok(Answer::Configuration { result: self.configure(action).await })
+                }
                 Some(Request::Library { packet }) => self
                     .library_packet(caller, Some(*packet))
                     .await
@@ -403,7 +429,7 @@ impl Connection {
         };
         // Checking can make two GitHub requests. Installing also downloads the archive.
         let within = match request {
-            Request::Library { .. } => LIBRARY_WITHIN,
+            Request::Library { .. } | Request::Configure { .. } | Request::PersonalSkills => LIBRARY_WITHIN,
             Request::Release { action: ReleaseAction::Install { .. } } => std::time::Duration::from_secs(600),
             Request::Release { action: ReleaseAction::Check } => std::time::Duration::from_secs(90),
             _ => ANSWERED_WITHIN,
