@@ -30,8 +30,11 @@ impl Library {
 
 #[test]
 fn linking_a_skill_cannot_activate_another_harness_through_a_dangling_alias() {
-    for (path, target) in [(".agents/skills", "../.codex/skills"), (".claude/skills/old", "../../.codex/skills/review")]
-    {
+    for (path, target) in [
+        (".agents/skills", "../.codex/skills"),
+        (".agents/skills", "../.codex/Skills"),
+        (".claude/skills/old", "../../.codex/skills/review"),
+    ] {
         let library = Library::new();
         let link = library.profiles.home.join(path);
         fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -40,7 +43,11 @@ fn linking_a_skill_cannot_activate_another_harness_through_a_dangling_alias() {
         let plan = library.review(&settings, SkillSelection::All);
         assert!(settings.install(&plan, false).is_empty());
         assert!(!link.exists(), "{path} now exposes an unselected skill");
-        assert!(matches!(plan.changes["review"], SkillChange::Blocked(_)));
+        if target.ends_with("Skills") && !library.profiles.home.join("LIBRARY").exists() {
+            assert!(library.profiles.codex.join("skills/review/SKILL.md").is_file());
+        } else {
+            assert!(matches!(plan.changes["review"], SkillChange::Blocked(_)));
+        }
     }
 }
 
@@ -69,7 +76,8 @@ fn removing_a_skill_must_not_break_another_harness_that_uses_its_link() {
     let codex = library.profiles.codex.join("skills/review");
     let claude = library.profiles.claude.join("skills/review");
     fs::create_dir_all(claude.parent().unwrap()).unwrap();
-    symlink("../../.codex/skills/review", &claude).unwrap();
+    let other_case = codex.with_file_name("Review");
+    symlink(if other_case.exists() { &other_case } else { &codex }, &claude).unwrap();
     let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
     assert!(settings.install(&plan, false).is_empty());
     assert!(claude.join("SKILL.md").is_file());

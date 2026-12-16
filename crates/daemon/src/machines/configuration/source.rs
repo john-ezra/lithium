@@ -61,32 +61,59 @@ fn existing_parent(path: &Path) -> io::Result<&Path> {
     Ok(ancestor)
 }
 
-// Compare directory entries without resolving the link that might be changed.
-pub(super) fn entry_path(path: &Path) -> io::Result<PathBuf> {
-    let name = path.file_name().ok_or_else(|| io::Error::other("Expected a native filename."))?;
-    Ok(projected(path.parent().unwrap())?.join(name))
+// A registration can be missing at review time. Compare its spelling using the destination
+// volume's rules, but always use the original paths to create or remove entries.
+pub(super) struct NativePaths {
+    insensitive: bool,
 }
 
-// For comparison only. A dangling link may become usable after creation. An existing link about to change
-// must be treated as the end of the chain, even when its current target is shared.
-pub(super) fn future_path(path: &Path, changing: Option<&Path>) -> io::Result<PathBuf> {
-    let mut path = path.to_owned();
-    for _ in 0..40 {
-        let ancestor = existing_parent(&path)?;
-        if !ancestor.is_symlink() {
-            return projected(&path);
-        }
-        if let Some(link) = changing
-            && ancestor == path
-            && let entry = entry_path(ancestor)?
-            && entry.starts_with(link)
-        {
-            return Ok(entry);
-        }
-        let target = ancestor.parent().unwrap().join(fs::read_link(ancestor)?);
-        path = if ancestor == path { target } else { target.join(path.strip_prefix(ancestor).unwrap()) };
+impl NativePaths {
+    #[cfg(target_os = "macos")]
+    pub fn at(directory: &Path) -> io::Result<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let parent = existing_parent(directory)?;
+        let path = CString::new(parent.as_os_str().as_bytes())?;
+        // SAFETY: path remains a valid NUL-terminated string throughout pathconf.
+        let sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        Ok(Self { insensitive: sensitive != 1 })
     }
-    Err(io::Error::other("Cannot resolve the harness search path."))
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn at(_directory: &Path) -> io::Result<Self> {
+        Ok(Self { insensitive: false })
+    }
+
+    pub fn key(&self, path: &Path) -> PathBuf {
+        use unicode_normalization::UnicodeNormalization;
+        if self.insensitive
+            && let Some(text) = path.to_str()
+        {
+            return PathBuf::from(text.to_lowercase().nfd().collect::<String>());
+        }
+        path.to_owned()
+    }
+
+    // Follow dangling aliases but stop at the entry being changed, even if it is a working link.
+    pub fn future_key(&self, path: &Path, changing: &Path) -> io::Result<PathBuf> {
+        let mut path = path.to_owned();
+        for _ in 0..40 {
+            let ancestor = existing_parent(&path)?;
+            if !ancestor.is_symlink() {
+                return Ok(self.key(&projected(&path)?));
+            }
+            let parent = ancestor.parent().unwrap();
+            if ancestor == path {
+                let entry = self.key(&projected(parent)?.join(ancestor.file_name().unwrap()));
+                if entry.starts_with(changing) {
+                    return Ok(entry);
+                }
+            }
+            let target = parent.join(fs::read_link(ancestor)?);
+            path = if ancestor == path { target } else { target.join(path.strip_prefix(ancestor).unwrap()) };
+        }
+        Err(io::Error::other("Cannot resolve the harness search path."))
+    }
 }
 
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {

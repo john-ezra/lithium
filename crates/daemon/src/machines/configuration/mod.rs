@@ -110,6 +110,7 @@ impl Configuration {
             return Err(io::Error::other("Edit the configuration on its source machine."));
         }
         let mut skill_preview = None;
+        let mut check_delivery = None;
         match action {
             Configure::NativeSkills(request) => {
                 skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
@@ -147,9 +148,7 @@ impl Configuration {
             Configure::Instructions(name) => settings.instructions = name,
             Configure::Provider { provider, enabled } => {
                 if enabled {
-                    if settings.native_skills.keys().any(|h| h.id() == provider) {
-                        return Err(io::Error::other("This harness already uses native skills."));
-                    }
+                    check_delivery = Some(provider.clone());
                     settings.enabled.insert(provider.clone());
                     settings.providers.entry(provider).or_default();
                 } else {
@@ -163,6 +162,7 @@ impl Configuration {
                     .ok_or_else(|| io::Error::other("Enable this provider first."))?;
                 if enabled {
                     excluded.remove(&name);
+                    check_delivery = Some(provider);
                 } else {
                     excluded.insert(name);
                 }
@@ -213,6 +213,11 @@ impl Configuration {
                     destination.paused = true;
                 }
             }
+        }
+        if let Some(provider) = check_delivery
+            && settings.enabled.contains(&provider)
+        {
+            settings.check_legacy_skills(&provider, source.as_ref())?;
         }
         let changed = before != settings;
         if changed {

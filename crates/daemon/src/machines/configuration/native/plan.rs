@@ -7,6 +7,40 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 impl Settings {
+    // A stopped integration leaves native links in place. Reject overlapping delivery at
+    // configuration time so neither the composer nor a turn has to scan for duplicates.
+    pub(in crate::machines::configuration) fn check_legacy_skills(
+        &self,
+        provider: &str,
+        folder: Option<&AgentFolder>,
+    ) -> io::Result<()> {
+        let Some(harness) = Harness::ALL.into_iter().find(|h| h.id() == provider) else { return Ok(()) };
+        if self.native_skills.contains_key(&harness) {
+            return Err(io::Error::other("This harness already uses native skills."));
+        }
+        let Some(folder) = folder.filter(|f| !f.skills.is_empty()) else { return Ok(()) };
+        let profiles = Profiles::current()?;
+        let directory = Path::new(&folder.path).join("skills");
+        let index = profiles.discover(harness, Some(&directory));
+        let disabled = if harness == Harness::Codex && !index.entries.is_empty() {
+            disabled_skills(&profiles.codex)?
+        } else {
+            Vec::new()
+        };
+        for entry in index.entries {
+            if let Some(name) = entry.root.file_name().and_then(|n| n.to_str())
+                && !self.providers[provider].contains(name)
+                && !disabled_at(&disabled, &entry.root, &entry.path)
+            {
+                return Err(io::Error::other(format!(
+                    "Already available at {}. Keep native delivery or withdraw the link before switching back.",
+                    entry.path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn skill_plan(
         &self,
         profiles: &Profiles,
@@ -20,7 +54,7 @@ impl Settings {
         }
         let library = Path::new(&folder.path);
         source::resolve(&folder.path, home)?;
-        let index = profiles.discover(harness);
+        let index = profiles.discover(harness, None);
         let destination = source::projected(&index.destination)?;
         if destination.try_exists()? && !destination.is_dir() {
             return Err(io::Error::other(format!("Expected a skill folder at {}", destination.display())));
@@ -33,7 +67,9 @@ impl Settings {
         }
         let skills = library.join("skills");
         let private = home.canonicalize()?;
-        let shared = index.shared_paths(&destination)?;
+        let paths = source::NativePaths::at(&destination)?;
+        let destination_key = paths.key(&destination);
+        let shared = index.shared_paths(&paths, &destination_key)?;
         let restriction = if destination.starts_with(&private)
             || destination.starts_with(&skills)
             || destination.starts_with(library.join("docs"))
@@ -41,7 +77,7 @@ impl Settings {
         {
             Some("The native location overlaps the library or Lithium’s private files.".to_owned())
         } else {
-            shared.get(&destination).cloned()
+            shared.get(&destination_key).cloned()
         };
         let disabled = if harness == Harness::Codex { disabled_skills(&profiles.codex)? } else { Vec::new() };
         let mut changes = BTreeMap::new();
@@ -50,7 +86,7 @@ impl Settings {
             let target = skills.join(name);
             let owned = managed.is_some_and(|s| s.owns(name, &target));
             let link = destination.join(name);
-            let restricted = restriction.as_ref().or_else(|| shared.get(&link));
+            let restricted = restriction.as_ref().or_else(|| shared.get(&paths.key(&link)));
             if !selection.includes(name) {
                 if owned {
                     let change = match restricted {
@@ -80,7 +116,7 @@ impl Settings {
                 if harness == Harness::Antigravity && index.hidden.contains(name) {
                     return Err(io::Error::other("Excluded by Antigravity’s skills.json."));
                 }
-                if disabled.iter().any(|p| p == &target || p == &link || p.canonicalize().is_ok_and(|p| p == target)) {
+                if disabled_at(&disabled, &target, &link) {
                     return Err(io::Error::other("Disabled in Codex settings."));
                 }
                 if let Some(other) =
@@ -128,13 +164,13 @@ impl Settings {
 
 impl Discovery {
     // A shared path can activate another harness on creation or break it on removal.
-    fn shared_paths(&self, destination: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
+    fn shared_paths(&self, paths: &source::NativePaths, destination: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
         let mut shared = BTreeMap::new();
         if let Some(error) = &self.manifest_error {
             shared.insert(destination.to_owned(), error.clone());
         }
         for other in &self.other_roots {
-            let root = source::future_path(other, Some(destination))?;
+            let root = paths.future_key(other, destination)?;
             if destination.starts_with(&root) || root.starts_with(destination) {
                 shared.insert(destination.to_owned(), format!("Shared search path · {}", other.display()));
                 continue;
@@ -147,7 +183,7 @@ impl Discovery {
                 if !entry.file_type()?.is_symlink() {
                     continue;
                 }
-                let path = source::future_path(&entry.path(), Some(destination))?;
+                let path = paths.future_key(&entry.path(), destination)?;
                 if path.starts_with(destination) {
                     shared.insert(path, format!("Also linked from {}", entry.path().display()));
                 }
@@ -155,6 +191,10 @@ impl Discovery {
         }
         Ok(shared)
     }
+}
+
+fn disabled_at(disabled: &[PathBuf], target: &Path, link: &Path) -> bool {
+    disabled.iter().any(|p| p == target || p == link || p.canonicalize().is_ok_and(|p| p == target))
 }
 
 // Codex can disable a skill by the manifest path in either the profile or the library.

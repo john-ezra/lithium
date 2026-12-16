@@ -29,9 +29,10 @@ impl Profiles {
         Ok(Self { codex: profile("CODEX_HOME", ".codex")?, claude: profile("CLAUDE_CONFIG_DIR", ".claude")?, home })
     }
 
-    pub fn discover(&self, harness: Harness) -> Discovery {
+    pub fn discover(&self, harness: Harness, library: Option<&Path>) -> Discovery {
         let index = Discovery {
             harness,
+            library: library.map(Path::to_owned),
             destination: match harness {
                 Harness::Codex => self.codex.join("skills"),
                 Harness::Claude => self.claude.join("skills"),
@@ -49,6 +50,7 @@ impl Profiles {
 // Registration needs search paths and native names, never the supporting files used by import comparison.
 pub(in crate::machines) struct Discovery {
     pub harness: Harness,
+    pub(super) library: Option<PathBuf>,
     pub destination: PathBuf,
     pub other_roots: Vec<PathBuf>,
     pub entries: Vec<Entry>,
@@ -73,7 +75,14 @@ impl Discovery {
     }
 
     pub(super) fn register(&mut self, root: &Path, path: &Path, named: &Path) -> io::Result<()> {
-        let (declared, _) = header(root)?;
+        // Legacy delivery only needs registrations that refer to the exact package in this library.
+        if self.library.as_deref().is_some_and(|dir| root.parent() != Some(dir)) {
+            return Ok(());
+        }
+        let (declared, described) = header(root)?;
+        if self.library.is_some() && self.harness != Harness::Claude && !described {
+            return Ok(());
+        }
         let name = declared.unwrap_or_else(|| named.file_name().unwrap_or_default().to_string_lossy().into_owned());
         self.entries.push(Entry { name, root: root.to_owned(), path: path.to_owned() });
         Ok(())
