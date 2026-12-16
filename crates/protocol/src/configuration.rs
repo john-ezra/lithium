@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Configure {
     Status,
     NativeSkills(Box<NativeSkills>),
+    Resolve(Box<Resolve>),
     CreateAt(String),
     Use(String),
     Instructions(Option<String>),
@@ -18,6 +19,8 @@ pub struct Configuration {
     pub source: Option<AgentFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<Box<PeerUpdates>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<Box<Conflict>>,
     pub notices: Vec<String>,
     pub native_skills: std::collections::BTreeMap<Harness, SkillPlan>,
     pub skill_preview: Option<Box<SkillPlan>>,
@@ -182,6 +185,8 @@ pub struct PeerUpdates {
     pub plan: Option<PeerPlan>,
     pub worker: bool,
     pub issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
     pub machines: Vec<LibraryMember>,
 }
 
@@ -191,4 +196,54 @@ pub struct LibraryMember {
     pub status: String,
     pub plan: Option<PeerPlan>,
     pub available: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolve {
+    Review(String),
+    Prepare(ConflictKey),
+    Preview { key: ConflictKey, choice: ResolutionChoice },
+    Accept(Resolution),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictKey {
+    pub unit: String,
+    pub revision: crate::ContentHash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionChoice {
+    Local,
+    Version(usize),
+    Merged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolution {
+    pub key: ConflictKey,
+    pub choice: ResolutionChoice,
+    pub digest: crate::ContentHash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conflict {
+    pub key: ConflictKey,
+    pub name: String,
+    pub editable: bool,
+    pub local: bool,
+    pub versions: Vec<String>,
+    pub workspace: Option<String>,
+    pub common: bool,
+    pub files: Vec<ConflictFile>,
+    pub preview: Option<Resolution>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictFile {
+    pub path: String,
+    /// The local copy first, then each competing version or the proposed result.
+    pub values: Vec<String>,
 }

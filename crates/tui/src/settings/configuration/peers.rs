@@ -98,6 +98,13 @@ pub(super) fn lines(
     };
     lines.push(Line::Heading(format!("Peer updates · This machine · {}", peers.status)));
     say(lines, &folder.path);
+    if !peers.conflicts.is_empty() {
+        lines.push(Line::Heading("Conflicts".into()));
+        for (i, unit) in peers.conflicts.iter().enumerate() {
+            let name = if unit == "instructions" { folder.instructions.as_deref().unwrap_or(unit) } else { unit };
+            lines.push(super::conflict::start(app, i, name));
+        }
+    }
     let shared = match &folder.instructions {
         Some(name) => format!("{name}, docs/ and included skills"),
         None => "docs/ and included skills".to_owned(),

@@ -450,6 +450,7 @@ impl Settings {
                 .configuration
                 .preview_back()
                 .or_else(|| self.configuration.native_back())
+                .or_else(|| self.configuration.conflict_back())
                 .or_else(|| self.configuration.peer_back())
         {
             self.cursor = Some(Act::Configure(action));
@@ -512,7 +513,12 @@ impl Settings {
                         None
                     }
                     Mark::Act(act) => {
-                        if matches!(act, Act::Configure(ConfigAction::Preview(_) | ConfigAction::Native(_))) {
+                        if matches!(
+                            act,
+                            Act::Configure(
+                                ConfigAction::Preview(_) | ConfigAction::Native(_) | ConfigAction::Conflict(_)
+                            )
+                        ) {
                             self.window.to_first();
                         }
                         Some(SettingsChoice::Act(act))

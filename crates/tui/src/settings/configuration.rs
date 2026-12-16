@@ -1,3 +1,4 @@
+mod conflict;
 mod native;
 mod peers;
 mod preview;
@@ -12,6 +13,7 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Peers(peers::Edit),
+    Conflict(conflict::Page),
     Preview(preview::Page),
     Native(native::Page),
     Refresh,
@@ -32,6 +34,7 @@ pub(super) struct FolderInput {
 
 #[derive(Default)]
 pub struct AgentSettings {
+    conflict_file: Option<usize>,
     pub(super) peer_plan: Option<lithium_client::data::PeerPlan>,
     pub(super) draft: Option<native::Draft>,
     pub(super) preview: Option<preview::Preview>,
@@ -49,6 +52,10 @@ impl AgentSettings {
         self.error = None;
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
+            Action::Conflict(page) => {
+                let Some(request) = self.resolve(app, page) else { return };
+                Configure::Resolve(Box::new(request))
+            }
             Action::Peers(edit) => {
                 let Some(request) = self.edit_peers(edit) else { return };
                 request
@@ -183,6 +190,9 @@ impl AgentSettings {
             return;
         };
         if let (Some(peers), Some(draft)) = (&status.peers, &self.peer_plan) {
+            if let Some(review) = &status.conflict {
+                return conflict::lines(app, lines, width, review, self.conflict_file);
+            }
             return peers::lines(app, lines, width, folder, peers, draft);
         }
         lines.push(Line::Heading("Library on this machine".into()));
