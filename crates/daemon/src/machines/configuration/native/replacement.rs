@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::Path;
 
-fn revision(path: &Path, skill: bool) -> io::Result<String> {
+pub(super) fn revision(path: &Path, skill: bool) -> io::Result<String> {
     let m = path.symlink_metadata()?;
     let id = format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
     if !skill {

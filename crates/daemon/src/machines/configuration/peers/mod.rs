@@ -418,12 +418,14 @@ impl Configuration {
             if editor && record.unpublished() && remote.profile.as_ref().is_none_or(|p| p.permits(&unit)) {
                 profile.pending = true;
             }
+            // A missing or paused item may still relay accepted history, never an earlier offline draft.
+            let offer_edits = editor && working.is_some() && !held;
             if let Some(skill) = unit.strip_prefix(SKILL)
-                && !record.versions(editor).is_empty()
+                && !record.versions(offer_edits).is_empty()
             {
                 profile.available.push(skill.to_owned());
             }
-            result.offer(&unit, &record, editor, remote);
+            result.offer(&unit, &record, offer_edits, remote);
             if record.conflict(editor) {
                 let authors: Vec<_> =
                     record.versions(editor).iter().map(|v| resolve::author(roster, key, v.revision.author)).collect();
