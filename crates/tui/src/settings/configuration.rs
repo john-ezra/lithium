@@ -1,3 +1,4 @@
+mod peers;
 mod preview;
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
 use crate::fit::{one_line, shown_reason, wrapped};
@@ -15,6 +16,7 @@ pub enum Filter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Peers(peers::Edit),
     Preview(preview::Page),
     Share(usize),
     Provider(&'static str),
@@ -39,6 +41,7 @@ pub(super) struct FolderInput {
 
 #[derive(Default)]
 pub struct AgentSettings {
+    pub(super) peer_plan: Option<lithium_client::data::PeerPlan>,
     pub(super) preview: Option<preview::Preview>,
     pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
@@ -55,6 +58,10 @@ impl AgentSettings {
         self.error = None;
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
+            Action::Peers(edit) => {
+                let Some(request) = self.edit_peers(edit) else { return };
+                request
+            }
             Action::Preview(page) => return self.show(page, cx),
             Action::Back => {
                 self.filter = None;
@@ -204,6 +211,9 @@ impl AgentSettings {
             lines.push(preview::start());
             return;
         };
+        if let (Some(peers), Some(draft)) = (&status.peers, &self.peer_plan) {
+            return peers::lines(app, lines, width, folder, peers, draft);
+        }
         if let Some(machine) = &status.received_from {
             lines.push(Line::Heading(format!("Offline copy from {}", one_line(app, machine))));
             lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
@@ -273,12 +283,22 @@ impl AgentSettings {
         lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
         lines.push(choice(Action::Refresh, "Refresh", "Check files", false));
         lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
+        if let Some(peers) = &status.peers {
+            lines.push(peers::start(peers));
+        }
         lines.push(choice(Action::Disconnect, "Disconnect", "Keep library files", false));
         lines.push(preview::start());
         if folder.unavailable {
             return;
         }
         lines.push(Line::Heading("Shared instructions".into()));
+        if status.peers.as_ref().is_some_and(|p| p.plan.is_some()) {
+            lines.extend(
+                wrapped(app, "Changing instructions stops peer updates until you review sharing again.", width)
+                    .into_iter()
+                    .map(Line::Said),
+            );
+        }
         if folder.instructions.is_none() && !status.notices.is_empty() {
             lines.push(choice(Action::Clear, "Clear instructions", "Use skills alone", false));
         }
@@ -318,8 +338,8 @@ impl AgentSettings {
                 ));
             }
         }
-        if !status.destinations.is_empty() {
-            lines.push(Line::Heading("Linked machines".into()));
+        if !status.destinations.is_empty() && status.peers.as_ref().is_none_or(|p| p.plan.is_none()) {
+            lines.push(Line::Heading("One-way copies".into()));
             for (i, dest) in status.destinations.iter().enumerate() {
                 lines.push(choice(
                     Action::Filter(Filter::Machine(i)),

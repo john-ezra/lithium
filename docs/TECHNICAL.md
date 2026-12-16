@@ -187,6 +187,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
     agent-configuration.json  the source, choices and fingerprint of an offline copy
+    library-peers/       private revision records and copies of synchronized skills and documents
     agent-copy           a private link to the current offline copy on a receiving machine
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
@@ -247,9 +248,23 @@ At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 K
 
 Lithium leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
 
-### Share with linked machines
+### Peer updates
 
-On the source machine, enable at least one provider. Under Linked machines, open a destination, review its skills, then choose Start sharing. This machine inherits the same providers and their skill selections. You can exclude additional skills for that destination before sending anything. New skills are included unless excluded. A machine with its own source keeps it. To let it receive a copy instead, disconnect its source first.
+On each participating machine, choose a library outside Lithium’s private home. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for this machine. To revise it later, choose **Apply changes**. Narrowing a selection leaves existing files in place.
+
+A controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
+
+Participating machines announce their choices and available skill names to the group. They exchange missing versions directly over encrypted connections. Any participant holding a version can pass it on to another participant that selected it. The original editor can be offline. Each side uses its chosen filename for the same global instructions. Clear the instruction selection to leave that document out. Changing folders or choosing different instructions stops peer updates until you review the new setup.
+
+Share only what belongs in the selected instructions, `docs/` and included skill directories. Each document or skill package can hold up to 16 MiB and 4,096 entries. Scripts retain execute permission. Packages include hidden files and relative links within the package. Hidden items in `docs/` stay local. Git history, external link targets and unrelated top-level files stay local. A private Git directory or an external link inside an installed skill can prevent replacing it.
+
+**Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
+
+**Stop peer updates** keeps the library connected locally. **Disconnect** stops managing the folder. Both leave your working files in place.
+
+### One-way copies
+
+For the older one-way setup, leave peer updates off. On the source machine, enable at least one provider. Under One-way copies, open a destination, review its skills, then choose Start sharing. This machine inherits the same providers and their skill selections. You can exclude additional skills for that destination before sending anything. New skills are included unless excluded. A machine with its own source keeps it. To let it receive a copy instead, disconnect its source first.
 
 Lithium sends the chosen Markdown file, the contents of `docs/` and the included folders under `skills/` over the direct encrypted connection. Use relative paths within the folder. Scripts retain execute permission. Hidden entries (including `.git`), symbolic links and other top-level files stay out. Each machine can receive up to 4,096 regular files totaling 16 MiB. Only put files you mean to share in those folders. Each machine still needs the programs and permissions its skills require.
 

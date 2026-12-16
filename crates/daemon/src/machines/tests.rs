@@ -1,3 +1,4 @@
+mod peers;
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;

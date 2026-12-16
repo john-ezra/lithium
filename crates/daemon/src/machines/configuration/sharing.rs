@@ -248,13 +248,17 @@ impl Machines {
     pub(in crate::machines) fn forget_configuration(&self, key: PublicKey) -> io::Result<()> {
         let config = &self.configuration;
         let _guard = lock(&config.writing);
+        config.peer_status.forget(key);
         let mut settings = config.read()?;
         if settings.replica.as_ref().is_some_and(|copy| copy.from == key) {
             config.save(Settings::default())?;
             config.unpublish(&settings);
             self.list.send(ListChange::ConfigurationChanged);
-        } else if settings.destinations.remove(&key).is_some() {
-            config.save(settings)?;
+        } else {
+            let had_plan = settings.peer_plans.remove(&key).is_some();
+            if settings.destinations.remove(&key).is_some() || had_plan {
+                config.save(settings)?;
+            }
         }
         Ok(())
     }
@@ -265,7 +269,7 @@ impl Machines {
         let mut watching = config.watching.subscribe();
         {
             let _guard = lock(&config.writing);
-            config.watching.send_replace(config.read().is_ok_and(|s| s.sharing()));
+            config.watching.send_replace(config.read().is_ok_and(|s| s.watching()));
         }
         let mut last = None;
         loop {
@@ -277,9 +281,16 @@ impl Machines {
                 continue;
             }
             let shared = config.clone();
-            let now = tokio::task::spawn_blocking(move || shared.read().and_then(|s| s.stamp(shared.home.path())).ok())
-                .await
-                .unwrap_or_default();
+            let now = tokio::task::spawn_blocking(move || {
+                shared
+                    .read()
+                    .and_then(|s| {
+                        if s.peers.is_some() { s.peer_stamp(shared.home.path()) } else { s.stamp(shared.home.path()) }
+                    })
+                    .ok()
+            })
+            .await
+            .unwrap_or_default();
             if last.replace(now).is_some_and(|old| old != now) {
                 lock(&config.progress).clear();
                 self.list.send(ListChange::ConfigurationChanged);
@@ -293,7 +304,7 @@ impl Machines {
     }
 
     // Check membership again after the handshake, including a removal learned from this exchange.
-    async fn with_configuration<T: Send + 'static>(
+    pub(super) async fn with_configuration<T: Send + 'static>(
         self: &Arc<Self>,
         peer: PublicKey,
         op: impl FnOnce(&Configuration) -> io::Result<T> + Send + 'static,

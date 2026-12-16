@@ -12,6 +12,7 @@ pub enum Configure {
     Skill { provider: String, name: String, enabled: bool },
     Share { machine: String, enabled: bool },
     MachineSkill { machine: String, name: String, enabled: bool },
+    Peers { folder: String, instructions: Option<String>, plan: Option<PeerPlan> },
     Disconnect,
 }
 
@@ -25,6 +26,8 @@ pub struct Configuration {
     pub destinations: Vec<Destination>,
     #[serde(default)]
     pub received_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Box<PeerUpdates>>,
     pub notices: Vec<String>,
 }
 
@@ -87,4 +90,44 @@ pub struct SkillVersion {
 pub struct SkillFolder {
     pub directory: String,
     pub uses: Vec<SkillLocation>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSelection {
+    #[default]
+    All,
+    Selected(std::collections::BTreeSet<String>),
+}
+
+impl SkillSelection {
+    pub fn includes(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selected(names) => names.contains(name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPlan {
+    pub skills: SkillSelection,
+    pub receive_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerUpdates {
+    pub status: String,
+    pub plan: Option<PeerPlan>,
+    pub worker: bool,
+    pub issues: Vec<String>,
+    pub machines: Vec<LibraryMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryMember {
+    pub name: String,
+    pub status: String,
+    pub plan: Option<PeerPlan>,
+    pub available: Vec<String>,
 }

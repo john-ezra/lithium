@@ -1,0 +1,176 @@
+use super::{Daemon, MachineKind, MachinesAnswer, MachinesRequest, paired};
+use lithium_protocol::configuration::{Configuration, Configure, PeerPlan, SkillSelection};
+use std::fs;
+use std::path::PathBuf;
+
+impl Daemon {
+    async fn configure(&self, action: Configure) -> Box<Configuration> {
+        match self.ask(MachinesRequest::Configure { action }).await {
+            MachinesAnswer::Configuration { status } => status,
+            _ => panic!("Could not configure library"),
+        }
+    }
+
+    async fn create_library(&self) -> PathBuf {
+        let root = self.directory.beside("library");
+        self.configure(Configure::CreateAt(root.display().to_string())).await;
+        root
+    }
+
+    async fn share(&self, skills: SkillSelection) {
+        let source = self.configure(Configure::Status).await.source.unwrap();
+        self.configure(Configure::Peers {
+            folder: source.path,
+            instructions: source.instructions,
+            plan: Some(PeerPlan { skills, receive_only: false }),
+        })
+        .await;
+    }
+
+    async fn sync(&self, name: &str) {
+        let (key, addresses) = self.machines.settings_target(name).unwrap();
+        self.machines.clone().exchange(key, addresses).await;
+    }
+}
+
+#[tokio::test]
+async fn offline_edits_of_different_files_in_one_skill_keep_both_working_versions() {
+    let (desk, laptop, _) = paired().await;
+    let left = desk.create_library().await.join("skills/review");
+    let right = laptop.create_library().await.join("skills/review");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("SKILL.md"), "initial").unwrap();
+    fs::write(left.join("run"), "first").unwrap();
+    desk.share(SkillSelection::All).await;
+    laptop.share(SkillSelection::All).await;
+    laptop.sync("Mac mini").await;
+    fs::write(left.join("SKILL.md"), "new instructions").unwrap();
+    fs::write(right.join("run"), "new script").unwrap();
+    laptop.sync("Mac mini").await;
+    assert!(!desk.configure(Configure::Status).await.peers.unwrap().issues.is_empty());
+    assert_eq!(fs::read_to_string(left.join("run")).unwrap(), "first");
+    assert_eq!(fs::read_to_string(right.join("SKILL.md")).unwrap(), "initial");
+    assert_eq!(fs::read_to_string(left.join("SKILL.md")).unwrap(), "new instructions");
+    assert_eq!(fs::read_to_string(right.join("run")).unwrap(), "new script");
+}
+
+#[tokio::test]
+async fn a_worker_forwards_accepted_versions_only_within_the_returning_members_selection() {
+    let (worker, editor, address) = paired().await;
+    let serving = tokio::spawn(worker.machines.keep_listening(
+        vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
+        tokio::sync::mpsc::unbounded_channel().0,
+    ));
+    worker.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker }).await;
+    let worker_root = worker.create_library().await;
+    let origin = editor.create_library().await;
+    for name in ["private", "review"] {
+        let skill = origin.join("skills").join(name);
+        fs::create_dir(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), name).unwrap();
+    }
+    editor.share(SkillSelection::All).await;
+    worker.share(SkillSelection::All).await;
+    editor.sync("Mac mini").await;
+    drop(editor);
+    fs::write(worker_root.join("skills/review/SKILL.md"), "worker edit").unwrap();
+    let joining = Daemon::new();
+    assert_eq!(joining.pair("worker", address, &worker.allow("laptop").await).await, MachinesAnswer::Done);
+    let copy = joining.create_library().await;
+    joining.share(SkillSelection::Selected(["review".into()].into())).await;
+    joining.sync("worker").await;
+    assert_eq!(fs::read_to_string(copy.join("skills/review/SKILL.md")).unwrap(), "review");
+    assert!(!copy.join("skills/private").exists());
+    serving.abort();
+}
+
+#[tokio::test]
+async fn agreement_between_peers_does_not_replace_a_later_edit_made_during_the_conflict() {
+    let (relay, first, address) = paired().await;
+    let other = Daemon::new();
+    assert_eq!(other.pair("relay", address, &relay.allow("other").await).await, MachinesAnswer::Done);
+    relay.create_library().await;
+    let left = first.create_library().await.join("AGENTS.md");
+    let right = other.create_library().await.join("AGENTS.md");
+    fs::write(&left, "base").unwrap();
+    for node in [&relay, &first, &other] {
+        node.share(SkillSelection::All).await;
+    }
+    first.sync("Mac mini").await;
+    other.sync("relay").await;
+    fs::write(&right, "other").unwrap();
+    other.sync("relay").await;
+    fs::write(&left, "same").unwrap();
+    first.sync("Mac mini").await;
+    fs::write(&left, "work in progress").unwrap();
+    fs::write(&right, "same").unwrap();
+    other.sync("relay").await;
+    first.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(left).unwrap(), "work in progress");
+}
+
+#[tokio::test]
+async fn an_interrupted_transfer_cannot_install_just_one_of_the_competing_versions() {
+    let (relay, first, address) = paired().await;
+    let other = Daemon::new();
+    let late = Daemon::new();
+    assert_eq!(other.pair("relay", address, &relay.allow("other").await).await, MachinesAnswer::Done);
+    assert_eq!(late.pair("relay", address, &relay.allow("late").await).await, MachinesAnswer::Done);
+    relay.create_library().await;
+    let left = first.create_library().await.join("AGENTS.md");
+    let right = other.create_library().await.join("AGENTS.md");
+    let live = late.create_library().await.join("AGENTS.md");
+    fs::write(&left, "base").unwrap();
+    for node in [&relay, &first, &other, &late] {
+        node.share(SkillSelection::All).await;
+    }
+    first.sync("Mac mini").await;
+    other.sync("relay").await;
+    late.sync("relay").await;
+    assert_eq!(fs::read_to_string(&live).unwrap(), "base");
+    fs::write(&right, "right").unwrap();
+    other.sync("relay").await;
+    fs::write(&left, "left").unwrap();
+    first.sync("Mac mini").await;
+    let relay_key = relay.machines.key().unwrap().public();
+    let late_key = late.machines.key().unwrap().public();
+    let start = late.machines.library_packet(relay_key, None).await.unwrap();
+    let offer = relay.machines.library_packet(late_key, Some(start)).await.unwrap();
+    let wanted = late.machines.library_packet(relay_key, Some(offer)).await.unwrap();
+    let sent = relay.machines.library_packet(late_key, Some(wanted)).await.unwrap();
+    // A batch can fit one package while the next waits for another message.
+    // Deliver only that first batch, then check the live file after reopening.
+    let mut packet = serde_json::to_value(sent).unwrap();
+    let changes = packet["changes"].as_array_mut().unwrap();
+    assert_eq!(changes.len(), 2);
+    changes.truncate(1);
+    late.machines.library_packet(relay_key, Some(serde_json::from_value(packet).unwrap())).await.unwrap();
+    assert_eq!(fs::read_to_string(&live).unwrap(), "base");
+    let reopened =
+        std::sync::Arc::new(super::Machines::new(&late.store, super::ListSender::new(8), crate::linear::ENDPOINT));
+    super::said_of(&reopened, MachinesRequest::Configure { action: Configure::Status }).await;
+    assert_eq!(fs::read_to_string(&live).unwrap(), "base");
+    late.sync("relay").await;
+    assert_eq!(fs::read_to_string(&live).unwrap(), "base");
+    assert!(!late.configure(Configure::Status).await.peers.unwrap().issues.is_empty());
+}
+
+#[tokio::test]
+async fn an_external_link_cannot_withdraw_a_working_script_from_another_machine() {
+    let (left, right, _) = paired().await;
+    let sender = left.create_library().await;
+    let receiver = right.create_library().await;
+    let folder = sender.join("skills/review");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("SKILL.md"), "title").unwrap();
+    fs::write(folder.join("run"), "executable").unwrap();
+    left.share(SkillSelection::All).await;
+    right.share(SkillSelection::All).await;
+    right.sync("Mac mini").await;
+    fs::write(sender.join("private"), "private").unwrap();
+    fs::remove_file(folder.join("run")).unwrap();
+    std::os::unix::fs::symlink(sender.join("private"), folder.join("run")).unwrap();
+    right.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(receiver.join("skills/review/run")).unwrap(), "executable");
+    assert!(!left.configure(Configure::Status).await.peers.unwrap().issues.is_empty());
+}

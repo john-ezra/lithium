@@ -1,4 +1,5 @@
 mod bundle;
+pub(super) mod peers;
 mod sharing;
 pub(super) use sharing::{Have, Receipt, Update};
 mod session;
@@ -22,6 +23,7 @@ pub(crate) struct Configuration {
     file: PathBuf,
     home: Home,
     writing: Mutex<()>,
+    pub(super) peer_status: peers::Reports,
     progress: Mutex<BTreeMap<PublicKey, String>>,
     watching: tokio::sync::watch::Sender<bool>,
 }
@@ -34,6 +36,12 @@ struct Settings {
     enabled: std::collections::BTreeSet<String>,
     #[serde(default)]
     destinations: BTreeMap<PublicKey, Destination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peers: Option<lithium_protocol::configuration::PeerPlan>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    peer_plans: BTreeMap<PublicKey, lithium_protocol::configuration::PeerPlan>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blank_instructions: bool,
     replica: Option<Replica>,
     source: Option<PathBuf>,
     instructions: Option<String>,
@@ -48,17 +56,24 @@ impl Machines {
     pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<MachinesAnswer, String> {
         let machines = self.clone();
         let (status, changed) = tokio::task::spawn_blocking(move || {
+            if matches!(action, Configure::Peers { plan: Some(_), .. }) {
+                machines.key()?;
+            }
             let _guard = lock(&machines.writing);
             let roster = machines.roster()?;
-            machines.configuration.apply(action, &roster).map_err(|e| e.to_string())
+            machines.configuration.apply(action, &roster, &machines).map_err(|e| e.to_string())
         })
         .await
         .map_err(|_| "Agent configuration interrupted")??;
-        if changed || status.received_from.is_some() || status.destinations.iter().any(|d| d.enabled) {
+        if changed
+            || status.peers.is_some()
+            || status.received_from.is_some()
+            || status.destinations.iter().any(|d| d.enabled)
+        {
             self.configuration_changed();
         }
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
-        Ok(MachinesAnswer::Configuration { status })
+        Ok(MachinesAnswer::Configuration { status: Box::new(status) })
     }
 }
 
@@ -68,6 +83,7 @@ impl Configuration {
             file: home.userdata().join("agent-configuration.json"),
             home: home.clone(),
             writing: Mutex::new(()),
+            peer_status: peers::Reports::default(),
             progress: Mutex::default(),
             watching: tokio::sync::watch::channel(false).0,
         }
@@ -87,23 +103,33 @@ impl Configuration {
     }
 
     fn save(&self, settings: Settings) -> io::Result<()> {
-        let watching = settings.sharing();
+        let watching = settings.watching();
         store::replace(&self.file, &encode(&Saved::V1(settings)))?;
         self.watching.send_replace(watching);
         Ok(())
     }
 
-    fn apply(&self, action: Configure, roster: &Roster) -> io::Result<(Status, bool)> {
+    fn apply(&self, action: Configure, roster: &Roster, machines: &Machines) -> io::Result<(Status, bool)> {
         let _guard = lock(&self.writing);
         let before = self.read()?;
         let mut settings = before.clone();
         let mut notices = Vec::new();
         let mut selecting = false;
+        let creating = matches!(action, Configure::CreateAt(_));
         if before.replica.is_some() && !matches!(action, Configure::Status) {
             return Err(io::Error::other("Edit the configuration on its source machine."));
         }
         match action {
+            Configure::Peers { folder, instructions, plan } => {
+                if plan.is_some() {
+                    settings.approve_peers(&folder, &instructions, self.home.path())?;
+                }
+                settings.peers = plan;
+            }
             Configure::Share { machine, enabled } => {
+                if enabled && settings.peers.is_some() {
+                    return Err(io::Error::other("Stop peer updates before sharing a one-way copy."));
+                }
                 let (entry, local) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
                 if enabled && (local.off || settings.enabled.is_empty()) {
                     return Err(io::Error::other("Turn on the machine and at least one provider first."));
@@ -199,6 +225,10 @@ impl Configuration {
                 }
             }
         }
+        if before.source != settings.source || before.instructions != settings.instructions {
+            settings.peers = None;
+            settings.blank_instructions = creating;
+        }
         let changed = before != settings;
         if changed {
             self.save(settings.clone())?;
@@ -216,9 +246,11 @@ impl Configuration {
                 .push("Local changes. Move this folder aside to keep your edits and refresh from the source.".into());
         }
         let destinations = self.destinations(&settings, roster);
+        let peers = self.peer_updates(&settings, roster, machines, source.as_ref());
         let status = Status {
             default_folder: "~/Documents/Lithium".into(),
             source,
+            peers,
             providers: settings.providers(),
             notices,
             destinations,

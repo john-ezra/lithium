@@ -1,0 +1,401 @@
+//! Both sides first advertise participation and available skill names. Only participating
+//! machines exchange revision summaries, then the versions missing at the other end.
+//! All rounds recheck membership, the effective kind, the user's selection and the live files.
+
+mod files;
+mod record;
+
+use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
+use crate::machines::{files::read_key, noise};
+use crate::thread::ListChange;
+use files::{INSTRUCTIONS, SKILL};
+use lithium_protocol::configuration::{AgentFolder, LibraryMember, PeerPlan, PeerUpdates};
+use lithium_protocol::encode;
+use lithium_protocol::machines::MachineKind;
+use record::{Record, Revision, Version};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Profile {
+    plan: PeerPlan,
+    instructions: bool,
+    available: Vec<String>,
+    pending: bool,
+    conflict: bool,
+    ready: bool,
+}
+
+impl Profile {
+    fn permits(&self, unit: &str) -> bool {
+        if unit == INSTRUCTIONS {
+            self.instructions
+        } else {
+            unit.strip_prefix(SKILL).is_none_or(|name| self.plan.skills.includes(name))
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Change {
+    unit: String,
+    version: Version,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(in crate::machines) struct Packet {
+    profile: Option<Profile>,
+    inventory: Option<BTreeMap<String, Vec<Revision>>>,
+    changes: Vec<Change>,
+    blocked: BTreeSet<String>,
+}
+
+impl Packet {
+    pub(in crate::machines) fn complete(&self, other: &Self) -> bool {
+        !self.ready()
+            || !other.ready()
+            || self.inventory.is_some()
+                && other.inventory.is_some()
+                && self.changes.is_empty()
+                && other.changes.is_empty()
+    }
+
+    fn ready(&self) -> bool {
+        self.profile.as_ref().is_some_and(|p| p.ready)
+    }
+}
+
+#[derive(Default)]
+pub(in crate::machines) struct Reports(Mutex<BTreeMap<PublicKey, Report>>);
+
+#[derive(Default)]
+struct Report {
+    profile: Option<Profile>,
+    offline: bool,
+    pending: bool,
+}
+
+impl Reports {
+    pub(in crate::machines) fn offline(&self, peer: PublicKey) {
+        lock(&self.0).entry(peer).or_default().offline = true;
+    }
+
+    pub(in crate::machines) fn disabled(&self, peer: PublicKey) {
+        lock(&self.0).insert(peer, Report::default());
+    }
+
+    pub(super) fn forget(&self, peer: PublicKey) {
+        lock(&self.0).remove(&peer);
+    }
+
+    fn members(&self, roster: &Roster, settings: &Settings) -> Vec<LibraryMember> {
+        let reports = lock(&self.0);
+        roster
+            .members()
+            .map(|(entry, local)| {
+                let report = reports.get(&entry.key);
+                let profile = report.and_then(|r| r.profile.as_ref());
+                let status = if local.off || report.is_some_and(|r| r.offline) {
+                    "Offline"
+                } else if report.is_none() {
+                    "Pending"
+                } else if profile.is_none() {
+                    "Off"
+                } else if profile.is_some_and(|p| p.conflict) {
+                    "Conflict"
+                } else if report.is_some_and(|r| r.pending) || profile.is_some_and(|p| p.pending || !p.ready) {
+                    "Pending"
+                } else {
+                    "Current"
+                };
+                LibraryMember {
+                    name: local.name.clone(),
+                    status: status.into(),
+                    plan: match report {
+                        None | Some(Report { offline: true, .. }) if profile.is_none() => {
+                            settings.peer_plans.get(&entry.key).cloned()
+                        }
+                        _ => profile.map(|p| p.plan.clone()),
+                    },
+                    available: profile.map(|p| p.available.clone()).unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+}
+
+impl Settings {
+    pub(super) fn watching(&self) -> bool {
+        self.peers.is_some() || self.sharing()
+    }
+
+    pub(super) fn includes_skill(&self, name: &str) -> bool {
+        self.peers.as_ref().is_none_or(|plan| plan.skills.includes(name))
+    }
+
+    pub(super) fn approve_peers(&self, folder: &str, instructions: &Option<String>, home: &Path) -> io::Result<()> {
+        if self.source.as_deref() != Some(Path::new(folder)) || &self.instructions != instructions {
+            return Err(io::Error::other("The library changed. Refresh and review it again."));
+        }
+        if self.destinations.values().any(|d| d.enabled) {
+            return Err(io::Error::other("Stop sharing one-way copies before enabling peer updates."));
+        }
+        let path = source::resolve(folder, home)?;
+        if path != Path::new(folder) {
+            return Err(io::Error::other("Choose the library folder again."));
+        }
+        source::inspect(&path, home)?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Round {
+    packet: Packet,
+    issues: Vec<String>,
+    changed: bool,
+    size: usize,
+}
+
+impl Round {
+    // Stay below the encrypted exchange's 32 MiB frame limit, including JSON and the inventory.
+    fn offer(&mut self, unit: &str, record: &Record, editor: bool, remote: &Packet) {
+        let Some(inventory) = self.packet.inventory.as_mut() else { return };
+        if remote.profile.as_ref().is_none_or(|p| !p.permits(unit)) {
+            return;
+        }
+        for version in record.versions(editor) {
+            inventory.entry(unit.to_owned()).or_default().push(version.revision.clone());
+            if !record.incomplete()
+                && !remote.blocked.contains(unit)
+                && let Some(other) = &remote.inventory
+                && other.get(unit).is_none_or(|known| !known.iter().any(|r| r.covers(&version.revision)))
+            {
+                let size = encode(version).len();
+                if self.size + size <= 25 * 1024 * 1024 {
+                    self.size += size;
+                    self.packet.changes.push(Change { unit: unit.to_owned(), version: version.clone() });
+                }
+            }
+        }
+    }
+}
+
+impl Configuration {
+    pub(in crate::machines) fn participating(&self) -> bool {
+        self.read().is_ok_and(|s| s.peers.is_some())
+    }
+
+    pub(super) fn peer_updates(
+        &self,
+        settings: &Settings,
+        roster: &Roster,
+        machines: &Machines,
+        folder: Option<&AgentFolder>,
+    ) -> Option<Box<PeerUpdates>> {
+        if settings.replica.is_some() || folder.is_none() {
+            return None;
+        }
+        let round = self.round(settings, machines, roster, Packet::default());
+        let status = match &round.packet.profile {
+            None => "Off",
+            Some(p) if p.conflict => "Conflict",
+            Some(p) if p.pending => "Pending",
+            Some(_) => "Current",
+        };
+        Some(Box::new(PeerUpdates {
+            plan: settings.peers.clone(),
+            worker: machines.standing().kind == MachineKind::Worker,
+            status: status.to_owned(),
+            issues: round.issues,
+            machines: self.peer_status.members(roster, settings),
+        }))
+    }
+
+    fn round(&self, settings: &Settings, machines: &Machines, roster: &Roster, mut remote: Packet) -> Round {
+        let Some(mut plan) = settings.peers.clone() else { return Round::default() };
+        plan.receive_only |= machines.standing().kind == MachineKind::Worker;
+        let mut profile = Profile {
+            plan,
+            instructions: settings.instructions.is_some(),
+            available: vec![],
+            pending: false,
+            conflict: false,
+            ready: true,
+        };
+        let mut result = self.reconcile(settings, machines, roster, &mut remote, &mut profile).unwrap_or_else(|e| {
+            profile.ready = false;
+            profile.pending = true;
+            Round { issues: vec![format!("Pending · {e}")], ..Round::default() }
+        });
+        result.packet.profile = Some(profile);
+        result
+    }
+
+    fn reconcile(
+        &self,
+        settings: &Settings,
+        machines: &Machines,
+        roster: &Roster,
+        remote: &mut Packet,
+        profile: &mut Profile,
+    ) -> io::Result<Round> {
+        let mut result = Round::default();
+        let editor = !profile.plan.receive_only;
+        let key = read_key(&machines.directory)?.ok_or_else(|| io::Error::other("Missing pairing identity."))?.public();
+        let root = settings.source.as_deref().ok_or_else(|| io::Error::other("Choose a library."))?;
+        let archive = self.file.with_file_name("library-peers").join(
+            lithium_protocol::ContentHash(Sha256::digest(root.as_os_str().as_encoded_bytes()).into()).to_string(),
+        );
+        let mut units = settings.units(root, self.home.path())?;
+        let mut records = Record::load(&archive)?;
+        for name in records.keys() {
+            if name.starts_with(SKILL) || name.starts_with("docs/") {
+                units.insert(name.clone());
+            }
+        }
+        let mut offered = BTreeMap::<String, Vec<Version>>::new();
+        if remote.ready() {
+            result.packet.inventory = Some(BTreeMap::new());
+            for change in std::mem::take(&mut remote.changes) {
+                if settings.permits(&change.unit) {
+                    change.version.package.check(change.unit.starts_with(SKILL))?;
+                    if change.version.revision.digest != change.version.package.digest() {
+                        return Err(io::Error::other("The library transfer could not be verified."));
+                    }
+                    units.insert(change.unit.clone());
+                    offered.entry(change.unit).or_default().push(change.version);
+                }
+            }
+        }
+        for unit in units.into_iter().filter(|unit| settings.permits(unit)) {
+            let name = settings.local_name(&unit);
+            let mut record = match records.remove(name) {
+                Some(record) => record,
+                None => Record::new(name.to_owned())?,
+            };
+            let known = remote.inventory.as_ref().and_then(|i| i.get(&unit)).map(Vec::as_slice).unwrap_or_default();
+            let working = match files::read(root, name, unit.starts_with(SKILL)) {
+                Ok(copy) => copy,
+                Err(error) => {
+                    profile.pending = true;
+                    result.issues.push(format!("{name} · {error}"));
+                    // A retry must wait for a filesystem change, not spin on this exchange.
+                    if remote.profile.as_ref().is_some_and(|p| p.permits(&unit)) {
+                        result.packet.blocked.insert(unit.clone());
+                    }
+                    result.offer(&unit, &record, editor, remote);
+                    continue;
+                }
+            };
+            let held = working.as_ref().is_some_and(|w| {
+                if w.external.is_empty() {
+                    return false;
+                }
+                profile.pending = true;
+                let replaces = record.versions(editor).iter().any(|v| w.hides(&v.package));
+                let reason = if replaces {
+                    "Update paused. A shared file became an external link"
+                } else {
+                    "External links excluded"
+                };
+                result.issues.push(format!("{name} · {reason} · {}", w.external.join(", ")));
+                replaces
+            });
+            let placeholder = unit == INSTRUCTIONS
+                && settings.blank_instructions
+                && !record.has_local_history()
+                && working.as_ref().is_some_and(|w| w.package.blank());
+            let edited = editor && !held && !placeholder && working.as_ref().is_some_and(|w| record.observe(w, key));
+            let learned = record.receive(known, offered.remove(&unit).unwrap_or_default());
+            if learned || edited {
+                record.save(&archive)?;
+                result.changed |= learned;
+            }
+            if !held {
+                match record.reconcile(root, working.as_ref(), placeholder, editor) {
+                    Ok(true) => {
+                        record.save(&archive)?;
+                        result.changed = true;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        profile.pending = true;
+                        result.issues.push(format!("{name} · {error}"));
+                    }
+                }
+            }
+            if editor && record.unpublished() && remote.profile.as_ref().is_none_or(|p| p.permits(&unit)) {
+                profile.pending = true;
+            }
+            if record.conflict(editor) {
+                let authors: Vec<_> = record
+                    .versions(editor)
+                    .iter()
+                    .map(|v| {
+                        let author = v.revision.author;
+                        if author == key {
+                            "this machine"
+                        } else {
+                            roster
+                                .of(&author)
+                                .and_then(|k| k.here.as_ref())
+                                .map_or("former member", |l| l.name.as_str())
+                        }
+                    })
+                    .collect();
+                profile.conflict = true;
+                result.issues.push(format!("Conflict · {name} · {}", authors.join(", ")));
+            }
+            if let Some(skill) = unit.strip_prefix(SKILL)
+                && !record.versions(editor).is_empty()
+            {
+                profile.available.push(skill.to_owned());
+            }
+            result.offer(&unit, &record, editor, remote);
+        }
+        Ok(result)
+    }
+}
+
+impl Machines {
+    pub(in crate::machines) async fn library_packet(
+        self: &Arc<Self>,
+        peer: PublicKey,
+        remote: Option<Packet>,
+    ) -> Result<Packet, String> {
+        let machines = self.clone();
+        let round = self
+            .with_configuration(peer, move |config| {
+                let _guard = lock(&config.writing);
+                let mut settings = config.read()?;
+                let roster = machines.roster().map_err(io::Error::other)?;
+                let report = remote.as_ref().map(|r| r.profile.clone());
+                let round = config.round(&settings, &machines, &roster, remote.unwrap_or_default());
+                if let Some(profile) = report {
+                    let plan = profile.as_ref().map(|p| &p.plan);
+                    if settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {
+                        if let Some(plan) = plan {
+                            settings.peer_plans.insert(peer, plan.clone());
+                        } else {
+                            settings.peer_plans.remove(&peer);
+                        }
+                        config.save(settings)?;
+                    }
+                    lock(&config.peer_status.0)
+                        .insert(peer, Report { profile, pending: !round.packet.changes.is_empty(), offline: false });
+                }
+                Ok(round)
+            })
+            .await?;
+        if round.changed {
+            self.list.send(ListChange::ConfigurationChanged);
+            self.configuration_changed();
+        }
+        Ok(round.packet)
+    }
+}
