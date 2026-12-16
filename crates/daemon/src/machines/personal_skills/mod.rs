@@ -23,14 +23,17 @@ fn inspect(home: &Path, codex: &Path, claude: &Path) -> PersonalSkills {
     let gemini = home.join(".gemini");
     let mut scan = Scan {
         home,
-        excluded: vec![
+        excluded: [
             codex.join("skills/.system"),
             codex.join("plugins"),
             claude.join("skills/synced"),
             claude.join("plugins"),
             gemini.join("config/plugins"),
             gemini.join("antigravity-cli/plugins"),
-        ],
+        ]
+        .into_iter()
+        .map(|path| path.canonicalize().unwrap_or(path))
+        .collect(),
         folders: BTreeMap::new(),
         report: PersonalSkills::default(),
     };

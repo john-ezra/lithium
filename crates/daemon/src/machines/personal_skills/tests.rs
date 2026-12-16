@@ -67,3 +67,13 @@ fn matching_links_that_leave_the_package_cannot_make_two_copies_identical() {
     assert_eq!(skill.versions.len(), 2);
     assert!(skill.versions.iter().all(|v| !v.problems.is_empty()));
 }
+
+#[test]
+fn personal_aliases_do_not_turn_synced_skills_into_import_candidates() {
+    let temp = TestFolder::new("personal", 0);
+    let home = temp.path();
+    let synced = skill(home, "profile/skills/synced/review");
+    symlink("profile", home.join(".claude")).unwrap();
+    symlink(synced, home.join(".claude/skills/review")).unwrap();
+    assert!(inventory(home).skills.is_empty());
+}
