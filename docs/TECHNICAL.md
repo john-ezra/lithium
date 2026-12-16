@@ -179,16 +179,14 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
 
 ```
 ~/.lithium/
-  agents/                earlier default agent folder, if you used it
   userdata/              the state directory, private to the user
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
-    agent-configuration.json  the source, choices and fingerprint of an offline copy
+    agent-configuration.json  the selected library, peer choices and native links managed here
     library-peers/       private revision records and copies of synchronized skills and documents
-    agent-copy           a private link to the current offline copy on a receiving machine
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -226,7 +224,7 @@ A daemon run as a service takes these from the service, not from the shell, as [
 
 Open Settings (Alt+,) and choose Agent configuration. **Create a library** suggests `~/Documents/Lithium`. Press Enter to confirm or Ctrl+U to type a different location. Pick a new or empty folder outside Lithium’s private home. Lithium creates `AGENTS.md`, `skills/` and `docs/` there. Escape cancels without creating anything.
 
-**Use an existing folder** reads your library in place. Both options accept an absolute path or one starting with `~/`. Choosing a folder alone leaves native harnesses and other machines untouched. Your files stay available after removing Lithium. If you used the earlier default under `$LITHIUM_HOME/agents`, it stays where it is. Move it outside that home and use Change folder before deleting any application data.
+**Use an existing folder** reads your library in place. Both options accept an absolute path or one starting with `~/`. Choosing a folder alone leaves native harnesses and other machines untouched. Your files stay available after removing Lithium.
 
 Choose a top-level Markdown file for shared instructions. Lithium initially selects `GLOBAL-AGENTS.md` if present, then `AGENTS.md` if present. Select the same file again to clear it. Edit instructions opens the selected file in your editor. Each skill lives in `skills/<name>/SKILL.md`. Select a skill to edit it. Refresh lists changes to the folder. The list skips hidden entries and symbolic links.
 
@@ -236,21 +234,23 @@ To move the library, move the folder yourself and choose Change folder. If a lin
 
 Choose Import personal skills in Agent configuration, even before choosing a folder. Locations lists the personal skill directories on this machine. Open a skill to see each native path, any shared folder and the files that differ between versions. Refresh checks again. Esc goes back. The preview never imports, runs or shares a skill and saves no inventory.
 
-Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. Only the preview checks these locations. It works with providers disabled.
+Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. The preview works with providers disabled.
 
 The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. A link inside a skill that leads outside it leaves the comparison incomplete, as does an unreadable file.
 
-### Use in Lithium sessions
+### Use skills in Lithium and standalone sessions
 
-Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
+By default, you manage your own skills. Lithium uses the skills each harness already discovers. To let Lithium manage links for a harness, choose it under Native skills. **All skills** includes future additions while the daemon is running and catches up when it starts again. **Selected skills** includes only the packages you pick. Choose Review changes to see the library, the destination and each proposed link. Select a row for details. Escape goes back without applying changes.
 
-At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) and a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
+Apply changes links each available skill directory into the harness’s own personal skills folder. Antigravity uses `~/.gemini/config/skills`. Open a fresh session to use the native names in the composer. Edits to the library also affect standalone sessions. Each harness still needs its own permissions and any programs a skill requires.
 
-Lithium leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
+Lithium checks personal skill names and paths for conflicts. It checks Antigravity’s registrations in `skills.json` for shared paths and Codex’s skill exclusions in `config.toml` when linking Codex. A valid existing link stays in place. Review blocked items for a name collision, a disabled skill, an invalid manifest or a shared search path. Resolve the problem and review again. Apply available changes skips blocked items.
+
+To withdraw a link Lithium created, pick Selected skills, leave that skill out and apply the change. Links you created stay in place, so those skills may still be available. **Stop managing** leaves every link in place. Disconnecting the library or removing Lithium also leaves those links and the library intact. Moving the library can break existing links. Check their destinations before reconnecting.
 
 ### Peer updates
 
-On each participating machine, choose a library outside Lithium’s private home. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for this machine. To revise it later, choose **Apply changes**. Narrowing a selection leaves existing files in place.
+On each participating machine, choose a library outside Lithium’s private home. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for this machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
 
 A controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
 
@@ -260,21 +260,11 @@ Changing folders or choosing different instructions stops peer updates until you
 
 Share only what belongs in the selected instructions, `docs/` and included skill directories. Each document or skill package can hold up to 16 MiB and 4,096 entries. Scripts retain execute permission. Packages include hidden files and relative links within the package. Hidden items in `docs/` stay local. Git history, external link targets and unrelated top-level files stay local. A private Git directory or an external link inside an installed skill can prevent replacing it.
 
-**Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
+While peer updates are on, Lithium checks local file metadata every three seconds. Changes trigger an exchange. **Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
 
 When this volume treats two names as the same path, Lithium shows both names as a conflict and keeps the working files in place. This includes a skill renamed from `Review` to `review` on a case-insensitive volume, or a package containing both `run` and `Run`. A rename never authorizes removal on another machine.
 
-**Stop peer updates** keeps the library connected locally. **Disconnect** stops managing the folder. Both leave your working files in place.
-
-### One-way copies
-
-For the older one-way setup, leave peer updates off. On the source machine, enable at least one provider. Under One-way copies, open a destination, review its skills, then choose Start sharing. This machine inherits the same providers and their skill selections. You can exclude additional skills for that destination before sending anything. New skills are included unless excluded. A machine with its own source keeps it. To let it receive a copy instead, disconnect its source first.
-
-Lithium sends the chosen Markdown file, the contents of `docs/` and the included folders under `skills/` over the direct encrypted connection. Use relative paths within the folder. Scripts retain execute permission. Hidden entries (including `.git`), symbolic links and other top-level files stay out. Each machine can receive up to 4,096 regular files totaling 16 MiB. Only put files you mean to share in those folders. Each machine still needs the programs and permissions its skills require.
-
-Edit the originals on the source machine. Lithium checks for changes there and updates the selected machines automatically. The last copy works offline. Changes, including Stop sharing and Disconnect, take effect on another machine when it reconnects. Switching a machine off keeps the copy. Removing a machine detaches it once the removal reaches it. Neither operation can recall files someone already saved elsewhere.
-
-Open Agent configuration and choose Refresh to check sync and retry a transfer. If the receiving machine has local edits, Lithium pauses use of that copy and leaves the files intact. Move the folder shown in Settings to a safe place, then refresh to get a clean copy. Merge any edits you want into the original folder yourself.
+**Stop peer updates** keeps the library connected locally. Each managed harness then uses its own selection alone. A harness set to All skills can link previously excluded local skills. **Disconnect** stops managing the folder. Both actions leave your working files and links in place.
 
 ## Skills loaded
 

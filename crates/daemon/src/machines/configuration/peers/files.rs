@@ -121,7 +121,7 @@ impl Settings {
         Ok(units)
     }
 
-    pub(in crate::machines::configuration) fn peer_stamp(&self, home: &Path) -> io::Result<ContentHash> {
+    pub(super) fn peer_stamp(&self, home: &Path) -> io::Result<ContentHash> {
         let (root, _) = self.approved_library()?;
         let mut hash = Sha256::new();
         for unit in self.units(root, home)?.into_iter().filter(|u| self.permits(u)) {

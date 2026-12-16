@@ -2,7 +2,7 @@
 //! Each is one attempt, at the member's addresses in order until one answers; one that fails is left to the next time.
 //! Which roster each member was given is known in memory alone, so a daemon started again exchanges with every member.
 
-use super::configuration::{Have, Receipt, Update, peers::Packet};
+use super::configuration::peers::Packet;
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
@@ -21,21 +21,14 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-/// One JSON object per request. Large copies span multiple authenticated frames.
+const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// One JSON object per request. Large messages span multiple authenticated frames.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
     Library {
         packet: Box<Packet>,
-    },
-    Configuration {
-        have: Have,
-    },
-    Deliver {
-        update: Update,
-    },
-    Received {
-        receipt: Receipt,
     },
     Startup {
         enabled: Option<bool>,
@@ -58,13 +51,6 @@ pub(super) enum Request {
 pub(super) enum Answer {
     Library {
         packet: Box<Packet>,
-    },
-    Configuration {
-        have: Have,
-        update: Option<Update>,
-    },
-    Received {
-        receipt: Receipt,
     },
     Startup {
         result: Result<bool, String>,
@@ -141,7 +127,7 @@ impl Machines {
         async move {
             let Some(mut asked) = asked else { return };
             let mut running = JoinSet::new();
-            let watching = machines.clone().watch_configuration();
+            let watching = machines.clone().watch_library();
             tokio::pin!(watching);
             loop {
                 tokio::select! {
@@ -213,17 +199,12 @@ impl Machines {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
                 let given = self.give_roster(&key, &mut connection).await;
-                if let Ok((remote, library)) = given {
+                if let Ok(library) = given {
                     self.identify_link(key, &connection.stream);
                     if !library && !self.configuration.participating() {
                         self.configuration.peer_status.disabled(key);
                     } else if self.share_library(key, &mut connection).await.is_err() {
                         self.configuration.peer_status.offline(key);
-                    }
-                    if (remote || self.configuration.exchanges_with(key))
-                        && self.share_configuration(key, &mut connection).await.is_err()
-                    {
-                        self.configuration.report(key, Receipt::Unavailable);
                     }
                 }
                 connection.close().await;
@@ -233,9 +214,6 @@ impl Machines {
         };
         if given.is_err() {
             self.configuration.peer_status.offline(key);
-        }
-        if given.is_err() && self.configuration.exchanges_with(key) {
-            self.configuration.report(key, Receipt::Unavailable);
         }
         if let Err(ExchangeFailure::Failed(error)) = given {
             eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
@@ -289,11 +267,11 @@ impl Machines {
         Err(ExchangeFailure::Unanswered)
     }
 
-    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(bool, bool), ExchangeFailure> {
+    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<bool, ExchangeFailure> {
         let roster = self.roster().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
         let failed = |error: String| ExchangeFailure::Failed(io::Error::other(error));
         if let Answer::Roster(members) = connection.ask(&Request::Roster(roster.told_to(key))).await? {
-            let remote = (members.configuration, members.library);
+            let remote = members.library;
             self.take(*key, members).map_err(failed)?;
             // Removed machines can still exchange removal notices. Only send credentials once
             // both sides have exchanged membership, including any removal of this machine.
@@ -304,7 +282,7 @@ impl Machines {
             }
             return Ok(remote);
         }
-        Ok((false, false))
+        Ok(false)
     }
 
     async fn share_library(
@@ -326,32 +304,6 @@ impl Machines {
             }
             incoming = Some(*reply);
         }
-    }
-
-    // Either end can be the source. Exchange fingerprints before sending any files, even when only
-    // the recipient can dial. An older daemon answers Unknown and never sees a bundle.
-    async fn share_configuration(
-        self: &Arc<Self>,
-        key: PublicKey,
-        connection: &mut Connection,
-    ) -> Result<(), ExchangeFailure> {
-        let failed = |error: String| ExchangeFailure::Failed(io::Error::other(error));
-        let have = self.have(key).await.map_err(failed)?;
-        let answer = connection.ask(&Request::Configuration { have }).await?;
-        if matches!(answer, Answer::Unknown) {
-            self.configuration.report(key, Receipt::Unsupported);
-        }
-        if let Answer::Configuration { have, update } = answer {
-            if let Some(update) = update {
-                let receipt = self.receive_configuration(key, update).await;
-                connection.ask(&Request::Received { receipt }).await?;
-            } else if let Some(update) = self.offer(key, have).await.map_err(failed)?
-                && let Answer::Received { receipt } = connection.ask(&Request::Deliver { update }).await?
-            {
-                self.configuration.report(key, receipt);
-            }
-        }
-        Ok(())
     }
 
     /// Holds that member as given the present roster only where it answered with that roster whole.
@@ -396,17 +348,6 @@ impl Machines {
                     .library_packet(caller, Some(*packet))
                     .await
                     .map(|packet| Answer::Library { packet: Box::new(packet) }),
-                Some(Request::Configuration { have }) => {
-                    let Ok(local) = self.have(caller).await else { return };
-                    self.offer(caller, have).await.map(|update| Answer::Configuration { have: local, update })
-                }
-                Some(Request::Deliver { update }) => {
-                    Ok(Answer::Received { receipt: self.receive_configuration(caller, update).await })
-                }
-                Some(Request::Received { receipt }) => {
-                    self.configuration.report(caller, receipt);
-                    Ok(Answer::Received { receipt })
-                }
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
                 }
@@ -431,11 +372,7 @@ impl Machines {
                     return;
                 }
             };
-            within = if matches!(answer, Answer::Configuration { .. } | Answer::Library { .. }) {
-                std::time::Duration::from_secs(180)
-            } else {
-                ANSWERED_WITHIN
-            };
+            within = if matches!(answer, Answer::Library { .. }) { LIBRARY_WITHIN } else { ANSWERED_WITHIN };
             if !matches!(tokio::time::timeout(within, send(&mut stream, &mut transport, &answer)).await, Ok(Ok(()))) {
                 return;
             }
@@ -448,7 +385,6 @@ impl Machines {
         let mut answer = roster.told_to(&caller);
         if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
             answer.library = self.configuration.participating();
-            answer.configuration = self.configuration.exchanges_with(caller);
         }
         Ok(answer)
     }
@@ -467,9 +403,7 @@ impl Connection {
         };
         // Checking can make two GitHub requests. Installing also downloads the archive.
         let within = match request {
-            Request::Library { .. } | Request::Configuration { .. } | Request::Deliver { .. } => {
-                std::time::Duration::from_secs(180)
-            }
+            Request::Library { .. } => LIBRARY_WITHIN,
             Request::Release { action: ReleaseAction::Install { .. } } => std::time::Duration::from_secs(600),
             Request::Release { action: ReleaseAction::Check } => std::time::Duration::from_secs(90),
             _ => ANSWERED_WITHIN,

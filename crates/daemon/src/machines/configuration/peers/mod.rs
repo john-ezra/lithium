@@ -4,6 +4,7 @@
 
 mod files;
 mod record;
+mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
 use crate::machines::{files::read_key, noise};
@@ -93,10 +94,6 @@ impl Reports {
         lock(&self.0).insert(peer, Report::default());
     }
 
-    pub(super) fn forget(&self, peer: PublicKey) {
-        lock(&self.0).remove(&peer);
-    }
-
     fn members(&self, roster: &Roster, settings: &Settings) -> Vec<LibraryMember> {
         let reports = lock(&self.0);
         roster
@@ -134,10 +131,6 @@ impl Reports {
 }
 
 impl Settings {
-    pub(super) fn watching(&self) -> bool {
-        self.peers.is_some() || self.sharing()
-    }
-
     pub(super) fn includes_skill(&self, name: &str) -> bool {
         self.peers.as_ref().is_none_or(|approval| approval.plan.skills.includes(name))
     }
@@ -162,9 +155,6 @@ impl Settings {
     ) -> io::Result<Approval> {
         if self.source.as_deref() != Some(Path::new(folder)) || &self.instructions != instructions {
             return Err(io::Error::other("The library changed. Refresh and review it again."));
-        }
-        if self.destinations.values().any(|d| d.enabled) {
-            return Err(io::Error::other("Stop sharing one-way copies before enabling peer updates."));
         }
         let path = source::resolve(folder, home)?;
         if path != Path::new(folder) {
@@ -227,6 +217,16 @@ impl Round {
 }
 
 impl Configuration {
+    pub(in crate::machines) fn forget_peer(&self, peer: PublicKey) -> io::Result<()> {
+        let _guard = lock(&self.writing);
+        lock(&self.peer_status.0).remove(&peer);
+        let mut settings = self.read()?;
+        if settings.peer_plans.remove(&peer).is_some() {
+            self.save(settings)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::machines) fn participating(&self) -> bool {
         self.read().is_ok_and(|s| s.peers.is_some())
     }
@@ -238,9 +238,7 @@ impl Configuration {
         machines: &Machines,
         folder: Option<&AgentFolder>,
     ) -> Option<Box<PeerUpdates>> {
-        if settings.replica.is_some() || folder.is_none() {
-            return None;
-        }
+        folder?;
         let round = self.round(settings, machines, roster, Packet::default());
         let status = match &round.packet.profile {
             None => "Off",
@@ -424,38 +422,48 @@ impl Configuration {
 }
 
 impl Machines {
+    // A roster exchange can change membership. Recheck it before every round
+    // and hold it through the local read or install, never across network I/O.
+    fn library_round(&self, peer: PublicKey, remote: Option<Packet>) -> io::Result<Round> {
+        let _writing = lock(&self.writing);
+        let roster = self.roster().map_err(io::Error::other)?;
+        if roster.of(&peer).and_then(|m| m.here.as_ref()).is_none_or(|l| l.off) {
+            return Err(io::Error::other("Machine is unavailable."));
+        }
+        let config = &self.configuration;
+        let _guard = lock(&config.writing);
+        let mut settings = config.read()?;
+        let report = remote.as_ref().map(|r| r.profile.clone());
+        let round = config.round(&settings, self, &roster, remote.unwrap_or_default());
+        if let Some(profile) = report {
+            let plan = profile.as_ref().map(|p| &p.plan);
+            if settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {
+                if let Some(plan) = plan {
+                    settings.peer_plans.insert(peer, plan.clone());
+                } else {
+                    settings.peer_plans.remove(&peer);
+                }
+                config.save(settings)?;
+            }
+            lock(&config.peer_status.0)
+                .insert(peer, Report { profile, pending: !round.packet.changes.is_empty(), offline: false });
+        }
+        Ok(round)
+    }
+
     pub(in crate::machines) async fn library_packet(
         self: &Arc<Self>,
         peer: PublicKey,
         remote: Option<Packet>,
     ) -> Result<Packet, String> {
         let machines = self.clone();
-        let round = self
-            .with_configuration(peer, move |config| {
-                let _guard = lock(&config.writing);
-                let mut settings = config.read()?;
-                let roster = machines.roster().map_err(io::Error::other)?;
-                let report = remote.as_ref().map(|r| r.profile.clone());
-                let round = config.round(&settings, &machines, &roster, remote.unwrap_or_default());
-                if let Some(profile) = report {
-                    let plan = profile.as_ref().map(|p| &p.plan);
-                    if settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {
-                        if let Some(plan) = plan {
-                            settings.peer_plans.insert(peer, plan.clone());
-                        } else {
-                            settings.peer_plans.remove(&peer);
-                        }
-                        config.save(settings)?;
-                    }
-                    lock(&config.peer_status.0)
-                        .insert(peer, Report { profile, pending: !round.packet.changes.is_empty(), offline: false });
-                }
-                Ok(round)
-            })
-            .await?;
+        let round = tokio::task::spawn_blocking(move || machines.library_round(peer, remote))
+            .await
+            .map_err(|_| "Checking the library was interrupted")?
+            .map_err(|e| e.to_string())?;
         if round.changed {
             self.list.send(ListChange::ConfigurationChanged);
-            self.configuration_changed();
+            self.library_changed();
         }
         Ok(round.packet)
     }

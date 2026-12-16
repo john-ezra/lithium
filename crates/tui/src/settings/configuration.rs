@@ -1,3 +1,4 @@
+mod native;
 mod peers;
 mod preview;
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
@@ -9,20 +10,10 @@ use opentui::prelude::App;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Filter {
-    Provider(&'static str),
-    Machine(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Peers(peers::Edit),
     Preview(preview::Page),
-    Share(usize),
-    Provider(&'static str),
-    Filter(Filter),
-    Toggle(Filter, usize),
-    Back,
+    Native(native::Page),
     Refresh,
     Create,
     Use,
@@ -42,8 +33,8 @@ pub(super) struct FolderInput {
 #[derive(Default)]
 pub struct AgentSettings {
     pub(super) peer_plan: Option<lithium_client::data::PeerPlan>,
+    pub(super) draft: Option<native::Draft>,
     pub(super) preview: Option<preview::Preview>,
-    pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
     status: Option<Configuration>,
     pub(super) error: Option<String>,
@@ -62,37 +53,11 @@ impl AgentSettings {
                 let Some(request) = self.edit_peers(edit) else { return };
                 request
             }
+            Action::Native(page) => {
+                let Some(action) = self.native(page) else { return };
+                Configure::NativeSkills(Box::new(action))
+            }
             Action::Preview(page) => return self.show(page, cx),
-            Action::Back => {
-                self.filter = None;
-                return;
-            }
-            Action::Filter(provider) => {
-                self.filter = Some(provider);
-                return;
-            }
-            Action::Provider(provider) => {
-                let Some(status) = &self.status else { return };
-                Configure::Provider { provider: provider.into(), enabled: !status.providers.contains_key(provider) }
-            }
-            Action::Share(i) => {
-                let Some(dest) = self.status.as_ref().and_then(|s| s.destinations.get(i)) else { return };
-                Configure::Share { machine: dest.machine.clone(), enabled: !dest.enabled }
-            }
-            Action::Toggle(Filter::Machine(i), index) => {
-                let Some(dest) = self.status.as_ref().and_then(|s| s.destinations.get(i)) else { return };
-                let Some(name) = source.and_then(|f| f.skills.get(index)) else { return };
-                Configure::MachineSkill {
-                    machine: dest.machine.clone(),
-                    name: name.clone(),
-                    enabled: dest.excluded.contains(name),
-                }
-            }
-            Action::Toggle(Filter::Provider(provider), index) => {
-                let Some(name) = source.and_then(|f| f.skills.get(index)) else { return };
-                let Some(excluded) = self.status.as_ref().and_then(|s| s.providers.get(provider)) else { return };
-                Configure::Skill { provider: provider.into(), name: name.clone(), enabled: excluded.contains(name) }
-            }
             Action::Refresh => Configure::Status,
             Action::Disconnect => Configure::Disconnect,
             Action::Create | Action::Use => {
@@ -201,6 +166,9 @@ impl AgentSettings {
             }
             return;
         };
+        if let Some(draft) = &self.draft {
+            return draft.lines(app, status, lines, width);
+        }
         for notice in &status.notices {
             lines.extend(wrapped(app, &one_line(app, notice), width).into_iter().map(Line::Said));
         }
@@ -213,71 +181,6 @@ impl AgentSettings {
         };
         if let (Some(peers), Some(draft)) = (&status.peers, &self.peer_plan) {
             return peers::lines(app, lines, width, folder, peers, draft);
-        }
-        if let Some(machine) = &status.received_from {
-            lines.push(Line::Heading(format!("Offline copy from {}", one_line(app, machine))));
-            lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
-            lines.push(choice(Action::Refresh, "Refresh", "Check for changes", false));
-            lines.push(Line::Said("Manage sharing on the source machine.".into()));
-            lines.push(preview::start());
-            if let Some(doc) = &folder.instructions {
-                lines.push(Line::Said(format!("Instructions · {}", one_line(app, doc))));
-            }
-            for (provider, excluded) in &status.providers {
-                lines.push(Line::Heading(super::provider_name(provider).to_string()));
-                for name in &folder.skills {
-                    if !excluded.contains(name) {
-                        lines.push(Line::Said(one_line(app, name)))
-                    }
-                }
-            }
-            return;
-        }
-        if let Some(filter @ Filter::Machine(i)) = self.filter
-            && let Some(dest) = status.destinations.get(i)
-        {
-            lines.push(Line::Heading(format!("Share with {}", one_line(app, &dest.machine))));
-            lines.push(choice(Action::Back, "Back", "Agent configuration", false));
-            lines.extend(wrapped(app,"The selected instructions, docs/ and included skill folders go to this machine over the encrypted link. It uses the same providers and keeps an offline copy.",width).into_iter().map(Line::Said));
-            lines.push(choice(
-                Action::Share(i),
-                if dest.enabled { "Stop sharing" } else { "Start sharing" },
-                &one_line(app, &dest.status),
-                dest.enabled,
-            ));
-            lines.push(choice(Action::Refresh, "Refresh", "Check sync", false));
-            lines.push(Line::Heading("Skills on this machine".into()));
-            lines.push(Line::Said("New skills are included automatically.".into()));
-            for (index, name) in folder.skills.iter().enumerate() {
-                let available = status.providers.values().any(|excluded| !excluded.contains(name));
-                let included = !dest.excluded.contains(name);
-                let label = if !included {
-                    "Excluded"
-                } else if !available {
-                    "No provider"
-                } else {
-                    "Included"
-                };
-                lines.push(choice(Action::Toggle(filter, index), &one_line(app, name), label, included && available));
-            }
-            return;
-        }
-        if let Some(filter @ Filter::Provider(provider)) = self.filter
-            && let Some(excluded) = status.providers.get(provider)
-        {
-            lines.push(Line::Heading(format!("Skills for {}", super::provider_name(provider))));
-            lines.push(Line::Said("New skills are included automatically.".into()));
-            for (i, name) in folder.skills.iter().enumerate() {
-                let enabled = !excluded.contains(name);
-                lines.push(choice(
-                    Action::Toggle(filter, i),
-                    &one_line(app, name),
-                    if enabled { "Included" } else { "Excluded" },
-                    enabled,
-                ));
-            }
-            lines.push(choice(Action::Back, "Back", "Agent configuration", false));
-            return;
         }
         lines.push(Line::Heading("Library on this machine".into()));
         lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
@@ -317,38 +220,7 @@ impl AgentSettings {
         if folder.instructions.is_some() {
             lines.push(choice(Action::Edit, "Edit instructions", "Open in editor", false));
         }
-        lines.push(Line::Heading("Use in Lithium sessions".into()));
-        lines.push(Line::Said("Share instructions and skill descriptions with selected providers.".into()));
-        for provider in ["claude", "codex", "antigravity"] {
-            let name = super::provider_name(provider);
-            let enabled = status.providers.get(provider);
-            lines.push(choice(
-                Action::Provider(provider),
-                name,
-                if enabled.is_some() { "On" } else { "Off" },
-                enabled.is_some(),
-            ));
-            if let Some(excluded) = enabled {
-                let count = folder.skills.iter().filter(|s| !excluded.contains(*s)).count();
-                lines.push(choice(
-                    Action::Filter(Filter::Provider(provider)),
-                    &format!("{name} skills"),
-                    &format!("{count} of {} included", folder.skills.len()),
-                    false,
-                ));
-            }
-        }
-        if !status.destinations.is_empty() && status.peers.as_ref().is_none_or(|p| p.plan.is_none()) {
-            lines.push(Line::Heading("One-way copies".into()));
-            for (i, dest) in status.destinations.iter().enumerate() {
-                lines.push(choice(
-                    Action::Filter(Filter::Machine(i)),
-                    &one_line(app, &dest.machine),
-                    &one_line(app, &dest.status),
-                    dest.enabled,
-                ));
-            }
-        }
+        native::choices(status, lines);
         lines.push(Line::Heading(format!("Skills · {}", folder.skills.len())));
         if folder.skills.is_empty() {
             lines.push(Line::Said("Add skills/<name>/SKILL.md and refresh.".into()));

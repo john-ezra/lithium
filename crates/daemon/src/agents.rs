@@ -133,18 +133,6 @@ impl Agents {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
         let ProviderParts { constructor, lister, commander, asker, changed, live, writer } =
             (provider.agent)(launching.clone());
-        let setup = launching.clone();
-        let commander: Commander = Arc::new(move |folder| {
-            let listing = commander(folder);
-            let setup = setup.clone();
-            Box::pin(async move {
-                let native = listing.await;
-                match setup.library().await {
-                    Ok(library) => library.offer(native),
-                    Err(_) => native,
-                }
-            })
-        });
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.first.get_or_insert_with(|| id.to_owned());
         registry.agents.insert(

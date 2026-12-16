@@ -1,7 +1,7 @@
 //! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
 //! by it alone, and is set on a member only by asking it.
 
-pub(crate) mod configuration;
+mod configuration;
 mod exchange;
 mod files;
 mod kind;
@@ -54,7 +54,7 @@ const PAIRED_WITHIN: Duration = Duration::from_secs(10);
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct Machines {
-    pub(crate) configuration: Arc<configuration::Configuration>,
+    configuration: Arc<configuration::Configuration>,
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
     // Keep the launch link before an upgrade moves it away from the running binary.
@@ -422,8 +422,8 @@ impl Machines {
             (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
-            if let Err(e) = self.forget_configuration(key) {
-                eprintln!("lithiumd: could not detach agent configuration: {e}");
+            if let Err(e) = self.configuration.forget_peer(key) {
+                eprintln!("lithiumd: could not forget library choices: {e}");
             }
             self.cut_links(key);
             self.end_links(key);

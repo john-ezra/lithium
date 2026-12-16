@@ -1,48 +1,38 @@
-mod bundle;
+mod native;
 pub(super) mod peers;
-mod sharing;
-pub(super) use sharing::{Have, Receipt, Update};
-mod session;
 mod source;
-pub(crate) use session::Library;
 
 use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::store;
-use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure};
+use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
 use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{Home, encode};
 use serde::{Deserialize, Serialize};
-use sharing::{Destination, Replica};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub(crate) struct Configuration {
+pub(super) struct Configuration {
     file: PathBuf,
     home: Home,
     writing: Mutex<()>,
     pub(super) peer_status: peers::Reports,
-    progress: Mutex<BTreeMap<PublicKey, String>>,
-    watching: tokio::sync::watch::Sender<bool>,
+    peers_active: tokio::sync::watch::Sender<bool>,
+    native_active: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Settings {
     #[serde(default)]
-    providers: lithium_protocol::configuration::Providers,
-    #[serde(default)]
-    enabled: std::collections::BTreeSet<String>,
-    #[serde(default)]
-    destinations: BTreeMap<PublicKey, Destination>,
+    native_skills: BTreeMap<Harness, native::Managed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peers: Option<peers::Approval>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     peer_plans: BTreeMap<PublicKey, lithium_protocol::configuration::PeerPlan>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blank_instructions: bool,
-    replica: Option<Replica>,
     source: Option<PathBuf>,
     instructions: Option<String>,
 }
@@ -55,7 +45,7 @@ enum Saved {
 impl Machines {
     pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<MachinesAnswer, String> {
         let machines = self.clone();
-        let (status, changed) = tokio::task::spawn_blocking(move || {
+        let (status, exchange) = tokio::task::spawn_blocking(move || {
             if matches!(action, Configure::Peers { plan: Some(_), .. }) {
                 machines.key()?;
             }
@@ -65,12 +55,8 @@ impl Machines {
         })
         .await
         .map_err(|_| "Agent configuration interrupted")??;
-        if changed
-            || status.peers.is_some()
-            || status.received_from.is_some()
-            || status.destinations.iter().any(|d| d.enabled)
-        {
-            self.configuration_changed();
+        if exchange {
+            self.library_changed();
         }
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
         Ok(MachinesAnswer::Configuration { status: Box::new(status) })
@@ -84,8 +70,8 @@ impl Configuration {
             home: home.clone(),
             writing: Mutex::new(()),
             peer_status: peers::Reports::default(),
-            progress: Mutex::default(),
-            watching: tokio::sync::watch::channel(false).0,
+            peers_active: tokio::sync::watch::channel(false).0,
+            native_active: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -103,9 +89,11 @@ impl Configuration {
     }
 
     fn save(&self, settings: Settings) -> io::Result<()> {
-        let watching = settings.watching();
+        let active = !settings.native_skills.is_empty();
+        let peers = settings.peers.is_some();
         store::replace(&self.file, &encode(&Saved::V1(settings)))?;
-        self.watching.send_replace(watching);
+        self.native_active.send_replace(active);
+        self.peers_active.send_replace(peers);
         Ok(())
     }
 
@@ -115,39 +103,18 @@ impl Configuration {
         let mut settings = before.clone();
         let mut notices = Vec::new();
         let mut selecting = false;
+        let mut skill_preview = None;
         let creating = matches!(action, Configure::CreateAt(_));
-        if before.replica.is_some() && !matches!(action, Configure::Status) {
-            return Err(io::Error::other("Edit the configuration on its source machine."));
-        }
+        let refresh = matches!(action, Configure::Status);
         match action {
             Configure::Peers { folder, instructions, plan } => {
                 settings.peers = plan
                     .map(|plan| settings.approve_peers(&folder, &instructions, plan, self.home.path()))
                     .transpose()?;
             }
-            Configure::Share { machine, enabled } => {
-                if enabled && settings.peers.is_some() {
-                    return Err(io::Error::other("Stop peer updates before sharing a one-way copy."));
-                }
-                let (entry, local) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
-                if enabled && (local.off || settings.enabled.is_empty()) {
-                    return Err(io::Error::other("Turn on the machine and at least one provider first."));
-                }
-                let destination = settings.destinations.entry(entry.key).or_default();
-                destination.enabled = enabled;
-                destination.paused = false;
+            Configure::NativeSkills(request) => {
+                skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
             }
-            Configure::MachineSkill { machine, name, enabled } => {
-                let (entry, _) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
-                let excluded = &mut settings.destinations.entry(entry.key).or_default().excluded;
-                if enabled {
-                    excluded.remove(&name);
-                } else {
-                    excluded.insert(name);
-                }
-            }
-            // Previous interfaces cannot ask where the library should be created.
-            Configure::Create => return Err(io::Error::other("Update Lithium to choose a library folder.")),
             Configure::CreateAt(input) => {
                 let path = source::resolve(&input, self.home.path())?;
                 source::create(&path)?;
@@ -159,25 +126,6 @@ impl Configuration {
                 selecting = true;
             }
             Configure::Instructions(name) => settings.instructions = name,
-            Configure::Provider { provider, enabled } => {
-                if enabled {
-                    settings.enabled.insert(provider.clone());
-                    settings.providers.entry(provider).or_default();
-                } else {
-                    settings.enabled.remove(&provider);
-                }
-            }
-            Configure::Skill { provider, name, enabled } => {
-                let excluded = settings
-                    .providers
-                    .get_mut(&provider)
-                    .ok_or_else(|| io::Error::other("Enable this provider first."))?;
-                if enabled {
-                    excluded.remove(&name);
-                } else {
-                    excluded.insert(name);
-                }
-            }
             Configure::Disconnect => settings = Settings::default(),
             Configure::Status => {}
         }
@@ -216,45 +164,26 @@ impl Configuration {
             source = Some(folder);
         }
         if before.source != settings.source {
-            settings.enabled.clear();
-            for destination in settings.destinations.values_mut() {
-                if destination.enabled {
-                    destination.enabled = false;
-                    destination.paused = true;
-                }
-            }
+            settings.native_skills.clear();
         }
         if before.source != settings.source || before.instructions != settings.instructions {
             settings.peers = None;
             settings.blank_instructions = creating;
         }
-        let changed = before != settings;
-        if changed {
+        if before != settings {
             self.save(settings.clone())?;
-            lock(&self.progress).clear();
         }
-        let received_from = settings.replica.as_ref().map(|r| {
-            roster
-                .of(&r.from)
-                .and_then(|m| m.here.as_ref())
-                .map(|local| local.name.clone())
-                .unwrap_or_else(|| "former member".into())
-        });
-        if settings.replica.is_some() && !settings.unchanged().unwrap_or(false) {
-            notices
-                .push("Local changes. Move this folder aside to keep your edits and refresh from the source.".into());
-        }
-        let destinations = self.destinations(&settings, roster);
+        let native_skills = settings.native_status(source.as_ref(), self.home.path());
         let peers = self.peer_updates(&settings, roster, machines, source.as_ref());
+        let exchange = before.peers != settings.peers || refresh && peers.is_some();
         let status = Status {
+            native_skills,
+            skill_preview,
             default_folder: "~/Documents/Lithium".into(),
             source,
-            peers,
-            providers: settings.providers(),
             notices,
-            destinations,
-            received_from,
+            peers,
         };
-        Ok((status, changed))
+        Ok((status, exchange))
     }
 }

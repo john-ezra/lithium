@@ -120,9 +120,10 @@ pub(super) fn lines(
     }
     let (mode, help) = match draft.skills {
         SkillSelection::All => ("All skills", "Includes all current and future skills."),
-        SkillSelection::Selected(_) => {
-            ("Selected skills", "Only checked skills are shared. Files already here stay in place.")
-        }
+        SkillSelection::Selected(_) => (
+            "Selected skills",
+            "Only checked skills can be shared or linked to a harness. Existing files and links stay in place.",
+        ),
     };
     lines.push(row(Edit::Mode, "Skills", mode, false));
     say(lines, help);
@@ -170,8 +171,11 @@ pub(super) fn lines(
         let label = if peers.plan.is_some() { "Apply changes" } else { "Start peer updates" };
         lines.push(row(Edit::Approve, label, "Approve for this machine", false));
     }
-    if peers.plan.is_some() {
+    if let Some(plan) = &peers.plan {
         lines.push(row(Edit::Stop, "Stop peer updates", "Keep local files", false));
+        if matches!(plan.skills, SkillSelection::Selected(_)) {
+            say(lines, "After stopping, each managed harness can link any local skill in its own selection.");
+        }
     }
     lines.push(row(Edit::Cancel, "Back", "Agent configuration", false));
 }

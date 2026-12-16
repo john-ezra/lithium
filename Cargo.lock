@@ -786,6 +786,7 @@ dependencies = [
  "sha2",
  "snow",
  "tokio",
+ "toml",
  "unicode-normalization",
  "ureq",
  "vt100",
