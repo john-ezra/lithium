@@ -114,6 +114,9 @@ pub(super) fn lines(app: &App, lines: &mut Vec<Line>, width: usize, conflict: &C
         ));
         if detail == Some(i) {
             for (j, text) in file.values.iter().enumerate() {
+                if preview.is_none() && conflict.local_version.is_some_and(|i| j == i + 1) {
+                    continue;
+                }
                 let version = if j == 0 {
                     "Local"
                 } else if preview.is_some() {
@@ -138,14 +141,20 @@ pub(super) fn lines(app: &App, lines: &mut Vec<Line>, width: usize, conflict: &C
         return;
     }
     lines.push(Line::Heading("Review a choice".into()));
-    if conflict.local {
+    if conflict.local && conflict.local_version.is_none() {
         lines.push(row(Page::Preview(Pick::Local), "Keep local", "Current files"));
     }
     for (i, author) in conflict.versions.iter().enumerate() {
         if conflict.deletions.contains(&i) {
             continue;
         }
-        lines.push(row(Page::Preview(Pick::Version(i)), &format!("Version {}", i + 1), &one_line(app, author)));
+        let label = format!("Version {}", i + 1);
+        let machine = one_line(app, author);
+        if conflict.local_version == Some(i) {
+            lines.push(row(Page::Preview(Pick::Local), "Keep local", &format!("{label} · {machine}")));
+        } else {
+            lines.push(row(Page::Preview(Pick::Version(i)), &label, &machine));
+        }
     }
     if !conflict.deletions.is_empty() {
         lines.push(row(Page::Preview(Pick::Delete), "Keep deletion", "Review group deletion"));

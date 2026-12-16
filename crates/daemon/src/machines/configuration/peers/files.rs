@@ -406,7 +406,11 @@ pub(super) fn differences(local: Option<&Package>, others: &[&Package]) -> Vec<C
             _ => None,
         });
         let first = texts.next().unwrap_or_default();
-        let index = texts.map(|other| first.iter().zip(other).take_while(|(a, b)| a == b).count()).min().unwrap_or(0);
+        let index = texts
+            .filter(|other| *other != first)
+            .map(|other| first.iter().zip(other).take_while(|(a, b)| a == b).count())
+            .min()
+            .unwrap_or(0);
         let line = first[..index].iter().filter(|c| **c == b'\n').count();
         let values = items
             .into_iter()
@@ -419,8 +423,13 @@ pub(super) fn differences(local: Option<&Package>, others: &[&Package]) -> Vec<C
                     let summary = match std::str::from_utf8(&bytes.0) {
                         Ok(text) if !text.contains('\0') => {
                             let value = text.lines().nth(line).unwrap_or("(end of file)");
-                            let cut = if value.chars().count() > 120 { "…" } else { "" };
-                            format!("Line {} · {}{cut}", line + 1, value.chars().take(120).collect::<String>())
+                            let column = first[..index].rsplit(|c| *c == b'\n').next().unwrap_or_default().len();
+                            let start = value.floor_char_boundary(column.saturating_sub(60).min(value.len()));
+                            let before = if start > 0 { "…" } else { "" };
+                            let tail = &value[start..];
+                            let end = tail.floor_char_boundary(tail.len().min(120));
+                            let after = if end < tail.len() { "…" } else { "" };
+                            format!("Line {} · {before}{}{after}", line + 1, &tail[..end])
                         }
                         _ => format!("Binary · {:.12}", ContentHash(Sha256::digest(&bytes.0).into()).to_string()),
                     };

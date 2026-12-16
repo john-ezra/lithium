@@ -1,5 +1,5 @@
 use super::{Daemon, MachineKind, MachinesAnswer, MachinesRequest, paired};
-use lithium_protocol::configuration::{Configuration, Configure, PeerPlan, SkillSelection};
+use lithium_protocol::configuration::{Configuration, Configure, PeerPlan, ResolutionChoice, Resolve, SkillSelection};
 use std::fs;
 use std::path::PathBuf;
 
@@ -52,6 +52,54 @@ async fn offline_edits_of_different_files_in_one_skill_keep_both_working_version
     assert_eq!(fs::read_to_string(right.join("SKILL.md")).unwrap(), "initial");
     assert_eq!(fs::read_to_string(left.join("SKILL.md")).unwrap(), "new instructions");
     assert_eq!(fs::read_to_string(right.join("run")).unwrap(), "new script");
+}
+
+async fn competing_documents() -> (Daemon, Daemon, PathBuf, PathBuf) {
+    let (desk, laptop, _) = paired().await;
+    let left = desk.create_library().await.join("AGENTS.md");
+    let right = laptop.create_library().await.join("AGENTS.md");
+    fs::write(&left, "desk").unwrap();
+    fs::write(&right, "laptop").unwrap();
+    desk.share(SkillSelection::All).await;
+    laptop.share(SkillSelection::All).await;
+    laptop.sync("Mac mini").await;
+    (desk, laptop, left, right)
+}
+
+fn resolve(action: Resolve) -> Configure {
+    Configure::Resolve(Box::new(action))
+}
+
+#[tokio::test]
+async fn keeping_the_local_version_retires_both_histories_even_though_its_bytes_are_unchanged() {
+    let (desk, laptop, left, right) = competing_documents().await;
+    let review = resolve(Resolve::Review("instructions".into()));
+    let key = desk.configure(review).await.conflict.unwrap().key;
+    let choice = resolve(Resolve::Preview { key, choice: ResolutionChoice::Local });
+    let preview = desk.configure(choice).await.conflict.unwrap().preview.unwrap();
+    desk.configure(resolve(Resolve::Accept(preview))).await;
+    laptop.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(&right).unwrap(), "desk");
+    fs::write(right, "following edit").unwrap();
+    laptop.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(left).unwrap(), "following edit");
+}
+
+#[tokio::test]
+async fn an_edited_merge_cannot_be_published_with_approval_of_an_earlier_draft() {
+    let (desk, _laptop, left, _) = competing_documents().await;
+    let review = resolve(Resolve::Review("instructions".into()));
+    let key = desk.configure(review).await.conflict.unwrap().key;
+    let prepared = desk.configure(resolve(Resolve::Prepare(key.clone()))).await.conflict.unwrap();
+    let proposal = PathBuf::from(prepared.workspace.unwrap()).join("merged/AGENTS.md");
+    fs::write(&proposal, "reviewed").unwrap();
+    let choice = resolve(Resolve::Preview { key, choice: ResolutionChoice::Merged });
+    let preview = desk.configure(choice).await.conflict.unwrap().preview.unwrap();
+    fs::write(&proposal, "unseen").unwrap();
+    let action = resolve(Resolve::Accept(preview));
+    assert!(matches!(desk.ask(MachinesRequest::Configure { action }).await, MachinesAnswer::Refused { .. }));
+    assert_eq!(fs::read_to_string(left).unwrap(), "desk");
+    assert_eq!(fs::read_to_string(proposal).unwrap(), "unseen");
 }
 
 #[tokio::test]
@@ -348,7 +396,6 @@ async fn an_unchanged_peer_applies_only_confirmed_removals_and_can_recover_the_w
 
 #[tokio::test]
 async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resolution() {
-    use lithium_protocol::configuration::Resolve;
     let (desk, laptop, _) = paired().await;
     let name = "docs/guide.md";
     let left = desk.create_library().await.join(name);
@@ -366,7 +413,7 @@ async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resoluti
     laptop.sync("Mac mini").await;
     assert!(!left.exists());
     assert_eq!(fs::read_to_string(&right).unwrap(), "independent");
-    let review = desk.configure(Configure::Resolve(Box::new(Resolve::Review(name.into())))).await.conflict.unwrap();
+    let review = desk.configure(resolve(Resolve::Review(name.into()))).await.conflict.unwrap();
     assert_eq!(review.deletions.len(), 1);
     assert!(review.files.iter().any(|f| f.values.iter().any(|v| v.contains("independent"))));
 }

@@ -121,6 +121,7 @@ impl Configuration {
             editable: editor,
             deletions: copies.iter().enumerate().filter_map(|(i, p)| p.deleted().then_some(i)).collect(),
             local: local.is_some(),
+            local_version: copies.iter().position(|p| Some(*p) == local),
             versions: versions.iter().map(|v| author(roster, me, v.revision.author).to_owned()).collect(),
             workspace,
             common,

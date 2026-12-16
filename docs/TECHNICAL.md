@@ -189,6 +189,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     schedules.json       the scheduled tasks
     agent-configuration.json  the library, instructions, peer choices and native links managed here
     library-peers/       private revision records and copies of synchronized skills and documents
+    library-merges/      private review copies and unfinished manual merges
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -269,6 +270,12 @@ Changing folders or choosing different instructions stops peer updates until you
 Share only what belongs in the selected instructions, `docs/` and included skill directories. Each document or skill package can hold up to 16 MiB and 4,096 entries. Scripts retain execute permission. Packages include hidden files and relative links within the package. Hidden items in `docs/` stay local. Git history, external link targets and unrelated top-level files stay local. A private Git directory or an external link inside an installed skill can prevent replacing it.
 
 While peer updates are on, Lithium checks local file metadata every three seconds. Changes trigger an exchange. **Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
+
+Select a conflict under **Peer updates**. Open a changed file to compare its presence, size, execute permission and first differing line, or the content hash for binary files. **Decide later** leaves the local version in use, including after a restart. On an editable machine, choose **Keep local** or a numbered version to review the entire skill or document.
+
+For a full comparison, choose **Merge manually**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first surviving version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
+
+Choose **Accept resolution** to publish a version. Deletion requires separate confirmation. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Participating machines can receive the decision later through another peer.
 
 When this volume treats two names as the same path, Lithium shows both names as a conflict and keeps the working files in place. This includes a skill renamed from `Review` to `review` on a case-insensitive volume, or a package containing both `run` and `Run`. A rename never authorizes removal on another machine.
 

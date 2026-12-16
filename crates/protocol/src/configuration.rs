@@ -256,6 +256,7 @@ pub struct Conflict {
     pub name: String,
     pub editable: bool,
     pub local: bool,
+    pub local_version: Option<usize>,
     pub versions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deletions: Vec<usize>,
