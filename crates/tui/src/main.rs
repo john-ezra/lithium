@@ -74,6 +74,7 @@ mod terminal;
 mod testing;
 mod theme;
 mod thread_command;
+mod thread_edit;
 mod todos;
 mod tray;
 mod update;

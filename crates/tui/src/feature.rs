@@ -420,7 +420,12 @@ impl Keyed {
 
 /// What a feature wants of the shell, carried out in the order asked once the feature has returned.
 pub enum Ask {
-    Handoff,
+    Directive {
+        thread: Option<ThreadAt>,
+        command: Command,
+        text: String,
+        from_box: bool,
+    },
     /// The feature asking goes from the screen: its dialog is put away, where it is the one showing, or its pane
     /// closes.
     Close,

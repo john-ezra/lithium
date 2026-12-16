@@ -23,6 +23,7 @@ use crate::schedules::Schedules;
 use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
+use crate::thread_edit::ThreadEdit;
 use crate::usage::Usage;
 use crate::welcome::Welcome;
 use crate::writer::WriterPage;
@@ -53,6 +54,8 @@ pub enum DialogKind {
     Accounts,
     Welcome,
     Usage,
+    Goal,
+    Rename,
     Schedules,
     Writer,
     Setup,
@@ -77,7 +80,9 @@ impl DialogKind {
             Self::Search | Self::Keys => Some(Self::Accounts),
             Self::Accounts => Some(Self::Welcome),
             Self::Welcome => Some(Self::Usage),
-            Self::Usage => Some(Self::Schedules),
+            Self::Usage => Some(Self::Goal),
+            Self::Goal => Some(Self::Rename),
+            Self::Rename => Some(Self::Schedules),
             Self::Schedules => Some(Self::Writer),
             Self::Writer => Some(Self::Setup),
             Self::Setup => Some(Self::Machines),
@@ -164,6 +169,7 @@ pub trait DialogSurroundings: Context {
     fn now(&self) -> u64;
     /// Whether the new thread shown is starting, holding its first message.
     fn starting(&self) -> bool;
+    fn start_waits(&self, app: &App) -> Option<String>;
     /// Named only where there are several machines.
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String>;
     fn list(&self) -> &List;
@@ -218,6 +224,8 @@ pub struct Dialogs {
     pub accounts: Accounts,
     pub welcome: Welcome,
     pub usage: Usage,
+    goal: ThreadEdit,
+    rename: ThreadEdit,
     pub rewind: Rewind,
     pub fork: Fork,
     pub search: Search,
@@ -259,6 +267,8 @@ impl Dialogs {
             mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now()), offers.clone()));
         let welcome = mounted(layer, Welcome::new(app, room, named(), clicks));
         let usage = mounted(layer, Usage::new(app, room, named(), clicks));
+        let goal = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::Goal));
+        let rename = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::RenameCurrent));
         let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
         let writer = mounted(layer, WriterPage::new(app, room, named(), clicks, offers.clone(), models.clone()));
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
@@ -274,6 +284,8 @@ impl Dialogs {
             accounts,
             welcome,
             usage,
+            goal,
+            rename,
             rewind,
             fork,
             search,
@@ -312,6 +324,8 @@ impl Dialogs {
             DialogKind::Accounts => &self.accounts,
             DialogKind::Welcome => &self.welcome,
             DialogKind::Usage => &self.usage,
+            DialogKind::Goal => &self.goal,
+            DialogKind::Rename => &self.rename,
             DialogKind::Schedules => &self.schedules,
             DialogKind::Writer => &self.writer,
             DialogKind::Setup => &self.setup,
@@ -335,6 +349,8 @@ impl Dialogs {
             DialogKind::Accounts => &mut self.accounts,
             DialogKind::Welcome => &mut self.welcome,
             DialogKind::Usage => &mut self.usage,
+            DialogKind::Goal => &mut self.goal,
+            DialogKind::Rename => &mut self.rename,
             DialogKind::Schedules => &mut self.schedules,
             DialogKind::Writer => &mut self.writer,
             DialogKind::Setup => &mut self.setup,

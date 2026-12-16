@@ -2,120 +2,106 @@
 //! and the `$` menu the agent's skills; a command the agent lists that is neither is not sent, and neither is
 //! [`NEVER_SENT`].
 
+use crate::feature::Model;
 use crate::keys::Command;
 use crate::menu::MenuContext;
-use lithium_client::data::CommandList;
-
-/// What Lithium does with one of its commands that it carries out itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Does {
-    Choose(Command),
-    /// The thread shown takes what follows the name as its title.
-    Rename,
-    /// What follows the name is the side chat's first message.
-    SideChat,
-    Handoff,
-    /// The usage dialog shows, and what follows the name stays in the box.
-    Usage,
-    /// The message goes to the thread as typed, and the daemon carries it out through the agent's own goal; with
-    /// nothing after the name, nothing goes.
-    Goal,
-}
+use lithium_client::data::{Action, CommandList, ThreadState};
 
 pub struct Own {
     pub name: &'static str,
+    pub command: Command,
     pub description: &'static str,
-    /// Whether words follow the name, which choosing it from the menu leaves to be typed.
     pub argument: bool,
-    /// `None` for one that goes to the agent as typed, which the daemon carries out through the agent's own.
-    does: Option<Does>,
-    /// As the page stands, and with whether the agent lists a command of the same name.
-    offered: fn(&MenuContext, bool) -> bool,
 }
 
 impl Own {
-    pub fn offered(&self, context: &MenuContext, listed: Option<&CommandList>) -> bool {
-        let lists = match listed {
-            Some(CommandList::Listed { commands, .. }) => commands.iter().any(|command| command.name == self.name),
-            _ => false,
-        };
-        (self.offered)(context, lists)
+    pub fn offered(&self, context: &MenuContext, listed: Option<&CommandList>, query: &str) -> bool {
+        // An explicit prefix still completes old spellings, without advertising them on a bare slash.
+        let compatibility = matches!(self.name, "usage" | "rename" | "btw");
+        (!compatibility || (!query.is_empty() && self.name.starts_with(query)))
+            && context.commands.contains(&self.command)
+            && (self.command != Command::Compact || compact_reason(listed).is_none())
     }
 }
 
-pub const OWN: [Own; 10] = [
-    Own {
-        name: "model",
-        description: "Switch response model for this thread",
-        argument: false,
-        does: Some(Does::Choose(Command::Model)),
-        offered: |context, _| context.chooses,
-    },
-    Own {
-        name: "effort",
-        description: "Choose reasoning effort",
-        argument: false,
-        does: Some(Does::Choose(Command::Effort)),
-        offered: |context, _| context.chooses,
-    },
-    Own {
-        name: "permissions",
-        description: "Choose permissions",
-        argument: false,
-        does: Some(Does::Choose(Command::Mode)),
-        offered: |context, _| context.chooses,
-    },
-    Own {
-        name: "rename",
-        description: "Rename this thread",
-        argument: true,
-        does: Some(Does::Rename),
-        offered: |context, _| context.renames,
-    },
-    Own {
-        name: "handoff",
-        description: "Ask for an editable briefing for a fresh thread",
-        argument: false,
-        does: Some(Does::Handoff),
-        offered: |context, _| context.handoff,
-    },
-    Own {
-        name: "side",
-        description: "Ask a side question in a new side chat",
-        argument: true,
-        does: Some(Does::SideChat),
-        offered: |context, _| context.side_chats,
-    },
-    Own {
-        name: "btw",
-        description: "Same as /side",
-        argument: true,
-        does: Some(Does::SideChat),
-        offered: |context, _| context.side_chats,
-    },
-    Own {
-        name: "usage",
-        description: "Show usage limits, tokens and cost",
-        argument: false,
-        does: Some(Does::Usage),
-        offered: |_, _| true,
-    },
-    Own {
-        name: "compact",
-        description: "Summarize the conversation and reduce context usage",
-        argument: false,
-        does: None,
-        offered: |context, listed| listed && context.compacts,
-    },
-    // Every provider Lithium runs keeps goals, whatever its list says.
-    Own {
-        name: "goal",
-        description: "Set, pause, resume, or clear the agent's goal",
-        argument: true,
-        does: Some(Does::Goal),
-        offered: |_, _| true,
-    },
+#[rustfmt::skip]
+pub const OWN: &[Own] = &[
+    Own { name: "model", command: Command::Model, description: "Choose the response model", argument: false },
+    Own { name: "effort", command: Command::Effort, description: "Choose reasoning effort", argument: false },
+    Own { name: "permissions", command: Command::Mode, description: "Choose permissions", argument: false },
+    Own { name: "goal", command: Command::Goal, description: "Set, pause, resume or clear the agent's goal", argument: true },
+    Own { name: "compact", command: Command::Compact, description: "Ask the agent to summarize the conversation", argument: false },
+    Own { name: "handoff", command: Command::Handoff, description: "Ask the agent for an editable briefing", argument: false },
+    Own { name: "side", command: Command::SideChat, description: "Ask a question in a new side chat", argument: true },
+    Own { name: "btw", command: Command::SideChat, description: "Same as /side", argument: true },
+    Own { name: "rename", command: Command::RenameCurrent, description: "Rename this thread", argument: true },
+    Own { name: "usage", command: Command::Usage, description: "Show usage limits, tokens and cost", argument: false },
 ];
+
+pub fn name(command: Command) -> Option<&'static str> {
+    OWN.iter().find(|own| own.command == command).map(|own| own.name)
+}
+
+pub const CHECKING: &str = "Checking agent commands";
+
+fn compact_reason(listed: Option<&CommandList>) -> Option<&'static str> {
+    match listed {
+        Some(CommandList::Listed { commands, .. }) if commands.iter().any(|c| c.name == "compact") => None,
+        Some(CommandList::Listed { .. }) => Some("This agent does not offer compact"),
+        Some(CommandList::Unavailable { .. }) => Some("Agent commands unavailable"),
+        None => Some(CHECKING),
+    }
+}
+
+/// The menu can receive the provider list after it opens. Everything else depends on the page itself.
+pub fn unavailable(command: Command, model: &Model) -> Option<&'static str> {
+    let reason = match command {
+        Command::Usage => return None,
+        Command::Model | Command::Effort | Command::Mode => {
+            return (!crate::chooser::can_choose(model, command)).then_some("No provider choices here");
+        }
+        _ if !model.reachable() => "Reconnect to the machine",
+        _ if model.unsent().starting() => "Wait for the thread to start",
+        Command::Goal if model.needs_provider() => "Choose a provider first",
+        Command::Goal if model.shown().is_none() => {
+            return model.unsent().new_thread().folder.is_empty().then_some("Choose a project first");
+        }
+        _ if model.shown().is_none() => "Open a thread first",
+        Command::RenameCurrent => return None,
+        Command::SideChat => {
+            return (!model.allows(Action::SideChat)).then_some("Open a thread that allows side chats");
+        }
+        _ if !model.allows(Action::Send) => "This thread cannot take messages",
+        _ if model.shown().is_some_and(|id| model.rewinding(id)) => "Wait for rewind to finish",
+        Command::Goal => return None,
+        _ => {
+            let thread = model.thread_shown()?;
+            if thread.items.is_empty() {
+                "Start a conversation first"
+            } else if thread.running_turn.is_some()
+                || thread.state() == ThreadState::Working
+                || !thread.waiting.is_empty()
+                || model.shown().is_some_and(|id| model.unsettled(id))
+            {
+                "Wait for the thread to finish"
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(reason)
+}
+
+pub fn reason(command: Command, model: &Model) -> Option<&'static str> {
+    unavailable(command, model).or_else(|| {
+        if command != Command::Compact {
+            return None;
+        }
+        let thread = model.thread_shown()?;
+        let at = lithium_client::machine::FolderAt { machine: model.on(), folder: thread.folder.clone() };
+        compact_reason(model.commands(&at, &thread.agent))
+    })
+}
 
 /// Refused whether or not the agent lists it: Claude Code's `/clear` starts a fresh session while the thread still shows
 /// the conversation before it, and the agent's list may not be known yet when it is typed.
@@ -124,8 +110,8 @@ const NEVER_SENT: [&str; 1] = ["clear"];
 /// What a message comes to by its first word.
 pub enum Typed<'t> {
     /// One of Lithium's commands that Lithium carries out, with what follows its name.
-    Carried(Does, &'t str),
-    /// One of Lithium's commands, by its name, that the page as it stands does not offer.
+    Carried(Command, &'t str),
+    /// The reason a known command is unavailable here.
     Unavailable(&'static str),
     /// A command the agent lists that is neither Lithium's nor a skill, or one of [`NEVER_SENT`], by the name typed.
     Refused(&'t str),
@@ -140,22 +126,24 @@ impl Typed<'_> {
     }
 }
 
-/// `context` is `None` where the page holds no thread to act on yet. Without the agent's list, nothing is refused but
-/// [`NEVER_SENT`].
-pub fn typed<'t>(text: &'t str, context: Option<&MenuContext>, listed: Option<&CommandList>) -> Typed<'t> {
+pub fn typed<'t>(text: &'t str, model: &Model) -> Typed<'t> {
     let Some((name, rest)) = command(text) else { return Typed::Sent };
     if NEVER_SENT.iter().any(|never| never.eq_ignore_ascii_case(name)) {
         return Typed::Refused(name);
     }
     if let Some(own) = OWN.iter().find(|own| own.name.eq_ignore_ascii_case(name)) {
-        return match own.does {
-            None => Typed::Sent,
-            Some(does) if context.is_some_and(|context| own.offered(context, listed)) => {
-                Typed::Carried(does, rest.trim())
-            }
-            Some(_) => Typed::Unavailable(own.name),
+        return match reason(own.command, model) {
+            None => Typed::Carried(own.command, rest.trim()),
+            Some(why) => Typed::Unavailable(why),
         };
     }
+    let listed = model.agent().and_then(|agent| {
+        let folder = model
+            .thread_shown()
+            .map(|thread| thread.folder.clone())
+            .unwrap_or_else(|| model.unsent().new_thread().working_folder().to_owned());
+        model.commands(&lithium_client::machine::FolderAt { machine: model.on(), folder }, &agent)
+    });
     let Some(CommandList::Listed { commands, skills }) = listed else { return Typed::Sent };
     let named = |listed: &str| listed.eq_ignore_ascii_case(name);
     let refused = commands.iter().any(|command| named(&command.name)) && !skills.iter().any(|skill| named(&skill.name));

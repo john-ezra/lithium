@@ -333,7 +333,7 @@ The list appears after a successful skill call or a recognizable read of a `SKIL
 
 A thread's details show its estimated API cost, with a line per model when it uses more than one. The estimate is independent of what a subscription charges. **Context** shows how many tokens currently occupy the model's context window.
 
-Type `/usage` in the message box for token totals and estimated cost across all your threads. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
+Press Alt+K and search for **Usage** to see token totals and estimated cost across all your threads. You can also type `/usage` in the message box. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
 
 ![The Cost view of /usage over 30 days, with made-up figures](USAGE.png)
 
@@ -368,13 +368,23 @@ Alt+T hides or shows all of the thread's terminals. Hide terminal in the pane me
 
 Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches thread titles on linked machines from the list already on hand. Message search stays on the current machine.
 
-Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
+Press Alt+K to search actions, projects, threads and messages. Start with `>` to search only actions. The palette shows the target of the selected action, its shortcut in the current view and any slash command. Actions without shortcuts work here too. When you search, unavailable actions appear below the results with a reason. F1 or Alt+/ shows the controls for this view followed by the full key guide, including conditions on custom shortcuts.
+
+Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits. In the message box, `/` opens conversation commands. Use `$` for the agent’s skills and `@` for files.
+
+| Type | What happens |
+| --- | --- |
+| `/model`, `/effort`, `/permissions` | Opens a picker. These choices also appear in Alt+K. |
+| `/goal Fix the failing test` | Sets the agent’s goal. Open **Manage agent goal** in search to edit, pause, resume or clear it. The editor warns when an action will stop the current turn. |
+| `/compact` | Asks the agent to summarize an idle conversation when the provider offers it. |
+| `/handoff` | Asks the agent for an editable briefing for a fresh thread. Open Agents to move between the two threads. |
+| `/side Which file is this?` | Opens a side chat and sends the question with the attached files. `/btw` also works. |
+
+Opening a side chat from Alt+K or Ctrl+Alt+A leaves the draft and its attachments in the parent. Search also lets you rename the current thread, view usage or work on a goal while keeping the draft. The typed forms `/rename My title` and `/usage` still work. Compact, Goal and Handoff leave files and references in the tray.
 
 Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft or Ctrl+Y when prompted to discard it and return to the previous conversation if available.
 
 In the model picker, press F on a model to add it to favorites or remove it.
-
-Type `/handoff` in an idle thread to request a briefing for a fresh thread. Open Agents to move between the two threads.
 
 Alt and Ctrl+Alt can run different commands. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
 
@@ -400,6 +410,11 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
 | Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
+| Show usage and limits | `usage.show` | None | The page and the list |
+| Rename this thread | `thread.renameCurrent` | None | A thread's page |
+| Manage agent goal | `thread.goal` | None | The page |
+| Ask agent to compact context | `thread.compact` | None | An idle conversation |
+| Ask agent for a handoff | `thread.handoff` | None | An idle conversation |
 | Start a side chat | `thread.sideChat` | Ctrl+Alt+A | A thread's page |
 | Add side chat to the thread's message | `sideChat.addToChat` | Ctrl+Alt+A | A side chat's pane |
 | Delete side chat | `sideChat.delete` | Ctrl+Alt+D | A side chat's pane |

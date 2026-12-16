@@ -57,7 +57,7 @@ pub enum ListChoice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Spot {
+pub(crate) enum Spot {
     Draft(DraftId),
     Project(GroupKey),
     Thread(ThreadAt),
@@ -1714,8 +1714,18 @@ impl List {
     }
 
     /// None where no row fits, since none is drawn.
-    fn chosen(&self, app: &App) -> Option<Spot> {
+    pub fn chosen(&self, app: &App) -> Option<Spot> {
         self.cursor.filter(|_| self.fits(app, self.keys_least()) > 0)
+    }
+
+    pub fn chosen_title(&self, app: &App) -> Option<String> {
+        let list = self.copy.read();
+        Some(match self.chosen(app)? {
+            Spot::Project(key) => self.group(&list, key)?.title().to_owned(),
+            Spot::Thread(id) => list.threads.get(&id)?.title.clone(),
+            Spot::Draft(_) => "New thread".to_owned(),
+            Spot::Settled => "Settled".to_owned(),
+        })
     }
 
     fn chosen_thread<'a>(&self, app: &App, list: &'a ThreadList) -> Option<(ThreadAt, &'a ThreadSummary)> {

@@ -1,0 +1,180 @@
+//! Search resolves commands before covering the current view. Check the target again after uncovering it.
+use super::*;
+
+#[derive(PartialEq, Eq)]
+struct Origin {
+    machine: Machine,
+    thread: Option<ThreadAt>,
+    draft: Option<Arc<NewThread>>,
+    focus: Layer,
+    row: Option<crate::list::Spot>,
+}
+
+pub(super) struct SearchTarget {
+    origin: Origin,
+    queued: Vec<ItemId>,
+    turn: Option<ItemId>,
+    child_turn: Option<ItemId>,
+}
+
+impl SearchTarget {
+    fn still_applies(&self, command: Command, current: &Self) -> bool {
+        self.origin == current.origin
+            && match command {
+                Command::SendNow => self.turn == current.turn && self.queued == current.queued,
+                Command::EditQueued => self.queued == current.queued,
+                Command::Stop => self.turn == current.turn && self.child_turn == current.child_turn,
+                _ => true,
+            }
+    }
+}
+
+impl Screen {
+    pub(super) fn run_searched(&mut self, app: &App, command: Command) {
+        let current = self.search_target(app);
+        if !self.searched.take().is_some_and(|before| before.still_applies(command, &current)) {
+            self.note("The search target changed. Choose the action again.".to_owned());
+        } else if let Some(why) = self.action_reason(app, command) {
+            self.note(why.to_owned());
+        } else {
+            self.run(app, command);
+        }
+        self.marks.page(app);
+    }
+
+    pub(super) fn search_target(&self, app: &App) -> SearchTarget {
+        let thread = self.model().thread_shown();
+        let focus = self.stack().keys();
+        let row = (focus == Layer::Column(Column::Threads)).then(|| self.list.chosen(app)).flatten();
+        let origin = Origin { machine: self.on, thread: self.shown_id(), draft: self.new_shown(), focus, row };
+        let child_turn = match focus {
+            Layer::Pane(Companion::Child(id)) => self.daemons.thread(id).and_then(|child| child.running_turn),
+            _ => None,
+        };
+        let queued = thread
+            .iter()
+            .flat_map(|t| t.waiting.iter().filter(|item| t.users_waiting(item.id)).map(|item| item.id))
+            .collect();
+        SearchTarget { origin, queued, turn: thread.and_then(|thread| thread.running_turn), child_turn }
+    }
+
+    fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
+        let entry = keys::entry_of(command);
+        if !entry.offered(self.stack().place()) {
+            return Some(if entry.place == CommandPlace::List {
+                "Open the projects list"
+            } else {
+                "Focus the conversation"
+            });
+        }
+        if entry.place != CommandPlace::Anywhere && (self.stack().dialog().is_some() || self.list.asks_the_user()) {
+            return Some("Close the current dialog first");
+        }
+        if matches!(
+            command,
+            Command::Queue | Command::SendNow | Command::EditQueued | Command::SendAndNew | Command::SendInBackground
+        ) && !(self.stack().pane() == Some(Pane::Thread) && self.page.message_box.is_focused())
+        {
+            return Some("Focus the thread's message box");
+        }
+        if self.works(app, command) {
+            return None;
+        }
+        if crate::slash::name(command).is_some() {
+            return crate::slash::reason(command, &self.model());
+        }
+        Some(match command {
+            Command::Back | Command::Forward => "No further history",
+            Command::Focus(_) => "No pane in that direction",
+            Command::NextPane | Command::PreviousPane | Command::ZoomPane | Command::ResizePane(_) => {
+                "Open another pane"
+            }
+            Command::Jump(_) => "No thread in this position",
+            Command::SendNow => "Needs a waiting message and a running turn",
+            Command::EditQueued => "No waiting message",
+            Command::Queue | Command::SendAndNew | Command::SendInBackground => "Write a message first",
+            Command::OpenImage => "Attach an image first",
+            Command::AddToChat | Command::DeleteSideChat => "Focus a side chat",
+            Command::TerminalNew | Command::TerminalClose | Command::TerminalScroll(_) => "Focus a terminal",
+            Command::PullRequest => "No pull request here",
+            Command::Stop => "No running turn",
+            Command::Rewind | Command::Fork => "Needs a previous turn",
+            _ if entry.owner == Owner::List => "Choose a suitable row in Projects",
+            _ if entry.owner == Owner::Pane => "Focus the matching pane",
+            _ if self.shown_id().is_none() => "Open a thread first",
+            _ if !self.reachable() => "Reconnect to the machine",
+            _ => "Unavailable in this thread",
+        })
+    }
+
+    fn action_key(&self, app: &App, command: Command) -> Option<String> {
+        let stack = self.stack();
+        self.keys.borrow().effective(command, |key| {
+            for (layer, before) in stack.walk() {
+                for ahead in before {
+                    let pressed =
+                        self.pressed(key, |other| ahead.holds(keys::entry_of(other)).then(|| self.works(app, other)));
+                    match pressed {
+                        KeyResolution::Runs(found) => return found == command,
+                        KeyResolution::Idle if ahead.stops_idle() => return false,
+                        _ => {}
+                    }
+                }
+                match layer {
+                    Layer::Pane(id) => {
+                        let Some(pane) = self.companions.get(id) else { return false };
+                        let reaches = Reaches::of(pane);
+                        return self.pressed(key, |other| reaches.pane(other).then(|| self.works(app, other)))
+                            == KeyResolution::Runs(command);
+                    }
+                    Layer::Column(Column::Threads) => {
+                        return self.pressed(key, |other| Some(self.works(app, other))) == KeyResolution::Runs(command);
+                    }
+                    Layer::Dialog(_) => return false,
+                    Layer::Page(page) if page.holds_keys() => return false,
+                    _ => {}
+                }
+            }
+            false
+        })
+    }
+
+    pub(super) fn palette_commands(&self, app: &App) -> Vec<search::OfferedCommand> {
+        let thread = self
+            .model()
+            .thread_shown()
+            .map(|thread| self.list.titled(self.on, &thread))
+            .unwrap_or_else(|| "New thread".to_owned());
+        let offered = keys::COMMANDS.iter().filter(|entry| entry.listed).map(|entry| {
+            let command = entry.command;
+            let unavailable = self.action_reason(app, command);
+            let target = match self.instance(entry.owner, command, Seat::Keys) {
+                Some(Instance::List) if self.stack().place() == CommandPlace::List => self.list.chosen_title(app),
+                Some(Instance::Pane(opened)) => match opened.companion {
+                    Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
+                    _ => None,
+                },
+                _ if entry.place == CommandPlace::Anywhere || command == Command::Usage => None,
+                _ => Some(thread.clone()),
+            };
+            search::OfferedCommand {
+                command,
+                target,
+                unavailable,
+                title: self.command_title(app, command),
+                slash: crate::slash::name(command),
+                key: unavailable.is_none().then(|| self.action_key(app, command)).flatten(),
+            }
+        });
+        offered.collect()
+    }
+
+    pub(super) fn command_title(&self, app: &App, command: Command) -> &'static str {
+        let entry = keys::entry_of(command);
+        if entry.owner == Owner::Shell {
+            return self.shell_title(command);
+        }
+        let title = self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
+        title.unwrap_or(entry.title)
+    }
+}

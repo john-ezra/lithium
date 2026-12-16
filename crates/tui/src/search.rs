@@ -38,7 +38,7 @@ const TITLE_LEAST: usize = 12;
 const THREAD_LIMIT: usize = 20;
 const SECONDARY_LIMIT: usize = 3;
 
-const PALETTE_ASKS: &str = "Search commands, projects, and threads...";
+const PALETTE_ASKS: &str = "Search commands, projects, and threads. Type > for actions.";
 const KEYS_ASK: &str = "Search keys...";
 
 const ACTIONS_ONLY: char = '>';
@@ -126,6 +126,9 @@ pub struct OfferedCommand {
     pub command: Command,
     pub title: &'static str,
     pub key: Option<String>,
+    pub slash: Option<&'static str>,
+    pub target: Option<String>,
+    pub unavailable: Option<&'static str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -259,6 +262,12 @@ impl Search {
         self.shown_anew();
     }
 
+    pub fn compact_availability(&mut self, unavailable: Option<&'static str>) -> bool {
+        let Some(compact) = self.offered.iter_mut().find(|row| row.command == Command::Compact) else { return false };
+        compact.unavailable == Some(crate::slash::CHECKING)
+            && std::mem::replace(&mut compact.unavailable, unavailable) != unavailable
+    }
+
     pub fn show_keys(&mut self, from: KeysOrigin, bindings: &Keys) {
         self.listed = Some(keys_listed(&from, bindings));
         self.keys_from = Some(from);
@@ -307,7 +316,7 @@ impl Search {
     }
 
     /// Asks the page's daemon what matches, once the typing has paused.
-    pub fn due(&mut self, typed: u64, cx: &mut dyn Context) {
+    pub fn due(&mut self, typed: u64, cx: &mut dyn DialogSurroundings) {
         if typed != self.typed {
             return;
         }
@@ -315,6 +324,22 @@ impl Search {
             cx.stop_hearing(replaced);
         }
         let query = self.input.value();
+        // Looking up provider commands can launch the adapter. Only do it for a matching search.
+        if self.listed.is_none()
+            && !query.trim().is_empty()
+            && let Some(at) = self
+                .offered
+                .iter()
+                .position(|row| row.command == Command::Compact && row.unavailable == Some(crate::slash::CHECKING))
+            && self
+                .choices(&cx.list().on(cx.on()))
+                .iter()
+                .any(|choice| matches!(choice, Choice::Command(row) if *row == at))
+            && let Some(thread) = cx.model().thread_shown()
+        {
+            let at = lithium_client::machine::FolderAt { machine: cx.on(), folder: thread.folder.clone() };
+            cx.daemons().ask_commands(at, thread.agent.clone());
+        }
         if query.trim().is_empty() || query.starts_with(ACTIONS_ONLY) || self.listed.is_some() {
             self.answer = None;
             return;
@@ -351,7 +376,10 @@ impl Search {
             }
             () if key.matches("escape") || back => Some(SearchChoice::Back),
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
-                Some(Choice::Command(at)) => Some(SearchChoice::Run(self.offered[*at].command)),
+                Some(Choice::Command(at)) => {
+                    let action = &self.offered[*at];
+                    action.unavailable.is_none().then_some(SearchChoice::Run(action.command))
+                }
                 Some(Choice::Section(section)) => Some(SearchChoice::Settings(*section)),
                 Some(Choice::Project(project)) => Some(SearchChoice::Project(project.key)),
                 Some(Choice::Thread(thread, _)) => Some(SearchChoice::Open(*thread)),
@@ -397,30 +425,52 @@ impl Search {
         };
         let query = fold_search_query(query);
         if query.is_empty() {
-            let actions = (0..self.offered.len()).map(Choice::Command).collect();
+            let mut actions: Vec<_> = self
+                .offered
+                .iter()
+                .enumerate()
+                .filter(|(_, action)| action.unavailable.is_none())
+                .map(|(at, _)| Choice::Command(at))
+                .collect();
             if actions_only {
                 return vec![("Actions", actions)];
             }
             let mut recent: Vec<ThreadId> =
                 list.listed().map(|summary| summary.id).filter(|id| Some(*id) != self.shown).collect();
             recent.sort_unstable_by_key(|id| std::cmp::Reverse(id.0));
+            if recent.is_empty() {
+                return vec![("Actions", actions)];
+            }
+            let more = actions.split_off(actions.len().min(SECONDARY_LIMIT));
             recent.truncate(RECENT);
             let recent = recent.into_iter().map(|id| Choice::Thread(list.at(id), None)).collect();
-            return vec![("Actions", actions), ("Recent Threads", recent)];
+            return vec![("Actions", actions), ("Recent Threads", recent), ("More Actions", more)];
         }
         let terms = |choice: Choice, terms: &[&str], typos: bool| {
             let matched = score_search_terms(&query, terms, typos)?;
             let (quality, group, strong) = (matched.quality, matched.group_quality, matched.strong);
             Some((choice, Rank { quality, group, strong, whole: quality >= WHOLE_WORD }))
         };
-        let actions = |typos: bool| -> Vec<(Choice, Rank)> {
+        let actions = |typos: bool, unavailable: bool| -> Vec<(Choice, Rank)> {
             let offered = self.offered.iter().enumerate();
             let matched = offered.filter_map(|(at, offered)| {
+                if offered.unavailable.is_some() != unavailable {
+                    return None;
+                }
+                if let Some(prefix) = query.strip_prefix('/') {
+                    let slash = crate::slash::OWN
+                        .iter()
+                        .find(|own| own.command == offered.command && own.name.starts_with(prefix))?;
+                    return terms(Choice::Command(at), &[&format!("/{}", slash.name)], false);
+                }
                 let entry = entry_of(offered.command);
-                let named = [offered.title, entry.hint].into_iter().chain(entry.keywords.iter().copied());
+                let named = [offered.title, entry.hint, entry.name]
+                    .into_iter()
+                    .chain(offered.slash)
+                    .chain(entry.keywords.iter().copied());
                 terms(Choice::Command(at), &named.collect::<Vec<_>>(), typos)
             });
-            let sections = settings::Section::all().filter(|_| self.settings).filter_map(|section| {
+            let sections = settings::Section::all().filter(|_| self.settings && !unavailable).filter_map(|section| {
                 let named = [section.name()].into_iter().chain(section.words().iter().copied());
                 terms(Choice::Section(section), &named.collect::<Vec<_>>(), typos)
             });
@@ -457,13 +507,16 @@ impl Search {
         };
         let groups = |typos: bool| -> Vec<(&'static str, Vec<(Choice, Rank)>)> {
             match actions_only {
-                true => vec![("Actions", actions(typos))],
-                false => vec![("Actions", actions(typos)), ("Threads", threads(typos)), ("Projects", projects(typos))],
+                true => vec![("Actions", actions(typos, false))],
+                false => {
+                    vec![("Actions", actions(typos, false)), ("Threads", threads(typos)), ("Projects", projects(typos))]
+                }
             }
         };
         let mut matched = groups(false);
         // Typo matches are noise beside a match at a word's start.
-        if !matched.iter().flat_map(|(_, rows)| rows).any(|(_, rank)| rank.strong) {
+        let typos = !matched.iter().flat_map(|(_, rows)| rows).any(|(_, rank)| rank.strong);
+        if typos {
             matched = groups(true);
         }
         matched.retain(|(_, rows)| !rows.is_empty());
@@ -487,22 +540,26 @@ impl Search {
                 (heading, rows)
             })
             .collect();
-        if actions_only {
-            return sections;
+        if !actions_only {
+            let shown: Vec<ThreadId> = sections
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .filter_map(|choice| match choice {
+                    Choice::Thread(at, _) if *at == list.at(at.id) => Some(at.id),
+                    _ => None,
+                })
+                .collect();
+            let messages = self.answer.iter().flat_map(|answer| &answer.messages);
+            let messages =
+                messages.filter(|found| list.summary(found.thread).is_some() && !shown.contains(&found.thread));
+            let messages: Vec<Choice> = messages.cloned().map(Choice::Message).collect();
+            if !messages.is_empty() {
+                sections.push(("In messages", messages));
+            }
         }
-        let shown: Vec<ThreadId> = sections
-            .iter()
-            .flat_map(|(_, rows)| rows)
-            .filter_map(|choice| match choice {
-                Choice::Thread(at, _) if *at == list.at(at.id) => Some(at.id),
-                _ => None,
-            })
-            .collect();
-        let messages = self.answer.iter().flat_map(|answer| &answer.messages);
-        let messages = messages.filter(|found| list.summary(found.thread).is_some() && !shown.contains(&found.thread));
-        let messages: Vec<Choice> = messages.cloned().map(Choice::Message).collect();
-        if !messages.is_empty() {
-            sections.push(("In messages", messages));
+        let unavailable: Vec<_> = ranked(actions(typos, true)).into_iter().map(|(choice, _)| choice).collect();
+        if !unavailable.is_empty() {
+            sections.push(("Unavailable", unavailable));
         }
         sections
     }
@@ -512,8 +569,10 @@ impl Search {
     }
 
     fn at(&self, choices: &[Choice]) -> Option<usize> {
-        let chosen = self.chosen.and_then(|chosen| choices.iter().position(|choice| self.choice_key(choice) == chosen));
-        chosen.or((!choices.is_empty()).then_some(0))
+        match self.chosen {
+            Some(chosen) => choices.iter().position(|choice| self.choice_key(choice) == chosen),
+            None => (!choices.is_empty()).then_some(0),
+        }
     }
 
     pub fn draw(&mut self, app: &App, list: &OnMachine, down: Option<&str>) {
@@ -525,19 +584,27 @@ impl Search {
         let inside = usize::from(width).saturating_sub(2);
         let title = if self.listed.is_some() { "Keys" } else { "Search" };
         self.title.set_text(cut_end(app, title, inside));
-        let status = down.unwrap_or_default();
-        let fits = columns(app, title) + 1 + columns(app, status) <= inside;
-        self.status.set_text(if fits { status } else { "" });
+        let sections = self.sections(list);
+        let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
+        let selected = self.at(&choices).map(|at| &choices[at]);
+        let chosen = selected.map(|choice| self.choice_key(choice));
+        let target = match selected {
+            Some(Choice::Command(at)) => self.offered[*at].target.as_deref(),
+            _ => None,
+        };
+        let status = one_line(app, down.or(target).unwrap_or_default());
+        self.status.set_text(cut_end(app, &status, inside.saturating_sub(columns(app, title) + 1)));
         let said = self.said.clone().unwrap_or_default();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
         let keys = match self.listed {
             Some(_) => self.named.beside(app, KEYS_VIEW_KEYS, usize::from(width)),
-            None => self.named.row(app, KEYS.to_vec(), usize::from(width)),
+            None => {
+                let blocked = matches!(selected, Some(Choice::Command(at)) if self.offered[*at].unavailable.is_some());
+                let hints = if blocked { &KEYS[1..] } else { KEYS };
+                self.named.row(app, hints.to_vec(), usize::from(width))
+            }
         };
         self.keys.set_text(keys);
-        let sections = self.sections(list);
-        let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
-        let chosen = self.at(&choices).map(|at| self.choice_key(&choices[at]));
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(2 + self.named.rows() + usize::from(!said.is_empty()));
         self.rows.clear();
@@ -585,7 +652,23 @@ impl Search {
         let thread = match choice {
             Choice::Command(at) => {
                 let offered = &self.offered[*at];
-                return vec![self.named_line(app, offered.title, offered.key.as_deref().unwrap_or_default(), chosen)];
+                let slash = offered.slash.map(|name| format!("/{name}"));
+                let routes =
+                    [slash.as_deref(), offered.key.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                let crowded = columns(app, &routes) + TITLE_LEAST + 4 > inside;
+                let beside = if crowded { "" } else { &routes };
+                let mut lines = vec![self.named_line(app, offered.title, beside, chosen)];
+                let detail = offered.unavailable.or_else(|| (crowded && !routes.is_empty()).then_some(routes.as_str()));
+                if let Some(detail) = detail {
+                    let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+                    if chosen {
+                        line.bg(theme.highlight_bg);
+                    }
+                    let text = cut_end(app, detail, inside.saturating_sub(2));
+                    line.add(&Text::new(app, format!("  {text}")).fg(theme.muted).wrap(WrapMode::None));
+                    lines.push(line);
+                }
+                return lines;
             }
             Choice::Section(section) => {
                 return vec![self.named_line(app, &format!("Settings · {}", section.name()), "", chosen)];

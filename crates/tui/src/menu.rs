@@ -102,15 +102,7 @@ pub struct MenuContext {
     pub machine: Machine,
     pub agent: Option<String>,
     pub folder: String,
-    /// Whether the agent takes the user's choice of model, which `/model` needs.
-    pub chooses: bool,
-    /// A thread shown, which `/rename` needs.
-    pub renames: bool,
-    /// A conversation to compact and nothing running or asking, which `/compact` needs.
-    pub compacts: bool,
-    pub handoff: bool,
-    /// A thread a side chat can be started beside, which `/side` and `/btw` need.
-    pub side_chats: bool,
+    pub commands: Vec<crate::keys::Command>,
 }
 
 impl MenuContext {
@@ -151,7 +143,7 @@ pub struct Menu {
     /// Does not open again while the cursor stays on it.
     dismissed: Option<Trigger>,
     /// `None` until the user moves the mark.
-    marked: Option<usize>,
+    marked: Option<Action>,
     context: MenuContext,
     /// What the agent's commands came to as the entries were last worked out.
     listing: Listing,
@@ -277,7 +269,7 @@ impl Menu {
     fn commands_matching(&self, open: &Trigger, offered: Option<&CommandList>) -> Vec<Entry> {
         let query = open.query.trim().trim_start_matches('/').to_lowercase();
         let mut ranked: Vec<(u32, usize, Entry)> = Vec::new();
-        for (order, own) in slash::OWN.iter().filter(|own| own.offered(&self.context, offered)).enumerate() {
+        for (order, own) in slash::OWN.iter().filter(|own| own.offered(&self.context, offered, &query)).enumerate() {
             // By name alone, since enter runs what matches: a provider's name such as `context` must not find
             // `compact` by its description.
             let score = match query.is_empty() {
@@ -358,8 +350,11 @@ impl Menu {
         }
     }
 
-    fn mark(&self) -> usize {
-        self.marked.unwrap_or(0).min(self.entries.len().saturating_sub(1))
+    fn mark(&self) -> Option<usize> {
+        match &self.marked {
+            None => (!self.entries.is_empty()).then_some(0),
+            Some(action) => self.entries.iter().position(|entry| &entry.action == action),
+        }
     }
 
     /// Returns `None` for a key left to the box: every key while the menu has no rows, and enter and tab while it has
@@ -374,18 +369,25 @@ impl Menu {
         }
         let count = self.entries.len();
         if count == 0 {
-            return None;
+            return (self.marked.is_some() && (key.matches("enter") || key.matches("tab")))
+                .then_some(MenuKeyOutcome::Taken);
         }
         if key.matches("up") || key.matches("down") {
             // With none marked yet, down marks the first and up the last.
-            let at = self.marked.map_or(if key.matches("down") { count - 1 } else { 0 }, |at| at.min(count - 1));
-            self.marked = Some(if key.matches("down") { (at + 1) % count } else { (at + count - 1) % count });
+            let at = self.marked.as_ref().and_then(|_| self.mark());
+            let next = if key.matches("down") {
+                at.map_or(0, |at| (at + 1) % count)
+            } else {
+                at.map_or(count - 1, |at| (at + count - 1) % count)
+            };
+            self.marked = Some(self.entries[next].action.clone());
             return Some(MenuKeyOutcome::Taken);
         }
         if !(key.matches("enter") || key.matches("tab")) {
             return None;
         }
-        let entry = self.entries[self.mark()].clone();
+        let Some(mark) = self.mark() else { return Some(MenuKeyOutcome::Taken) };
+        let entry = self.entries[mark].clone();
         let (replacement, then) = match entry.action {
             Action::Insert(replacement) => (replacement, Then::Edit),
             Action::Run(command) if key.matches("enter") => (command, Then::Send),
@@ -409,7 +411,7 @@ impl Menu {
     }
 
     pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
-        self.marked = Some(self.window.pointed(row)?);
+        self.marked = Some(self.entries.get(self.window.pointed(row)?)?.action.clone());
         Some(PointerAction::enter())
     }
 
@@ -430,15 +432,15 @@ impl Menu {
             return;
         }
         let mark = self.mark();
-        let shown = self.window.show_with(self.entries.len(), usize::from(rows), mark);
+        let shown = self.window.show_with(self.entries.len(), usize::from(rows), mark.unwrap_or_default());
         let widest = self.entries[shown.clone()].iter().map(|entry| columns(app, &one_line(app, &entry.label)));
         let widest = widest.max().unwrap_or(0).min(inside / 2);
         for (at, entry) in self.entries.iter().enumerate().skip(shown.start).take(shown.len()) {
             let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-            if at == mark {
+            if Some(at) == mark {
                 row.bg(theme.highlight_bg);
             }
-            let mark = if at == mark { "› " } else { "  " };
+            let mark = if Some(at) == mark { "› " } else { "  " };
             let label = cut_end(app, &one_line(app, &entry.label), widest);
             let label = Text::new(app, label).width(u16::try_from(widest).unwrap_or(u16::MAX)).wrap(WrapMode::None);
             row.add(&Text::new(app, mark).shrink(0.0).wrap(WrapMode::None)).add(&label);

@@ -118,6 +118,8 @@ pub(crate) struct Start {
     pub(crate) first_id: SendId,
     /// As typed, without its contexts.
     pub(crate) first: String,
+    #[serde(skip)]
+    pub(crate) command: bool,
     pub(crate) files: Vec<Upload>,
     pub(crate) contexts: Vec<MessageContext>,
 }

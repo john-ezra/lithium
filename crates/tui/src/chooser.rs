@@ -742,10 +742,7 @@ impl Dialog for Chooser {
 impl Feature for Chooser {
     fn available(&self, _: &App, command: Command, model: &feature::Model) -> bool {
         match command {
-            Command::Model if model.needs_provider() => true,
-            Command::Model | Command::Effort | Command::Mode => {
-                choosing(model, command).is_some() && (model.shown().is_none() || model.allows(Action::Send))
-            }
+            Command::Model | Command::Effort | Command::Mode => can_choose(model, command),
             Command::Worktree => !model.unsent().starting() && model.offers_worktree(),
             Command::Host | Command::CycleHost => !model.unsent().starting() && model.can_change_host(),
             _ => false,
@@ -806,6 +803,11 @@ impl Feature for Chooser {
         };
         cx.queue(Ask::Say(SaidIn::List, format!("Cannot set its defaults: {}", shown_reason(app, &reason))));
     }
+}
+
+pub fn can_choose(model: &feature::Model, command: Command) -> bool {
+    (command == Command::Model && model.needs_provider())
+        || (choosing(model, command).is_some() && (model.shown().is_none() || model.allows(Action::Send)))
 }
 
 /// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.

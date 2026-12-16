@@ -63,6 +63,7 @@ pub struct Daemons {
     /// Of each machine's current connection, which alone carries them, by the request that opened each.
     streams: RefCell<HashMap<Machine, HashMap<RequestId, Following>>>,
     unsent: Unsent,
+    refused_actions: HashMap<DraftOf, String>,
     grouping: Grouping,
     list: ListCopy,
     pub(crate) schedules: Schedules,
@@ -108,7 +109,7 @@ struct Daemon {
     not_reopened: HashMap<ThreadId, NotReopened>,
     /// The reason the daemon last gave for not stopping each task.
     not_stopped: HashMap<(ThreadId, u32), String>,
-    /// The reason the daemon gave for not keeping each message, which went back to its thread's box.
+    /// The reason the daemon gave for not keeping each message, including commands.
     not_kept: HashMap<(ThreadId, SendId), String>,
     /// Why the daemon last did not edit or remove each message waiting.
     not_changed: HashMap<(ThreadId, ItemId), NotChanged>,
@@ -396,6 +397,9 @@ pub(crate) struct SubmittedMessage {
     pub selection: Option<Selection>,
     /// Joins this turn if it still runs, and else waits for its own.
     pub steer: Option<ItemId>,
+    /// An action has its own input to recover on refusal.
+    #[serde(skip)]
+    command: bool,
     /// To the current connection.
     #[serde(skip)]
     pub handed: bool,
@@ -554,8 +558,7 @@ pub enum Notice {
     NotReopened(ThreadAt),
     /// The daemon did not stop the thread's task, for [`Daemons::not_stopped`].
     NotStopped { at: ThreadAt, task: u32 },
-    /// The daemon did not keep the message sent with `send_id`, which is back in the thread's box, for
-    /// [`Daemons::not_kept`].
+    /// The daemon refused this send, for [`Daemons::not_kept`].
     NotKept { at: ThreadAt, send_id: SendId },
     /// The daemon did not edit or remove the message waiting, for [`Daemons::not_changed`]. An edit not made is back in
     /// the thread's box.
@@ -584,6 +587,7 @@ impl Daemons {
             asked: RefCell::default(),
             streams: RefCell::default(),
             unsent: Unsent::default(),
+            refused_actions: HashMap::new(),
             list: ListCopy::default(),
             schedules: Schedules::default(),
             told: VecDeque::new(),
@@ -979,7 +983,11 @@ impl Daemons {
     fn give_back(&mut self, id: ThreadAt, unsent: Vec<SubmittedMessage>) {
         let mut texts = Vec::new();
         let (mut files, mut contexts) = (Vec::new(), Vec::new());
-        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, .. } in unsent {
+        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, command, .. } in unsent {
+            if command {
+                self.refused_actions.insert(DraftOf::Thread(id), text);
+                continue;
+            }
             texts.push(text);
             files.extend(sent_files);
             contexts.extend(sent_contexts);
@@ -990,8 +998,12 @@ impl Daemons {
     }
 
     fn give_start_back(&mut self) {
-        let Some(Start { first, files, contexts, .. }) = self.unsent.starting.take() else { return };
-        self.unsent.put(DraftOf::New, vec![first], files, contexts);
+        let Some(Start { first, files, contexts, command, .. }) = self.unsent.starting.take() else { return };
+        if command {
+            self.refused_actions.insert(DraftOf::New, first);
+        } else {
+            self.unsent.put(DraftOf::New, vec![first], files, contexts);
+        }
     }
 
     /// The new thread is asked of the connection that came back, with the same identifiers, so that the daemon makes
@@ -1047,6 +1059,7 @@ impl Daemons {
         daemon.chosen.remove(&id.id);
         daemon.submitted.remove(&id.id);
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
+        self.refused_actions.remove(&DraftOf::Thread(id));
         self.unsent.remove(id);
         if let Some(stream) = stream {
             self.leave_stream(id.machine, stream.request);
@@ -1090,34 +1103,40 @@ impl Daemons {
     /// What the thread's box holds, sent as a message that joins `steer` while that turn runs, and otherwise waits
     /// for its own. The box keeps an edit of a waiting message under way.
     pub fn send_draft(&mut self, id: ThreadAt, steer: Option<ItemId>) -> Result<(), NotSent> {
-        let send_id = SendId::new()?;
-        let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::Thread(id));
-        self.submit_as(id, send_id, text, files, contexts, steer);
-        Ok(())
+        self.submit(id, None, steer).map(|_| ())
     }
 
-    /// A request for a briefing is a turn of its own. Its reply belongs to the draft only if this send opened it.
-    pub fn request_briefing(&mut self, id: ThreadAt, text: String) -> Result<SendId, NotSent> {
-        let send_id = SendId::new()?;
-        self.submit_as(id, send_id, text, Vec::new(), Vec::new(), None);
-        Ok(send_id)
+    /// An action sends its own message independently of the thread's draft.
+    pub fn send_command(&mut self, id: ThreadAt, text: String) -> Result<SendId, NotSent> {
+        self.submit(id, Some(text), None)
     }
 
-    fn submit_as(
-        &mut self,
-        id: ThreadAt,
-        send_id: SendId,
-        text: String,
-        files: Vec<Upload>,
-        contexts: Vec<MessageContext>,
-        steer: Option<ItemId>,
-    ) {
+    fn submit(&mut self, id: ThreadAt, action: Option<String>, steer: Option<ItemId>) -> Result<SendId, NotSent> {
+        let send_id = SendId::new()?;
+        let command = action.is_some();
+        let Draft { text, files, contexts, .. } = self.outgoing(DraftOf::Thread(id), action);
         let selection = self.chosen(id);
-        self.hand(id, SubmittedMessage { send_id, text, files, contexts, selection, steer, handed: false });
+        self.hand(id, SubmittedMessage { send_id, text, files, contexts, selection, steer, command, handed: false });
         // The daemon leaves releasing held messages to the client, which knows a person sent this one.
         if self.thread(id).is_some_and(|thread| thread.holds_queue()) {
             self.send(id.machine, request::Resume { thread: id.id });
         }
+        Ok(send_id)
+    }
+
+    fn outgoing(&mut self, of: DraftOf, action: Option<String>) -> Draft {
+        match action {
+            Some(text) => {
+                self.refused_actions.remove(&of);
+                Draft { text, ..Draft::default() }
+            }
+            None => self.unsent.take(of),
+        }
+    }
+
+    /// Action input stays separate from the next message, even after refusal.
+    pub fn refused_action(&self, of: DraftOf) -> Option<&str> {
+        self.refused_actions.get(&of).map(String::as_str)
     }
 
     /// The agent the new thread would start on, on `machine`.
@@ -1241,6 +1260,15 @@ impl Daemons {
     /// A new thread on `machine` as the user chose it, with what its box holds as its first message, held until the
     /// daemon makes it and asked again of each new connection until then. `alone` says it is in no project.
     pub fn start(&mut self, machine: Machine, alone: bool) -> Result<(), NotSent> {
+        self.start_with(machine, alone, None)
+    }
+
+    /// The command starts the thread. Its draft follows it when the daemon opens it.
+    pub fn start_command(&mut self, machine: Machine, alone: bool, text: String) -> Result<(), NotSent> {
+        self.start_with(machine, alone, Some(text))
+    }
+
+    fn start_with(&mut self, machine: Machine, alone: bool, action: Option<String>) -> Result<(), NotSent> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
         let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
         // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
@@ -1252,9 +1280,11 @@ impl Daemons {
             worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
             alone,
         };
-        let Draft { text: first, files, contexts, .. } = self.unsent.take(DraftOf::New);
+        let command = action.is_some();
+        let Draft { text: first, files, contexts, .. } = self.outgoing(DraftOf::New, action);
         self.start_refused = None;
-        self.unsent.starting = Some(Start { machine, send_id, choice, defaults, first_id, first, files, contexts });
+        self.unsent.starting =
+            Some(Start { machine, send_id, choice, defaults, first_id, first, files, contexts, command });
         self.ask_start(machine);
         Ok(())
     }
@@ -1262,7 +1292,9 @@ impl Daemons {
     /// The thread made by the start held: it runs on the choice it was started with, or else on what its agent starts
     /// on, and its first message is handed to the daemon.
     fn started(&mut self, id: ThreadAt) {
-        let Some(Start { choice, defaults, first_id, first, files, contexts, .. }) = self.unsent.starting.take() else {
+        let Some(Start { choice, defaults, first_id, first, files, contexts, command, .. }) =
+            self.unsent.starting.take()
+        else {
             return;
         };
         let offered = self.offered(id.machine);
@@ -1273,7 +1305,16 @@ impl Daemons {
         }
         let selection = self.chosen(id);
         let (text, steer) = (first, None);
-        self.hand(id, SubmittedMessage { send_id: first_id, text, files, contexts, selection, steer, handed: false });
+        self.hand(
+            id,
+            SubmittedMessage { send_id: first_id, text, files, contexts, selection, steer, command, handed: false },
+        );
+    }
+
+    /// Open a side chat without sending anything from the parent.
+    pub fn open_side_chat(&mut self, parent: ThreadAt) -> Result<Option<Ticket>, NotSent> {
+        let request = request::SideChat { thread: parent.id, send_id: SendId::new()? };
+        Ok(self.ask_side_chat(parent, request, None))
     }
 
     /// A side chat beside `parent`, its first message `text` with what the parent's box carries, unless the box holds
@@ -1293,6 +1334,7 @@ impl Daemons {
             contexts,
             selection,
             steer: None,
+            command: false,
             handed: false,
         });
         let side_chat = request::SideChat { thread: parent.id, send_id };
@@ -1320,7 +1362,7 @@ impl Daemons {
         }
     }
 
-    /// The reason the daemon gave for not keeping the message, which is back in the thread's box.
+    /// The reason the daemon gave for not keeping the message, including commands.
     pub fn not_kept(&self, id: ThreadAt, send_id: SendId) -> Option<&str> {
         self.each.get(&id.machine)?.not_kept.get(&(id.id, send_id)).map(String::as_str)
     }
@@ -1351,8 +1393,7 @@ impl Daemons {
         self.group_told
     }
 
-    /// The message the daemon could not keep is no longer sent, and is back in the thread's box. Says whether there was
-    /// one.
+    /// Stop retrying a refused send. Only a message from the box goes back there.
     fn give_back_unkept(&mut self, id: ThreadAt, send_id: SendId) -> bool {
         let Some(submitted) = self.each.get_mut(&id.machine).and_then(|daemon| daemon.submitted.get_mut(&id.id)) else {
             return false;
@@ -1419,6 +1460,7 @@ impl Daemons {
 
     /// The page shows a new thread starting with `new`, whose box holds what it held.
     pub fn open_new_thread(&mut self, new: NewThread) {
+        self.refused_actions.remove(&DraftOf::New);
         self.unsent.open_new(new);
     }
 

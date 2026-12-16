@@ -14,11 +14,11 @@ use crate::menu::{self, Menu, MenuKeyOutcome, Then};
 use crate::page::{self, Note};
 use crate::panes::Companion;
 use crate::recall::{self, Direction};
-use crate::slash::{self, Does, Typed};
+use crate::slash::{self, Typed};
 use crate::theme::{self, Themed};
 use crate::tray::Tray;
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Action, ItemId, ThreadState};
+use lithium_client::data::{Action, ItemId};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -352,10 +352,9 @@ impl MessageBox {
         }
     }
 
-    /// Whether the message starts with a command Lithium takes rather than sends, which it then carries out or refuses;
-    /// `/goal` with words after it is sent as typed. A refused command stays in the box, to be put right.
+    /// Only a submitted slash line can give its words to an action. The tray belongs to the next message.
     fn take_command(&mut self, text: &str, cx: &mut dyn Context) -> bool {
-        let typed = typed(text, &cx.model());
+        let typed = slash::typed(text, &cx.model());
         if !typed.taken() {
             return false;
         }
@@ -363,28 +362,39 @@ impl MessageBox {
         match typed {
             Typed::Sent => {}
             Typed::Refused(name) => cx.note(format!("Lithium has no /{name} command")),
-            Typed::Unavailable(name) => cx.note(format!("/{name} cannot be used here")),
-            Typed::Carried(Does::Rename, "") => cx.note("Name the thread after /rename".to_owned()),
-            Typed::Carried(Does::Rename, title) => {
+            Typed::Unavailable(why) => cx.note(why.to_owned()),
+            Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
                 let Some(thread) = cx.model().shown() else { return true };
                 cx.queue(Ask::Rename { thread, title: title.to_owned() });
                 self.hold(String::new(), cx);
             }
-            Typed::Carried(Does::Choose(command), rest) => {
-                self.hold(rest.to_owned(), cx);
+            Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
+            Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) if !rest.is_empty() => {
+                cx.note(format!("Use /{} on its own", slash::name(command).unwrap()));
+            }
+            Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) => {
+                Self::directive(command, rest, true, cx);
+            }
+            Typed::Carried(Command::Goal, rest) if !rest.is_empty() && !rest.eq_ignore_ascii_case("edit") => {
+                Self::directive(Command::Goal, rest, true, cx);
+            }
+            Typed::Carried(command, rest) => {
+                let remainder = if command == Command::Goal { "" } else { rest };
+                self.hold(remainder.to_owned(), cx);
                 cx.queue(Ask::Run(command));
             }
-            Typed::Carried(Does::Handoff, "") if !cx.model().draft().carries() => cx.queue(Ask::Handoff),
-            Typed::Carried(Does::Handoff, _) => cx.note("Use /handoff on its own, without attachments".to_owned()),
-            Typed::Carried(Does::SideChat, rest) => self.side_chat(rest, cx),
-            Typed::Carried(Does::Usage, rest) => {
-                self.hold(rest.to_owned(), cx);
-                cx.cover(DialogKind::Usage);
-            }
-            Typed::Carried(Does::Goal, "") => cx.note("Write a goal after /goal".to_owned()),
-            Typed::Carried(Does::Goal, _) => return false,
         }
         true
+    }
+
+    fn directive(command: Command, words: &str, from_box: bool, cx: &mut dyn Context) {
+        let text = match command {
+            Command::Handoff => crate::handoff::REQUEST.to_owned(),
+            Command::Compact => "/compact".to_owned(),
+            Command::Goal => format!("/goal {words}"),
+            _ => unreachable!(),
+        };
+        cx.queue(Ask::Directive { thread: cx.model().shown(), command, text, from_box });
     }
 
     /// The box holds `text` in place of what it held, as though typed.
@@ -408,11 +418,13 @@ impl MessageBox {
         cx.queue(Ask::Typed);
     }
 
-    /// A side chat beside the thread shown, `text` and what the box carries its first message.
-    fn side_chat(&mut self, text: &str, cx: &mut dyn Context) {
-        let model = cx.model();
-        let Some(parent) = model.shown().filter(|_| side_chats(&model)) else { return };
-        match cx.daemons().side_chat(parent, text) {
+    fn side_chat(&mut self, first: Option<&str>, cx: &mut dyn Context) {
+        let Some(parent) = cx.model().shown() else { return };
+        let opened = match first {
+            Some(text) => cx.daemons().side_chat(parent, text),
+            None => cx.daemons().open_side_chat(parent),
+        };
+        match opened {
             Ok(Some(ticket)) => {
                 self.side_chats.push((ticket, parent));
                 cx.queue(Ask::Hear(ticket, Some(parent.machine)));
@@ -420,7 +432,9 @@ impl MessageBox {
             Ok(None) => return cx.note("Cannot start a side chat: the daemon cannot be reached.".to_owned()),
             Err(error) => return cx.note(format!("Not started, as the system gave nothing to name it by: {error}.")),
         }
-        self.show_draft(cx);
+        if first.is_some() {
+            self.show_draft(cx);
+        }
     }
 
     /// The box shows what the library holds for it.
@@ -450,18 +464,27 @@ impl Feature for MessageBox {
             | Command::SendAndNew
             | Command::Image
             | Command::OpenImage
-            | Command::SideChat
                 if !seen =>
             {
                 false
             }
-            Command::Queue => takes() && !editing(),
-            Command::SendNow | Command::EditQueued => takes(),
+            Command::Queue => {
+                takes()
+                    && !editing()
+                    && (typed_any() || model.thread_shown().is_some_and(|thread| thread.holds_queue()))
+            }
+            Command::SendNow | Command::EditQueued => {
+                takes()
+                    && model.thread_shown().is_some_and(|thread| {
+                        (command == Command::EditQueued || thread.running_turn.is_some())
+                            && thread.waiting.iter().any(|item| thread.users_waiting(item.id))
+                    })
+            }
             Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
             Command::SendAndNew => takes() && !editing() && typed_any(),
             Command::Image => self.attaching(editing()),
             Command::OpenImage => Tray::has_images(&model.draft()),
-            Command::SideChat => side_chats(model),
+            command if slash::name(command).is_some() => slash::reason(command, model).is_none(),
             Command::NewLocal => model.shown().is_some(),
             _ => false,
         }
@@ -485,10 +508,11 @@ impl Feature for MessageBox {
             Command::Image => attach::clip(app, cx.model().page()),
             Command::OpenImage => self.tray.enlarge(app, &cx.model().draft(), None, cx),
             Command::NewLocal => cx.queue(Ask::NewHere),
-            Command::SideChat => {
-                let text = self.text();
-                self.side_chat(&text, cx);
-            }
+            Command::SideChat => self.side_chat(None, cx),
+            Command::Usage => cx.cover(DialogKind::Usage),
+            Command::RenameCurrent => cx.cover(DialogKind::Rename),
+            Command::Goal => cx.cover(DialogKind::Goal),
+            Command::Compact | Command::Handoff => Self::directive(command, "", false, cx),
             _ => {}
         }
     }
@@ -537,41 +561,22 @@ pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn 
 /// What the menu opens on as the page stands: its machine, folder, and agent, and what the page allows of the commands
 /// that are Lithium's own. `None` while the thread shown is not yet held.
 fn menu_context(model: &Model) -> Option<menu::MenuContext> {
-    let (machine, chooses) = (model.on(), model.selection().is_some());
-    let page = menu::MenuContext { machine, chooses, ..Default::default() };
-    if model.shown().is_none() {
-        let (agent, folder) = (model.agent(), model.unsent().new_thread().working_folder().to_owned());
-        return Some(menu::MenuContext { agent, folder, ..page });
-    }
-    let thread = model.thread_shown()?;
-    let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
-    let compacts = at_rest && !thread.items.is_empty();
-    let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-    let (renames, side_chats) = (true, side_chats(model));
-    let handoff = thread.running_turn.is_none()
-        && !thread.items.is_empty()
-        && thread.waiting.is_empty()
-        && model.reachable()
-        && model.allows(Action::Send)
-        && model.shown().is_some_and(|id| !model.unsettled(id) && !model.rewinding(id));
-    Some(menu::MenuContext { agent, folder, renames, compacts, side_chats, handoff, ..page })
-}
-
-/// Whether a side chat can start beside the thread shown.
-pub fn side_chats(model: &Model) -> bool {
-    model.reachable() && !model.unsent().starting() && model.allows(Action::SideChat)
+    let machine = model.on();
+    let commands = slash::OWN
+        .iter()
+        .map(|own| own.command)
+        .filter(|&command| slash::unavailable(command, model).is_none())
+        .collect();
+    let folder = match model.shown() {
+        Some(_) => model.thread_shown()?.folder.clone(),
+        None => model.unsent().new_thread().working_folder().to_owned(),
+    };
+    Some(menu::MenuContext { machine, commands, folder, agent: model.agent() })
 }
 
 /// Whether the page shows a new thread that can be started, placed and not yet sent.
 fn to_start(model: &Model) -> bool {
     model.shown().is_none() && !model.unsent().starting() && !model.unsent().new_thread().folder.is_empty()
-}
-
-/// What the message comes to by its first word, as the page stands and with the agent's commands as last told.
-pub fn typed<'t>(text: &'t str, model: &Model) -> Typed<'t> {
-    let context = menu_context(model);
-    let listed = context.as_ref().and_then(|context| model.commands(&context.folder_at(), context.agent.as_deref()?));
-    slash::typed(text, context.as_ref(), listed)
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! stays in the box.
 
 mod arrange;
+mod palette;
 mod reopen;
 
 use crate::agents::{self, Agent, Lineage};
@@ -205,6 +206,7 @@ pub fn build(
             homing,
             welcome,
             cover: Cover::default(),
+            searched: None,
             wanted: None,
             onward: None,
             daemons,
@@ -590,10 +592,10 @@ const DELETED: &str = "this conversation was deleted";
 const REWIND_DROPPED: &str = "The link to the daemon dropped before it said whether the thread was rewound, so your \
                               prompt is back in the box; look at the thread before sending it again.";
 
-const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon showed it took what is back in the box. \
-                       The daemon may or may not have it, so look before sending it again.";
+const GAVE_UP: &str = "The connection dropped before the send was confirmed. The daemon may or may not have it, so check the thread before trying again.";
 
 struct Screen {
+    searched: Option<palette::SearchTarget>,
     page: Page,
     homing: bool,
     welcome: bool,
@@ -1744,6 +1746,9 @@ impl Screen {
                 Ask::Hear(ticket, machine) => {
                     self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
                 }
+                Ask::Run(command) if matches!(from, Instance::Dialog(DialogKind::Search)) => {
+                    self.run_searched(app, command);
+                }
                 Ask::Run(command) => {
                     let anywhere = keys::entry_of(command).place == CommandPlace::Anywhere;
                     if !self.stack().panes_have_the_screen() && !anywhere {
@@ -1791,8 +1796,29 @@ impl Screen {
                     self.note(said);
                     self.marks.page(app);
                 }
-                Ask::Handoff => self.request_handoff(app),
-                Ask::Start { then_new } => self.start_new(app, then_new),
+                Ask::Directive { thread, command, text, from_box } => {
+                    if thread != self.shown_id() {
+                        self.note("The thread changed. Choose the action again.".to_owned());
+                    } else if let Some(reason) = crate::slash::reason(command, &self.model()) {
+                        self.note(reason.to_owned());
+                    } else if let Some(id) = thread {
+                        match self.daemons.send_command(id, text) {
+                            Ok(sent) => {
+                                if command == Command::Handoff {
+                                    self.handoffs.insert(id, sent);
+                                }
+                                if from_box {
+                                    self.clear_command(app);
+                                }
+                            }
+                            Err(error) => self.note(format!("Cannot send the command: {error}")),
+                        }
+                    } else {
+                        self.start_new(app, false, Some((text, from_box)));
+                    }
+                    self.marks.page(app);
+                }
+                Ask::Start { then_new } => self.start_new(app, then_new, None),
                 Ask::UseProject => self.use_project(),
                 Ask::ClearNotes => self.page.notes.clear(),
                 Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
@@ -1856,6 +1882,12 @@ impl Screen {
         self.reopen_due(app);
         self.daemons.show(self.shown());
         self.views_catch_up(app);
+        if self.stack().dialog() == Some(DialogKind::Search) {
+            let reason = crate::slash::reason(Command::Compact, &self.model());
+            if self.dialogs.borrow_mut().search.compact_availability(reason) {
+                self.marks.over(app);
+            }
+        }
     }
 
     /// Each view draws again what moved of what it draws from.
@@ -2794,16 +2826,10 @@ impl Screen {
         }
     }
 
-    fn request_handoff(&mut self, app: &App) {
-        let Some(id) = self.shown_id() else { return };
-        match self.daemons.request_briefing(id, crate::handoff::REQUEST.to_owned()) {
-            Ok(request) => {
-                self.handoffs.insert(id, request);
-                self.empty_box(app);
-            }
-            Err(error) => self.note(format!("Cannot request a briefing: {error}")),
-        }
-        self.marks.page(app);
+    fn clear_command(&mut self, app: &App) {
+        self.daemons.type_into(self.page.draft_of(self.on), String::new());
+        self.page.message_box.message.set_text("");
+        self.follow_menu(app, false);
     }
 
     fn finish_handoffs(&mut self, app: &App) {
@@ -4367,13 +4393,18 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// The library put the message back in the thread's box.
+    fn send_notice(&self, of: DraftOf, why: &str) -> String {
+        match crate::thread_edit::refused_goal(self.daemons.refused_action(of)) {
+            Some(_) => format!("{why} Reopen Goal to recover the objective."),
+            None => why.to_owned(),
+        }
+    }
+
+    /// The library restores messages sent from the box, leaving independent actions out of the draft.
     fn not_kept(&mut self, app: &App, id: ThreadAt, reason: &str) {
         self.show_draft(app, DraftOf::Thread(id));
-        self.tell(
-            id,
-            &format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason)),
-        );
+        let why = format!("The daemon could not keep the send: {}", shown_reason(app, reason));
+        self.tell(id, &self.send_notice(DraftOf::Thread(id), &why));
         self.marks.page(app);
     }
 
@@ -4410,7 +4441,7 @@ impl Screen {
             return;
         }
         self.show_page_draft(app);
-        self.note(note);
+        self.note(self.send_notice(DraftOf::New, &note));
         self.marks.page(app);
     }
 
@@ -4418,7 +4449,7 @@ impl Screen {
     /// good.
     fn given_back(&mut self, app: &App, id: ThreadAt) {
         self.show_draft(app, DraftOf::Thread(id));
-        self.tell(id, GAVE_UP);
+        self.tell(id, &self.send_notice(DraftOf::Thread(id), GAVE_UP));
         self.marks.page(app);
     }
 
@@ -4432,7 +4463,7 @@ impl Screen {
     }
 
     /// The new thread the page shows starts, with what its box holds as its first message.
-    fn start_new(&mut self, app: &App, then_new: bool) {
+    fn start_new(&mut self, app: &App, then_new: bool, directive: Option<(String, bool)>) {
         if self.model().needs_provider() {
             return self.providers(app, self.on, false);
         }
@@ -4443,10 +4474,18 @@ impl Screen {
         let alone = self.alone();
         let Some(new) = self.page.shown.new_mut() else { return };
         // The library asks again of the next connection where this one ends first.
-        match self.daemons.start(self.on, alone).map(|()| new.start(then_new)) {
+        let (started, clear) = match directive {
+            Some((text, from_box)) => (self.daemons.start_command(self.on, alone, text), Some(from_box)),
+            None => (self.daemons.start(self.on, alone), None),
+        };
+        match started.map(|()| new.start(then_new)) {
             Ok(()) => {
                 self.use_project();
-                self.empty_box(app);
+                match clear {
+                    None => self.empty_box(app),
+                    Some(true) => self.clear_command(app),
+                    Some(false) => {}
+                }
                 self.page.notes.clear();
                 self.marks.panes(app);
             }
@@ -4651,7 +4690,10 @@ impl Screen {
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (offered, from) = match which {
             DialogKind::Keys => (Vec::new(), Some(self.keys_here())),
-            _ => (self.palette_commands(app), None),
+            _ => {
+                self.searched = Some(self.search_target(app));
+                (self.palette_commands(app), None)
+            }
         };
         let settings = self.works(app, Command::Settings);
         let focused = app.focused();
@@ -4695,28 +4737,6 @@ impl Screen {
             PageContents::Thread(conversation) => conversation.borrow().answer_hints(),
             PageContents::New(_) => Vec::new(),
         }
-    }
-
-    fn palette_commands(&self, app: &App) -> Vec<search::OfferedCommand> {
-        let place = self.stack().place();
-        let works = |command| self.works(app, command);
-        let bindings = self.keys.borrow();
-        let offered = keys::COMMANDS.iter().filter(|entry| entry.offered(place) && works(entry.command));
-        let offered = offered.map(|entry| search::OfferedCommand {
-            command: entry.command,
-            title: self.command_title(app, entry.command),
-            key: bindings.key_of(entry.command, works).filter(|_| entry.place.holds(place)),
-        });
-        offered.collect()
-    }
-
-    fn command_title(&self, app: &App, command: Command) -> &'static str {
-        let entry = keys::entry_of(command);
-        if entry.owner == Owner::Shell {
-            return self.shell_title(command);
-        }
-        let title = self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
-        title.unwrap_or(entry.title)
     }
 
     /// The palette or the keys view goes, and what it went over shows again as it was.
@@ -4917,6 +4937,9 @@ impl Context for Screen {
 }
 
 impl DialogSurroundings for Screen {
+    fn start_waits(&self, app: &App) -> Option<String> {
+        self.start_waits(app)
+    }
     fn on(&self) -> Machine {
         self.on
     }
@@ -7914,11 +7937,7 @@ mod tests {
         );
     }
 
-    /// A side chat beside the thread shown, with the keys, whose first message waits.
-    fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-        let (app, sent) = screen_of_height(30);
-        app.type_text("Which file is it?");
-        app.press("ctrl+alt+a");
+    fn side_chat_opened(app: &TestApp) {
         let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
         let side_chat = Thread {
             id: ThreadId(2),
@@ -7931,7 +7950,96 @@ mod tests {
             ..earlier()
         };
         app.proxy().send(thread_given(side_chat)).unwrap();
+        settled(app);
+    }
+
+    #[test]
+    fn a_late_command_list_cannot_switch_a_marked_side_question_to_a_handoff() {
+        let (app, sent) = screen_of_height(30);
+        app.type_text("/");
+        app.press("up");
+        let commands = vec![lithium_protocol::Command { name: "compact".into(), description: None, hint: None }];
+        app.proxy()
+            .send(replying(
+                |asked| matches!(asked, ClientMessage::Commands(_)),
+                Ok(lithium_protocol::CommandList::Listed { commands, skills: vec![] }),
+            ))
+            .unwrap();
         settled(&app);
+        app.press("enter");
+        app.type_text("Which file?");
+        app.press("enter");
+
+        let requests = sent.borrow();
+        assert!(requests.iter().any(|msg| matches!(msg, ClientMessage::SideChat(_))), "{requests:?}");
+        assert!(!requests.iter().any(|msg| matches!(msg, ClientMessage::Send(_))), "{requests:?}");
+    }
+
+    #[test]
+    fn opening_a_side_chat_keeps_the_draft_and_its_file_in_the_parent() {
+        let (app, sent) = screen_of_height(30);
+        let directory = TestDirectory::new("side-parent");
+        let file = directory.0.join("notes.txt");
+        std::fs::write(&file, "For the parent").unwrap();
+        app.paste(&file.display().to_string());
+        app.type_text("Continue");
+        app.press("ctrl+alt+a");
+        side_chat_opened(&app);
+        app.type_text("An aside");
+        app.press("enter");
+        app.press("alt+o");
+        app.press("enter");
+        let sent = sent.borrow();
+        let deliveries: Vec<_> = sent
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Send(send) => Some((send.thread, send.text.as_str(), &send.attachments[..])),
+                _ => None,
+            })
+            .collect();
+        let [(ThreadId(2), "An aside", []), (THREAD, "Continue", [attachment])] = deliveries.as_slice() else {
+            panic!("{deliveries:?}");
+        };
+        assert_eq!(attachment.bytes.0, b"For the parent");
+    }
+
+    #[test]
+    fn a_refused_palette_action_leaves_the_message_and_its_file_for_the_next_send() {
+        let (app, sent) = screen_of_height(30);
+        let directory = TestDirectory::new("handoff-draft");
+        let file = directory.0.join("notes.txt");
+        std::fs::write(&file, "Draft notes").unwrap();
+        app.paste(&file.display().to_string());
+        app.type_text("Continue");
+        app.press("alt+k");
+        app.type_text(">handoff");
+        app.press("enter");
+        let request =
+            request_of(|asked| matches!(asked, ClientMessage::Send(sent) if sent.text == crate::handoff::REQUEST));
+        app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::refused("Agent unavailable")))).unwrap();
+        settled(&app);
+        app.press("enter");
+
+        let sent = sent.borrow();
+        let deliveries: Vec<_> = sent
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Send(send) => Some((send.text.as_str(), &send.attachments[..])),
+                _ => None,
+            })
+            .collect();
+        let [(crate::handoff::REQUEST, []), ("Continue", [attachment])] = deliveries.as_slice() else {
+            panic!("{deliveries:?}");
+        };
+        assert_eq!(attachment.bytes.0, b"Draft notes");
+    }
+
+    /// A side chat beside the thread shown, with the keys, whose first message waits.
+    fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+        let (app, sent) = screen_of_height(30);
+        app.type_text("/side Which file is it?");
+        app.press("enter");
+        side_chat_opened(&app);
         let first = sent.borrow().iter().find_map(|message| match message {
             ClientMessage::Send(request::Send { thread: ThreadId(2), send_id, .. }) => Some(*send_id),
             _ => None,
@@ -8068,8 +8176,8 @@ mod tests {
     #[test]
     fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_closes_for_good() {
         let (app, sent) = screen_of_height(30);
-        app.type_text("Which file is it?");
-        app.press("ctrl+alt+a");
+        app.type_text("/side Which file is it?");
+        app.press("enter");
         let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
         let side_chat = Thread {
             id: ThreadId(2),

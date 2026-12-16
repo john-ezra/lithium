@@ -18,7 +18,7 @@ use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
 use crate::list::{ThreadStanding, branch_shown, running_badge, standing_word};
 use crate::menu::{self, Then};
-use crate::message_box::{self, MessageBox, SendMode};
+use crate::message_box::{MessageBox, SendMode};
 use crate::recall::Direction;
 use crate::search::capitalized;
 use crate::shown::{LeavePermit, PageContents, Shown};
@@ -1338,7 +1338,7 @@ impl Page {
         let cx = around.by(Part::MessageBox);
         // As T3 Code lets a side chat command win over a request that would take the words as its answer, so do all the
         // commands Lithium takes.
-        let taken = || message_box::typed(&self.message_box.text(), &cx.model()).taken();
+        let taken = || crate::slash::typed(&self.message_box.text(), &cx.model()).taken();
         if key.matches("enter") && self.editing().is_none() && taken() {
             self.message_box.send(SendMode::Steering, cx);
             return feature::Keyed::Took;

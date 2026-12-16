@@ -91,7 +91,10 @@ impl Screen {
 
     /// As the screen is built, before anything is typed in it.
     pub(super) fn take_up(&mut self, app: &App, left: Left) {
-        let Left { version, explicit_draft, parked, notes, untaken, .. } = left;
+        let Left { version, explicit_draft, parked, notes, mut untaken, .. } = left;
+        untaken.identify_commands(|text| {
+            text == crate::handoff::REQUEST || text == "/compact" || text.starts_with("/goal ")
+        });
         self.daemons.take_up(untaken);
         for parked in parked.into_iter().filter_map(|draft| draft.parked(&self.machines)) {
             self.list.park(parked);

@@ -105,7 +105,9 @@ Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboa
 
 Use `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` to switch between projects shown in the sidebar and `Alt+PageUp` and `Alt+PageDown` to switch threads within a project. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
 
-`Alt+K` searches thread titles across machines and shows available commands. `Alt+/` or `F1` shows [all keys](docs/TECHNICAL.md#keys).
+Press `Alt+K` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. `F1` or `Alt+/` shows [the keys for the current view](docs/TECHNICAL.md#keys).
+
+In the message box, type `/` to direct the conversation, `$` to use an agent skill or `@` to find a file. Try `/model` to open the same picker as `Alt+M`. Use `/side How does this work?` to ask a question in a side chat. To start an empty side chat and leave your draft in place, press `Ctrl+Alt+A` or choose **Start a side chat** in search.
 
 `Ctrl+C` closes the interface. Your agents keep working, but unsent drafts are discarded. Run `lithium` again and press `Alt+L` to return to a conversation.
 

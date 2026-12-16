@@ -40,6 +40,16 @@ struct Starting {
 }
 
 impl Untaken {
+    /// Let the interface recognize its standalone actions in the messages carried across an update.
+    pub fn identify_commands(&mut self, is_command: impl Fn(&str) -> bool) {
+        for sent in self.threads.iter_mut().flat_map(|thread| &mut thread.sent) {
+            sent.command = sent.files.is_empty() && sent.contexts.is_empty() && is_command(&sent.text);
+        }
+        if let Some(Starting { start, .. }) = &mut self.starting {
+            start.command = start.files.is_empty() && start.contexts.is_empty() && is_command(&start.first);
+        }
+    }
+
     /// Of the new thread the page showed, where it showed one.
     pub fn new_folder(&self) -> Option<&str> {
         self.new.as_ref().map(|(new, _)| new.folder.as_str())
