@@ -207,3 +207,28 @@ async fn a_case_only_move_keeps_the_previous_copy_and_never_hides_the_new_one() 
         assert_eq!(fs::read_to_string(receiver.join("skills/review/SKILL.md")).unwrap(), "second");
     }
 }
+
+#[tokio::test]
+async fn a_replacement_library_inherits_neither_permission_to_share_nor_history() {
+    let (desk, laptop, _) = paired().await;
+    let original = desk.create_library().await.join("AGENTS.md");
+    let root = laptop.create_library().await;
+    fs::write(&original, "shared").unwrap();
+    desk.share(SkillSelection::All).await;
+    laptop.share(SkillSelection::All).await;
+    laptop.sync("Mac mini").await;
+    fs::rename(&root, root.with_file_name("moved")).unwrap();
+    fs::create_dir(&root).unwrap();
+    let independent = root.join("AGENTS.md");
+    fs::write(&independent, "independent").unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(root.join("docs/unrelated.md"), "private").unwrap();
+    laptop.sync("Mac mini").await;
+    assert!(!original.with_file_name("docs").join("unrelated.md").exists());
+    laptop.configure(Configure::Disconnect).await;
+    laptop.configure(Configure::Use(root.display().to_string())).await;
+    laptop.share(SkillSelection::All).await;
+    laptop.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(original).unwrap(), "shared");
+    assert_eq!(fs::read_to_string(independent).unwrap(), "independent");
+}

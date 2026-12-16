@@ -64,6 +64,14 @@ fn relative(name: &str) -> bool {
     name.split('/').all(component)
 }
 
+// A rename keeps the same history. A different library at the old path starts its own.
+// Include creation time where available because filesystems can reuse inode numbers.
+pub(super) fn library_id(root: &Path) -> io::Result<String> {
+    let meta = root.symlink_metadata()?;
+    let created = meta.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    Ok(format!("{:x}-{:x}-{:x}", meta.dev(), meta.ino(), created.map_or(0, |time| time.as_nanos())))
+}
+
 impl Settings {
     pub(super) fn permits(&self, unit: &str) -> bool {
         match unit {
@@ -114,7 +122,7 @@ impl Settings {
     }
 
     pub(in crate::machines::configuration) fn peer_stamp(&self, home: &Path) -> io::Result<ContentHash> {
-        let root = self.source.as_deref().ok_or_else(invalid)?;
+        let (root, _) = self.approved_library()?;
         let mut hash = Sha256::new();
         for unit in self.units(root, home)?.into_iter().filter(|u| self.permits(u)) {
             let mut pending = vec![root.join(self.local_name(&unit))];

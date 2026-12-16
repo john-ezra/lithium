@@ -14,11 +14,16 @@ use lithium_protocol::encode;
 use lithium_protocol::machines::MachineKind;
 use record::{Record, Revision, Version};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Approval {
+    library: String,
+    plan: PeerPlan,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Profile {
@@ -134,10 +139,27 @@ impl Settings {
     }
 
     pub(super) fn includes_skill(&self, name: &str) -> bool {
-        self.peers.as_ref().is_none_or(|plan| plan.skills.includes(name))
+        self.peers.as_ref().is_none_or(|approval| approval.plan.skills.includes(name))
     }
 
-    pub(super) fn approve_peers(&self, folder: &str, instructions: &Option<String>, home: &Path) -> io::Result<()> {
+    fn approved_library(&self) -> io::Result<(&Path, &str)> {
+        let root = self.source.as_deref().ok_or_else(|| io::Error::other("Choose a library."))?;
+        let approval = self.peers.as_ref().ok_or_else(|| io::Error::other("Approve peer updates."))?;
+        if files::library_id(root)? != approval.library {
+            return Err(io::Error::other(
+                "Library replaced. Stop peer updates and review the new folder before restarting.",
+            ));
+        }
+        Ok((root, &approval.library))
+    }
+
+    pub(super) fn approve_peers(
+        &self,
+        folder: &str,
+        instructions: &Option<String>,
+        plan: PeerPlan,
+        home: &Path,
+    ) -> io::Result<Approval> {
         if self.source.as_deref() != Some(Path::new(folder)) || &self.instructions != instructions {
             return Err(io::Error::other("The library changed. Refresh and review it again."));
         }
@@ -149,7 +171,7 @@ impl Settings {
             return Err(io::Error::other("Choose the library folder again."));
         }
         source::inspect(&path, home)?;
-        Ok(())
+        Ok(Approval { library: files::library_id(&path)?, plan })
     }
 }
 
@@ -227,7 +249,7 @@ impl Configuration {
             Some(_) => "Current",
         };
         Some(Box::new(PeerUpdates {
-            plan: settings.peers.clone(),
+            plan: settings.peers.as_ref().map(|approval| approval.plan.clone()),
             worker: machines.standing().kind == MachineKind::Worker,
             status: status.to_owned(),
             issues: round.issues,
@@ -236,7 +258,8 @@ impl Configuration {
     }
 
     fn round(&self, settings: &Settings, machines: &Machines, roster: &Roster, mut remote: Packet) -> Round {
-        let Some(mut plan) = settings.peers.clone() else { return Round::default() };
+        let Some(approval) = &settings.peers else { return Round::default() };
+        let mut plan = approval.plan.clone();
         plan.receive_only |= machines.standing().kind == MachineKind::Worker;
         let mut profile = Profile {
             plan,
@@ -266,10 +289,8 @@ impl Configuration {
         let mut result = Round::default();
         let editor = !profile.plan.receive_only;
         let key = read_key(&machines.directory)?.ok_or_else(|| io::Error::other("Missing pairing identity."))?.public();
-        let root = settings.source.as_deref().ok_or_else(|| io::Error::other("Choose a library."))?;
-        let archive = self.file.with_file_name("library-peers").join(
-            lithium_protocol::ContentHash(Sha256::digest(root.as_os_str().as_encoded_bytes()).into()).to_string(),
-        );
+        let (root, library) = settings.approved_library()?;
+        let archive = self.file.with_file_name("library-peers").join(library);
         let paths = source::NativePaths::at(root)?;
         let local = settings.units(root, self.home.path())?;
         let mut units = local.clone();

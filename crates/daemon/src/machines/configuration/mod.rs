@@ -37,7 +37,7 @@ struct Settings {
     #[serde(default)]
     destinations: BTreeMap<PublicKey, Destination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    peers: Option<lithium_protocol::configuration::PeerPlan>,
+    peers: Option<peers::Approval>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     peer_plans: BTreeMap<PublicKey, lithium_protocol::configuration::PeerPlan>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -121,10 +121,9 @@ impl Configuration {
         }
         match action {
             Configure::Peers { folder, instructions, plan } => {
-                if plan.is_some() {
-                    settings.approve_peers(&folder, &instructions, self.home.path())?;
-                }
-                settings.peers = plan;
+                settings.peers = plan
+                    .map(|plan| settings.approve_peers(&folder, &instructions, plan, self.home.path()))
+                    .transpose()?;
             }
             Configure::Share { machine, enabled } => {
                 if enabled && settings.peers.is_some() {
