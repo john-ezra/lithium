@@ -77,7 +77,8 @@ impl AgentSettings {
             let active = status.native_skills.get(&harness);
             let selection = active.map(|s| s.selection.clone()).unwrap_or_default();
             let folder = status.source.as_ref()?;
-            let instructions = active.map_or(folder.instructions.is_some(), |s| s.instructions.included);
+            let present = folder.instructions.as_ref().is_some_and(|name| folder.documents.contains(name));
+            let instructions = active.map_or(present, |s| s.instructions.included);
             let mut names = folder.skills.clone();
             if let SkillSelection::Selected(selected) = &selection {
                 names.extend(selected.iter().cloned());

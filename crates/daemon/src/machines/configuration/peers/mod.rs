@@ -164,7 +164,11 @@ impl Settings {
             return Err(io::Error::other("Choose the library folder again."));
         }
         let folder = source::inspect(&path, home)?;
-        if instructions.as_ref().is_some_and(|name| !folder.documents.contains(name)) {
+        if let Some(name) = instructions
+            && !folder.documents.contains(name)
+            && (self.approved_library().is_err()
+                || !path.join(name).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        {
             return Err(io::Error::other("Select a global file from the library."));
         }
         Ok(Approval { library: files::library_id(&path)?, plan })
@@ -381,14 +385,20 @@ impl Configuration {
                     return false;
                 }
                 profile.pending = true;
-                let replaces = record.versions(editor).iter().any(|v| w.hides(&v.package, &paths));
-                let reason = if replaces {
+                let versions = record.versions(editor);
+                // Once a deletion replaces the old version there is no file list
+                // left to match. Keep the protected package paused across refreshes.
+                let deleting = !versions.is_empty() && versions.iter().all(|v| v.package.deleted());
+                let replaces = versions.iter().any(|v| w.hides(&v.package, &paths));
+                let reason = if deleting {
+                    "Deletion paused. This skill contains external links"
+                } else if replaces {
                     "Update paused. A shared file became an external link"
                 } else {
                     "External links excluded"
                 };
                 result.issues.push(format!("{name} · {reason} · {}", w.external.join(", ")));
-                replaces
+                deleting || replaces
             });
             let placeholder = unit == INSTRUCTIONS
                 && settings.blank_instructions
@@ -424,7 +434,8 @@ impl Configuration {
             if editor && record.unpublished() && remote.profile.as_ref().is_none_or(|p| p.permits(&unit)) {
                 profile.pending = true;
             }
-            let offer_edits = editor && (working.is_some() && !held || record.deleting());
+            // Only a confirmed deletion may publish a draft when the working files are gone.
+            let offer_edits = editor && !held && (working.is_some() || record.deleting());
             if let Some(skill) = unit.strip_prefix(SKILL)
                 && record.versions(offer_edits).iter().any(|version| !version.package.deleted())
             {

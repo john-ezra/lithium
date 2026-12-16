@@ -189,7 +189,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     schedules.json       the scheduled tasks
     agent-configuration.json  the library, instructions, peer choices and native links managed here
     library-peers/       private revision records and copies of synchronized skills and documents
-    library-merges/      private review copies and unfinished manual merges
+    library-merges/      private review copies and unfinished proposals
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -249,13 +249,19 @@ A shared search path, another global file or override, an invalid skill or a pro
 
 To withdraw a link Lithium created, deselect the skill or the global file and apply the change. Changing the selected global file requires reviewing the switch on each harness. **Stop managing**, **Disconnect** and removing Lithium leave working links and files in place. Moving or manually deleting the source folder can break links or remove your files. To reconnect a moved library, choose **Change folder** and review the new paths.
 
-### Preview personal skills
+### Import personal skills
 
-Choose Import personal skills in Agent configuration, even before choosing a folder. Locations lists the personal skill directories on this machine. Open a skill to see each native path, any shared folder and the files that differ between versions. Refresh checks again. Esc goes back. The preview never imports, runs or shares a skill and saves no inventory.
+Choose **Import personal skills** under Agent configuration. Locations lists the personal skill directories on this machine. Open a skill and choose **Compare copies** to see shared folders, identical copies and the files that differ between versions. Refresh checks again. You can inspect skills before choosing a library, even with the providers disabled.
 
-Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. The preview works with providers disabled.
+Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`.
 
-The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. A link inside a skill that leads outside it leaves the comparison incomplete, as does an unreadable file.
+The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. An unreadable file or a link inside a skill that leads outside it blocks import of that copy.
+
+Choose a source version and the installations that should follow library edits. A path shared by two harnesses changes for both. Leave a path clear to keep using its current copy. If no library is connected, choose the default location, a new folder or an existing library. Setup adds the same missing files and folders as **Create a library**. Import never installs a global link. If **Peer updates** excludes a skill on this machine, you can copy it into the local library with all native paths left alone. Include it in the machine selection before adding any links. **Review import** shows where the package will go, which originals will move, and which native links will change, including additions under an existing **All skills** selection. Open **Package contents** for the file list. Esc backs out without changing files or registrations.
+
+**Apply import** copies and checks the complete package or reuses a matching library entry. A different entry at the destination blocks the import. If a file or link changed during review, refresh and review again. At each selected native path, Lithium swaps the original for a link without a gap in access. For an existing symbolic link, the original target folder stays in place. New links at standard, unshared paths join **Selected skills** unless the harness already uses **All skills**. Existing registrations and links at shared or custom paths stay manual. Deselecting a skill leaves those links in place.
+
+The review shows each original’s location in a hidden `.lithium-originals/` folder outside the harness search path. A saved relative link works again when returned to its original location. If an import stops, open **Import personal skills** again, select the same folder and review the remaining installations. Use an existing folder if the import already created it. Completed links keep working. An unfinished copy may remain under `skills/.lithium-import-*` and is ignored.
 
 ### Peer updates
 
@@ -273,7 +279,9 @@ While peer updates are on, Lithium checks local file metadata every three second
 
 Select a conflict under **Peer updates**. Open a changed file to compare its presence, size, execute permission and first differing line, or the content hash for binary files. **Decide later** leaves the local version in use, including after a restart. On an editable machine, choose **Keep local** or a numbered version to review the entire skill or document.
 
-For a full comparison, choose **Merge manually**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first surviving version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
+For a full comparison, choose **Prepare merge**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first surviving version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
+
+On an editable machine set to Both, **Ask an agent** opens a draft in the comparison folder. Choose your provider, check the permissions and edit the request before sending. This is a normal thread under **No project**. The agent works with copies and has the permissions you give that thread. Return to **Peer updates**, open the conflict and choose **Review merge** to check the proposal in `merged/`. You can edit it again or leave the conflict open.
 
 Choose **Accept resolution** to publish a version. Deletion requires separate confirmation. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Participating machines can receive the decision later through another peer.
 
@@ -283,7 +291,7 @@ When this volume treats two names as the same path, Lithium shows both names as 
 
 ### Removal and recovery
 
-To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path and confirm with Ctrl+Y. Any other key cancels. Links to a removed item can remain in place and work again after recovery.
+To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path and confirm with Ctrl+Y. Any other key cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
 
 If you move or remove a shared item outside Lithium, **Restore** puts a copy back on this machine. **Confirm deletion** asks whether to remove it from the group. Unpublished edits to a missing item stay here until you restore it. A missing library folder pauses updates. Neither disconnecting nor losing access to the folder authorizes a deletion.
 

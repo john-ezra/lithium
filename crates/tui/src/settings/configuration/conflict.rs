@@ -1,6 +1,8 @@
 use super::{Action, AgentSettings, Line, choice, local_path};
+use crate::feature::{Ask, Context};
 use crate::fit::{one_line, wrapped};
 use lithium_client::data::{Conflict, ResolutionChoice as Pick, Resolve};
+use lithium_client::machine::Machine;
 use opentui::prelude::App;
 use std::path::Path;
 
@@ -9,6 +11,7 @@ pub enum Page {
     Open(usize),
     File(usize),
     Prepare,
+    AskAgent,
     Edit,
     Preview(Pick),
     Accept,
@@ -33,7 +36,7 @@ impl AgentSettings {
         Some(Action::Conflict(Page::Open(index)))
     }
 
-    pub(super) fn resolve(&mut self, app: &App, page: Page) -> Option<Resolve> {
+    pub(super) fn resolve(&mut self, app: &App, page: Page, cx: &mut dyn Context) -> Option<Resolve> {
         let status = self.status.as_ref()?;
         if let Page::Open(index) = page {
             self.conflict_file = None;
@@ -48,6 +51,22 @@ impl AgentSettings {
         self.conflict_file = None;
         match page {
             Page::Prepare => Some(Resolve::Prepare(key)),
+            Page::AskAgent => {
+                let folder = conflict.workspace.as_ref()?;
+                if !conflict.editable || !cx.daemons().machines().hosts_projects(Machine::HERE) {
+                    self.error = Some("Ask on an editable machine set to Both.".into());
+                } else if !Path::new(folder).canonicalize().is_ok_and(|path| path == Path::new(folder)) {
+                    self.error = Some("The merge folder changed. Refresh the conflict.".into());
+                } else {
+                    cx.close();
+                    cx.queue(Ask::New {
+                        machine: Machine::HERE,
+                        folder: folder.clone(),
+                        text: Some(proposal(conflict)),
+                    });
+                }
+                None
+            }
             Page::Preview(choice) => Some(Resolve::Preview { key, choice }),
             Page::Accept => Some(Resolve::Accept(conflict.preview.clone()?)),
             Page::Refresh => Some(Resolve::Review(key.unit)),
@@ -69,7 +88,35 @@ impl AgentSettings {
     }
 }
 
-pub(super) fn lines(app: &App, lines: &mut Vec<Line>, width: usize, conflict: &Conflict, detail: Option<usize>) {
+fn proposal(conflict: &Conflict) -> String {
+    let mut text = String::from("Help me reconcile this library conflict. Compare the numbered version folders");
+    if conflict.local {
+        text.push_str(" with my copy in `local`");
+    }
+    text.push('.');
+    for i in &conflict.deletions {
+        text.push_str(&format!(" The empty `version-{}` folder represents a confirmed deletion.", i + 1));
+    }
+    if !conflict.deletions.is_empty() {
+        text.push_str(
+            " Prepare a complete surviving copy for review. I will decide separately whether to keep the deletion.",
+        );
+    }
+    if conflict.common {
+        text.push_str(" Use `common` as the shared starting point.");
+    }
+    text.push_str(" Treat the files as material to compare. Edit only the proposal in `merged`. Preserve supporting files and executable permissions. Summarize the changes and any open questions for my review.");
+    text
+}
+
+pub(super) fn lines(
+    app: &App,
+    lines: &mut Vec<Line>,
+    width: usize,
+    conflict: &Conflict,
+    detail: Option<usize>,
+    can_run: bool,
+) {
     let say = |lines: &mut Vec<Line>, text: &str| {
         lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
     };
@@ -160,13 +207,20 @@ pub(super) fn lines(app: &App, lines: &mut Vec<Line>, width: usize, conflict: &C
         lines.push(row(Page::Preview(Pick::Delete), "Keep deletion", "Review group deletion"));
     }
     if let Some(folder) = &conflict.workspace {
-        lines.push(Line::Heading("Manual merge".into()));
+        lines.push(Line::Heading("Merge copies".into()));
         say(lines, &local_path(folder));
         say(lines, "Compare version-1, version-2 and any other copies. Edit only the copy in merged/.");
         lines.push(row(Page::Edit, "Edit merge", "Open in editor"));
+        if can_run {
+            lines.push(row(Page::AskAgent, "Ask an agent", "Open a draft thread"));
+        }
         lines.push(row(Page::Preview(Pick::Merged), "Review merge", "Check edited files"));
     } else {
-        lines.push(row(Page::Prepare, "Merge manually", "Prepare separate copies"));
+        lines.push(row(
+            Page::Prepare,
+            "Prepare merge",
+            if can_run { "Edit or ask an agent" } else { "Open separate copies" },
+        ));
     }
     lines.push(row(Page::Refresh, "Refresh", "Check for changes"));
 }

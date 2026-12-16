@@ -1,3 +1,4 @@
+mod import;
 mod instructions;
 mod plan;
 mod replacement;

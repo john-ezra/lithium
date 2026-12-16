@@ -119,6 +119,59 @@ fn a_deselected_skill_stays_out_of_the_harness_when_the_package_returns() {
     assert!(!link.join("SKILL.md").exists());
 }
 
+fn preview_import(library: &Library, source: &str) -> lithium_protocol::configuration::ImportPlan {
+    use lithium_protocol::configuration::{Import, ImportChoice, ImportLibrary};
+    let skill = library.profiles.inventory().skills.remove(0);
+    let choice = ImportChoice {
+        library: Some(ImportLibrary::CreateAt(library.profiles.home.join("new").display().to_string())),
+        name: skill.name,
+        revision: skill.revision,
+        source: source.into(),
+        installations: ["~/.codex/skills/review".to_owned()].into(),
+    };
+    *Settings::default()
+        .import(&library.profiles, Import::Review(choice), &library.private, &mut Vec::new())
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn an_edit_to_a_supporting_file_invalidates_an_import_before_any_move() {
+    use lithium_protocol::configuration::Import;
+    let library = Library::new();
+    let profile = &library.profiles;
+    let native = profile.codex.join("skills/review");
+    fs::create_dir_all(&native).unwrap();
+    fs::write(native.join("SKILL.md"), "---\nname: review\ndescription: Check a change\n---\n").unwrap();
+    fs::write(native.join(".rules"), "old").unwrap();
+    let plan = preview_import(&library, "~/.codex/skills/review");
+    fs::write(native.join(".rules"), "new").unwrap();
+    let applied = Settings::default().import(profile, Import::Apply(plan), &library.private, &mut Vec::new());
+    assert!(applied.is_err());
+    assert!(!native.is_symlink() && !profile.home.join("new").exists());
+}
+
+#[test]
+fn importing_one_of_two_links_keeps_the_other_installation_independent() {
+    use lithium_protocol::configuration::Import;
+    let library = Library::new();
+    let profile = &library.profiles;
+    let original = profile.home.join("library/skills/review");
+    for root in [&profile.codex, &profile.claude] {
+        fs::create_dir_all(root.join("skills")).unwrap();
+        symlink(&original, root.join("skills/review")).unwrap();
+    }
+    let plan = preview_import(&library, "~/library/skills/review");
+    Settings::default().import(profile, Import::Apply(plan), &library.private, &mut Vec::new()).unwrap();
+    fs::write(profile.home.join("new/skills/review/SKILL.md"), "edited").unwrap();
+    assert_eq!(fs::read_to_string(profile.codex.join("skills/review/SKILL.md")).unwrap(), "edited");
+    assert_eq!(profile.claude.join("skills/review").canonicalize().unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(original.join("SKILL.md")).unwrap(),
+        "---\nname: review\ndescription: Review changes\n---\n"
+    );
+}
+
 #[test]
 fn the_machine_selection_limits_new_links_without_withdrawing_existing_ones() {
     let library = Library::new();

@@ -86,6 +86,14 @@ impl Machines {
     }
 }
 
+impl Settings {
+    fn select_library(&mut self, path: PathBuf, home: &Path, create: bool) -> io::Result<()> {
+        self.blank_instructions = create && source::create(&path, home)?;
+        self.source = Some(path);
+        Ok(())
+    }
+}
+
 impl Configuration {
     pub(super) fn new(home: &Home) -> Self {
         Self {
@@ -129,8 +137,8 @@ impl Configuration {
         let mut skill_preview = None;
         let mut conflict = None;
         let mut resolved = false;
-        let mut created_document = false;
-        let refresh = matches!(action, Configure::Status);
+        let mut import_preview = None;
+        let mut refresh = matches!(action, Configure::Status);
         match action {
             Configure::Delete(key) => {
                 let notice = self.removal(&settings, machines, roster, key, peers::Removal::Delete)?;
@@ -141,6 +149,11 @@ impl Configuration {
                 let notice = self.removal(&settings, machines, roster, key, peers::Removal::Restore(backup))?;
                 notices.push(notice.into());
                 resolved = true;
+            }
+            Configure::Import(request) => {
+                import_preview = settings.import(&Profiles::current()?, *request, self.home.path(), &mut notices)?;
+                selecting = before.source.is_none() && settings.source.is_some();
+                refresh = import_preview.is_none() && settings.peers.is_some();
             }
             Configure::Resolve(request) => {
                 conflict = self.resolve(&settings, machines, roster, *request)?;
@@ -159,12 +172,12 @@ impl Configuration {
             }
             Configure::CreateAt(input) => {
                 let path = source::resolve(&input, self.home.path())?;
-                created_document = source::create(&path, self.home.path())?;
-                settings.source = Some(path);
+                settings.select_library(path, self.home.path(), true)?;
                 selecting = true;
             }
             Configure::Use(input) => {
-                settings.source = Some(source::resolve(&input, self.home.path())?);
+                let path = source::resolve(&input, self.home.path())?;
+                settings.select_library(path, self.home.path(), false)?;
                 selecting = true;
             }
             Configure::Instructions(name) => settings.instructions = name,
@@ -201,20 +214,23 @@ impl Configuration {
                 } else if before.instructions != settings.instructions {
                     return Err(io::Error::other("Select a global file from the library."));
                 } else {
-                    notices.push(format!("{name} is missing. Check the source folder."));
+                    if settings.peers.is_some() {
+                        // Keep the approved filename available for selection changes
+                        // and recovery, even after a group deletion.
+                        folder.instructions = Some(name.clone());
+                    }
+                    notices.push(format!("The selected global file {name} is missing."));
                 }
             }
             source = Some(folder);
         }
-        if before.source != settings.source {
+        if before.source.is_some() && before.source != settings.source {
             settings.native_skills.clear();
         }
         if before.source != settings.source || before.instructions != settings.instructions {
             settings.peers = None;
         }
-        if selecting || before.instructions != settings.instructions {
-            settings.blank_instructions = created_document && settings.instructions.as_deref() == Some("AGENTS.md");
-        }
+        settings.blank_instructions &= settings.instructions.as_deref() == Some("AGENTS.md");
         let default_folder = match std::env::var_os("HOME") {
             Some(home) if Path::new(&home).join(".lithium") == self.home.path() => "~/.lithium".into(),
             _ => self.home.path().display().to_string(),
@@ -225,7 +241,8 @@ impl Configuration {
         let native_skills = settings.native_status(source.as_ref(), self.home.path());
         let peers = self.peer_updates(&settings, roster, machines, source.as_ref());
         let exchange = resolved || before.peers != settings.peers || refresh && peers.is_some();
-        let status = Status { conflict, native_skills, skill_preview, default_folder, source, notices, peers };
+        let status =
+            Status { conflict, native_skills, skill_preview, import_preview, default_folder, source, notices, peers };
         Ok((status, exchange))
     }
 }

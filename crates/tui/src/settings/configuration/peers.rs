@@ -255,7 +255,7 @@ impl AgentSettings {
             None => &status.conflict.as_ref()?.name,
         };
         let retention = if name.starts_with("skills/") {
-            "Keep a private recovery copy for 30 days."
+            "You can recover this skill for 30 days."
         } else {
             "This document has no recovery period."
         };

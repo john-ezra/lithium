@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Configure {
     Status,
     NativeSkills(Box<NativeSkills>),
+    Import(Box<Import>),
     Resolve(Box<Resolve>),
     Delete(ConflictKey),
     Restore { key: ConflictKey, backup: Option<usize> },
@@ -26,6 +27,7 @@ pub struct Configuration {
     pub notices: Vec<String>,
     pub native_skills: std::collections::BTreeMap<Harness, SkillPlan>,
     pub skill_preview: Option<Box<SkillPlan>>,
+    pub import_preview: Option<Box<ImportPlan>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,8 @@ pub struct SkillLocation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonalSkill {
     pub name: String,
+    #[serde(default)]
+    pub revision: String,
     pub versions: Vec<SkillVersion>,
     pub differences: Vec<SkillDifference>,
 }
@@ -76,6 +80,49 @@ pub struct SkillVersion {
 pub struct SkillFolder {
     pub directory: String,
     pub uses: Vec<SkillLocation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Import {
+    Review(ImportChoice),
+    Apply(ImportPlan),
+}
+
+/// Names refer to a specific personal inventory on this machine. An empty selection copies only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportChoice {
+    pub library: Option<ImportLibrary>,
+    pub name: String,
+    pub revision: String,
+    pub source: String,
+    pub installations: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportLibrary {
+    CreateAt(String),
+    Use(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportPlan {
+    pub choice: ImportChoice,
+    pub destination: String,
+    pub reuse: bool,
+    pub files: Vec<String>,
+    pub registrations: Vec<(SkillLocation, ImportChange)>,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportChange {
+    Leave,
+    Reuse,
+    Replace { backup: String, managed: bool },
+    Automatic,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

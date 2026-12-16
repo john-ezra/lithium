@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) struct Dispute {
     pub record: Record,
@@ -34,7 +34,20 @@ fn changed() -> io::Error {
     io::Error::other("The conflict or the files changed. Refresh and review again.")
 }
 
+const MERGES: &str = "library-merges";
+
+impl Machines {
+    pub(crate) fn is_library_merge(&self, folder: &str) -> bool {
+        let Some(parent) = Path::new(folder).parent() else { return false };
+        parent.ends_with(MERGES) && self.configuration.merge_directory().is_ok_and(|root| parent == root)
+    }
+}
+
 impl Configuration {
+    fn merge_directory(&self) -> io::Result<PathBuf> {
+        Ok(self.home.userdata().canonicalize()?.join(MERGES))
+    }
+
     pub(in crate::machines::configuration) fn resolve(
         &self,
         settings: &Settings,
@@ -70,7 +83,7 @@ impl Configuration {
             return Err(changed());
         }
         let key = ConflictKey { unit: unit.clone(), revision };
-        let folder = self.home.userdata().canonicalize()?.join("library-merges").join(revision.to_string());
+        let folder = self.merge_directory()?.join(revision.to_string());
         if source::projected(&folder)? != folder {
             return Err(io::Error::other("The merge folder points elsewhere."));
         }

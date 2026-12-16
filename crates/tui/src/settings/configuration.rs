@@ -60,7 +60,7 @@ impl AgentSettings {
                 request
             }
             Action::Conflict(page) => {
-                let Some(request) = self.resolve(app, page) else { return };
+                let Some(request) = self.resolve(app, page, cx) else { return };
                 Configure::Resolve(Box::new(request))
             }
             Action::Peers(edit) => {
@@ -71,7 +71,10 @@ impl AgentSettings {
                 let Some(action) = self.native(page) else { return };
                 Configure::NativeSkills(Box::new(action))
             }
-            Action::Preview(page) => return self.show(page, cx),
+            Action::Preview(page) => {
+                let Some(action) = self.show(page, cx) else { return };
+                Configure::Import(Box::new(action))
+            }
             Action::Refresh => Configure::Status,
             Action::Disconnect => Configure::Disconnect,
             Action::Create | Action::Use => {
@@ -87,6 +90,10 @@ impl AgentSettings {
             }
             Action::Submit => {
                 let Some(input) = self.input.take() else { return };
+                if let Some(preview) = &mut self.preview {
+                    preview.choose_library(input);
+                    return;
+                }
                 if input.creating { Configure::CreateAt(input.path) } else { Configure::Use(input.path) }
             }
             Action::Clear => Configure::Instructions(None),
@@ -154,9 +161,12 @@ impl AgentSettings {
         true
     }
 
-    pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize) {
+    pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize, can_run: bool) {
         if let Some(input) = &self.input {
-            let (heading, help) = if input.creating {
+            let (heading, help) = if self.preview.is_some() {
+                let heading = if input.creating { "Set up a library" } else { "Existing library" };
+                (heading, "Choose where to import. No files or settings will change until you approve.")
+            } else if input.creating {
                 (
                     "Create a library",
                     "Set up AGENTS.md and skills/ here, or enter another folder. Existing files stay in place.",
@@ -171,7 +181,7 @@ impl AgentSettings {
             return;
         }
         if let Some(preview) = &self.preview {
-            return preview.lines(app, lines, width);
+            return preview.lines(app, self.status.as_ref(), lines, width);
         }
         if self.pending.is_some() {
             lines.push(Line::Said("Reading configuration…".into()));
@@ -198,7 +208,7 @@ impl AgentSettings {
         };
         if let (Some(peers), Some(draft)) = (&status.peers, &self.peer_plan) {
             if let Some(review) = &status.conflict {
-                return conflict::lines(app, lines, width, review, self.conflict_file);
+                return conflict::lines(app, lines, width, review, self.conflict_file, can_run);
             }
             if self.managing_items {
                 return peers::present(app, lines, peers);
@@ -225,7 +235,8 @@ impl AgentSettings {
                     .map(Line::Said),
             );
         }
-        if folder.instructions.is_none() && !status.notices.is_empty() {
+        let present = folder.instructions.as_ref().is_some_and(|name| folder.documents.contains(name));
+        if !present && !status.notices.is_empty() {
             lines.push(choice(Action::Clear, "Clear selection", "Use skills alone", false));
         }
         if folder.documents.is_empty() {
@@ -240,7 +251,7 @@ impl AgentSettings {
                 chosen,
             ));
         }
-        if folder.instructions.is_some() {
+        if present {
             lines.push(choice(Action::Edit, "Edit global file", "Open in editor", false));
         } else if !folder.documents.is_empty() {
             lines.push(Line::Said("Choose one file to share across harnesses.".into()));

@@ -481,6 +481,12 @@ impl Daemon {
                 let project = self.scratch.project(&self.git, &self.projects).await?.0.id;
                 (project, own_folder(folder, first.unwrap_or_default(), send_id).await?, None)
             }
+            // A library comparison already has an isolated folder. Starting a
+            // conversation there must not add a permanent project per conflict.
+            false if self.machines.is_library_merge(&folder) => {
+                self.machines.standing().require_host()?;
+                (self.scratch.project(&self.git, &self.projects).await?.0.id, folder, None)
+            }
             false => (self.project_of(folder.clone()).await?, folder, worktree),
         };
         let own = alone.then(|| folder.clone());
