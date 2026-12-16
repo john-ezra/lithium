@@ -179,13 +179,15 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
 
 ```
 ~/.lithium/
+  AGENTS.md              the default global file when you set up a library here
+  skills/                one directory per personal skill
   userdata/              the state directory, private to the user
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
-    agent-configuration.json  the selected library, peer choices and native links managed here
+    agent-configuration.json  the library, instructions, peer choices and native links managed here
     library-peers/       private revision records and copies of synchronized skills and documents
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
@@ -222,13 +224,29 @@ A daemon run as a service takes these from the service, not from the shell, as [
 
 ## Agent configuration
 
-Open Settings (Alt+,) and choose Agent configuration. **Create a library** suggests `~/Documents/Lithium`. Press Enter to confirm or Ctrl+U to type a different location. Pick a new or empty folder outside Lithium’s private home. Lithium creates `AGENTS.md`, `skills/` and `docs/` there. Escape cancels without creating anything.
+By default, you manage your own files. Lithium uses whatever each harness discovers. To let Lithium manage links, open **Settings > Agent configuration** (Alt+,).
 
-**Use an existing folder** reads your library in place. Both options accept an absolute path or one starting with `~/`. Choosing a folder alone leaves native harnesses and other machines untouched. Your files stay available after removing Lithium.
+**Create a library** suggests `~/.lithium`, or the daemon’s `LITHIUM_HOME` if set. Press Enter to use it or Ctrl+U to enter another location. Setup adds `skills/`, `docs/` and a global `AGENTS.md` if needed. Existing files stay in place. For a different location, choose a new or empty folder or pick **Use an existing folder** to keep your current setup. Both accept absolute paths and `~/`.
 
-Choose a top-level Markdown file for shared instructions. Lithium initially selects `GLOBAL-AGENTS.md` if present, then `AGENTS.md` if present. Select the same file again to clear it. Edit instructions opens the selected file in your editor. Each skill lives in `skills/<name>/SKILL.md`. Select a skill to edit it. Refresh lists changes to the folder. The list skips hidden entries and symbolic links.
+Put each skill in `skills/<name>/` with its `SKILL.md`, scripts and supporting files. Keep the global file alongside `skills/`. Lithium recognizes `GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`. In a custom folder you can also select another top-level Markdown file. **Edit global file** and each skill row open your editor. Refresh checks for changes.
 
-To move the library, move the folder yourself and choose Change folder. If a link redirects the saved path, Lithium stops using it until you choose the new location or restore the original folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
+### Harness links
+
+Choose a harness. **All skills** includes future additions while the daemon runs and catches up at startup. **Selected skills** includes only the skills you pick. **Review changes** shows the proposed links for the global file and each skill together. Esc cancels. Choosing a folder or enabling a provider alone changes no harness files.
+
+| Harness | Global file | One link per skill under |
+| --- | --- | --- |
+| Codex | `~/.codex/AGENTS.md` | `~/.codex/skills/` |
+| Claude | `~/.claude/CLAUDE.md` | `~/.claude/skills/` |
+| Antigravity | `~/.gemini/GEMINI.md` | `~/.gemini/config/skills/` |
+
+The daemon respects absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. The links work in new sessions both inside Lithium and when you start a harness directly. Editing through any of them changes the shared source. Each harness still needs its own permissions and any programs a skill requires.
+
+**Apply changes** creates the links. A link already pointing to the right place stays as it is. For a different personal skill or global file, **Keep existing files** skips conflicts. **Replace conflicts** saves the originals in `.lithium-originals/` outside the native skills folder and replaces the reviewed entries with links. The review shows where to find the originals. Automatic additions never replace an existing entry.
+
+A shared search path, another global file or override, an invalid skill or a provider exclusion can block a link. Check the affected row, address the cause and refresh. Lithium leaves built-in, plugin and provider-synced skills in place.
+
+To withdraw a link Lithium created, deselect the skill or the global file and apply the change. Changing the selected global file requires reviewing the switch on each harness. **Stop managing**, **Disconnect** and removing Lithium leave working links and files in place. Moving or manually deleting the source folder can break links or remove your files. To reconnect a moved library, choose **Change folder** and review the new paths.
 
 ### Preview personal skills
 
@@ -238,19 +256,9 @@ Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `
 
 The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. A link inside a skill that leads outside it leaves the comparison incomplete, as does an unreadable file.
 
-### Use skills in Lithium and standalone sessions
-
-By default, you manage your own skills. Lithium uses the skills each harness already discovers. To let Lithium manage links for a harness, choose it under Native skills. **All skills** includes future additions while the daemon is running and catches up when it starts again. **Selected skills** includes only the packages you pick. Choose Review changes to see the library, the destination and each proposed link. Select a row for details. Escape goes back without applying changes.
-
-Apply changes links each available skill directory into the harness’s own personal skills folder. Antigravity uses `~/.gemini/config/skills`. Open a fresh session to use the native names in the composer. Edits to the library also affect standalone sessions. Each harness still needs its own permissions and any programs a skill requires.
-
-Lithium checks personal skill names and paths for conflicts. It checks Antigravity’s registrations in `skills.json` for shared paths and Codex’s skill exclusions in `config.toml` when linking Codex. A valid existing link stays in place. Review blocked items for a name collision, a disabled skill, an invalid manifest or a shared search path. Resolve the problem and review again. Apply available changes skips blocked items.
-
-To withdraw a link Lithium created, pick Selected skills, leave that skill out and apply the change. Links you created stay in place, so those skills may still be available. **Stop managing** leaves every link in place. Disconnecting the library or removing Lithium also leaves those links and the library intact. Moving the library can break existing links. Check their destinations before reconnecting.
-
 ### Peer updates
 
-On each participating machine, choose a library outside Lithium’s private home. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for this machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
+On each participating machine, use the default library or choose another folder. Only the selected global file, supporting documents in `docs/` and included skill packages travel. Private settings and other files in Lithium’s home stay on this machine. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for this machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
 
 A controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
 

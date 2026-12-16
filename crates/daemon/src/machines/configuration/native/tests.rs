@@ -18,13 +18,23 @@ impl Library {
         let package = library.join("skills/review");
         fs::create_dir_all(&package).unwrap();
         fs::write(package.join("SKILL.md"), "---\nname: review\ndescription: Review changes\n---\n").unwrap();
+        fs::write(library.join("AGENTS.md"), "Global instructions").unwrap();
+        fs::write(library.join("CLAUDE.md"), "Other instructions").unwrap();
         let folder = source::inspect(&library, &private).unwrap();
         let profiles = Profiles { codex: home.join(".codex"), claude: home.join(".claude"), home };
         Self { _temp: temp, profiles, private, folder }
     }
 
+    fn global(&self, settings: &Settings, included: bool) -> SkillPlan {
+        settings
+            .skill_plan(&self.profiles, &self.folder, &self.private, Harness::Codex, SkillSelection::All, included)
+            .unwrap()
+    }
+
     fn review(&self, settings: &Settings, selection: SkillSelection) -> SkillPlan {
-        settings.skill_plan(&self.profiles, &self.folder, &self.private, Harness::Codex, selection).unwrap()
+        let plan =
+            settings.skill_plan(&self.profiles, &self.folder, &self.private, Harness::Codex, selection, false).unwrap();
+        replacement::review(plan)
     }
 }
 
@@ -41,7 +51,7 @@ fn linking_a_skill_cannot_activate_another_harness_through_a_dangling_alias() {
         symlink(target, &link).unwrap();
         let mut settings = Settings::default();
         let plan = library.review(&settings, SkillSelection::All);
-        assert!(settings.install(&plan, false).is_empty());
+        assert!(settings.install(&plan, Install::Keep).is_empty());
         assert!(!link.exists(), "{path} now exposes an unselected skill");
         if target.ends_with("Skills") && !library.profiles.home.join("LIBRARY").exists() {
             assert!(library.profiles.codex.join("skills/review/SKILL.md").is_file());
@@ -56,14 +66,14 @@ fn deselection_preserves_a_user_replacement_even_when_it_points_to_the_same_pack
     let library = Library::new();
     let mut settings = Settings::default();
     let plan = library.review(&settings, SkillSelection::All);
-    assert!(settings.install(&plan, false).is_empty());
+    assert!(settings.install(&plan, Install::Keep).is_empty());
     let path = library.profiles.codex.join("skills/review");
     let target = fs::read_link(&path).unwrap();
     let other = path.with_file_name("replacement");
     symlink(&target, &other).unwrap();
     fs::rename(other, &path).unwrap();
     let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
-    assert!(settings.install(&plan, false).is_empty());
+    assert!(settings.install(&plan, Install::Keep).is_empty());
     assert_eq!(fs::read_link(&path).unwrap(), target);
 }
 
@@ -72,21 +82,21 @@ fn removing_a_skill_must_not_break_another_harness_that_uses_its_link() {
     let library = Library::new();
     let mut settings = Settings::default();
     let plan = library.review(&settings, SkillSelection::All);
-    assert!(settings.install(&plan, false).is_empty());
+    assert!(settings.install(&plan, Install::Keep).is_empty());
     let codex = library.profiles.codex.join("skills/review");
     let claude = library.profiles.claude.join("skills/review");
     fs::create_dir_all(claude.parent().unwrap()).unwrap();
     let other_case = codex.with_file_name("Review");
     symlink(if other_case.exists() { &other_case } else { &codex }, &claude).unwrap();
     let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
-    assert!(settings.install(&plan, false).is_empty());
+    assert!(settings.install(&plan, Install::Keep).is_empty());
     assert!(claude.join("SKILL.md").is_file());
     assert!(matches!(plan.changes["review"], SkillChange::Blocked(_)));
 
     fs::remove_file(&claude).unwrap();
     symlink(Path::new(&library.folder.path).join("skills/review"), &claude).unwrap();
     let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
-    assert!(settings.install(&plan, false).is_empty());
+    assert!(settings.install(&plan, Install::Keep).is_empty());
     assert!(!codex.is_symlink());
     assert!(claude.join("SKILL.md").is_file());
 }
@@ -96,7 +106,7 @@ fn a_deselected_skill_stays_out_of_the_harness_when_the_package_returns() {
     let mut library = Library::new();
     let mut settings = Settings::default();
     let plan = library.review(&settings, SkillSelection::All);
-    assert!(settings.install(&plan, false).is_empty());
+    assert!(settings.install(&plan, Install::Keep).is_empty());
     let root = PathBuf::from(&library.folder.path);
     let package = root.join("skills/review");
     let link = library.profiles.codex.join("skills/review");
@@ -104,7 +114,7 @@ fn a_deselected_skill_stays_out_of_the_harness_when_the_package_returns() {
     fs::rename(&package, root.join("aside")).unwrap();
     library.folder = source::inspect(&root, &library.private).unwrap();
     let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
-    assert!(settings.install(&plan, false).is_empty());
+    assert!(settings.install(&plan, Install::Keep).is_empty());
     fs::rename(root.join("aside"), package).unwrap();
     assert!(!link.join("SKILL.md").exists());
 }
@@ -114,15 +124,113 @@ fn the_machine_selection_limits_new_links_without_withdrawing_existing_ones() {
     let library = Library::new();
     let mut settings = Settings { source: Some(library.folder.path.clone().into()), ..Settings::default() };
     let link = library.profiles.codex.join("skills/review");
-    for (skills, automatic, linked) in [
-        (SkillSelection::Selected(Default::default()), false, false),
-        (SkillSelection::All, true, true),
-        (SkillSelection::Selected(Default::default()), true, true),
+    for (skills, mode, linked) in [
+        (SkillSelection::Selected(Default::default()), Install::Keep, false),
+        (SkillSelection::All, Install::Automatic, true),
+        (SkillSelection::Selected(Default::default()), Install::Automatic, true),
     ] {
         let plan = lithium_protocol::configuration::PeerPlan { skills, receive_only: false };
         settings.peers = Some(settings.approve_peers(&library.folder.path, &None, plan, &library.private).unwrap());
         let review = library.review(&settings, SkillSelection::All);
-        assert!(settings.install(&review, automatic).is_empty());
+        assert!(settings.install(&review, mode).is_empty());
         assert_eq!(link.join("SKILL.md").is_file(), linked);
     }
+}
+
+#[test]
+fn switching_documents_preserves_a_file_that_replaced_the_link_since_review() {
+    let library = Library::new();
+    let mut settings = Settings { instructions: Some("AGENTS.md".into()), ..Default::default() };
+    let first = library.global(&settings, true);
+    assert!(settings.install(&first, Install::Keep).is_empty());
+    settings.instructions = Some("CLAUDE.md".into());
+    let switch = library.global(&settings, true);
+    let native = library.profiles.codex.join("AGENTS.md");
+    fs::remove_file(&native).unwrap();
+    fs::write(&native, "my local edits").unwrap();
+
+    assert!(!settings.install(&switch, Install::Keep).is_empty());
+    assert_eq!(fs::read_to_string(native).unwrap(), "my local edits");
+}
+
+#[test]
+fn linking_codex_cannot_also_enable_an_unselected_harness() {
+    let library = Library::new();
+    fs::create_dir(&library.profiles.claude).unwrap();
+    let alias = library.profiles.claude.join("CLAUDE.md");
+    symlink("../.codex/AGENTS.md", &alias).unwrap();
+    let mut settings = Settings { instructions: Some("AGENTS.md".into()), ..Default::default() };
+    let plan = library.global(&settings, true);
+    assert!(settings.install(&plan, Install::Keep).is_empty());
+    assert!(!alias.try_exists().unwrap());
+    assert!(library.profiles.codex.join("skills/review/SKILL.md").is_file());
+}
+
+#[test]
+fn a_codex_override_blocks_sharing_but_allows_independent_withdrawal() {
+    let library = Library::new();
+    let mut settings = Settings { instructions: Some("AGENTS.md".into()), ..Default::default() };
+    let first = library.global(&settings, true);
+    assert!(settings.install(&first, Install::Keep).is_empty());
+    let other = library.profiles.codex.join("AGENTS.override.md");
+    fs::write(&other, "use my own instructions").unwrap();
+    let plan = library.global(&settings, true);
+    assert!(matches!(plan.instructions.change, InstructionChange::Blocked(_)));
+    let withdraw = library.global(&settings, false);
+    assert!(settings.install(&withdraw, Install::Keep).is_empty());
+    assert!(!library.profiles.codex.join("AGENTS.md").is_symlink());
+    assert_eq!(fs::read_to_string(other).unwrap(), "use my own instructions");
+}
+
+#[test]
+fn an_existing_personal_skill_is_replaced_only_by_explicit_choice_and_stays_recoverable() {
+    let library = Library::new();
+    let mut settings = Settings::default();
+    let skill = library.profiles.codex.join("skills/review");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "my review").unwrap();
+    fs::write(skill.join("notes"), "personal notes").unwrap();
+
+    let plan = library.review(&settings, SkillSelection::All);
+    let SkillChange::Conflict(original) = &plan.changes["review"] else { panic!("Expected a conflict") };
+    settings.install(&plan, Install::Keep);
+    settings.install(&plan, Install::Automatic);
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), "my review");
+
+    settings.install(&plan, Install::Overwrite);
+    assert_eq!(fs::read_link(skill).unwrap(), Path::new(&library.folder.path).join("skills/review"));
+    let backup = Path::new(&original.backup);
+    assert_eq!(fs::read_to_string(backup.join("notes")).unwrap(), "personal notes");
+    assert_eq!(fs::read_to_string(backup.join("SKILL.md")).unwrap(), "my review");
+}
+
+#[test]
+fn editing_a_nested_script_invalidates_approval_to_replace_its_skill() {
+    let library = Library::new();
+    let mut settings = Settings::default();
+    let skill = library.profiles.codex.join("skills/review");
+    let script = skill.join("scripts/check");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(skill.join("SKILL.md"), "my review").unwrap();
+    fs::write(&script, "first").unwrap();
+
+    let plan = library.review(&settings, SkillSelection::All);
+    assert!(matches!(plan.changes["review"], SkillChange::Conflict(_)));
+    fs::write(&script, "later").unwrap();
+    settings.install(&plan, Install::Overwrite);
+    assert_eq!(fs::read_to_string(script).unwrap(), "later");
+}
+
+#[test]
+fn a_redirected_skills_folder_cannot_install_personal_skills_in_a_plugin() {
+    let library = Library::new();
+    let plugin = library.profiles.claude.join("plugins/extension/skills");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::create_dir(&library.profiles.codex).unwrap();
+    symlink(&plugin, library.profiles.codex.join("skills")).unwrap();
+
+    let mut settings = Settings::default();
+    let plan = library.review(&settings, SkillSelection::All);
+    settings.install(&plan, Install::Keep);
+    assert!(!plugin.join("review").is_symlink());
 }

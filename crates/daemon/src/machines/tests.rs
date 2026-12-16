@@ -229,7 +229,30 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
 }
 
 #[tokio::test]
-async fn a_link_into_lithiums_home_cannot_put_a_library_at_risk_on_uninstall() {
+async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_files() {
+    use lithium_protocol::configuration::Configure;
+    use std::fs;
+    let daemon = Daemon::new();
+    let home = &daemon.directory.0;
+    fs::write(home.join("CLAUDE.md"), "my guidance").unwrap();
+    fs::create_dir_all(home.join("skills/review")).unwrap();
+    fs::write(home.join("skills/review/SKILL.md"), "my skill").unwrap();
+    fs::write(home.join("userdata/AGENTS.md"), "private").unwrap();
+    let action = Configure::CreateAt(home.display().to_string());
+    let MachinesAnswer::Configuration { status } = daemon.ask(MachinesRequest::Configure { action }).await else {
+        panic!("Cannot set up in an existing Lithium home");
+    };
+    let folder = status.source.unwrap();
+    assert_eq!(folder.instructions.as_deref(), Some("CLAUDE.md"));
+    assert_eq!(folder.skills, ["review"]);
+    assert_eq!(folder.documents, ["CLAUDE.md"]);
+    assert_eq!(fs::read_to_string(home.join("CLAUDE.md")).unwrap(), "my guidance");
+    assert_eq!(fs::read_to_string(home.join("skills/review/SKILL.md")).unwrap(), "my skill");
+    assert_eq!(fs::read_to_string(home.join("userdata/AGENTS.md")).unwrap(), "private");
+}
+
+#[tokio::test]
+async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     use lithium_protocol::configuration::Configure;
     let daemon = Daemon::new();
     let alias = daemon.directory.beside("documents");

@@ -297,3 +297,20 @@ async fn a_folder_without_a_manifest_stays_in_place_and_blocks_the_incoming_skil
     assert_eq!(fs::read_to_string(destination.join("notes")).unwrap(), "unrelated");
     assert!(!destination.join("SKILL.md").exists());
 }
+
+#[tokio::test]
+async fn an_existing_empty_global_file_is_not_a_placeholder_for_an_incoming_document() {
+    let (first, second, _) = paired().await;
+    let sender = first.create_library().await;
+    fs::write(sender.join("AGENTS.md"), "incoming").unwrap();
+    let home = &second.directory.0;
+    fs::write(home.join("CLAUDE.md"), "").unwrap();
+    second.configure(Configure::CreateAt(home.display().to_string())).await;
+    first.share(SkillSelection::All).await;
+    second.share(SkillSelection::All).await;
+    second.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(home.join("CLAUDE.md")).unwrap(), "");
+    assert!(!home.join("AGENTS.md").exists());
+    assert_eq!(fs::read_to_string(sender.join("AGENTS.md")).unwrap(), "incoming");
+    assert_eq!(second.configure(Configure::Status).await.peers.unwrap().status, "Conflict");
+}

@@ -2,6 +2,7 @@
 //! A skill moves into place as one directory. Never replace a directory containing private entries we did not copy.
 
 use super::{Settings, noise, source};
+use crate::machines::personal_skills;
 use lithium_protocol::{Bytes, ContentHash, encode};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
@@ -77,7 +78,10 @@ impl Settings {
         match unit {
             INSTRUCTIONS => self.instructions.is_some(),
             _ if let Some(name) = unit.strip_prefix(SKILL) => {
-                component(name) && !name.starts_with('.') && self.includes_skill(name)
+                component(name)
+                    && !name.starts_with('.')
+                    && !personal_skills::provider_synced(name)
+                    && self.includes_skill(name)
             }
             _ => unit.starts_with("docs/") && relative(unit) && !unit.contains("/."),
         }
@@ -132,7 +136,7 @@ impl Settings {
                 for value in [meta.ino(), meta.len(), meta.ctime() as u64, meta.ctime_nsec() as u64] {
                     hash.update(value.to_le_bytes());
                 }
-                if meta.is_dir() {
+                if unit.starts_with(SKILL) && meta.is_dir() {
                     let mut paths = Vec::new();
                     for entry in fs::read_dir(&path)? {
                         let entry = entry?;
@@ -200,6 +204,9 @@ pub(super) fn read(root: &Path, name: &str, skill: bool) -> io::Result<Option<Wo
     };
     if skill {
         // An incoming skill name can also be the name of an unrelated local folder.
+        if personal_skills::plugin(&path)? || personal_skills::Profiles::current()?.reserved(&path) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "This folder belongs to a plugin or a provider."));
+        }
         let manifest = path.join("SKILL.md");
         if !manifest.symlink_metadata().is_ok_and(|m| m.is_file()) || manifest.canonicalize()? != manifest {
             return Err(io::Error::new(

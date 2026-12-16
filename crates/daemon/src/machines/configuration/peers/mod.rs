@@ -160,7 +160,10 @@ impl Settings {
         if path != Path::new(folder) {
             return Err(io::Error::other("Choose the library folder again."));
         }
-        source::inspect(&path, home)?;
+        let folder = source::inspect(&path, home)?;
+        if instructions.as_ref().is_some_and(|name| !folder.documents.contains(name)) {
+            return Err(io::Error::other("Select a global file from the library."));
+        }
         Ok(Approval { library: files::library_id(&path)?, plan })
     }
 }

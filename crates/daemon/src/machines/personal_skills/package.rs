@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18,13 +18,43 @@ enum Item {
 }
 
 #[derive(Default)]
-pub(super) struct Package {
+pub(in crate::machines) struct Package {
     items: BTreeMap<PathBuf, Item>,
     pub name: Option<String>,
     pub problems: Vec<String>,
 }
 
 impl Package {
+    pub fn read(root: &Path) -> io::Result<Self> {
+        let directory = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root)?;
+        let package = Self::inspect(&directory, root);
+        if let Some(problem) = package.problems.first() {
+            return Err(io::Error::other(format!("{} · {problem}", shown(root))));
+        }
+        Ok(package)
+    }
+
+    pub fn revision(&self) -> String {
+        let mut digest = Sha256::new();
+        for (path, item) in &self.items {
+            digest.update(path.as_os_str().as_bytes());
+            match item {
+                Item::Directory => digest.update(b"\0D"),
+                Item::File { hash, execute } => {
+                    digest.update(b"\0F");
+                    digest.update(hash);
+                    digest.update(execute.to_be_bytes());
+                }
+                Item::Link(target) => {
+                    digest.update(b"\0L");
+                    digest.update(target.as_bytes());
+                    digest.update([0]);
+                }
+            }
+        }
+        lithium_protocol::ContentHash(digest.finalize().into()).to_string()
+    }
+
     pub fn inspect(directory: &File, root: &Path) -> Self {
         let mut package = Self::default();
         if let Err(error) = package.visit(directory, Path::new(""), 0) {

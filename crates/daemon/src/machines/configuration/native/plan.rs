@@ -1,5 +1,5 @@
-use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, source};
-use crate::machines::personal_skills::{Discovery, header};
+use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, replacement, source};
+use crate::machines::personal_skills::{Discovery, header, provider_synced};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,6 +14,7 @@ impl Settings {
         home: &Path,
         harness: Harness,
         selection: SkillSelection,
+        include_instructions: bool,
     ) -> io::Result<SkillPlan> {
         let library = Path::new(&folder.path);
         source::resolve(&folder.path, home)?;
@@ -33,7 +34,9 @@ impl Settings {
         let paths = source::NativePaths::at(&destination)?;
         let destination_key = paths.key(&destination);
         let shared = index.shared_paths(&paths, &destination_key)?;
-        let restriction = if destination.starts_with(&private)
+        let restriction = if profiles.reserved(&destination) {
+            Some("The harness location belongs to a plugin or a built-in or synced collection.".into())
+        } else if destination.starts_with(&private)
             || destination.starts_with(&skills)
             || destination.starts_with(library.join("docs"))
             || library.starts_with(&destination)
@@ -62,6 +65,7 @@ impl Settings {
             let target = skills.join(name);
             let owned = managed.is_some_and(|s| s.owns(name, &target));
             let link = destination.join(name);
+            let native_path = index.destination.join(name);
             let restricted = restriction.as_ref().or_else(|| shared.get(&paths.key(&link)));
             if !selection.includes(name) {
                 if owned {
@@ -75,15 +79,21 @@ impl Settings {
                 }
                 continue;
             }
+            if !owned && !self.includes_skill(name) {
+                let change = match index.entries.iter().find(|e| e.root == target) {
+                    Some(existing) => SkillChange::Existing(existing.path.display().to_string()),
+                    None => SkillChange::Blocked("Excluded on this machine in Peer updates.".into()),
+                };
+                changes.insert(name.clone(), change);
+                continue;
+            }
             let mut change = || -> io::Result<SkillChange> {
                 let (declared, described) = header(&target)?;
                 let native = declared.as_deref().unwrap_or(name);
                 if native.contains(char::is_control) || name.contains(char::is_control) {
                     return Err(io::Error::other("Use a printable skill name."));
                 }
-                if harness == Harness::Claude
-                    && (name.eq_ignore_ascii_case("synced") || name.eq_ignore_ascii_case("anthropic-skills"))
-                {
+                if harness == Harness::Claude && provider_synced(name) {
                     return Err(io::Error::other("Reserved for provider-synchronized skills."));
                 }
                 if harness != Harness::Claude && (!described || native.chars().count() > 64) {
@@ -95,22 +105,31 @@ impl Settings {
                 if disabled_at(&disabled, &target, &link) {
                     return Err(io::Error::other("Disabled in Codex settings."));
                 }
-                if let Some(other) =
-                    index.entries.iter().find(|e| e.root != target && e.name.eq_ignore_ascii_case(native))
+                if let Some(other) = index
+                    .entries
+                    .iter()
+                    .find(|e| e.root != target && e.path != native_path && e.name.eq_ignore_ascii_case(native))
                 {
                     return Err(io::Error::other(format!("Another skill uses this name at {}", other.path.display())));
                 }
                 if !owned && let Some(existing) = index.entries.iter().find(|e| e.root == target) {
                     return Ok(SkillChange::Existing(existing.path.display().to_string()));
                 }
-                if !owned && !self.includes_skill(name) {
-                    return Err(io::Error::other("Excluded on this machine in Peer updates."));
-                }
                 if let Some(reason) = restricted {
                     return Err(io::Error::other(reason.clone()));
                 }
                 if !owned {
                     match link.symlink_metadata() {
+                        Ok(_)
+                            if index
+                                .entries
+                                .iter()
+                                .any(|e| e.path == native_path && e.name.eq_ignore_ascii_case(native)) =>
+                        {
+                            let conflict = replacement::conflict(&link, destination.parent().unwrap())?;
+                            names.entry(native.to_lowercase()).or_default().push(name.clone());
+                            return Ok(SkillChange::Conflict(conflict));
+                        }
                         Ok(_) => {
                             return Err(io::Error::other(format!("Already in use or broken · {}", link.display())));
                         }
@@ -130,7 +149,24 @@ impl Settings {
             }
         }
         let destination = destination.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 harness path."))?.to_owned();
-        Ok(SkillPlan { harness, selection, library: folder.path.clone(), destination, changes, problem: None })
+        let selected =
+            self.instructions.as_ref().filter(|name| folder.documents.contains(name)).map(|name| library.join(name));
+        let instructions = profiles.instruction_plan(
+            harness,
+            home,
+            managed.and_then(|m| m.global.as_ref()),
+            selected,
+            include_instructions,
+        );
+        Ok(SkillPlan {
+            harness,
+            selection,
+            instructions,
+            library: folder.path.clone(),
+            destination,
+            changes,
+            problem: None,
+        })
     }
 }
 
