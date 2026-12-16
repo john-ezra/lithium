@@ -108,16 +108,37 @@ impl Daemons {
         Some(ticket)
     }
 
-    /// Asks the new connection for each thread followed, `first` before the rest.
+    /// Asks the new connection for each thread followed, `first` before the rest, and for each something sent holds
+    /// open.
     pub(super) fn follow_again(&mut self, machine: Machine, first: Option<ThreadId>) {
         let others = self.held_on(machine).into_iter().filter(|id| Some(*id) != first);
         self.daemon(machine);
         for id in first.into_iter().chain(others.collect::<Vec<_>>()) {
             self.reopen(ThreadAt::new(machine, id));
         }
+        for id in self.daemon(machine).submitted.keys().copied().collect::<Vec<_>>() {
+            self.follow_sent(ThreadAt::new(machine, id));
+        }
     }
 
-    /// Asked of the daemon again, as the copy held of it is followed no more.
+    /// Of a thread something was sent to: what its daemon has yet to take is sent again as soon as the thread shows so,
+    /// and the thread is followed until it does.
+    pub(super) fn follow_sent(&mut self, id: ThreadAt) {
+        match self.follows(id) {
+            true => self.settle_sent(id),
+            false if self.asked_for(id) => {}
+            false => self.reopen(id),
+        }
+    }
+
+    /// By the thread's copy, as its daemon has just sent it.
+    fn settle_sent(&mut self, id: ThreadAt) {
+        let Some(thread) = self.thread(id) else { return };
+        self.daemon(id.machine).settle(id.id, |send_id| thread.holds(send_id));
+        self.resend(id);
+    }
+
+    /// Asked of the daemon again, as no copy held of it is followed.
     fn reopen(&mut self, id: ThreadAt) {
         let asked = request::Open { thread: id.id };
         if let Ok(ticket) = self.follow_thread(id.machine, asked, Opening::Again(id.id), false) {
@@ -219,8 +240,7 @@ impl Daemons {
                 return None;
             }
             held.replace(&thread);
-            daemon.settle(thread.id, |send_id| thread.holds(send_id));
-            self.resend(id);
+            self.settle_sent(id);
             self.drafts_take(id, None);
             self.told.push_back(Notice::Reopened(id));
             return None;
@@ -229,6 +249,7 @@ impl Daemons {
             Some(held) => held.replace(&thread),
             None => self.hold(id, thread.clone()),
         }
+        self.settle_sent(id);
         if let Opening::Start = opening {
             self.unsent.carry_new(id);
             self.started(id);

@@ -3,7 +3,7 @@
 //! under their tickets, and each snapshot replaces what an earlier connection said.
 
 use super::streams::Reading;
-use super::{Daemons, Gone, Notice, Reachability, WriterOffer};
+use super::{Daemons, Gone, Notice, Outage, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
 use lithium_protocol::machines::Member;
 use lithium_protocol::{
@@ -165,7 +165,7 @@ impl Daemons {
         let refused = self.machines.all().into_iter().filter(|machine| {
             *machine != Machine::HERE
                 && !gone.iter().any(|gone| gone.machine == *machine)
-                && self.down(*machine).is_some_and(|down| !down.retrying)
+                && self.down(*machine).is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused))
         });
         let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
         for (machine, name) in came.into_iter().chain(refused) {

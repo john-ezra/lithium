@@ -728,6 +728,10 @@ impl List {
         id
     }
 
+    pub fn parked(&self) -> impl Iterator<Item = &Parked> {
+        self.parked.iter().map(|(_, draft)| draft)
+    }
+
     pub fn take_draft(&mut self, id: DraftId) -> Option<Parked> {
         let at = self.parked.iter().position(|(key, _)| *key == id)?;
         Some(self.parked.remove(at).1)
@@ -791,7 +795,6 @@ impl List {
     pub fn forget(&mut self, app: &App, machine: Machine, shown: Option<ThreadAt>) {
         self.parked.retain(|(_, draft)| draft.machine != machine);
         self.deleting.retain(|at, _| at.machine != machine);
-        self.down.remove(&machine);
         let of_it = |target: Target| match target {
             Target::Draft(_) => true,
             Target::Thread(at) => at.machine == machine,
@@ -831,13 +834,6 @@ impl List {
 
     pub fn has_listed(&self, machine: Machine) -> bool {
         self.copy.read().listed.contains(&machine)
-    }
-
-    pub fn set_down(&mut self, machine: Machine, down: Option<&'static str>) {
-        match down {
-            Some(down) => self.down.insert(machine, down),
-            None => self.down.remove(&machine),
-        };
     }
 
     /// The cursor against the rows as last seen, once the copy moved: it stays on a row that still shows, and else goes
@@ -3382,9 +3378,13 @@ impl Feature for List {
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let relisted: HashMap<Machine, Revision> =
             self.machines.all().into_iter().map(|machine| (machine, self.copy.relisted(machine))).collect();
+        let down = self.machines.all().into_iter().filter_map(|machine| Some((machine, cx.model().down(machine)?)));
+        let down: HashMap<Machine, &'static str> = down.collect();
+        let turned = self.down != down;
+        self.down = down;
         let at = (self.copy.revision(), relisted, self.grouping.revision());
         if at == self.seen_at {
-            return false;
+            return turned;
         }
         self.settle_added(app, cx);
         // A machine that joins or leaves the group lists nothing anew of the others.
@@ -3410,7 +3410,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use lithium_client::link::Disconnected;
+    use lithium_client::link::{Disconnected, Outage};
     use lithium_client::machine::Linked;
     use lithium_protocol::request;
     use lithium_protocol::{
@@ -3911,7 +3911,7 @@ mod tests {
             let linked = vec![Linked::both("mini"), Linked::both("shed")];
             let (app, machines, sent) = among_linked(100, 34, thread_page(earlier()), linked, |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
-            let yet = || Disconnected { untried: true, ..dropped() };
+            let yet = || Disconnected { outage: Outage::Untried, ..dropped() };
             app.proxy().send(FromMachine { machine: mini, said: yet() }).unwrap();
             app.proxy().send(FromMachine { machine: machines.named("shed").unwrap(), said: yet() }).unwrap();
             app.proxy().send(list(Vec::new())).unwrap();

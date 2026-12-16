@@ -5,6 +5,7 @@
 //! to read it.
 
 use lithium_protocol::ThreadId;
+use serde::{Deserialize, Serialize};
 
 const ENVELOPE: &str = "lithium_context";
 
@@ -15,7 +16,7 @@ const KIND: &str = "review-comment";
 const THREAD: &str = "thread";
 
 /// What waits on the composer to go with the next message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageContext {
     Comment(Comment),
     /// A thread for the agent to read, as T3 Code's "Add to chat" attaches a side chat.
@@ -27,7 +28,7 @@ pub fn of(contexts: &[MessageContext]) -> Vec<Comment> {
     contexts.iter().filter_map(MessageContext::comment).collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadReference {
     pub thread: ThreadId,
     pub title: String,
@@ -84,14 +85,14 @@ impl MessageContext {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Old,
     New,
 }
 
 /// A line as its side of the change numbers it: a removed line by the old file, any other by the new.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
     pub side: Side,
     pub number: u64,
@@ -135,13 +136,13 @@ impl QuotedLine {
 }
 
 /// The places of a comment's first and last line among the file's changed and unchanged lines, counted from 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rows {
     pub first: u64,
     pub last: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub path: String,
     /// What the changes were of, as the pane named them.

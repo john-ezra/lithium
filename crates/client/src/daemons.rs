@@ -11,7 +11,7 @@ use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
 use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
-use crate::link::{Disconnected, Heard, MachinesReply, Transport, next_request};
+use crate::link::{Disconnected, Heard, MachinesReply, Outage, Transport, next_request};
 use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
@@ -26,6 +26,7 @@ use lithium_protocol::{
     ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId, RuntimeMode,
     ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
 };
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -39,10 +40,12 @@ pub(crate) use streams::Reading;
 mod shown;
 mod streams;
 mod threads;
+mod untaken;
 mod workspace;
 
 pub use lithium_protocol::MachinesListed;
 pub use shown::{Page, Shown};
+pub use untaken::Untaken;
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
@@ -72,6 +75,8 @@ pub struct Daemons {
     went: VecDeque<Gone>,
     reachability: Option<Reachability>,
     machines_listed: Option<MachinesListed>,
+    /// Each machine an update is being installed on, by the request that asked for it, until that is answered.
+    updating: HashMap<Ticket, Machine>,
     /// Of the group's listing and of the reachability, each moving with every telling.
     group_told: (Revision, Revision),
     shown: Shown,
@@ -381,6 +386,7 @@ pub struct DroppedConnection {
 
 /// Sent again under the same `send_id` to each new connection until the daemon shows it took it; the daemon drops a
 /// repeat.
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SubmittedMessage {
     pub send_id: SendId,
     /// As typed, without its contexts.
@@ -390,6 +396,8 @@ pub(crate) struct SubmittedMessage {
     pub selection: Option<Selection>,
     /// Joins this turn if it still runs, and else waits for its own.
     pub steer: Option<ItemId>,
+    /// To the current connection.
+    #[serde(skip)]
     pub handed: bool,
 }
 
@@ -583,6 +591,7 @@ impl Daemons {
             went: VecDeque::new(),
             reachability: None,
             machines_listed: None,
+            updating: HashMap::new(),
             group_told: Default::default(),
             shown: Shown::default(),
             followed: None,
@@ -661,10 +670,11 @@ impl Daemons {
                     self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
                 }
-                Heard::Machines(MachinesReply { request, answer }) => Notice::Response {
-                    ticket: Ticket::apart(RequestId(request)),
-                    response: response::machines::read(answer),
-                },
+                Heard::Machines(MachinesReply { request, answer }) => {
+                    let ticket = Ticket::apart(RequestId(request));
+                    self.updating.remove(&ticket);
+                    Notice::Response { ticket, response: response::machines::read(answer) }
+                }
             });
         }
     }
@@ -904,7 +914,7 @@ impl Daemons {
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
         self.transport.get_mut().unlink(machine);
         let disconnected =
-            Disconnected { reason: format!("this machine no longer reaches {name}"), retrying: false, untried: false };
+            Disconnected { reason: format!("this machine no longer reaches {name}"), outage: Outage::Refused };
         let dropped = self.disconnected(machine, disconnected.clone());
         self.list.change(|list| list.forget(machine));
         Gone { machine, disconnected, dropped }
@@ -918,7 +928,7 @@ impl Daemons {
         let streams = self.streams.get_mut().remove(&machine).unwrap_or_default();
         self.list.change(|list| list.dropped(machine));
         let daemon = self.daemon(machine);
-        let retrying = disconnected.retrying;
+        let ends = disconnected.outage.ends();
         daemon.down = Some(disconnected);
         daemon.threads.retain(|_, followed| {
             followed.stream = None;
@@ -927,7 +937,7 @@ impl Daemons {
         (daemon.workspace, daemon.schedules) = (None, None);
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
         daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
-        let mut unsent: Vec<(ThreadId, Vec<SubmittedMessage>)> = match retrying {
+        let mut unsent: Vec<(ThreadId, Vec<SubmittedMessage>)> = match ends {
             true => Vec::new(),
             false => daemon.submitted.drain().collect(),
         };
@@ -958,7 +968,7 @@ impl Daemons {
             thread
         });
         let given_back = given_back.collect();
-        let start_given_back = !retrying && self.unsent.starting.as_ref().is_some_and(|start| start.machine == machine);
+        let start_given_back = !ends && self.unsent.starting.as_ref().is_some_and(|start| start.machine == machine);
         if start_given_back {
             self.give_start_back();
         }
@@ -1590,7 +1600,20 @@ impl Daemons {
 
     /// Whether no attempt to reach the machine has ended yet: it may be reachable, and has had no chance to say so.
     pub fn untried(&self, machine: Machine) -> bool {
-        self.each.get(&machine).is_some_and(|daemon| daemon.down.as_ref().is_some_and(|down| down.untried))
+        self.each
+            .get(&machine)
+            .is_some_and(|daemon| daemon.down.as_ref().is_some_and(|down| down.outage == Outage::Untried))
+    }
+
+    pub(crate) fn installing(&mut self, machine: Machine, asked: Ticket) {
+        self.updating.insert(asked, machine);
+    }
+
+    /// Whether an update asked for here is being installed on the machine, whose link drops as its daemon restarts. One
+    /// already updated waits with the rest, as this machine is updated last.
+    pub fn updating(&self, machine: Machine) -> bool {
+        let updated = self.down(machine).is_some_and(|down| down.outage == Outage::Newer);
+        self.updating.values().any(|updating| updated || *updating == machine)
     }
 
     pub fn down(&self, machine: Machine) -> Option<Disconnected> {

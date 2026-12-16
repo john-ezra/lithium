@@ -447,6 +447,11 @@ impl Settings {
         }
     }
 
+    /// Whether the updates are on screen, with nothing half done in them.
+    pub fn shows_updates(&self) -> bool {
+        self.page == Some(Section::Updates) && self.asking.is_none()
+    }
+
     pub fn tell(&mut self, said: &str) {
         self.said = Some(said.to_owned());
     }
@@ -528,7 +533,7 @@ impl Settings {
                         act @ (Act::Remove(_)
                         | Act::Configure(ConfigAction::Delete(_))
                         | Act::MakeHome { .. }
-                        | Act::Manage(Manage::Install(_) | Manage::Reopen)),
+                        | Act::Manage(Manage::Install(_))),
                     ) => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
@@ -1072,6 +1077,12 @@ impl Feature for Settings {
             (Command::Settings, _) => {
                 self.open(Section::General, listed.is_some());
                 cx.cover(DialogKind::Settings);
+            }
+            (Command::Updates, _) => {
+                self.open(Section::Updates, listed.is_some());
+                self.enter(Section::Updates);
+                cx.cover(DialogKind::Settings);
+                self.updates.look(cx);
             }
             _ => {}
         }

@@ -3,7 +3,7 @@
 
 mod mock;
 
-use lithium_client::link::{Disconnected, Heard};
+use lithium_client::link::{Disconnected, Heard, Outage};
 use lithium_client::machine::Machine;
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::DraftOf;
@@ -20,8 +20,7 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     client.daemons.start(Machine::HERE, false).unwrap();
     client.hear(Heard::Dropped(Disconnected {
         reason: "the daemon closed the connection".to_owned(),
-        retrying: true,
-        untried: false,
+        outage: Outage::Retrying,
     }));
     client.hear(Heard::Reconnected);
     let asked = client.request_id(|message| matches!(message, ClientMessage::Start(_)));

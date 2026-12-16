@@ -8,7 +8,7 @@ use crate::waker::AppWaker;
 use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
-use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Opened, Transport};
+use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Opened, Outage, Transport};
 use lithium_client::machine::{Linked, Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
@@ -371,6 +371,7 @@ fn built(
         },
         Box::new(Sent(Box::new(sent))),
         inbox,
+        None,
     );
     if let Some((thread, stream)) = shown {
         ThreadStreams::last_built().opened_on(on, thread, stream);
@@ -756,7 +757,7 @@ pub(crate) fn mark(app: &TestApp, name: &str) {
 }
 
 pub(crate) fn dropped() -> Disconnected {
-    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true, untried: false }
+    Disconnected { reason: "the daemon closed the connection".to_owned(), outage: Outage::Retrying }
 }
 
 pub(crate) fn event(event: ThreadEvent) -> ThreadSaid {

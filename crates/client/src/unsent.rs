@@ -5,6 +5,7 @@ use crate::machine::{Machine, ThreadAt};
 use crate::new_thread::NewThread;
 use lithium_protocol::request;
 use lithium_protocol::{Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,7 +17,8 @@ pub enum DraftOf {
     New,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Draft {
     /// With an `edit`, what the box held before that edit began.
     pub text: String,
@@ -52,7 +54,7 @@ impl Draft {
 }
 
 /// An edit of one of the thread's waiting messages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edit {
     pub message: ItemId,
     /// As the daemon holds it, with its contexts.
@@ -89,7 +91,7 @@ pub enum EditEnd {
 }
 
 /// What a new thread starts with, as the user sent its first message.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StartChoice {
     pub(crate) handoff: Option<ThreadId>,
     pub(crate) folder: String,
@@ -104,8 +106,10 @@ pub(crate) struct StartChoice {
 
 /// Held from the user sending a new thread's first message until the thread is made, asked again of each new
 /// connection, and given back to the new thread's box where it is refused or the link drops for good.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Start {
+    /// A number of this run's own, which whoever writes a start names instead.
+    #[serde(skip)]
     pub(crate) machine: Machine,
     pub(crate) send_id: SendId,
     pub(crate) choice: StartChoice,
@@ -148,6 +152,16 @@ impl Unsent {
     /// Whether anything is typed or kept for the thread.
     pub fn holds(&self, id: ThreadAt) -> bool {
         self.drafts.get(&id).is_some_and(|held| !held.is_empty())
+    }
+
+    /// Each thread anything is typed or kept for.
+    pub(crate) fn threads(&self) -> impl Iterator<Item = ThreadAt> {
+        self.drafts.iter().filter(|(_, held)| !held.is_empty()).map(|(id, _)| *id)
+    }
+
+    /// In place of whatever the thread's box held.
+    pub(crate) fn hold(&mut self, id: ThreadAt, draft: Draft) {
+        self.drafts.insert(id, Arc::new(draft));
     }
 
     fn change<T>(&mut self, of: DraftOf, change: impl FnOnce(&mut Draft) -> T) -> T {

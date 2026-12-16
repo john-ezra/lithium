@@ -6,8 +6,10 @@ use crate::daemons::DaemonOffer;
 use lithium_protocol::{
     BranchList, DefaultModel, Defaults, NewWorktree, RememberedChoice, RuntimeMode, Selection, ThreadId,
 };
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NewThread {
     /// Empty until a folder is chosen.
     pub folder: String,
@@ -29,13 +31,13 @@ pub struct NewThread {
 }
 
 /// The agent of the page left for a new thread, and what that page ran on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Carried {
     pub agent: String,
     pub selection: Option<Selection>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
     pub source: ThreadId,
     pub folder: String,

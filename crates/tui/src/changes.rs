@@ -649,7 +649,7 @@ mod tests {
         let (app, sent) = showing(COVERED, 24, earlier());
         app.press("alt+c");
         settled(&app);
-        app.proxy().send(lithium_client::link::Disconnected { retrying: true, ..dropped() }).unwrap();
+        app.proxy().send(dropped()).unwrap();
         let lost = settled(&app);
         app.press("r");
         let sent_while_down = sent.borrow().len();

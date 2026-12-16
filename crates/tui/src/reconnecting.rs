@@ -1,3 +1,4 @@
+use crate::reopen::{Found, Left, Replace, Wanted};
 use crate::screen::StartPage;
 use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
 use lithium_client::link::Link;
@@ -12,11 +13,12 @@ use lithiumd::{
     Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFailed, TurnFuture, serve,
 };
 use opentui::testing::TestApp;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -194,12 +196,20 @@ impl Interface {
     }
 
     fn showing(socket: PathBuf, start: impl FnOnce(&Runtime, &mut Link) -> StartPage) -> Self {
+        // So that it reads and keeps nothing of the user's own.
+        Self::built(socket, crate::Interface::kept_nowhere(), |runtime, link| (start(runtime, link), None))
+    }
+
+    fn built(
+        socket: PathBuf,
+        interface: crate::Interface,
+        start: impl FnOnce(&Runtime, &mut Link) -> (StartPage, Option<Left>),
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let mut link = runtime.block_on(Link::connect(&socket)).unwrap();
-        let start = start(&runtime, &mut link);
+        let (start, left) = start(&runtime, &mut link);
         let app = TestApp::new(100, 60);
-        // So that it reads and keeps nothing of the user's own.
-        let own = crate::UserPlaces { home: None, state: None, interface: crate::Interface::kept_nowhere() };
+        let own = crate::UserPlaces { home: None, state: None, interface, left };
         let linked = crate::Linked { runtime, links: vec![(Machine::HERE, link)] };
         crate::show(&app, linked, Machines::here_only(), Machine::HERE, socket, start, own);
         Self { app }
@@ -762,42 +772,69 @@ fn a_message_sent_as_the_daemon_stops_is_taken_once_by_the_daemon_that_comes_bac
     }
 }
 
-/// That the link then stops trying is tested in the link's own tests.
-#[test]
-fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_typed_stays_in_the_box() {
-    let places = Places::new();
-    let daemon = Daemon::start(&places);
-    let interface = Interface::new_thread(&places);
-    interface.stands("idle", 0);
-    daemon.stop();
-    let other = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let listener = other.block_on(async { UnixListener::bind(places.socket()) }).unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    other.spawn({
-        let accepted = accepted.clone();
-        async move {
-            let hello = encode(&Hello { protocol: PROTOCOL_VERSION + 1 });
-            while let Ok((mut stream, _)) = listener.accept().await {
-                accepted.fetch_add(1, Ordering::Relaxed);
-                let _ = stream.write_all(&hello).await;
-                // Held open, as a daemon holds a connection whose hello it refuses until the client closes it.
-                tokio::spawn(async move {
-                    let mut ignored = Vec::new();
-                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut ignored).await;
-                });
-            }
+/// Speaks a newer protocol than the interface, as the daemon an update started does.
+fn updated_daemon(runtime: &Runtime, socket: &Path) {
+    let listener = runtime.block_on(async { UnixListener::bind(socket) }).unwrap();
+    runtime.spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.write_all(&encode(&Hello { protocol: PROTOCOL_VERSION + 1 })).await;
+            // Held open, as a daemon holds a connection whose hello it refuses until the client closes it.
+            tokio::spawn(async move {
+                let mut ignored = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut ignored).await;
+            });
         }
     });
-    let lost = interface.stands("disconnected", 0);
-    let at_once = accepted.load(Ordering::Relaxed);
-    interface.send("Anyone there?");
-    let later = settled(&interface.app);
+}
 
-    let said = rows(&lost)[1..3].join(" ");
-    assert!(said.starts_with("No link to the daemon, and lithium will not reconnect: "), "{lost}");
-    assert!(said.contains("quit lithium and open it again"), "{lost}");
-    assert_eq!(at_once, 1, "the interface tried more than once");
-    assert!(boxed(&later).contains("Anyone there?"), "{later}");
+#[test]
+fn the_interface_that_takes_over_after_an_update_has_what_was_typed_and_sends_once_what_was_not_taken() {
+    for next in [Next::Hold, Next::Muffle] {
+        let (places, given) = (Places::new(), Given::default());
+        let daemon = Daemon::noting(&places, &given);
+        let mut relay = Relay::new(&places);
+        let state = places.directory.0.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let interface = Interface::built(relay.path.clone(), crate::Interface::in_state(&state), |_, _| {
+            (StartPage::New { agent: Some("test".to_owned()), folder: places.folder() }, None)
+        });
+        let left = Rc::new(RefCell::new(None));
+        interface.app.on_message(|cx, _: &Wanted| cx.app().proxy().send(Found(Ok("lithium".into()))).unwrap());
+        interface.app.on_message({
+            let left = left.clone();
+            move |_, replace: &Replace| *left.borrow_mut() = Some(replace.left.clone())
+        });
+        interface.send("First question");
+        interface.stands("idle", 1);
+        relay.then(next);
+        interface.send(STOPPED_ON);
+        match next {
+            Next::Hold => drop(relay.held()),
+            _ => relay.kept(),
+        }
+        interface.app.type_text("Typed after it");
+        relay.cut();
+        let updated = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        updated_daemon(&updated, &relay.path);
+        assert!(interface.app.wait_until(WAIT, || left.borrow().is_some()), "{}", interface.app.render().text());
+        drop(interface);
+
+        let interface = Interface::built(places.socket(), crate::Interface::kept_nowhere(), |runtime, link| {
+            let mut left = Left::read(left.take().unwrap()).unwrap();
+            let nowhere = crate::Interface::kept_nowhere();
+            let (path, here) = (places.socket(), Machines::here_only());
+            let page = crate::page_left(runtime, &path, &here, &nowhere, link, &mut Vec::new(), &mut left);
+            (page.unwrap().1, Some(left))
+        });
+        let shown = interface.once("the message answered once", |frame| {
+            count(frame, STOPPED_ON) == 1 && count(frame, REPLY_ENDS) == 2 && says(frame, "idle")
+        });
+        drop(interface);
+        daemon.stop();
+
+        assert_eq!(*given.lock().unwrap(), ["First question", STOPPED_ON], "{next:?}");
+        assert!(boxed(&shown).contains("Typed after it"), "{next:?}\n{shown}");
+    }
 }
 
 #[test]

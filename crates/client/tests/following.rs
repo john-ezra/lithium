@@ -3,7 +3,7 @@
 mod mock;
 
 use lithium_client::daemons::{Daemons, Notice, Shown, Ticket};
-use lithium_client::link::{Disconnected, Heard, Listener, Opened};
+use lithium_client::link::{Disconnected, Heard, Listener, Opened, Outage};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
@@ -71,7 +71,7 @@ fn a_reply_held_when_the_link_drops_goes_unanswered() {
     let at = At::of(Source::Thread(id.id), 2);
 
     told(&mut client, id, Heard::Said(Box::new(lithium_testing::reply_at(asked, Ok(()), at))));
-    let dropped = Disconnected { reason: "gone".to_owned(), retrying: true, untried: false };
+    let dropped = Disconnected { reason: "gone".to_owned(), outage: Outage::Retrying };
     let after = told(&mut client, id, Heard::Dropped(dropped));
 
     assert_eq!(after, [Told::Dropped(vec![ticket])]);

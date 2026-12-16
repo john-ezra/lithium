@@ -65,9 +65,29 @@ pub struct Link {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disconnected {
     pub reason: String,
-    pub retrying: bool,
+    pub outage: Outage,
+}
+
+/// What a link that is down waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outage {
     /// No attempt to reach the daemon has ended yet, so nothing says whether it can be reached.
-    pub untried: bool,
+    Untried,
+    Retrying,
+    /// The daemon speaks an older protocol. It is tried again, since updating its machine brings the two level.
+    Older,
+    /// The daemon speaks a newer protocol, which only a newer app speaks, so the link waits for the app to be replaced.
+    Newer,
+    /// Nothing that is expected brings it back.
+    Refused,
+}
+
+impl Outage {
+    /// Whether the link, or the one an app that replaces this one makes, is still to come back, so that what the
+    /// daemon had yet to show it took waits to be sent again.
+    pub fn ends(self) -> bool {
+        self != Self::Refused
+    }
 }
 
 /// The new connection follows no thread and not the workspace. What the app sends after it hears this goes over it.
@@ -284,14 +304,27 @@ impl Outbox {
 }
 
 enum ConnectFailure {
-    /// Worth trying again: a daemon starting, or an older one upgraded and restarted, changes it.
+    /// Worth trying again: a daemon starting changes it.
     Unanswered(io::Error),
+    /// Worth trying again: upgrading the daemon and restarting it brings the two level.
+    Older(io::Error),
+    /// Only a newer `lithium` speaks to it.
+    Newer(io::Error),
     /// Answers the same however often it is asked, so it is not tried again.
     Refused(io::Error),
 }
 
-/// An older daemon is tried again, since upgrading and restarting it brings the two level; a newer one is not, since
-/// only a newer `lithium` speaks to it.
+impl ConnectFailure {
+    fn outage(&self) -> Outage {
+        match self {
+            Self::Unanswered(_) => Outage::Retrying,
+            Self::Older(_) => Outage::Older,
+            Self::Newer(_) => Outage::Newer,
+            Self::Refused(_) => Outage::Refused,
+        }
+    }
+}
+
 fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectFailure {
     let versions = format!("protocol {theirs}, where this lithium speaks {ours}");
     match theirs < ours {
@@ -300,13 +333,11 @@ fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectF
                 Some(on) => format!("update {on}, with lithium update there, and restart its daemon"),
                 None => "restart it, with lithiumd service restart".to_owned(),
             };
-            ConnectFailure::Unanswered(io::Error::other(format!(
-                "{daemon} runs an older Lithium ({versions}): {upgrade}"
-            )))
+            ConnectFailure::Older(io::Error::other(format!("{daemon} runs an older Lithium ({versions}): {upgrade}")))
         }
-        false => ConnectFailure::Refused(io::Error::other(format!(
-            "{daemon} runs a newer Lithium ({versions}): quit lithium and open it again, once lithium update has \
-             updated this machine"
+        false => ConnectFailure::Newer(io::Error::other(format!(
+            "{daemon} runs a newer Lithium ({versions}): update this machine, with lithium update, then open lithium \
+             again"
         ))),
     }
 }
@@ -314,7 +345,10 @@ fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectF
 impl From<ConnectFailure> for io::Error {
     fn from(failed: ConnectFailure) -> Self {
         match failed {
-            ConnectFailure::Unanswered(error) | ConnectFailure::Refused(error) => error,
+            ConnectFailure::Unanswered(error)
+            | ConnectFailure::Older(error)
+            | ConnectFailure::Newer(error)
+            | ConnectFailure::Refused(error) => error,
         }
     }
 }
@@ -618,7 +652,7 @@ impl Link {
     fn later(machine: Machine, on: String, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
         let told = Told { machine, listener };
         let reason = format!("lithium has yet to reach {on}");
-        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, retrying: true, untried: true }));
+        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, outage: Outage::Untried }));
         LinkTask::start(None, path, Some(on), told)
     }
 
@@ -680,7 +714,7 @@ async fn keep(
             let Some(reason) = up.serve(queue, &told).await else { return };
             refresh.mark_unchanged();
             waits.dropped_after(since.elapsed());
-            if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
+            if !told.tell(Heard::Dropped(Disconnected { reason, outage: Outage::Retrying })).await {
                 return;
             }
         }
@@ -693,22 +727,18 @@ async fn keep(
         }
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
-            Err(ConnectFailure::Unanswered(error)) => {
-                let reason = error.to_string();
-                if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
+            Err(failed) => {
+                let outage = failed.outage();
+                let reason = io::Error::from(failed).to_string();
+                if !told.tell(Heard::Dropped(Disconnected { reason, outage })).await {
                     return;
                 }
-                continue;
-            }
-            Err(ConnectFailure::Refused(error)) => {
-                let reason = error.to_string();
-                if !told.tell(Heard::Dropped(Disconnected { reason, retrying: false, untried: false })).await
-                    || on.is_none()
-                    || refresh.changed().await.is_err()
-                {
-                    return;
+                if matches!(outage, Outage::Newer | Outage::Refused) {
+                    if on.is_none() || refresh.changed().await.is_err() {
+                        return;
+                    }
+                    waits = Backoff::new();
                 }
-                waits = Backoff::new();
                 continue;
             }
         };

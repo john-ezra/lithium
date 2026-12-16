@@ -30,7 +30,7 @@ use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus,
     Thread, ThreadId, ThreadState,
 };
-use lithium_client::link::Disconnected;
+use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
@@ -262,6 +262,8 @@ pub struct PageFacts {
     pub child: Option<(Machine, String)>,
     /// The link to the page's daemon, while it is down.
     pub down: Option<Disconnected>,
+    /// Why the interface an update installed has not taken this one's place.
+    pub not_reopened: Option<String>,
     /// What the projects list says of each machine it could not list.
     pub not_listed: Vec<String>,
     /// Whether the details column says all the session row would.
@@ -322,7 +324,7 @@ impl PageFacts {
 }
 
 /// The commands whose keys every page names.
-const NAMED: [Command; 4] = [Command::Project, Command::Model, Command::Mode, Command::Settings];
+const NAMED: [Command; 5] = [Command::Project, Command::Model, Command::Mode, Command::Settings, Command::Updates];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -733,8 +735,8 @@ impl Page {
             }
             _ => theme.muted,
         };
-        let status = match &facts.down {
-            Some(disconnected) => feature::down_word(disconnected).to_owned(),
+        let status = match model.down(model.on()) {
+            Some(down) => down.to_owned(),
             None if catching_up => "refreshing".to_owned(),
             None => {
                 let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
@@ -1070,7 +1072,7 @@ impl Page {
 
     fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Option<String> {
         let link = match &facts.down {
-            Some(disconnected) => Some(down_said(app, disconnected)),
+            Some(disconnected) => Some(down_said(app, model, facts, disconnected)),
             None if !model.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
             None if model.needs_provider() => {
                 let key = facts.key(Command::Model).map(|key| format!(" ({key})")).unwrap_or_default();
@@ -1570,13 +1572,29 @@ fn primary_word(primary: PrimaryAction) -> String {
     }
 }
 
-fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) -> String {
+fn down_said(app: &App, model: &Model, facts: &PageFacts, Disconnected { reason, outage }: &Disconnected) -> String {
+    let on = model.on();
+    let name = one_line(app, &model.machine_name(on));
+    if model.updating(on) {
+        return format!("Updating {name}… Nothing is sent until it is back, and what you type stays in the box.");
+    }
+    if on != Machine::HERE
+        && let Some(apart) = feature::apart_said(&name, *outage)
+    {
+        let key = facts.key(Command::Updates).map(|key| format!(" ({key})")).unwrap_or_default();
+        return format!("{apart}{key}. What you type stays in the box.");
+    }
     let reason = shown_reason(app, reason);
-    match retrying {
-        true => format!(
+    match (outage, &facts.not_reopened) {
+        (Outage::Newer, None) => "Lithium was updated. Reopening…".to_owned(),
+        (Outage::Newer, Some(why)) => format!(
+            "Lithium was updated but could not reopen: {}. Copy anything unsent, then quit and open it again.",
+            shown_reason(app, why)
+        ),
+        (Outage::Untried | Outage::Retrying | Outage::Older, _) => format!(
             "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in the box."
         ),
-        false => format!(
+        (Outage::Refused, _) => format!(
             "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
              stays in the box."
         ),

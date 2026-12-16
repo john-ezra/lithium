@@ -1,6 +1,10 @@
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket, availability};
+use crate::feature::Ask;
 use crate::fit::one_line;
+use lithium_client::daemons::Daemons;
 use lithium_client::data::{Availability, Channel, Member, ReleaseAction, ReleaseStatus};
+use lithium_client::link::Outage;
+use lithium_client::machine::Machine;
 use lithium_client::response::machines::MachinesResponse;
 use lithium_client::revision::Revision;
 use opentui::prelude::App;
@@ -19,10 +23,24 @@ pub enum Manage {
 pub struct Updates {
     listing: Option<Ticket>,
     group_check: bool,
-    listed: Revision,
+    /// The telling of the group the rows follow, and the machines then [`apart`].
+    listed: (Revision, Vec<String>),
     rows: Vec<Row>,
     error: Option<String>,
     local_last: bool,
+}
+
+enum Outcome {
+    Said(String),
+    NotUpdated(String),
+}
+
+impl Outcome {
+    fn said(&self) -> &str {
+        match self {
+            Self::Said(said) | Self::NotUpdated(said) => said,
+        }
+    }
 }
 
 struct Row {
@@ -30,7 +48,7 @@ struct Row {
     pending: Option<(Ticket, ReleaseAction)>,
     check_after: bool,
     selected: bool,
-    result: Option<String>,
+    result: Option<Outcome>,
     availability: Result<Availability, &'static str>,
     status: Option<ReleaseStatus>,
 }
@@ -43,7 +61,7 @@ impl Row {
             check_after: false,
             selected: false,
             result: None,
-            availability: member.map_or(Ok(Availability::Online), availability),
+            availability: member.map_or(Ok(Availability::Online), |member| reached(member, &apart(cx.daemons()))),
             status: None,
         };
         if row.can_ask() {
@@ -110,6 +128,19 @@ impl Row {
     }
 }
 
+/// The machines whose daemons speak another protocol than this interface, and so are up, though no daemon of this one's
+/// protocol holds a link to them and the group may say they are offline.
+fn apart(daemons: &Daemons) -> Vec<String> {
+    let machines = daemons.machines();
+    let outage = |machine| daemons.down(machine).map(|down| down.outage);
+    let apart = |machine: &Machine| matches!(outage(*machine), Some(Outage::Older | Outage::Newer));
+    machines.all().into_iter().filter(apart).map(|machine| machines.name(machine)).collect()
+}
+
+fn reached(member: &Member, apart: &[String]) -> Result<Availability, &'static str> {
+    availability(member).map(|said| if apart.contains(&member.name) { Availability::Online } else { said })
+}
+
 impl Updates {
     fn busy(&self) -> bool {
         self.listing.is_some() || self.rows.iter().any(|row| row.pending.is_some())
@@ -119,17 +150,46 @@ impl Updates {
         !self.busy() && !self.rows.iter().any(|row| row.result.is_some() || row.ready())
     }
 
-    pub(super) fn follow_group(&mut self, cx: &mut dyn Context) {
-        let revision = cx.daemons().group_told().0;
-        if self.listed == revision || self.listing.is_some() {
+    pub(super) fn look(&mut self, cx: &mut dyn Context) {
+        if self.busy() {
             return;
         }
-        self.listed = revision;
+        self.refresh(cx);
+        self.group_check = true;
+        self.rows[0].check(cx);
+    }
+
+    fn refresh(&mut self, cx: &mut dyn Context) {
+        self.group_check = false;
+        self.listed = (cx.daemons().group_told().0, apart(cx.daemons()));
+        self.error = None;
+        self.rows = vec![Row::ask(None, cx)];
+        let ticket = cx.daemons().list_machines();
+        cx.hear(ticket);
+        self.listing = Some(ticket);
+    }
+
+    /// What became of each other machine whose update failed, for the interface that takes this one's place to say.
+    pub fn not_updated(&self) -> Vec<String> {
+        let failed = self.rows.iter().filter_map(|row| match (&row.machine, &row.result) {
+            (Some(machine), Some(Outcome::NotUpdated(why))) => Some(format!("{machine} was not updated: {why}")),
+            _ => None,
+        });
+        failed.collect()
+    }
+
+    pub(super) fn follow_group(&mut self, cx: &mut dyn Context) {
+        let told = (cx.daemons().group_told().0, apart(cx.daemons()));
+        if self.listed == told || self.listing.is_some() {
+            return;
+        }
+        self.listed = told;
         for row in &mut self.rows {
             let Some(name) = &row.machine else { continue };
             let Some(group) = cx.daemons().machines_listed() else { return };
             let member = group.members.iter().find(|member| &member.name == name);
-            row.observe(member.map_or(Err("No longer in this group"), availability), cx);
+            let now = member.map_or(Err("No longer in this group"), |member| reached(member, &self.listed.1));
+            row.observe(now, cx);
         }
     }
 
@@ -152,9 +212,6 @@ impl Updates {
     }
 
     pub fn question(&self, app: &App, action: Manage, width: usize) -> Option<Vec<String>> {
-        if action == Manage::Reopen {
-            return Some(crate::fit::wrapped(app, "Reopen Lithium? Unsent drafts in this window will be lost.", width));
-        }
         let Manage::Install(only) = action else { return None };
         let mut names = Vec::new();
         let mut skipped = Vec::new();
@@ -189,10 +246,13 @@ impl Updates {
             threads.truncate(4);
             text.push_str(&format!(" Affected threads include {}.", threads.join(", ")));
         }
+        if self.rows.iter().any(|row| row.selected && row.machine.is_none()) {
+            text.push_str(" Lithium then reopens where you are, and keeps what you typed.");
+        }
         Some(crate::fit::wrapped(app, &one_line(app, &text), width))
     }
 
-    pub fn run(&mut self, app: &App, action: Manage, cx: &mut dyn Context) {
+    pub fn run(&mut self, action: Manage, cx: &mut dyn Context) {
         if self.installing() {
             return;
         }
@@ -214,9 +274,7 @@ impl Updates {
                     row.send(action, cx);
                 }
             }
-            Manage::Reopen => {
-                let _ = app.proxy().send(crate::Reopen);
-            }
+            Manage::Reopen => cx.queue(Ask::Reopen),
             Manage::Check(Some(i)) => {
                 if let Some(row) = self.rows.get_mut(i) {
                     row.check(cx);
@@ -239,15 +297,7 @@ impl Updates {
                 self.finish_remote_installs(cx);
             }
             _ if self.busy() => {}
-            Manage::Refresh => {
-                self.group_check = false;
-                self.listed = cx.daemons().group_told().0;
-                self.error = None;
-                self.rows = vec![Row::ask(None, cx)];
-                let ticket = cx.daemons().list_machines();
-                cx.hear(ticket);
-                self.listing = Some(ticket);
-            }
+            Manage::Refresh => self.refresh(cx),
             Manage::All(channel) => {
                 for target in &mut self.rows {
                     if target.status.is_some() {
@@ -287,8 +337,15 @@ impl Updates {
         match answer {
             Answer::Response(Response::Machines(MachinesResponse::Release(status))) => {
                 row.result = match action {
-                    ReleaseAction::Install { .. } => Some(format!("Updated to {}", status.running)),
-                    ReleaseAction::Check if status.update.is_none() => Some("No newer compatible release".into()),
+                    ReleaseAction::Install { .. } => {
+                        if row.machine.is_none() && status.running != env!("CARGO_PKG_VERSION") {
+                            cx.queue(Ask::Reopen);
+                        }
+                        Some(Outcome::Said(format!("Updated to {}", status.running)))
+                    }
+                    ReleaseAction::Check if status.update.is_none() => {
+                        Some(Outcome::Said("No newer compatible release".into()))
+                    }
                     _ => None,
                 };
                 row.status = Some(status.clone());
@@ -297,7 +354,10 @@ impl Updates {
                 if matches!(action, ReleaseAction::Choose(_)) {
                     row.status = None;
                 }
-                row.result = Some(failure());
+                row.result = Some(match action {
+                    ReleaseAction::Install { .. } => Outcome::NotUpdated(failure()),
+                    _ => Outcome::Said(failure()),
+                });
             }
         }
         if std::mem::take(&mut row.check_after) {
@@ -373,7 +433,7 @@ impl Updates {
                     }
                     if let Some(result) = &row.result {
                         lines.extend(
-                            crate::fit::wrapped(app, &one_line(app, result), width.saturating_sub(2))
+                            crate::fit::wrapped(app, &one_line(app, result.said()), width.saturating_sub(2))
                                 .into_iter()
                                 .map(Line::Said),
                         );
@@ -398,7 +458,7 @@ impl Updates {
                     } else if row.pending.is_some() {
                         lines.push(Line::Said("Reading settings…".into()));
                     } else {
-                        let why = one_line(app, row.result.as_deref().unwrap_or("Offline"));
+                        let why = one_line(app, row.result.as_ref().map_or("Offline", Outcome::said));
                         if installing {
                             lines.push(Line::Said(why));
                         } else {

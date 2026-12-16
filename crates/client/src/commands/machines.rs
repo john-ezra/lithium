@@ -25,8 +25,14 @@ impl Daemons {
         self.ask_group(MachinesRequest::Startup { machine, enabled })
     }
 
-    pub fn manage_release(&self, machine: Option<String>, action: crate::data::ReleaseAction) -> Ticket {
-        self.ask_group(MachinesRequest::Release { machine, action })
+    pub fn manage_release(&mut self, machine: Option<String>, action: crate::data::ReleaseAction) -> Ticket {
+        let installs = matches!(action, crate::data::ReleaseAction::Install { .. });
+        let at = self.machines().of_paired(machine.as_deref());
+        let ticket = self.ask_group(MachinesRequest::Release { machine, action });
+        if let Some(at) = at.filter(|_| installs) {
+            self.installing(at, ticket);
+        }
+        ticket
     }
 
     /// A code good once and for five minutes, for the machine to be known by `name`. Refused where a member has that

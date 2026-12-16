@@ -215,6 +215,11 @@ impl Machines {
         (machine != Machine::HERE).then(|| self.name(machine))
     }
 
+    /// The machine [`Machines::paired_name`] names so.
+    pub fn of_paired(&self, name: Option<&str>) -> Option<Machine> {
+        name.map_or(Some(Machine::HERE), |name| self.named(name))
+    }
+
     pub fn several(&self) -> bool {
         self.0.borrow().named.len() > 1
     }

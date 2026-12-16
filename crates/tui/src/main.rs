@@ -57,6 +57,7 @@ mod question;
 mod recall;
 #[cfg(test)]
 mod reconnecting;
+mod reopen;
 mod rewind;
 mod schedules;
 mod screen;
@@ -93,10 +94,13 @@ use lithium_client::local::{Home, local_socket_path, log_panics_by_place_only, r
 use lithium_client::machine::{Machine, Machines};
 use notify::Notifications;
 use opentui::prelude::*;
+use reopen::{Left, Replace, Wanted};
 use screen::StartPage;
+use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
@@ -118,6 +122,7 @@ Options:
   --on <machine>  Open on a linked machine
   --agent <name>  Choose the agent for a new thread
   --thread <id>   Open an existing thread
+  --resume <file> Bring back what an update kept
   -h, --help      Show help
 
 Run 'lithium <command> --help' for details.";
@@ -164,10 +169,17 @@ fn invoke<T>(
 }
 
 fn open((on, request): (Option<String>, Request)) -> ExitCode {
+    let resumed = match &request {
+        Request::Resume(file) => Some(file.clone()),
+        Request::Home { .. } | Request::Open(_) => None,
+    };
     match run(on, request) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{}", failure(&error));
+            if let Some(file) = resumed.filter(|file| file.exists()) {
+                eprintln!("{}", fit::printable_line(&reopen::kept_in(&file)));
+            }
             ExitCode::FAILURE
         }
     }
@@ -234,13 +246,17 @@ fn failure(error: &dyn std::fmt::Display) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    Home { agent: Option<String> },
+    Home {
+        agent: Option<String>,
+    },
     Open(ThreadId),
+    /// What the interface this one replaces left in the file.
+    Resume(PathBuf),
 }
 
 impl Request {
     fn from_args(args: &[&str]) -> Result<(Option<String>, Self), String> {
-        let (mut on, mut agent, mut thread) = (None, None, None);
+        let (mut on, mut agent, mut thread, mut resume) = (None, None, None, None);
         let mut args = args.iter().copied().peekable();
         while let Some(arg) = args.next() {
             let mut value = || args.next_if(|word| !word.starts_with("--"));
@@ -251,12 +267,19 @@ impl Request {
                     let id = value().ok_or("--thread requires a thread ID")?;
                     thread = Some(ThreadId(id.parse().map_err(|_| "a thread ID must be a number")?));
                 }
+                "--resume" => resume = Some(PathBuf::from(value().ok_or("--resume requires a file")?)),
                 flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
                 path if path.contains('/') || matches!(path, "." | ".." | "~") => {
                     return Err("unexpected folder argument. Press Alt+L in Lithium to choose a project".to_owned());
                 }
                 word => return Err(format!("unknown command '{word}'")),
             }
+        }
+        if resume.is_some() && (on.is_some() || agent.is_some() || thread.is_some()) {
+            return Err("--resume takes no other option".to_owned());
+        }
+        if let Some(file) = resume {
+            return Ok((None, Self::Resume(file)));
         }
         let request = match thread {
             Some(_) if agent.is_some() => return Err("--thread and --agent cannot be used together".to_owned()),
@@ -267,8 +290,6 @@ impl Request {
     }
 }
 
-struct Reopen;
-
 fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::Error>> {
     // Handed to the client library, whose links run on it.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
@@ -278,7 +299,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     let state = Home::of_this_user().ok().map(|home| home.userdata());
     let mut link = match &on {
         Some(on) => runtime.block_on(Link::connect_on(&path, on))?,
-        None if matches!(request, Request::Home { agent: None }) => {
+        None if matches!(request, Request::Home { agent: None } | Request::Resume(_)) => {
             let Some(link) = startup::connect(&runtime, &path, state.as_deref())? else { return Ok(()) };
             link
         }
@@ -287,61 +308,114 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     let (paired, kind) = runtime.block_on(group(&path))?;
     let machines = Machines::new(paired);
     machines.here_is(kind);
-    let started_on = match &on {
+    let named = match &on {
         Some(name) => machines
             .named(name)
             .ok_or_else(|| format!("{name} is not a member of this machine's group that it links to"))?,
         None => Machine::HERE,
     };
     let interface = state.as_deref().map_or_else(Interface::kept_nowhere, Interface::in_state);
-    let start = match request {
+    let (mut left, mut read) = (None, None);
+    let mut links = Vec::new();
+    let (started_on, start) = match request {
         // A machine asked for by name is the one to start on, whatever was used last.
         Request::Home { agent } if on.is_some() => {
             let (projects, _) = runtime.block_on(link.list())?;
-            match list::projects_in_order(projects.iter().filter(|p| !p.checkout)).first() {
-                Some(project) => StartPage::New { agent, folder: project.folder.clone() },
-                None => StartPage::Home { agent },
-            }
+            let first = list::projects_in_order(projects.iter().filter(|p| !p.checkout)).first().copied();
+            (named, new_in(agent, first.map(|project| project.folder.clone())))
         }
         Request::Home { agent } => {
             let avoided = machines.avoided().contains(&Machine::HERE);
-            home_page(agent, &interface, avoided, || Ok(runtime.block_on(link.list())?.0))?
+            (named, home_page(agent, &interface, avoided, || Ok(runtime.block_on(link.list())?.0))?)
         }
-        Request::Open(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),
+        Request::Open(thread) => (named, StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?))),
+        Request::Resume(file) => {
+            let mut kept = Left::read(file)?;
+            let page = page_left(&runtime, &path, &machines, &interface, &mut link, &mut links, &mut kept)?;
+            read = kept.file.take();
+            left = Some(kept);
+            page
+        }
     };
-
-    let mut links = vec![(started_on, link)];
-    if started_on != Machine::HERE {
+    if named != Machine::HERE {
         links.push((Machine::HERE, runtime.block_on(Link::connect(&path))?));
     }
+    links.push((named, link));
 
     let app = App::new(screen::app_options())?;
-    let own = UserPlaces { home: std::env::var("HOME").ok(), state, interface };
+    let own = UserPlaces { home: std::env::var("HOME").ok(), state, interface, left };
     show(&app, Linked { runtime, links }, machines, started_on, path, start, own);
-    // An upgrade can remove the folder of this interface before it is reopened.
-    let program = std::env::current_exe().and_then(|p| p.canonicalize());
-    let reopen = std::rc::Rc::new(std::cell::Cell::new(false));
+    if let Some(file) = read
+        && let Err(error) = std::fs::remove_file(&file)
+    {
+        eprintln!("Cannot remove {}: {error}", file.display());
+    }
+    // An upgrade can remove the folder of this interface before it is replaced.
+    let running = std::env::current_exe().and_then(|program| program.canonicalize()).map_err(|error| error.to_string());
+    app.on_message(move |cx, _: &Wanted| reopen::find(running.clone(), cx.app().proxy()));
+    let replaced = Rc::new(RefCell::new(None));
     app.on_message({
-        let reopen = reopen.clone();
-        move |cx, _: &Reopen| {
-            reopen.set(true);
+        let replaced = replaced.clone();
+        move |cx, replace: &Replace| {
+            replaced.replace(Some(replace.clone()));
             cx.app().quit();
         }
     });
     app.run()?;
-    if reopen.get() {
+    if let Some(Replace { program, left }) = replaced.take() {
         use std::os::unix::process::CommandExt;
-        let installer = lithium_update::Installer::of(Path::new("mise"), &program?)?;
-        let binary = installer.selected()?.1.join("bin/lithium");
-        return Err(std::process::Command::new(binary).exec().into());
+        let failed = std::process::Command::new(&program).arg("--resume").arg(&left).exec();
+        return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in(&left)).into());
     }
     Ok(())
+}
+
+/// The page of the interface that this one replaces, or home where its thread does not open, as where its machine is
+/// yet to be updated.
+fn page_left(
+    runtime: &Runtime,
+    path: &Path,
+    machines: &Machines,
+    interface: &Interface,
+    here: &mut Link,
+    links: &mut Vec<(Machine, Link)>,
+    left: &mut Left,
+) -> io::Result<(Machine, StartPage)> {
+    let machine = machines.of_paired(left.machine.as_deref());
+    if let Some(thread) = left.thread {
+        let opened = match machine {
+            None => Err(io::Error::other("its machine is no longer in this group")),
+            Some(Machine::HERE) => runtime.block_on(here.open(thread)).map(|opened| (Machine::HERE, opened)),
+            Some(machine) => runtime.block_on(async {
+                let mut link = Link::connect_on(path, &machines.name(machine)).await?;
+                let opened = link.open(thread).await?;
+                links.push((machine, link));
+                Ok((machine, opened))
+            }),
+        };
+        match opened {
+            Ok((machine, opened)) => return Ok((machine, StartPage::Thread(Box::new(opened)))),
+            Err(why) => left.notes.push(format!("The thread you were in did not open: {why}.")),
+        }
+    } else if let (Some(machine), Some(folder)) = (machine, left.untaken.new_folder()) {
+        return Ok((machine, new_in(None, Some(folder.to_owned()).filter(|folder| !folder.is_empty()))));
+    }
+    let avoided = machines.avoided().contains(&Machine::HERE);
+    let home = home_page(None, interface, avoided, || Ok(runtime.block_on(here.list())?.0))?;
+    Ok((Machine::HERE, home))
 }
 
 /// The machines this one links to, in the order the interface lists them, and this machine's kind.
 async fn group(path: &Path) -> io::Result<(Vec<lithium_client::machine::Linked>, MachineKind)> {
     let mut link = Link::connect_for_machines(path).await?;
     Ok((link.linked_machines().await?, link.own_kind().await?))
+}
+
+fn new_in(agent: Option<String>, folder: Option<String>) -> StartPage {
+    match folder {
+        Some(folder) => StartPage::New { agent, folder },
+        None => StartPage::Home { agent },
+    }
 }
 
 /// The project last used is settled here where it is this machine's and
@@ -355,11 +429,9 @@ fn home_page(
     list: impl FnOnce() -> io::Result<Vec<Project>>,
 ) -> io::Result<StartPage> {
     let last = interface.last_project().filter(|last| last.machine.is_none() && !avoided);
-    let Some(folder) = last.map(|last| last.folder.clone()) else { return Ok(StartPage::Home { agent }) };
-    Ok(match list()?.iter().any(|project| project.folder == folder) {
-        true => StartPage::New { agent, folder },
-        false => StartPage::Home { agent },
-    })
+    let Some(folder) = last.map(|last| last.folder.clone()) else { return Ok(new_in(agent, None)) };
+    let held = list()?.iter().any(|project| project.folder == folder);
+    Ok(new_in(agent, Some(folder).filter(|_| held)))
 }
 
 /// The user's own places: their home, by which folders are named as shown, and where the interface keeps what it keeps.
@@ -367,6 +439,7 @@ struct UserPlaces {
     home: Option<String>,
     state: Option<PathBuf>,
     interface: Interface,
+    left: Option<Left>,
 }
 
 /// The links made before the app began, and the runtime they were made on, which the client library runs them on.
@@ -382,7 +455,7 @@ fn show(
     on: Machine,
     path: PathBuf,
     start: StartPage,
-    UserPlaces { home, state, interface }: UserPlaces,
+    UserPlaces { home, state, interface, left }: UserPlaces,
 ) {
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
     let mut links = Links::new(runtime, path, Arc::new(inbox.clone()));
@@ -421,6 +494,7 @@ fn show(
         App::copy_to_clipboard,
         Box::new(links),
         inbox,
+        left,
     );
 }
 

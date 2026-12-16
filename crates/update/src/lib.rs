@@ -99,9 +99,11 @@ impl Installer {
         {
             return Ok(Self::Script { versions: versions.to_owned(), script: version.join("install.sh") });
         }
+        // The folder of all the tool's versions is enough, as an upgrade may have removed the one that held `program`.
         let holds = |version: &InstalledVersion| {
-            let folder = version.install_path.canonicalize().unwrap_or_else(|_| version.install_path.clone());
-            program.starts_with(folder)
+            let folder = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+            program.starts_with(folder(&version.install_path))
+                || version.install_path.parent().is_some_and(|versions| program.starts_with(folder(versions)))
         };
         let tool = installed(mise).and_then(|tools| {
             let held = tools.into_iter().find(|(_, versions)| versions.iter().any(holds));
@@ -203,10 +205,16 @@ fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, Str
         io::ErrorKind::NotFound => "there is no mise on PATH".to_owned(),
         _ => format!("cannot run mise: {error}"),
     };
-    let listed = Command::new(mise).args(["ls", "--installed", "--json"]).stderr(Stdio::inherit()).output();
-    let listed = listed.map_err(unrun)?;
+    let mut list = Command::new(mise);
+    list.args(["ls", "--installed", "--json"]);
+    // Where it reads the user's own settings and no project's, which may be one mise is not to trust.
+    if let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_dir()) {
+        list.current_dir(home);
+    }
+    let listed = list.output().map_err(unrun)?;
     if !listed.status.success() {
-        return Err(format!("mise did not list what it installed ({})", listed.status));
+        let why = String::from_utf8_lossy(&listed.stderr);
+        return Err(format!("mise did not list what it installed ({}): {}", listed.status, why.trim()));
     }
     serde_json::from_slice(&listed.stdout).map_err(|error| format!("mise's list of what it installed is {error}"))
 }

@@ -1,0 +1,107 @@
+//! What the user typed that no daemon has taken, as an app leaves it for the one that replaces it. A message sent and
+//! not yet shown taken keeps its `send_id`, so that the daemon takes it once whichever app sends it.
+//!
+//! The app that reads it is the newer of the two, so a field added to anything held here is absent from what an older
+//! app wrote, and needs a default.
+
+use super::{Daemons, Page, SubmittedMessage};
+use crate::machine::ThreadAt;
+use crate::new_thread::NewThread;
+use crate::unsent::{Draft, DraftOf, Start};
+use lithium_protocol::{Selection, ThreadId};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Untaken {
+    threads: Vec<OfThread>,
+    /// Where the page shows one.
+    new: Option<(NewThread, Draft)>,
+    starting: Option<Starting>,
+}
+
+/// `machine` is this machine's daemon's name for a member of its group, and `None` is this machine.
+#[derive(Serialize, Deserialize)]
+struct OfThread {
+    machine: Option<String>,
+    thread: ThreadId,
+    draft: Draft,
+    sent: Vec<SubmittedMessage>,
+    /// What its next message is to run on.
+    chosen: Option<Selection>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Starting {
+    machine: Option<String>,
+    start: Start,
+}
+
+impl Untaken {
+    /// Of the new thread the page showed, where it showed one.
+    pub fn new_folder(&self) -> Option<&str> {
+        self.new.as_ref().map(|(new, _)| new.folder.as_str())
+    }
+}
+
+impl Daemons {
+    pub fn untaken(&self) -> Untaken {
+        let drafted = self.unsent().threads();
+        let held = self.each.iter().flat_map(|(machine, daemon)| {
+            let held = daemon.submitted.keys().chain(daemon.chosen.keys());
+            held.map(|thread| ThreadAt::new(*machine, *thread))
+        });
+        let threads: HashSet<ThreadAt> = drafted.chain(held).collect();
+        let threads = threads.into_iter().map(|id| {
+            let daemon = self.each.get(&id.machine);
+            OfThread {
+                machine: self.machines().paired_name(id.machine),
+                thread: id.id,
+                draft: Arc::unwrap_or_clone(self.unsent().draft(DraftOf::Thread(id))),
+                sent: daemon.and_then(|daemon| daemon.submitted.get(&id.id)).cloned().unwrap_or_default(),
+                chosen: daemon.and_then(|daemon| daemon.chosen.get(&id.id)).cloned(),
+            }
+        });
+        let new = matches!(self.shows().page, Page::New(_)).then(|| {
+            let draft = self.unsent().draft(DraftOf::New);
+            (Arc::unwrap_or_clone(self.unsent().new_thread()), Arc::unwrap_or_clone(draft))
+        });
+        let starting = self.unsent().starting.clone();
+        Untaken {
+            threads: threads.collect(),
+            new,
+            starting: starting.map(|start| Starting { machine: self.machines().paired_name(start.machine), start }),
+        }
+    }
+
+    /// By an app that has typed and sent nothing yet. What was sent is sent again once its thread shows it never came.
+    /// What was typed for a machine no longer in the group goes, as it does when one leaves.
+    pub fn take_up(&mut self, untaken: Untaken) {
+        let Untaken { threads, new, starting } = untaken;
+        for OfThread { machine, thread, draft, sent, chosen } in threads {
+            let Some(machine) = self.machines().of_paired(machine.as_deref()) else { continue };
+            let id = ThreadAt::new(machine, thread);
+            self.unsent.hold(id, draft);
+            let daemon = self.daemon(machine);
+            if let Some(chosen) = chosen {
+                daemon.chosen.insert(thread, chosen);
+            }
+            if !sent.is_empty() {
+                daemon.submitted.insert(thread, sent);
+                self.follow_sent(id);
+            }
+        }
+        if let Some((new, draft)) = new {
+            self.unsent.open_new(new);
+            self.unsent.replace_new(Arc::new(draft));
+        }
+        if let Some(Starting { machine, start }) = starting
+            && let Some(machine) = self.machines().of_paired(machine.as_deref())
+        {
+            self.unsent.starting = Some(Start { machine, ..start });
+            self.ask_start(machine);
+        }
+    }
+}

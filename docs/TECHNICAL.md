@@ -91,17 +91,27 @@ Each line of the mise settings in the README's steps answers to something:
 
 Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage any reachable member. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
-**Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
+**Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
 
 Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Confirm with Ctrl+Y. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
 
-A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. After the daemon reports the new version, save any unsent drafts and choose **Reopen Lithium** to launch the updated interface. A foreground daemon needs the command line.
+A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. A foreground daemon needs the command line.
+
+Once this machine's daemon reports the new version, the interface replaces itself with the one just installed, as [Reopening after an update](#reopening-after-an-update) says. An update that leaves this machine out replaces nothing.
 
 Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
 
-Keep linked machines on compatible builds. A change to the protocol can interrupt connections until the other machines are updated too. Dev builds can change the protocol more than once before the next stable release.
+Keep linked machines on compatible builds. A change to the protocol interrupts connections until the other machines are updated too: an interface speaks only to a daemon of its own protocol. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
 After installing, `lithium update` offers to restart a managed daemon. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+
+#### Reopening after an update
+
+An open interface replaces itself with the installed one in two cases: an update confirmed in its Settings reaches this machine, or this machine's daemon comes back speaking a newer protocol, as after `lithium update` in another terminal. It waits until an open dialog or a question in the projects list is closed, so nothing half typed there is lost. **Reopen Lithium** in **Settings > Updates** does the same by hand where the installed version is another.
+
+The new interface takes over the same process and terminal, on the same thread or new thread. It has every unsent message with its attachments and comments, an edit of a waiting message, each new thread not yet started, and the model chosen for a next message. A message the old interface sent and the daemon had not shown it took is sent again under the same ID, so the daemon takes it once. The page says the new version and names each machine whose update failed. Where the thread cannot be opened, as while its machine is still on the older version, the interface opens on a new thread and the message waits for the thread to open.
+
+All of this passes through one file, `userdata/left-<process id>.json`, which only you can read. The new interface removes it once it has read it. If the new program does not start, the file stays, and the error names the command that brings everything back: `lithium --resume <file>`. Quitting Lithium writes no such file and discards what was not sent. Answers chosen so far in a question with several parts, scroll positions and text typed in a dialog are not carried.
 
 ## Running
 
@@ -117,6 +127,7 @@ With the daemon running, type `lithium` to open the interface.
 ```
 lithium [--on <machine>] [--agent <name>]
 lithium [--on <machine>] --thread <id>
+lithium --resume <file>
 lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
 lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 lithium pair ...
@@ -129,6 +140,7 @@ lithiumd service (install | restart | uninstall)
 `lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. `lithiumd --version` prints the daemon version.
 
 - `lithium` opens a new thread in the project you last sent a message in from this interface. If that project is unavailable, Lithium uses the most recently active project in the group, or starts without one. Use `--agent <name>` to choose an agent for a new thread or `--thread <id>` to open an existing thread.
+- `--resume <file>` brings back what an interface left when an update replaced it, as [Reopening after an update](#reopening-after-an-update) says.
 - `--on <machine>` opens on a linked machine. Without a thread ID, Lithium uses that machine's most recently active project.
 - The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
@@ -199,6 +211,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
     interface.json       the update channel, which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, the last open thread visited per project, and the project last used
+    left-<id>.json       what an interface replaced by an update had yet to send, until the next one reads it
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
@@ -449,6 +462,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Hide or show the projects column | `sidebar.collapse` | Alt+; | The page and the list |
 | Hide or show the details column | `threadPanel.toggle` | Alt+' | The page and the list |
 | Open settings | `settings.open` | Alt+, | The page and the list |
+| Check for updates | `settings.updates` | Ctrl+Alt+U | The page and the list |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
 Where two commands share a key, the one that works there and then runs. Every command of the page but those that send, stop, and paste also runs while the projects list has the keys, and gives the page the keys back first. Alt+N, Alt+S, and Alt+. are the exceptions: in the list the bare key does the same to the marked row. Alt+. opens the actions of the thread shown where the projects list has a row for it, which a subagent's thread, shown under its parent's row, does not.

@@ -6,7 +6,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature};
+use crate::feature::{Answer, Ask, Context, Feature, apart_said};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -17,7 +17,7 @@ use crate::machines::{
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
 use lithium_client::data::{Availability, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
-use lithium_client::link::Disconnected;
+use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
@@ -1209,12 +1209,17 @@ impl MachinesPage {
             lines.said(&self.direct_link(member), 0);
         }
         if let Some(disconnected) = disconnected {
-            if disconnected.untried {
-                lines.said("Trying to connect directly.", 0);
-            } else {
-                let action = if disconnected.retrying { "Retrying the" } else { "Could not open an" };
-                lines.said(&format!("{action} outgoing connection. {}", shown_reason(app, &disconnected.reason)), 0);
-            }
+            let said =
+                |action: &str| format!("{action} outgoing connection. {}", shown_reason(app, &disconnected.reason));
+            let said = match disconnected.outage {
+                Outage::Untried => "Trying to connect directly.".to_owned(),
+                Outage::Retrying => said("Retrying the"),
+                Outage::Refused => said("Could not open an"),
+                apart @ (Outage::Older | Outage::Newer) => {
+                    apart_said(&name, apart).map_or_else(|| said("Could not open an"), |apart| format!("{apart}."))
+                }
+            };
+            lines.said(&said, 0);
         }
         if !reached && !member.connected && !self.lost {
             let why = "This member has no known listening address.";
@@ -1598,7 +1603,7 @@ impl Dialog for MachinesPage {
 mod tests {
     use crate::screen::StartPage;
     use crate::testing::{Reconnected, in_settings, settled, starting};
-    use lithium_client::link::Disconnected;
+    use lithium_client::link::{Disconnected, Outage};
     use lithium_protocol::GroupUpdate;
     use lithium_protocol::machines::{MachineKind, Member, ReachableBy};
 
@@ -1680,9 +1685,7 @@ mod tests {
         app.press("down");
         app.press("enter");
         let choosing = settled(&app);
-        app.proxy()
-            .send(Disconnected { reason: "the daemon stopped".to_owned(), retrying: true, untried: false })
-            .unwrap();
+        app.proxy().send(Disconnected { reason: "the daemon stopped".to_owned(), outage: Outage::Retrying }).unwrap();
         let lost = settled(&app);
         app.press("enter");
         let pressed = settled(&app);
