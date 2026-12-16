@@ -543,9 +543,13 @@ impl Settings {
         if asking.is_some() && asked.is_none() {
             self.asking = None;
         }
+        let warning = match self.page {
+            Some(Section::Configuration) => self.said.as_ref().or(self.configuration.error.as_ref()),
+            _ => self.said.as_ref(),
+        };
         let notice = match &asked {
             Some(asked) => Some((asked.clone(), theme.foreground)),
-            None => self.said.as_ref().map(|said| (wrapped(app, said, inside), theme.warning)),
+            None => warning.map(|said| (wrapped(app, said, inside), theme.warning)),
         };
         let notice_rows = notice.as_ref().map_or(0, |(rows, _)| rows.len());
         match notice {

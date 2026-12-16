@@ -40,7 +40,7 @@ pub struct AgentSettings {
     pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
     status: Option<Configuration>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     pub(super) input: Option<FolderInput>,
 }
 
@@ -173,9 +173,6 @@ impl AgentSettings {
             lines.push(Line::Said("Enter an absolute path or start with ~/".into()));
             lines.extend(wrapped(app, &format!("{}▏", input.path), width).into_iter().map(Line::Said));
             return;
-        }
-        if let Some(error) = &self.error {
-            lines.extend(wrapped(app, error, width).into_iter().map(Line::Said));
         }
         if self.pending.is_some() {
             lines.push(Line::Said("Reading configuration…".into()));
