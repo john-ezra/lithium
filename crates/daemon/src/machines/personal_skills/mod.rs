@@ -168,17 +168,11 @@ impl Scan<'_> {
         Ok(())
     }
 
-    fn candidate(&mut self, provider: &str, path: &Path, named: &Path, depth: usize) -> io::Result<()> {
-        let meta = path.symlink_metadata()?;
-        if meta.is_file() {
-            return Err(io::Error::other("Expected a skill folder"));
-        }
-        let root = path.canonicalize()?;
+    fn protected(&self, root: &Path) -> bool {
         if self.excluded.iter().any(|dir| root.starts_with(dir)) {
-            return Ok(());
+            return true;
         }
-        // A link can point back into a project's own skills instead of a personal collection.
-        if root.ancestors().any(|dir| {
+        root.ancestors().any(|dir| {
             (dir.ends_with(".agents/skills")
                 || dir.ends_with(".claude/skills")
                 || dir.ends_with(".codex/skills")
@@ -186,7 +180,17 @@ impl Scan<'_> {
                 || dir.ends_with(".agent/skills"))
                 && dir.parent().and_then(Path::parent) != Some(self.home)
                 && !self.profiles.iter().any(|profile| profile == dir)
-        }) {
+        })
+    }
+
+    fn candidate(&mut self, provider: &str, path: &Path, named: &Path, depth: usize) -> io::Result<()> {
+        let meta = path.symlink_metadata()?;
+        if meta.is_file() {
+            return Err(io::Error::other("Expected a skill folder"));
+        }
+        let root = path.canonicalize()?;
+        // The link itself can belong to a plugin or project even when the target is personal.
+        if self.protected(&root) || (meta.is_symlink() && self.protected(&path.parent().unwrap().canonicalize()?)) {
             return Ok(());
         }
         let directory = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&root)?;
