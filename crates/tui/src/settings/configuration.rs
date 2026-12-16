@@ -1,3 +1,4 @@
+mod instructions;
 mod preview;
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
 use crate::fit::{one_line, shown_reason, wrapped};
@@ -26,6 +27,8 @@ pub enum Action {
     Use,
     Submit,
     Instructions(usize),
+    ReviewInstructions(usize),
+    NativeInstructions(bool),
     Clear,
     Edit,
     Skill(usize),
@@ -39,6 +42,7 @@ pub(super) struct FolderInput {
 
 #[derive(Default)]
 pub struct AgentSettings {
+    pub(super) review: Option<usize>,
     pub(super) preview: Option<preview::Preview>,
     pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
@@ -102,6 +106,15 @@ impl AgentSettings {
             Action::Submit => {
                 let Some(input) = self.input.take() else { return };
                 if input.creating { Configure::CreateAt(input.path) } else { Configure::Use(input.path) }
+            }
+            Action::ReviewInstructions(i) => {
+                self.review = (self.review != Some(i)).then_some(i);
+                return;
+            }
+            Action::NativeInstructions(enabled) => {
+                let Some(i) = self.review else { return };
+                let Some(preview) = self.status.as_ref().and_then(|s| s.native_instructions.get(i)) else { return };
+                Configure::NativeInstructions { preview: Box::new(preview.clone()), enabled }
             }
             Action::Clear => Configure::Instructions(None),
             Action::Instructions(index) => {
@@ -223,6 +236,11 @@ impl AgentSettings {
             }
             return;
         }
+        if let Some(i) = self.review
+            && let Some(preview) = status.native_instructions.get(i)
+        {
+            return instructions::review(app, lines, width, i, preview);
+        }
         if let Some(filter @ Filter::Machine(i)) = self.filter
             && let Some(dest) = status.destinations.get(i)
         {
@@ -297,6 +315,7 @@ impl AgentSettings {
         if folder.instructions.is_some() {
             lines.push(choice(Action::Edit, "Edit instructions", "Open in editor", false));
         }
+        instructions::choices(app, lines, width, &status.native_instructions);
         lines.push(Line::Heading("Use in Lithium sessions".into()));
         lines.push(Line::Said("Share instructions and skill descriptions with selected providers.".into()));
         for provider in ["claude", "codex", "antigravity"] {

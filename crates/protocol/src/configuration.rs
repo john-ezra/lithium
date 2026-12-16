@@ -8,6 +8,7 @@ pub enum Configure {
     CreateAt(String),
     Use(String),
     Instructions(Option<String>),
+    NativeInstructions { preview: Box<InstructionPreview>, enabled: bool },
     Provider { provider: String, enabled: bool },
     Skill { provider: String, name: String, enabled: bool },
     Share { machine: String, enabled: bool },
@@ -21,6 +22,8 @@ pub struct Configuration {
     pub source: Option<AgentFolder>,
     #[serde(default)]
     pub providers: Providers,
+    #[serde(default)]
+    pub native_instructions: Vec<InstructionPreview>,
     #[serde(default)]
     pub destinations: Vec<Destination>,
     #[serde(default)]
@@ -36,6 +39,42 @@ pub struct AgentFolder {
     pub instructions: Option<String>,
     pub documents: Vec<String>,
     pub skills: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Harness {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl Harness {
+    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionPreview {
+    pub harness: Harness,
+    pub selected: Option<String>,
+    pub state: InstructionState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionState {
+    Available { location: String },
+    Existing { location: String },
+    Managed { location: String, document: String },
+    Blocked(String),
 }
 
 /// An enabled provider takes new skills by default. Each set holds the exclusions.

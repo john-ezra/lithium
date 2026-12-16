@@ -66,7 +66,7 @@ pub enum MachinesResponse {
 pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
     let answered = match answer {
         Ok(MachinesAnswer::PersonalSkills { inventory }) => MachinesResponse::PersonalSkills(Box::new(inventory)),
-        Ok(MachinesAnswer::Configuration { status }) => MachinesResponse::Configuration(Box::new(status)),
+        Ok(MachinesAnswer::Configuration { status }) => MachinesResponse::Configuration(status),
         Ok(MachinesAnswer::Startup { enabled, uses_linger, managed }) => {
             MachinesResponse::Startup { enabled, uses_linger, managed }
         }

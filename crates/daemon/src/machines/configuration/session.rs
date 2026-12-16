@@ -1,4 +1,4 @@
-use super::{Configuration, source};
+use super::{Configuration, instructions::Profiles, source};
 use lithium_protocol::{CommandList, Skill};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -49,12 +49,14 @@ impl Configuration {
                 return Err(io::Error::other(format!("Could not find {name} in Agent configuration")));
             }
             let file = path.join(name);
-            let text = read(&file, 128 * 1024)?;
-            guidance = format!(
-                "User instructions from {}. Resolve relative references from {}.\n\n{text}\n",
-                published.join(name).display(),
-                published.display()
-            );
+            if !Profiles::local().discovers(provider, &file) {
+                let text = read(&file, 128 * 1024)?;
+                guidance = format!(
+                    "User instructions from {}. Resolve relative references from {}.\n\n{text}\n",
+                    published.join(name).display(),
+                    published.display()
+                );
+            }
         }
         let mut skills = Vec::new();
         for name in &folder.skills {

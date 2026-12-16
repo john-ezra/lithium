@@ -186,7 +186,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
-    agent-configuration.json  the source, choices and fingerprint of an offline copy
+    agent-configuration.json  the library, choices, managed instruction links and fingerprint of an offline copy
     agent-copy           a private link to the current offline copy on a receiving machine
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
@@ -231,6 +231,20 @@ Choose a top-level Markdown file for shared instructions. Lithium initially sele
 
 To move the library, move the folder yourself and choose Change folder. If a link redirects the saved path, Lithium stops using it until you choose the new location or restore the original folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
 
+### Native instructions
+
+Select a document, then choose Codex, Claude or Antigravity under **Native instructions**. Review the selected document and the native file before choosing **Link instructions**. Esc leaves the files unchanged. Choose each harness independently of its skills and of the provider switch.
+
+| Harness | New link | Other locations checked |
+| --- | --- | --- |
+| Codex | `~/.codex/AGENTS.md` | `AGENTS.override.md` in the same directory |
+| Claude | `~/.claude/CLAUDE.md` | |
+| Antigravity | `~/.gemini/GEMINI.md` | `~/.gemini/AGENTS.md`, `~/.gemini/config/GEMINI.md` and `~/.gemini/config/AGENTS.md` |
+
+The daemon uses `CODEX_HOME` or `CLAUDE_CONFIG_DIR` when set. Use absolute paths. If a working link already points at your document, **Manage existing link** lets Lithium manage it in place. If a file, another link or an override blocks the change, keep it or reconcile it yourself and choose Refresh.
+
+Each participating harness reads the file itself in new sessions, including sessions outside Lithium. Editing through any link changes the same document. Choosing another document leaves each current link in place until you review that harness and choose **Switch to selected document**. **Remove link** keeps the document. Disconnecting or removing Lithium leaves the links and files usable.
+
 ### Preview personal skills
 
 Choose Import personal skills in Agent configuration, even before choosing a folder. Locations lists the personal skill directories on this machine. Open a skill to see each native path, any shared folder and the files that differ between versions. Refresh checks again. Esc goes back. The preview never imports, runs or shares a skill and saves no inventory.
@@ -241,9 +255,9 @@ The comparison includes supporting files, hidden files, links and execute permis
 
 ### Use in Lithium sessions
 
-Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
+This earlier option sends instructions and skills through Lithium alone. Turn it off for a provider before linking native instructions for that provider. It applies to all launch presets for the provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
 
-At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) and a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
+At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) unless the harness already reads that document natively. It also supplies a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
 
 Lithium leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
 

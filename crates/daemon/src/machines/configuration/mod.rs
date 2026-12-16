@@ -1,4 +1,5 @@
 mod bundle;
+mod instructions;
 mod sharing;
 pub(super) use sharing::{Have, Receipt, Update};
 mod session;
@@ -7,7 +8,7 @@ pub(crate) use session::Library;
 
 use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::store;
-use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure};
+use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
 use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{Home, encode};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,8 @@ struct Settings {
     replica: Option<Replica>,
     source: Option<PathBuf>,
     instructions: Option<String>,
+    #[serde(default)]
+    native_instructions: BTreeMap<Harness, instructions::Link>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,7 +61,7 @@ impl Machines {
             self.configuration_changed();
         }
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
-        Ok(MachinesAnswer::Configuration { status })
+        Ok(MachinesAnswer::Configuration { status: Box::new(status) })
     }
 }
 
@@ -99,6 +102,7 @@ impl Configuration {
         let mut settings = before.clone();
         let mut notices = Vec::new();
         let mut selecting = false;
+        let mut native = None;
         if before.replica.is_some() && !matches!(action, Configure::Status) {
             return Err(io::Error::other("Edit the configuration on its source machine."));
         }
@@ -134,8 +138,14 @@ impl Configuration {
                 selecting = true;
             }
             Configure::Instructions(name) => settings.instructions = name,
+            Configure::NativeInstructions { preview, enabled } => native = Some((preview, enabled)),
             Configure::Provider { provider, enabled } => {
                 if enabled {
+                    if settings.native_instructions.keys().any(|h| h.id() == provider) {
+                        return Err(io::Error::other(
+                            "Unlink shared instructions before enabling Lithium-only delivery.",
+                        ));
+                    }
                     settings.enabled.insert(provider.clone());
                     settings.providers.entry(provider).or_default();
                 } else {
@@ -199,6 +209,8 @@ impl Configuration {
                 }
             }
         }
+        let native_instructions =
+            instructions::Profiles::local().links(&mut settings, source.as_ref(), self.home.path(), native)?;
         let changed = before != settings;
         if changed {
             self.save(settings.clone())?;
@@ -218,6 +230,7 @@ impl Configuration {
         let destinations = self.destinations(&settings, roster);
         let status = Status {
             default_folder: "~/Documents/Lithium".into(),
+            native_instructions,
             source,
             providers: settings.providers(),
             notices,
