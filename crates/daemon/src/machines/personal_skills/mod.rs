@@ -4,7 +4,7 @@ mod package;
 pub(super) use discovery::{Discovery, Profiles, header};
 
 use lithium_protocol::configuration::{PersonalSkill, PersonalSkills, SkillFolder, SkillLocation, SkillVersion};
-use package::Package;
+pub(super) use package::Package;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;

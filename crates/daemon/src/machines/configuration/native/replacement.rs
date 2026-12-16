@@ -1,21 +1,39 @@
 // Exchange the original and a staged link on the native filesystem. Even an
 // interrupted setup leaves a usable native entry and keeps the user's files.
 use super::source;
-use lithium_protocol::configuration::NativeConflict;
+use crate::machines::personal_skills::Package;
+use lithium_protocol::configuration::{NativeConflict, SkillChange, SkillPlan};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::Path;
 
-fn revision(path: &Path) -> io::Result<String> {
-    let stamp = |m: fs::Metadata| format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
-    let meta = path.symlink_metadata()?;
-    let manifest = if meta.is_dir() { stamp(path.join("SKILL.md").symlink_metadata()?) } else { String::new() };
-    Ok(format!("{}-{manifest}", stamp(meta)))
+fn revision(path: &Path, skill: bool) -> io::Result<String> {
+    let m = path.symlink_metadata()?;
+    let id = format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+    if !skill {
+        return Ok(id);
+    }
+    let package = Package::read(&path.canonicalize()?)?;
+    Ok(format!("{id}-{}", package.revision()))
 }
 
-pub(super) fn review(path: &Path, profile: &Path) -> io::Result<NativeConflict> {
+// Only an explicit review can authorize replacing a skill. Status and automatic
+// registration need the conflict location but never the package contents.
+pub(super) fn review(mut plan: SkillPlan) -> SkillPlan {
+    for (name, change) in &mut plan.changes {
+        if let SkillChange::Conflict(original) = change {
+            match revision(&Path::new(&plan.destination).join(name), true) {
+                Ok(id) => original.revision = id,
+                Err(error) => *change = SkillChange::Blocked(error.to_string()),
+            }
+        }
+    }
+    plan
+}
+
+pub(super) fn conflict(path: &Path, profile: &Path) -> io::Result<NativeConflict> {
     let folder = profile.join(".lithium-originals");
     if source::projected(&folder)? != folder {
         return Err(io::Error::other("The originals folder points elsewhere."));
@@ -26,7 +44,7 @@ pub(super) fn review(path: &Path, profile: &Path) -> io::Result<NativeConflict> 
         match backup.symlink_metadata() {
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(NativeConflict { backup: backup.display().to_string(), revision: revision(path)? });
+                return Ok(NativeConflict { backup: backup.display().to_string(), revision: revision(path, false)? });
             }
             Err(e) => return Err(e),
         }
@@ -47,7 +65,7 @@ pub(super) fn exchange(
     if folder.canonicalize()? != folder
         || parent.canonicalize()? != parent
         || target.canonicalize()? != target
-        || revision(path)? != original.revision
+        || revision(path, target.is_dir())? != original.revision
     {
         return Err(io::Error::other("The native files changed. Review them again."));
     }

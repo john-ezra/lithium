@@ -116,7 +116,7 @@ impl Profiles {
                     Ok(Change::Existing(plan.destination.clone()))
                 } else if path.is_symlink() || path.is_file() {
                     self.check_independent(harness, &profile, &path)?;
-                    Ok(Change::Conflict(replacement::review(&path, &profile)?))
+                    Ok(Change::Conflict(replacement::conflict(&path, &profile)?))
                 } else {
                     Err(io::Error::other("A directory or special file occupies the global file location."))
                 };

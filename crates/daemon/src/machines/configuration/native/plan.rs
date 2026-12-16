@@ -120,7 +120,7 @@ impl Settings {
                                 .iter()
                                 .any(|e| e.path == native_path && e.name.eq_ignore_ascii_case(native)) =>
                         {
-                            let conflict = replacement::review(&link, destination.parent().unwrap())?;
+                            let conflict = replacement::conflict(&link, destination.parent().unwrap())?;
                             names.entry(native.to_lowercase()).or_default().push(name.clone());
                             return Ok(SkillChange::Conflict(conflict));
                         }

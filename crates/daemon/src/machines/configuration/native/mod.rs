@@ -60,7 +60,7 @@ impl Settings {
                         .map_or(self.instructions.is_some(), |managed| managed.include_instructions)
                 });
                 let plan = self.skill_plan(&Profiles::current()?, &folder, home, harness, selection, include)?;
-                Ok(Some(Box::new(plan)))
+                Ok(Some(Box::new(replacement::review(plan))))
             }
             NativeSkills::Apply(approved) | NativeSkills::Overwrite(approved) => {
                 let folder = self.local_folder(home)?;
@@ -72,6 +72,7 @@ impl Settings {
                     approved.selection.clone(),
                     approved.instructions.included,
                 )?;
+                let current = replacement::review(current);
                 if current != approved {
                     return Err(io::Error::other("The library or native files changed. Review the changes again."));
                 }

@@ -32,7 +32,9 @@ impl Library {
     }
 
     fn review(&self, settings: &Settings, selection: SkillSelection) -> SkillPlan {
-        settings.skill_plan(&self.profiles, &self.folder, &self.private, Harness::Codex, selection, false).unwrap()
+        let plan =
+            settings.skill_plan(&self.profiles, &self.folder, &self.private, Harness::Codex, selection, false).unwrap();
+        replacement::review(plan)
     }
 }
 
@@ -182,6 +184,23 @@ fn an_existing_personal_skill_is_replaced_only_by_explicit_choice_and_stays_reco
     let backup = Path::new(&original.backup);
     assert_eq!(fs::read_to_string(backup.join("notes")).unwrap(), "personal notes");
     assert_eq!(fs::read_to_string(backup.join("SKILL.md")).unwrap(), "my review");
+}
+
+#[test]
+fn editing_a_nested_script_invalidates_approval_to_replace_its_skill() {
+    let library = Library::new();
+    let mut settings = Settings::default();
+    let skill = library.profiles.codex.join("skills/review");
+    let script = skill.join("scripts/check");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(skill.join("SKILL.md"), "my review").unwrap();
+    fs::write(&script, "first").unwrap();
+
+    let plan = library.review(&settings, SkillSelection::All);
+    assert!(matches!(plan.changes["review"], SkillChange::Conflict(_)));
+    fs::write(&script, "later").unwrap();
+    settings.install(&plan, Install::Overwrite);
+    assert_eq!(fs::read_to_string(script).unwrap(), "later");
 }
 
 #[test]
