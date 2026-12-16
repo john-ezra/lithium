@@ -113,6 +113,30 @@ impl Profiles {
         Ok(Harness::ALL.into_iter().map(|harness| inspect(settings, harness)).collect())
     }
 
+    fn check_independent(&self, harness: Harness, location: &Path) -> io::Result<()> {
+        let entry = source::entry_path(location)?;
+        for other in Harness::ALL {
+            if other == harness {
+                continue;
+            }
+            let (profile, files) = self.locations(other);
+            if !profile.is_absolute() {
+                continue;
+            }
+            for file in files {
+                let path = profile.join(file);
+                if source::future_path(&path, Some(&entry)).is_ok_and(|target| target == entry) {
+                    return Err(io::Error::other(format!(
+                        "Changing {} would also affect {}. Separate these locations and refresh.",
+                        location.display(),
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn inspect(
         &self,
         harness: Harness,
@@ -155,16 +179,19 @@ impl Profiles {
             }
             found = Some(path);
         }
-        let Some(path) = found else {
-            return Ok(InstructionState::Available { location: utf8(&profile.join(files[0]))?.into() });
-        };
-        let location = utf8(&path)?.to_owned();
+        let default = profile.join(files[0]);
+        let path = found.as_deref().unwrap_or(&default);
+        self.check_independent(harness, path)?;
+        let location = utf8(path)?.to_owned();
+        if found.is_none() {
+            return Ok(InstructionState::Available { location });
+        }
         if let Some(link) = settings.native_instructions.get(&harness)
-            && Link::at(&path, &link.document).as_ref().ok() == Some(link)
+            && Link::at(path, &link.document).as_ref().ok() == Some(link)
         {
             return Ok(InstructionState::Managed { location, document: link.document.clone() });
         }
-        if selected.is_some_and(|document| points_to(&path, Path::new(document))) {
+        if selected.is_some_and(|document| points_to(path, Path::new(document))) {
             return Ok(InstructionState::Existing { location });
         }
         Err(io::Error::other(format!("A different link already exists at {location}. Check it before linking.")))
@@ -247,6 +274,21 @@ mod tests {
 
         let result = profiles.links(&mut settings, Some(&folder), &private, Some((switch, true)));
         assert_eq!(fs::read_to_string(native).unwrap(), "my local edits");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn linking_codex_cannot_also_enable_an_unselected_harness() {
+        let temp = TestFolder::new("instructions", 0);
+        let (profiles, folder, private) = setup(temp.path());
+        fs::create_dir(&profiles.claude).unwrap();
+        let alias = profiles.claude.join("CLAUDE.md");
+        symlink("../.codex/AGENTS.md", &alias).unwrap();
+
+        let mut settings = Settings::default();
+        let plan = codex(profiles.links(&mut settings, Some(&folder), &private, None).unwrap());
+        let result = profiles.links(&mut settings, Some(&folder), &private, Some((plan, true)));
+        assert!(!alias.try_exists().unwrap());
         assert!(result.is_err());
     }
 

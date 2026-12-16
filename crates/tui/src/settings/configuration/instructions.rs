@@ -39,7 +39,10 @@ pub(super) fn review(app: &App, lines: &mut Vec<Line>, width: usize, i: usize, p
     let (location, action) = match &preview.state {
         InstructionState::Available { location } => (location, Some("Link instructions")),
         InstructionState::Existing { location } => {
-            say(lines, "The existing link already works. You can let Lithium manage it without replacing it.");
+            say(
+                lines,
+                "Your existing link works as is. If you let Lithium manage it, switching or removing the link still requires your approval.",
+            );
             (location, Some("Manage existing link"))
         }
         InstructionState::Managed { location, document } => {

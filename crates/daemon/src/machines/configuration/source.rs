@@ -25,10 +25,22 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other("Use an absolute path or start with ~/"));
     }
+    let resolved = projected(&path)?;
+    let home = home.canonicalize()?;
+    if resolved.starts_with(&home)
+        || home.starts_with(resolved.join("docs"))
+        || home.starts_with(resolved.join("skills"))
+    {
+        return Err(io::Error::other("Keep the library and Lithium’s private data separate."));
+    }
+    Ok(resolved)
+}
+
+pub(super) fn projected(path: &Path) -> io::Result<PathBuf> {
     // Resolve existing parents before creating anything. A link can lead back into disposable application data.
-    let mut ancestor = path.as_path();
-    while !ancestor.try_exists()? {
-        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
+    let ancestor = existing_parent(path)?;
+    if ancestor != path && !ancestor.metadata()?.is_dir() {
+        return Err(io::Error::other("A file is in the way of this folder."));
     }
     let suffix = path.strip_prefix(ancestor).unwrap();
     if suffix.components().any(|part| part == std::path::Component::ParentDir) {
@@ -38,14 +50,42 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     if ancestor != path {
         resolved.push(suffix);
     }
-    let home = home.canonicalize()?;
-    if resolved.starts_with(&home)
-        || home.starts_with(resolved.join("docs"))
-        || home.starts_with(resolved.join("skills"))
-    {
-        return Err(io::Error::other("Keep the library and Lithium’s private data separate."));
-    }
     Ok(resolved)
+}
+
+fn existing_parent(path: &Path) -> io::Result<&Path> {
+    let mut ancestor = path;
+    while ancestor.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
+    }
+    Ok(ancestor)
+}
+
+// Compare directory entries without resolving the link that might be changed.
+pub(super) fn entry_path(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| io::Error::other("Expected a native filename."))?;
+    Ok(projected(path.parent().unwrap())?.join(name))
+}
+
+// For comparison only. A dangling link may become usable after creation. An existing link about to change
+// must be treated as the end of the chain, even when it currently leads to a shared document.
+pub(super) fn future_path(path: &Path, changing: Option<&Path>) -> io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        let ancestor = existing_parent(&path)?;
+        if !ancestor.is_symlink() {
+            return projected(&path);
+        }
+        if let Some(link) = changing
+            && ancestor == path
+            && entry_path(ancestor)? == link
+        {
+            return Ok(link.to_owned());
+        }
+        let target = ancestor.parent().unwrap().join(fs::read_link(ancestor)?);
+        path = if ancestor == path { target } else { target.join(path.strip_prefix(ancestor).unwrap()) };
+    }
+    Err(io::Error::other("Cannot resolve the harness search path."))
 }
 
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
