@@ -154,6 +154,7 @@ pub(crate) enum ListChange {
     Commands(String, String, CommandList),
     NewThreads(RuntimeMode, Option<String>),
     Accounts,
+    Models(String, lithium_protocol::ModelList),
     Writer(Writer),
     LinearChanged,
     Favorites(lithium_protocol::Favorites),

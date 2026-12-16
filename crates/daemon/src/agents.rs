@@ -260,7 +260,10 @@ impl Agents {
 
     /// A different launch configuration can change which models are available.
     pub(crate) fn forget_models(&self, agent: &str) {
-        self.models.lock().expect("the models are consistent").remove(agent);
+        let setup = self.launching(agent);
+        let mut models = self.models.lock().expect("the models are consistent");
+        setup.invalidate();
+        models.remove(agent);
     }
 
     pub(crate) fn commands(&self, agent: &str, folder: &str) -> impl Future<Output = CommandList> + Send + 'static {
@@ -332,6 +335,7 @@ async fn held_or_listed(
     models: Arc<Mutex<HashMap<String, ModelList>>>,
 ) -> ModelList {
     // A delegation can hold this future until the child reports its model much later.
+    let since = launching.as_ref().map(LaunchSetup::generation);
     if launching.is_some_and(|setup| !setup.enabled()) {
         return ModelList::Unavailable { reason: "The provider is no longer available.".to_owned() };
     }
@@ -341,8 +345,15 @@ async fn held_or_listed(
         return held;
     }
     let listed = lister().await;
+    let mut models = models.lock().expect("the models are consistent");
+    // A listing started under the old login can finish after the refresh.
+    if since.is_some_and(|since| !since.current()) {
+        return models.get(&agent).cloned().unwrap_or_else(|| ModelList::Unavailable {
+            reason: "The provider changed. Ask for models again.".to_owned(),
+        });
+    }
     if let ModelList::Listed { .. } = &listed {
-        models.lock().expect("the models are consistent").insert(agent, listed.clone());
+        models.insert(agent, listed.clone());
     }
     listed
 }

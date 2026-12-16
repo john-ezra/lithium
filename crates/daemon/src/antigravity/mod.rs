@@ -10,7 +10,7 @@ mod translate;
 mod usage;
 mod write;
 
-use crate::accounts::LaunchSetup;
+use crate::accounts::{LaunchSetup, ProviderGeneration};
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, Turn, TurnFailed, TurnFuture, TurnStart,
@@ -45,7 +45,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::broadcast;
 use tokio::time::Instant;
 use translate::{Commands, Configurable, Levels, Step, Translator};
 use write::WriteFailure;
@@ -60,13 +60,10 @@ pub struct Antigravity {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
-    /// Another login may be in use after the provider is turned off and back on.
-    /// Only reuse the model list until its availability changes.
+    /// Another login may be in use after a manual refresh or a provider switch.
     models: Arc<Mutex<Option<KnownModels>>>,
     /// Held while the models are asked, so that they are asked once at a time.
     asking: Arc<tokio::sync::Mutex<Option<ModelsFailure>>>,
-    /// As each model offered when a session ran on it.
-    levels: Levels,
     offered: Arc<Mutex<CommandsByFolder>>,
     launching: LaunchSetup,
     /// Run as `agy usage --json`; `None` where this `agy` cannot be asked.
@@ -75,13 +72,14 @@ pub struct Antigravity {
 
 #[derive(Clone)]
 struct KnownModels {
-    since: watch::Receiver<bool>,
+    since: ProviderGeneration,
+    levels: Levels,
     models: Vec<Model>,
     default: Option<String>,
 }
 
 struct ModelsFailure {
-    since: watch::Receiver<bool>,
+    since: ProviderGeneration,
     at: Instant,
     reason: String,
 }
@@ -165,7 +163,6 @@ impl Antigravity {
             bridge: None,
             models: Arc::default(),
             asking: Arc::default(),
-            levels: Levels::default(),
             offered: Arc::default(),
             launching: LaunchSetup::default(),
             usage: None,
@@ -187,15 +184,13 @@ impl Antigravity {
                 })
             }
         };
-        let (models, levels, offered) = (Arc::default(), Levels::default(), Arc::default());
         Self {
             launch: Arc::new(launch),
             groups,
             bridge: None,
-            models,
+            models: Arc::default(),
             asking: Arc::default(),
-            levels,
-            offered,
+            offered: Arc::default(),
             launching: LaunchSetup::default(),
             usage: None,
         }
@@ -208,8 +203,8 @@ impl Antigravity {
     }
 
     pub fn on(&self, launching: LaunchSetup) -> Self {
-        let (models, asking, levels, offered) = (Arc::default(), Arc::default(), Levels::default(), Arc::default());
-        Self { launching, models, asking, levels, offered, ..self.clone() }
+        let (models, asking, offered) = (Arc::default(), Arc::default(), Arc::default());
+        Self { launching, models, asking, offered, ..self.clone() }
     }
 
     pub fn lister(&self) -> Lister {
@@ -217,11 +212,11 @@ impl Antigravity {
         Arc::new(move || {
             let antigravity = antigravity.clone();
             Box::pin(async move {
-                let KnownModels { models, default, .. } = match antigravity.models().await {
+                let KnownModels { models, levels, default, .. } = match antigravity.models().await {
                     Ok(said) => said,
                     Err(reason) => return ModelList::Unavailable { reason },
                 };
-                let levels = antigravity.levels.lock().expect("the levels are consistent");
+                let levels = levels.lock().expect("the levels are consistent");
                 let options: BTreeMap<_, _> = (models.iter())
                     .filter_map(|model| Some((model.id.clone(), vec![levels.get(&model.id)?.clone()?])))
                     .collect();
@@ -235,20 +230,18 @@ impl Antigravity {
     /// [`ASK_AGAIN_AFTER`] once it fails. The error says, for the user, why there are none.
     async fn models(&self) -> Result<KnownModels, String> {
         let known = || match &*self.models.lock().expect("the models are consistent") {
-            Some(said) if matches!(said.since.has_changed(), Ok(false)) => Some(said.clone()),
+            Some(said) if said.since.current() => Some(said.clone()),
             _ => None,
         };
         if let Some(said) = known() {
             return Ok(said);
         }
         let mut failed = self.asking.lock().await;
-        let since = self.launching.follow();
+        let since = self.launching.generation();
         if let Some(said) = known() {
             return Ok(said);
         }
-        let recent = failed
-            .as_ref()
-            .filter(|failed| matches!(failed.since.has_changed(), Ok(false)) && failed.at.elapsed() < ASK_AGAIN_AFTER);
+        let recent = failed.as_ref().filter(|failed| failed.since.current() && failed.at.elapsed() < ASK_AGAIN_AFTER);
         if let Some(ModelsFailure { reason, .. }) = recent {
             return Err(reason.clone());
         }
@@ -261,15 +254,15 @@ impl Antigravity {
 
     /// From an `agy` started only to ask, in the daemon's own folder, whose session is offered no tools and sent no
     /// prompt. The error says, for the user, why there are none.
-    async fn ask_models(&self, since: watch::Receiver<bool>) -> Result<KnownModels, String> {
+    async fn ask_models(&self, since: ProviderGeneration) -> Result<KnownModels, String> {
         let here = std::env::current_dir().map_err(|_| UNSAID.to_owned())?;
         let (_helper, opened) = write::Helper::open(self, &here).await.map_err(unasked)?;
-        let mut config = Configurable::observing(Arc::clone(&self.levels));
+        let mut config = Configurable::default();
         config.hear_answer(&opened);
         if config.models.is_empty() {
             return Err(UNSAID.to_owned());
         }
-        let said = KnownModels { since, models: config.models, default: config.model };
+        let said = KnownModels { since, levels: config.levels, models: config.models, default: config.model };
         *self.models.lock().expect("the models are consistent") = Some(said.clone());
         Ok(said)
     }
@@ -632,7 +625,16 @@ impl AntigravityAgent {
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
         let tools = if tools.is_some() { Tools::Attached } else { Tools::Absent };
-        let since = self.antigravity.launching.follow();
+        let since = self.antigravity.launching.generation();
+        let levels = self
+            .antigravity
+            .models
+            .lock()
+            .expect("the models are consistent")
+            .as_ref()
+            .filter(|known| known.since.current())
+            .map(|known| known.levels.clone())
+            .unwrap_or_default();
         let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued)
             .await
             .map_err(would_not_start)?;
@@ -640,7 +642,7 @@ impl AntigravityAgent {
             adapter,
             calls: Calls::default(),
             session: String::new(),
-            config: Configurable::observing(Arc::clone(&self.antigravity.levels)),
+            config: Configurable::observing(levels),
             prompts: attach::Prompts::default(),
             steers: false,
             folder: self.folder.clone(),
@@ -715,23 +717,25 @@ impl AntigravityAgent {
         &self,
         connection: &mut Connection,
         opened: &RawValue,
-        since: watch::Receiver<bool>,
+        since: ProviderGeneration,
         new: bool,
         turn: &mut Turn,
     ) {
         connection.config.hear_answer(opened);
         turn.settings(connection.config.settings());
-        if !connection.config.models.is_empty() {
+        if since.current() && !connection.config.models.is_empty() {
             let mut known = self.antigravity.models.lock().expect("the models are consistent");
             let default = if new {
                 connection.config.model.clone()
             } else {
-                known
-                    .as_ref()
-                    .filter(|said| matches!(said.since.has_changed(), Ok(false)))
-                    .and_then(|said| said.default.clone())
+                known.as_ref().filter(|said| said.since.current()).and_then(|said| said.default.clone())
             };
-            *known = Some(KnownModels { since, models: connection.config.models.clone(), default });
+            *known = Some(KnownModels {
+                since,
+                levels: connection.config.levels.clone(),
+                models: connection.config.models.clone(),
+                default,
+            });
         }
     }
 

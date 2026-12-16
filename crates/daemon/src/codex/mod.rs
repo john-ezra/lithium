@@ -7,7 +7,7 @@ mod protocol;
 mod subagents;
 mod translate;
 
-use crate::accounts::{LaunchSetup, Setup};
+use crate::accounts::{LaunchSetup, ProviderGeneration, Setup};
 use crate::agent::item;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
@@ -298,6 +298,7 @@ pub struct CodexAgent {
 
 struct Server {
     adapter: Adapter,
+    provider: ProviderGeneration,
     conversation: String,
     /// From Codex's user agent.
     version: Option<String>,
@@ -623,6 +624,7 @@ impl Codex {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
         let config = config(bridged.as_ref());
+        let provider = self.launching.generation();
         let setup = self.launching.now();
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
@@ -694,7 +696,8 @@ impl Codex {
         let tools = bridged.is_some();
         let natives = Natives::new(subagents);
         let (conversation, commands) = (loaded.thread.id, Commands::default());
-        let server = Server { adapter, conversation, version, model, tools, next: 3, goal: None, natives, commands };
+        let server =
+            Server { adapter, provider, conversation, version, model, tools, next: 3, goal: None, natives, commands };
         Ok((server, settings))
     }
 }
@@ -1274,7 +1277,9 @@ impl Following<'_> {
 
     fn hear(&mut self, kind: NotificationMethod, message: &Unread) {
         match kind.read(message) {
-            Ok(Notification::RateLimitsUpdated(updated)) => self.turn.limits(translate::limits(updated.rate_limits)),
+            Ok(Notification::RateLimitsUpdated(updated)) if self.server.provider.current() => {
+                self.turn.limits(translate::limits(updated.rate_limits));
+            }
             Ok(_) => {}
             Err(error) => eprintln!("lithiumd: skipped what Codex said of its account, which is {error}"),
         }

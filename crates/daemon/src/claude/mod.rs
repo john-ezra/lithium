@@ -11,7 +11,7 @@ mod usage;
 pub use translate::takes_up;
 
 use crate::account::Account;
-use crate::accounts::{LaunchSetup, required_program};
+use crate::accounts::{LaunchSetup, ProviderGeneration, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, RewindFuture, Turn,
@@ -457,7 +457,7 @@ pub struct ClaudeAgent {
 
 struct TurnHandles {
     subagents: Subagents,
-    account: Account,
+    account: (Account, ProviderGeneration),
     commands: Background,
 }
 
@@ -1003,10 +1003,14 @@ impl ClaudeAgent {
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let mut options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
         launch::summaries(&mut options);
+        let provider = self.claude.launching.generation();
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
-        let told =
-            TurnHandles { subagents: turn.subagents(), account: turn.account().clone(), commands: turn.background() };
+        let told = TurnHandles {
+            subagents: turn.subagents(),
+            account: (turn.account().clone(), provider),
+            commands: turn.background(),
+        };
         let mut kept = LiveAdapter::new(adapter, on, Some(told));
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
@@ -1259,7 +1263,7 @@ impl ClaudeAgent {
                         turn.say(ItemKind::Notice, NOT_BYPASSING);
                     }
                 }
-                Step::Limits(limits) => turn.limits(limits),
+                Step::Limits(limits) => kept.usage.report(limits),
                 Step::Used { model, used } => {
                     turn.context(ContextUsage { used, size: self.windows.get(&model).copied() });
                     self.used = Some((model, used));

@@ -72,19 +72,30 @@ pub struct ProviderParts {
 #[derive(Clone)]
 pub struct LaunchSetup {
     setup: Arc<Mutex<Setup>>,
+    refreshed: watch::Sender<()>,
     /// Shared by all accounts of this provider, including threads already open.
     enabled: watch::Sender<bool>,
 }
 
+/// A provider process opened before a refresh may still be using the previous login.
+#[derive(Clone)]
+pub(crate) struct ProviderGeneration(watch::Receiver<()>);
+
+impl ProviderGeneration {
+    pub(crate) fn current(&self) -> bool {
+        matches!(self.0.has_changed(), Ok(false))
+    }
+}
+
 impl Default for LaunchSetup {
     fn default() -> Self {
-        Self { setup: Arc::default(), enabled: watch::Sender::new(true) }
+        Self { setup: Arc::default(), refreshed: watch::Sender::new(()), enabled: watch::Sender::new(true) }
     }
 }
 
 impl LaunchSetup {
     fn another_account(&self) -> Self {
-        Self { setup: Arc::default(), enabled: self.enabled.clone() }
+        Self { enabled: self.enabled.clone(), ..Self::default() }
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -97,6 +108,15 @@ impl LaunchSetup {
 
     pub(crate) fn follow(&self) -> watch::Receiver<bool> {
         self.enabled.subscribe()
+    }
+
+    /// Independent of availability so a refresh leaves threads waiting on the provider switch alone.
+    pub(crate) fn generation(&self) -> ProviderGeneration {
+        ProviderGeneration(self.refreshed.subscribe())
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.refreshed.send_replace(());
     }
 
     pub fn now(&self) -> Setup {
@@ -231,6 +251,7 @@ pub(crate) struct Accounts {
     /// By id, as the threads run on them.
     running: Mutex<HashMap<String, Account>>,
     asking: LimitsPoller,
+    refreshing: tokio::sync::Mutex<()>,
     list: ListSender,
 }
 
@@ -323,7 +344,7 @@ impl Accounts {
             }
         }
         let (running, asking) = (Mutex::default(), LimitsPoller::default());
-        Ok(Self { path, held: Mutex::new(held), running, asking, list })
+        Ok(Self { path, held: Mutex::new(held), running, asking, refreshing: Default::default(), list })
     }
 
     /// The one a thread of the agent `name` runs on, started as `launching` says.
@@ -390,11 +411,9 @@ impl Accounts {
         let id = self.keep(agents, change)?;
         if provider {
             self.forget_provider(agents, &id);
-        } else {
+        } else if !rename {
             agents.forget_models(&id);
-            if !rename {
-                self.asking.afresh(&id, || self.forget_limits(&id));
-            }
+            self.asking.afresh(&id, || self.forget_limits(&id));
         }
         agents.follow_commands(&self.list);
         // The agents that write are told again, as an account added or removed is one more or one fewer.
@@ -409,6 +428,34 @@ impl Accounts {
             agents.forget_models(id);
             self.asking.afresh(id, || self.forget_limits(id));
         }
+    }
+
+    pub(crate) async fn refresh_providers(&self, daemon: &Arc<crate::Daemon>) -> Result<(Vec<String>, u64), String> {
+        daemon.machines.standing().require_work()?;
+        let _guard = self.refreshing.try_lock().map_err(|_| "A provider refresh is already running.")?;
+        self.refresh(daemon.agents(), daemon.remembered(), true);
+        let mut models = tokio::task::JoinSet::new();
+        for account in self.listed(daemon.agents()).into_iter().filter(|account| account.active()) {
+            let id = account.id;
+            daemon.agents().forget_models(&id);
+            let listed = daemon.agents().models(id.clone());
+            let list = self.list.clone();
+            models.spawn(async move {
+                let offered = listed.await;
+                let missing = matches!(offered, lithium_protocol::ModelList::Unavailable { .. });
+                list.send(ListChange::Models(id, offered));
+                missing.then(|| format!("{} models", account.name))
+            });
+        }
+        let (results, _) = tokio::join!(models.join_all(), crate::limits::poll(daemon, true));
+        let mut unavailable: Vec<_> = results.into_iter().flatten().collect();
+        for account in self.listed(daemon.agents()).into_iter().filter(|account| account.active()) {
+            if matches!(account.limits, Limits::Unavailable) {
+                unavailable.push(format!("{} usage", account.name));
+            }
+        }
+        unavailable.sort();
+        Ok((unavailable, self.list.count()))
     }
 
     fn refresh(&self, agents: &Agents, remembered: &Remembered, takes_work: bool) {

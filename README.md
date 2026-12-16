@@ -90,6 +90,8 @@ Run `lithium`. On macOS, set your terminal to send Option as Alt.
 2. Press `Space` to select each provider you want on this machine, then `Enter` to enable your choices. Sign in through the provider’s CLI. Press `Esc` to skip this step.
 3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
 
+After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
+
 If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/TECHNICAL.md#choosing-providers).
 
 ## Your first project

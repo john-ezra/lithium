@@ -2959,7 +2959,7 @@ impl Screen {
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Provider(..) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
+            Act::Provider(..) | Act::RefreshProviders(_) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
         }
         self.marks.over(app);
     }
