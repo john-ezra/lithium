@@ -103,7 +103,7 @@ pub(super) fn lines(
     let say = |lines: &mut Vec<Line>, text: &str| {
         lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
     };
-    lines.push(Line::Heading(format!("Peer updates · This machine · {}", peers.status)));
+    lines.push(Line::Heading(format!("Peer updates · {}", peers.status)));
     say(lines, &folder.path);
     if !peers.conflicts.is_empty() {
         lines.push(Line::Heading("Conflicts".into()));
@@ -118,8 +118,8 @@ pub(super) fn lines(
         match item.state {
             LibraryItemState::Present => {}
             LibraryItemState::Missing => {
-                lines.push(Line::Heading(format!("Missing here · {name}")));
-                let detail = if editable { "Resume peer updates" } else { "Only on this machine" };
+                lines.push(Line::Heading(format!("Missing from the library · {name}")));
+                let detail = if editable { "Resume peer updates" } else { "Restore this copy only" };
                 lines.push(choice(Action::Restore(i, None), "Restore", detail, false));
                 if editable {
                     lines.push(choice(Action::Delete(Some(i)), "Confirm deletion", "Remove from group", false));
@@ -158,12 +158,12 @@ pub(super) fn lines(
         ),
     );
     if peers.worker {
-        say(lines, "Workers receive and forward accepted updates. Local edits stay here.");
+        say(lines, "Workers receive and forward accepted updates. They keep their own edits private.");
     } else {
         lines.push(row(
             Edit::Access,
             "Local edits",
-            if draft.receive_only { "Keep here · Receive only" } else { "Share with peers" },
+            if draft.receive_only { "Receive only" } else { "Share with peers" },
             false,
         ));
     }
@@ -221,7 +221,7 @@ pub(super) fn lines(
     }
     if peers.plan.as_ref() != Some(draft) && !folder.unavailable {
         let label = if peers.plan.is_some() { "Apply changes" } else { "Start peer updates" };
-        lines.push(row(Edit::Approve, label, "Approve for this machine", false));
+        lines.push(row(Edit::Approve, label, "Approve sharing", false));
     }
     if let Some(plan) = &peers.plan {
         lines.push(row(Edit::Stop, "Stop peer updates", "Keep local files", false));

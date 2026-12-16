@@ -24,7 +24,7 @@ pub(super) struct Dispute {
 
 pub(super) fn author(roster: &Roster, here: PublicKey, key: PublicKey) -> &str {
     if key == here {
-        "This machine"
+        roster.of(&here).map(|m| m.entry.name.as_str()).filter(|name| !name.is_empty()).unwrap_or("This machine")
     } else {
         roster.of(&key).and_then(|m| m.here.as_ref()).map_or("Former member", |l| &l.name)
     }

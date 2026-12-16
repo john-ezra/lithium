@@ -1,4 +1,4 @@
-use super::{Action, AgentSettings, Configuration, Line, choice, local_path};
+use super::{Action, AgentSettings, Configuration, Line, Target, choice};
 use crate::accounts::provider_name;
 use crate::fit::{one_line, wrapped};
 use lithium_client::data::{Harness, InstructionChange, NativeSkills, SkillChange, SkillPlan, SkillSelection};
@@ -150,7 +150,14 @@ impl AgentSettings {
 }
 
 impl Draft {
-    pub(super) fn lines(&self, app: &App, status: &Configuration, lines: &mut Vec<Line>, width: usize) {
+    pub(super) fn lines(
+        &self,
+        app: &App,
+        status: &Configuration,
+        lines: &mut Vec<Line>,
+        width: usize,
+        target: &Target,
+    ) {
         let provider = provider_name(self.harness.id());
         let say = |lines: &mut Vec<Line>, text: &str| {
             lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
@@ -171,25 +178,25 @@ impl Draft {
             };
             lines.push(row(Page::Global, "Global file", label, global.included));
             if let Some(source) = &global.source {
-                say(lines, &format!("From {}", local_path(source)));
+                say(lines, &format!("From {}", target.path(source)));
             }
             let destination = match &global.change {
                 InstructionChange::Existing(path) => path,
                 _ => &global.destination,
             };
-            say(lines, &format!("To {}", local_path(destination)));
+            say(lines, &format!("To {}", target.path(destination)));
             if let InstructionChange::Switch(previous) = &global.change {
-                say(lines, &format!("Current file · {}", local_path(previous)));
+                say(lines, &format!("Current file · {}", target.path(previous)));
             }
             if let InstructionChange::Conflict(original) = &global.change {
-                say(lines, &format!("Backup if replaced · {}", local_path(&original.backup)));
+                say(lines, &format!("Backup if replaced · {}", target.path(&original.backup)));
             }
             if let InstructionChange::Blocked(problem) = &global.change {
                 say(lines, problem);
             }
             for other in &global.other_files {
                 if other != destination {
-                    say(lines, &format!("Keep {}", local_path(other)));
+                    say(lines, &format!("Keep {}", target.path(other)));
                 }
             }
             if matches!(
@@ -199,8 +206,8 @@ impl Draft {
                 say(lines, "Editing this file changes it for every linked harness.");
             }
             lines.push(Line::Heading("Skills".into()));
-            say(lines, &format!("From {}/skills", local_path(&plan.library)));
-            say(lines, &format!("To {}", local_path(&plan.destination)));
+            say(lines, &format!("From {}/skills", target.path(&plan.library)));
+            say(lines, &format!("To {}", target.path(&plan.destination)));
             say(
                 lines,
                 match plan.selection {
@@ -219,10 +226,10 @@ impl Draft {
                 };
                 lines.push(row(Page::Item(i), &one_line(app, name), label, false));
                 if self.detail == Some(i) {
-                    say(lines, &format!("{}/{}", local_path(&plan.destination), name));
+                    say(lines, &format!("{}/{}", target.path(&plan.destination), name));
                     if let Some(reason) = detail {
                         if matches!(change, SkillChange::Conflict(_)) {
-                            say(lines, &format!("Backup if replaced · {}", local_path(reason)));
+                            say(lines, &format!("Backup if replaced · {}", target.path(reason)));
                         } else {
                             say(lines, reason);
                         }
@@ -261,10 +268,7 @@ impl Draft {
             .and_then(|p| p.plan.as_ref())
             .is_some_and(|p| matches!(p.skills, SkillSelection::Selected(_)))
         {
-            say(
-                lines,
-                "New links are limited to the skills selected for this machine in Peer updates. Existing links stay in place.",
-            );
+            say(lines, "Only skills selected for peer updates can get new links. Existing links stay in place.");
         }
         let selected = status.source.as_ref().and_then(|f| f.instructions.as_deref());
         let label = if self.instructions {

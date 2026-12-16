@@ -34,7 +34,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## On one machine or several
 
-- **Agent configuration.** Compare and import personal skills in Settings. Manage your own files or let Lithium link [one global file and your skills](docs/TECHNICAL.md#agent-configuration) into Codex, Claude and Antigravity. The same links work in standalone sessions. Exchange selected updates with other machines, work offline and keep competing edits for review.
+- **Agent configuration.** Choose a linked machine in Settings to manage its library or import personal skills. Manage your own files or let Lithium link [one global file and your skills](docs/TECHNICAL.md#agent-configuration) into Codex, Claude and Antigravity. The same links work in standalone sessions. Exchange selected updates with other machines, work offline and keep competing edits for review.
 - **Work in parallel.** Give each conversation its own Git worktree so two agents can edit the same repository independently. Lithium can run your setup command in each new worktree.
 - **Follow running work.** See which commands an agent is waiting for and which keep running in the background, including on other machines.
 - **Watch pull requests.** Ask your agent to watch for failed checks and new reviews while you work on something else.

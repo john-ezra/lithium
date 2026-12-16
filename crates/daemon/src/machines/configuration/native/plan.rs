@@ -94,7 +94,7 @@ impl Settings {
             if !owned && !self.includes_skill(name) {
                 let change = match index.entries.iter().find(|e| e.root == target) {
                     Some(existing) => SkillChange::Existing(existing.path.display().to_string()),
-                    None => SkillChange::Blocked("Excluded on this machine in Peer updates.".into()),
+                    None => SkillChange::Blocked("Excluded from peer updates.".into()),
                 };
                 changes.insert(name.clone(), change);
                 continue;
