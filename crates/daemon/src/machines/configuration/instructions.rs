@@ -5,7 +5,7 @@ use super::{Settings, source};
 use lithium_protocol::configuration::{AgentFolder, Harness, InstructionPreview, InstructionState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, BufRead, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -44,6 +44,28 @@ fn points_to(path: &Path, document: &Path) -> bool {
         || path.canonicalize().is_ok_and(|target| target == document)
 }
 
+fn overlap(harness: Harness, profile: &Path, names: &[&str], document: &Path) -> Option<PathBuf> {
+    let selected = document.metadata().ok()?;
+    let path =
+        names.iter().rev().map(|name| profile.join(name)).find(|path| {
+            path.metadata().is_ok_and(|file| file.dev() == selected.dev() && file.ino() == selected.ino())
+        })?;
+    // Codex skips a blank override. Check its contents only if the lower-priority file would overlap.
+    if harness == Harness::Codex && path == profile.join(names[0]) {
+        let entry = profile.join(names[1]);
+        if entry.is_file()
+            && let Ok(file) = fs::File::open(entry)
+            && io::BufReader::new(file.take(128 * 1024))
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| !line.trim().is_empty())
+        {
+            return None;
+        }
+    }
+    Some(path)
+}
+
 fn utf8(path: &Path) -> io::Result<&str> {
     path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path for the harness profile."))
 }
@@ -72,36 +94,44 @@ impl Profiles {
         }
     }
 
-    pub(super) fn prepare_lithium_only(&self, settings: &mut Settings, provider: &str) -> io::Result<()> {
-        let Some((&harness, link)) = settings.native_instructions.iter().find(|(h, _)| h.id() == provider) else {
-            return Ok(());
-        };
-        let (profile, files) = self.locations(harness);
-        if profile.is_absolute()
-            && let Ok(profile) = profile.canonicalize()
-            && files.iter().any(|name| link.owns(&profile.join(name)))
-        {
-            return Err(io::Error::other("Unlink shared instructions before enabling Lithium-only delivery."));
+    // Existing setups stay as chosen. Only validate the change that would introduce a second delivery.
+    pub(super) fn check_lithium_only(
+        &self,
+        before: &Settings,
+        settings: &mut Settings,
+        folder: Option<&AgentFolder>,
+    ) -> io::Result<()> {
+        for harness in Harness::ALL {
+            let provider = harness.id();
+            let enabling = !before.enabled.contains(provider);
+            if !settings.enabled.contains(provider) || (!enabling && before.instructions == settings.instructions) {
+                continue;
+            }
+            let (profile, files) = self.locations(harness);
+            if !profile.is_absolute() {
+                continue;
+            }
+            if enabling
+                && let Some(link) = settings.native_instructions.get(&harness)
+                && let Ok(profile) = profile.canonicalize()
+                && files.iter().any(|name| link.owns(&profile.join(name)))
+            {
+                return Err(io::Error::other("Unlink shared instructions before enabling Lithium-only delivery."));
+            }
+            if let Some(folder) = folder
+                && let Some(name) = &folder.instructions
+                && let Some(path) = overlap(harness, &profile, files, &Path::new(&folder.path).join(name))
+            {
+                return Err(io::Error::other(format!(
+                    "This document is already active in {provider} through {}. Choose another document or use native instructions alone.",
+                    path.display()
+                )));
+            }
+            if enabling {
+                settings.native_instructions.remove(&harness);
+            }
         }
-        settings.native_instructions.remove(&harness);
         Ok(())
-    }
-
-    // An earlier Lithium-only setup may already have a native link, even after management stops.
-    pub(super) fn discovers(&self, provider: &str, document: &Path) -> bool {
-        let Some(harness) = Harness::ALL.into_iter().find(|h| h.id() == provider) else { return false };
-        let (root, names) = self.locations(harness);
-        if !root.is_absolute() {
-            return false;
-        }
-        let mut files = names.iter().rev().map(|name| root.join(name));
-        if harness == Harness::Codex {
-            // Codex uses only the highest-priority nonempty file, checking its override first.
-            return files
-                .find(|path| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
-                .is_some_and(|path| points_to(&path, document));
-        }
-        files.any(|path| points_to(&path, document))
     }
 
     pub(super) fn links(
@@ -133,7 +163,9 @@ impl Profiles {
     }
 
     fn check_independent(&self, harness: Harness, location: &Path) -> io::Result<()> {
-        let entry = source::entry_path(location)?;
+        let parent = location.parent().unwrap();
+        let paths = source::NativePaths::at(parent)?;
+        let entry = paths.key(&source::projected(parent)?.join(location.file_name().unwrap()));
         for other in Harness::ALL {
             if other == harness {
                 continue;
@@ -144,7 +176,7 @@ impl Profiles {
             }
             for file in files {
                 let path = profile.join(file);
-                if source::future_path(&path, Some(&entry)).is_ok_and(|target| target == entry) {
+                if paths.future_key(&path, &entry).is_ok_and(|target| target == entry) {
                     return Err(io::Error::other(format!(
                         "Changing {} would also affect {}. Separate these locations and refresh.",
                         location.display(),
@@ -309,6 +341,20 @@ mod tests {
         let result = profiles.links(&mut settings, Some(&folder), &private, Some((plan, true)));
         assert!(!alias.try_exists().unwrap());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn changing_a_lithium_only_document_cannot_duplicate_native_instructions() {
+        let temp = TestFolder::new("instructions", 0);
+        let (profiles, folder, _) = setup(temp.path());
+        fs::write(Path::new(&folder.path).join("AGENTS.md"), "User guidance").unwrap();
+        fs::create_dir(&profiles.codex).unwrap();
+        symlink("../library/AGENTS.md", profiles.codex.join("AGENTS.md")).unwrap();
+        fs::write(profiles.codex.join("AGENTS.override.md"), "  \n").unwrap();
+        let before =
+            Settings { enabled: ["codex".into()].into(), instructions: Some("other.md".into()), ..Settings::default() };
+        let mut changed = Settings { instructions: folder.instructions.clone(), ..before.clone() };
+        assert!(profiles.check_lithium_only(&before, &mut changed, Some(&folder)).is_err());
     }
 
     #[test]

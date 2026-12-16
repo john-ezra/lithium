@@ -142,7 +142,6 @@ impl Configuration {
             Configure::NativeInstructions { preview, enabled } => native = Some((preview, enabled)),
             Configure::Provider { provider, enabled } => {
                 if enabled {
-                    profiles.prepare_lithium_only(&mut settings, &provider)?;
                     settings.enabled.insert(provider.clone());
                     settings.providers.entry(provider).or_default();
                 } else {
@@ -206,6 +205,7 @@ impl Configuration {
                 }
             }
         }
+        profiles.check_lithium_only(&before, &mut settings, source.as_ref())?;
         let native_instructions = profiles.links(&mut settings, source.as_ref(), self.home.path(), native)?;
         let changed = before != settings;
         if changed {
