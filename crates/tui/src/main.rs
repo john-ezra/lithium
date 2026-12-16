@@ -431,7 +431,7 @@ fn home_page(
     let last = interface.last_project().filter(|last| last.machine.is_none() && !avoided);
     let Some(folder) = last.map(|last| last.folder.clone()) else { return Ok(new_in(agent, None)) };
     let held = list()?.iter().any(|project| project.folder == folder);
-    Ok(new_in(agent, Some(folder).filter(|_| held)))
+    Ok(new_in(agent, held.then_some(folder)))
 }
 
 /// The user's own places: their home, by which folders are named as shown, and where the interface keeps what it keeps.
