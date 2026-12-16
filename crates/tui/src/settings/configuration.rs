@@ -115,7 +115,11 @@ impl AgentSettings {
                     _ => folder.instructions.as_ref().map(|name| root.join(name)),
                 };
                 if let Some(file) = file {
-                    crate::opener::edit(app, file, 1);
+                    if file.canonicalize().is_ok_and(|resolved| resolved == file) && file.is_file() {
+                        crate::opener::edit(app, file, 1);
+                    } else {
+                        self.error = Some("The file moved or changed. Refresh the library before editing.".into());
+                    }
                 }
                 return;
             }

@@ -48,7 +48,16 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-pub(super) fn inspect(path: &Path) -> io::Result<AgentFolder> {
+pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
+    // Chosen folders are saved resolved. Legacy defaults and replicas kept the spelling of LITHIUM_HOME.
+    let expected = match path.strip_prefix(home) {
+        Ok(relative) => home.canonicalize()?.join(relative),
+        Err(_) => path.to_owned(),
+    };
+    let path = path.canonicalize()?;
+    if path != expected {
+        return Err(io::Error::other("The library path now points elsewhere. Choose the folder again."));
+    }
     let mut folder = AgentFolder {
         unavailable: false,
         path: path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path"))?.to_owned(),

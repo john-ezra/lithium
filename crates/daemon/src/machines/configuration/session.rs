@@ -42,7 +42,7 @@ impl Configuration {
             return Err(io::Error::other("The offline copy has changed. Resolve the conflict before using it."));
         }
         let published = self.published(&settings)?;
-        let folder = source::inspect(path)?;
+        let folder = source::inspect(path, self.home.path())?;
         let mut guidance = String::new();
         if let Some(name) = &settings.instructions {
             if !folder.documents.contains(name) {

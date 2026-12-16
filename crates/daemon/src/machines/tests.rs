@@ -238,6 +238,39 @@ async fn a_link_into_lithiums_home_cannot_put_a_library_at_risk_on_uninstall() {
 }
 
 #[tokio::test]
+async fn a_redirected_library_cannot_send_private_instructions_to_a_peer_or_provider() {
+    use lithium_protocol::configuration::Configure;
+    use std::fs;
+    let (target, caller, _) = paired().await;
+    let set = async |daemon: &Daemon, action| match daemon.ask(MachinesRequest::Configure { action }).await {
+        MachinesAnswer::Configuration { status } => status.source,
+        other => panic!("{other:?}"),
+    };
+    let parent = caller.directory.beside("documents");
+    let library = parent.join("library");
+    set(&caller, Configure::CreateAt(library.display().to_string())).await;
+    set(&caller, Configure::Provider { provider: "codex".into(), enabled: true }).await;
+    set(&caller, Configure::Share { machine: "Mac mini".into(), enabled: true }).await;
+    let (key, addresses) = caller.machines.settings_target("Mac mini").unwrap();
+    caller.machines.clone().exchange(key, addresses.clone()).await;
+    let received = async || {
+        let copy = set(&target, Configure::Status).await.unwrap();
+        fs::read_to_string(Path::new(&copy.path).join("AGENTS.md")).unwrap()
+    };
+    let before = received().await;
+    let private = caller.directory.0.join("library");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("AGENTS.md"), "private").unwrap();
+    fs::rename(&parent, caller.directory.beside("moved")).unwrap();
+    std::os::unix::fs::symlink(&caller.directory.0, &parent).unwrap();
+
+    caller.machines.clone().exchange(key, addresses).await;
+    assert_eq!(received().await, before);
+    assert!(caller.machines.configuration.library("codex").is_err());
+    assert!(set(&caller, Configure::Status).await.unwrap().unavailable);
+}
+
+#[tokio::test]
 async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     use lithium_protocol::configuration::Configure;
     let daemon = Daemon::new();

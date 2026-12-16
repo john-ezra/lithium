@@ -229,7 +229,7 @@ Open Settings (Alt+,) and choose Agent configuration. **Create a library** sugge
 
 Choose a top-level Markdown file for shared instructions. Lithium initially selects `GLOBAL-AGENTS.md` if present, then `AGENTS.md` if present. Select the same file again to clear it. Edit instructions opens the selected file in your editor. Each skill lives in `skills/<name>/SKILL.md`. Select a skill to edit it. Refresh lists changes to the folder. The list skips hidden entries and symbolic links.
 
-To move the source, move the folder yourself and choose Change folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
+To move the library, move the folder yourself and choose Change folder. If a link redirects the saved path, Lithium stops using it until you choose the new location or restore the original folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
 
 ### Use in Lithium sessions
 

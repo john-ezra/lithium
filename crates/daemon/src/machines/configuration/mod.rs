@@ -158,7 +158,7 @@ impl Configuration {
         }
         let mut source = None;
         if let Some(path) = &settings.source {
-            let mut folder = match source::inspect(path) {
+            let mut folder = match source::inspect(path, self.home.path()) {
                 Ok(folder) => folder,
                 Err(e) if !selecting => {
                     notices.push(format!("Cannot read the library. {e}"));

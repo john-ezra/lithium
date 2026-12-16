@@ -123,7 +123,7 @@ impl Configuration {
             Have::Independent => self.report(peer, Receipt::Independent),
             Have::Copy { changed: true, .. } => self.report(peer, Receipt::Changed),
             _ => {
-                let bundle = match settings.bundle(&destination.excluded) {
+                let bundle = match settings.bundle(self.home.path(), &destination.excluded) {
                     Ok(data) => data,
                     Err(e) => {
                         lock(&self.progress).insert(peer, format!("Check source. {e}"));
@@ -277,7 +277,7 @@ impl Machines {
                 continue;
             }
             let shared = config.clone();
-            let now = tokio::task::spawn_blocking(move || shared.read().and_then(|s| s.stamp()).ok())
+            let now = tokio::task::spawn_blocking(move || shared.read().and_then(|s| s.stamp(shared.home.path())).ok())
                 .await
                 .unwrap_or_default();
             if last.replace(now).is_some_and(|old| old != now) {

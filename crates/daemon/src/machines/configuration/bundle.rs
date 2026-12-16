@@ -51,8 +51,8 @@ impl Settings {
     }
 
     // Only names present in the outgoing tree belong in a provider's exclusion list.
-    fn selected(&self, omitted: &BTreeSet<String>) -> io::Result<(Providers, Vec<String>)> {
-        let folder = source::inspect(self.root()?)?;
+    fn selected(&self, home: &Path, omitted: &BTreeSet<String>) -> io::Result<(Providers, Vec<String>)> {
+        let folder = source::inspect(self.root()?, home)?;
         if self.instructions.as_ref().is_some_and(|name| !folder.documents.contains(name)) {
             return Err(io::Error::other("The selected instructions are missing."));
         }
@@ -68,8 +68,8 @@ impl Settings {
         Ok((providers, skills))
     }
 
-    pub(super) fn bundle(&self, omitted: &BTreeSet<String>) -> io::Result<Bundle> {
-        let (providers, skills) = self.selected(omitted)?;
+    pub(super) fn bundle(&self, home: &Path, omitted: &BTreeSet<String>) -> io::Result<Bundle> {
+        let (providers, skills) = self.selected(home, omitted)?;
         let files = self.files(skills, false)?;
         Bundle::read(self.root()?, self.instructions.clone(), providers, files)
     }
@@ -84,14 +84,14 @@ impl Settings {
         Ok(Bundle::read(root, self.instructions.clone(), self.providers(), files)?.digest() == replica.digest)
     }
 
-    pub(super) fn stamp(&self) -> io::Result<ContentHash> {
+    pub(super) fn stamp(&self, home: &Path) -> io::Result<ContentHash> {
         let mut hash = Sha256::new();
         let mut enabled = self.destinations.values().filter(|d| d.enabled);
         let mut omitted = enabled.next().map(|d| d.excluded.clone()).unwrap_or_default();
         for destination in enabled {
             omitted.retain(|name| destination.excluded.contains(name));
         }
-        let (_, skills) = self.selected(&omitted)?;
+        let (_, skills) = self.selected(home, &omitted)?;
         for (name, meta) in self.files(skills, false)? {
             use std::os::unix::fs::MetadataExt;
             hash.update(name.as_bytes());
