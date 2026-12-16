@@ -50,7 +50,7 @@ pub(super) fn choices(status: &Configuration, lines: &mut Vec<Line>) {
         } else if status.providers.contains_key(harness.id()) {
             "Lithium only".into()
         } else {
-            "Off".into()
+            "Unmanaged".into()
         };
         lines.push(row(Page::Open(harness), provider_name(harness.id()), &detail, current.is_some()));
     }
