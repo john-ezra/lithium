@@ -100,20 +100,21 @@ impl Profiles {
         Ok(Harness::ALL.into_iter().map(|harness| inspect(settings, harness)).collect())
     }
 
-    fn check_independent(&self, harness: Harness, location: &Path) -> io::Result<()> {
+    fn check_independent(&self, harness: Harness, selected_profile: &Path, location: &Path) -> io::Result<()> {
         let parent = location.parent().unwrap();
         let paths = source::NativePaths::at(parent)?;
         let entry = paths.key(&source::projected(parent)?.join(location.file_name().unwrap()));
         for other in Harness::ALL {
-            if other == harness {
-                continue;
-            }
             let (profile, files) = self.locations(other);
+            let profile = if other == harness { selected_profile } else { &profile };
             if !profile.is_absolute() {
                 continue;
             }
             for file in files {
                 let path = profile.join(file);
+                if other == harness && path == location {
+                    continue;
+                }
                 if paths.future_key(&path, &entry).is_ok_and(|target| target == entry) {
                     return Err(io::Error::other(format!(
                         "Changing {} would also affect {}. Separate these locations and refresh.",
@@ -142,41 +143,50 @@ impl Profiles {
             return Err(io::Error::other("Use an absolute path for the harness profile."));
         }
         let profile = source::resolve(utf8(&profile)?, private)?;
-        let mut found: Option<PathBuf> = None;
+        let mut found = Vec::new();
         for file in files {
             let path = profile.join(file);
             match path.symlink_metadata() {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
-                Ok(metadata) if !metadata.is_symlink() => {
-                    return Err(io::Error::other(format!(
-                        "A file already exists at {}. To share instructions, move it aside and refresh.",
-                        path.display()
-                    )));
-                }
-                Ok(_) => {}
+                Ok(_) => found.push(path),
             }
-            if let Some(other) = found {
+        }
+        // Another native file can block sharing without taking away ownership of our link.
+        if let Some(link) = settings.native_instructions.get(&harness)
+            && let Some(path) = found.iter().find(|p| link.owns(p))
+        {
+            self.check_independent(harness, &profile, path)?;
+            let blocked_by = found.iter().find(|p| *p != path).map(|p| p.display().to_string());
+            return Ok(InstructionState::Managed {
+                location: link.location.clone(),
+                document: link.document.clone(),
+                blocked_by,
+            });
+        }
+        let path = match found.as_slice() {
+            [] => {
+                let path = profile.join(files[0]);
+                self.check_independent(harness, &profile, &path)?;
+                return Ok(InstructionState::Available { location: utf8(&path)?.to_owned() });
+            }
+            [path] => path,
+            [first, second, ..] => {
                 return Err(io::Error::other(format!(
-                    "Check both native links at {} and {}.",
-                    other.display(),
-                    path.display()
+                    "Check the native files at {} and {}.",
+                    first.display(),
+                    second.display()
                 )));
             }
-            found = Some(path);
+        };
+        if !path.is_symlink() {
+            return Err(io::Error::other(format!(
+                "A file already exists at {}. To share instructions, move it aside and refresh.",
+                path.display()
+            )));
         }
-        let default = profile.join(files[0]);
-        let path = found.as_deref().unwrap_or(&default);
-        self.check_independent(harness, path)?;
+        self.check_independent(harness, &profile, path)?;
         let location = utf8(path)?.to_owned();
-        if found.is_none() {
-            return Ok(InstructionState::Available { location });
-        }
-        if let Some(link) = settings.native_instructions.get(&harness)
-            && link.owns(path)
-        {
-            return Ok(InstructionState::Managed { location, document: link.document.clone() });
-        }
         if selected.is_some_and(|document| points_to(path, Path::new(document))) {
             return Ok(InstructionState::Existing { location });
         }
@@ -188,8 +198,10 @@ impl Settings {
     fn change_link(&mut self, preview: InstructionPreview, enabled: bool) -> io::Result<()> {
         let InstructionPreview { harness, selected, state } = preview;
         if !enabled {
-            let InstructionState::Managed { location, .. } = state else {
-                return Err(io::Error::other("Only a managed link can be removed."));
+            let location = match state {
+                InstructionState::Managed { location, .. } => location,
+                InstructionState::Blocked(reason) => return Err(io::Error::other(reason)),
+                _ => return Err(io::Error::other("Only a managed link can be removed.")),
             };
             fs::remove_file(location)?;
             self.native_instructions.remove(&harness);
@@ -204,7 +216,12 @@ impl Settings {
                 location
             }
             InstructionState::Existing { location } => location,
-            InstructionState::Managed { location, document: previous } => {
+            InstructionState::Managed { location, document: previous, blocked_by } => {
+                if let Some(path) = blocked_by {
+                    return Err(io::Error::other(format!(
+                        "Check the other native file at {path} before changing the link."
+                    )));
+                }
                 if previous != document {
                     // Leave the old link usable if creating the new one fails.
                     let id = u128::from_le_bytes(super::super::noise::random_id()?);

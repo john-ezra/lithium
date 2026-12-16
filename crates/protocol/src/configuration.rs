@@ -73,7 +73,7 @@ pub struct InstructionPreview {
 pub enum InstructionState {
     Available { location: String },
     Existing { location: String },
-    Managed { location: String, document: String },
+    Managed { location: String, document: String, blocked_by: Option<String> },
     Blocked(String),
 }
 

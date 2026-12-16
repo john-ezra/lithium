@@ -241,7 +241,7 @@ Select a document, then choose Codex, Claude or Antigravity under **Native instr
 | Claude | `~/.claude/CLAUDE.md` | |
 | Antigravity | `~/.gemini/GEMINI.md` | `~/.gemini/AGENTS.md`, `~/.gemini/config/GEMINI.md` and `~/.gemini/config/AGENTS.md` |
 
-The daemon uses `CODEX_HOME` or `CLAUDE_CONFIG_DIR` when set. Use absolute paths. A **Manual** link already points at your document. Keep it as it is or choose **Manage existing link** to let Lithium manage it in place. Switching or removing a **Managed** link requires a separate choice. Lithium blocks changes that would also affect another harness, including through a broken link. If a file, another link or an override blocks the change, keep it or reconcile it yourself and choose Refresh.
+The daemon uses `CODEX_HOME` or `CLAUDE_CONFIG_DIR` when set. Use absolute paths. A **Manual** link already points at your document. Keep it as it is or choose **Manage existing link** to let Lithium manage it in place. Switching or removing a **Managed** link requires a separate choice. Lithium blocks changes that would also affect another harness, including through a broken link. If a file, another link or an override blocks the change, keep it or reconcile it yourself and choose Refresh. You can still remove an independent managed link. The other file and your shared document stay intact.
 
 Each participating harness reads the file itself in new sessions, including sessions outside Lithium. Editing through any link changes the same document. Choosing another document leaves each current link in place until you review that harness and choose **Switch to selected document**. **Remove link** keeps the document. Disconnecting or removing Lithium leaves the links and files usable.
 

@@ -15,11 +15,13 @@ pub(super) fn choices(app: &App, lines: &mut Vec<Line>, width: usize, previews: 
         let (label, linked) = match &preview.state {
             InstructionState::Available { .. } => ("Not linked", false),
             InstructionState::Existing { .. } => ("Linked · Manual", true),
+            InstructionState::Blocked(_) | InstructionState::Managed { blocked_by: Some(_), .. } => {
+                ("Blocked · Review", false)
+            }
             InstructionState::Managed { document, .. } if Some(document) == preview.selected.as_ref() => {
                 ("Linked · Managed", true)
             }
             InstructionState::Managed { .. } => ("Previous document", false),
-            InstructionState::Blocked(_) => ("Blocked · Review", false),
         };
         lines.push(choice(Action::ReviewInstructions(i), provider_name(preview.harness.id()), label, linked));
     }
@@ -45,7 +47,13 @@ pub(super) fn review(app: &App, lines: &mut Vec<Line>, width: usize, i: usize, p
             );
             (location, Some("Manage existing link"))
         }
-        InstructionState::Managed { location, document } => {
+        InstructionState::Managed { location, document, blocked_by } => {
+            if let Some(path) = blocked_by {
+                say(lines, &format!("Another native file blocks sharing · {path}"));
+                say(lines, &format!("Managed link · {location} → {document}"));
+                lines.push(choice(Action::NativeInstructions(false), "Remove link", "Keep both documents", false));
+                return;
+            }
             if Some(document) == preview.selected.as_ref() {
                 (location, None)
             } else {
