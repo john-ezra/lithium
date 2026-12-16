@@ -1,8 +1,7 @@
 mod antigravity;
 mod discovery;
 mod package;
-use super::profiles::Profiles;
-pub(super) use discovery::{Discovery, header};
+pub(super) use discovery::{Discovery, Profiles, header};
 
 use lithium_protocol::configuration::{PersonalSkill, PersonalSkills, SkillFolder, SkillLocation, SkillVersion};
 use package::Package;
@@ -13,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) fn preview() -> Result<PersonalSkills, String> {
-    let profiles = Profiles::for_skills().map_err(|e| e.to_string())?;
+    let profiles = Profiles::current().map_err(|e| e.to_string())?;
     Ok(inspect(&profiles.home, &profiles.codex, &profiles.claude))
 }
 
@@ -21,22 +20,37 @@ fn inspect(home: &Path, codex: &Path, claude: &Path) -> PersonalSkills {
     scan(home, codex, claude, None).finish()
 }
 
+fn reserved(home: &Path, codex: &Path, claude: &Path) -> Vec<PathBuf> {
+    let gemini = home.join(".gemini");
+    [
+        codex.join("skills/.system"),
+        codex.join("plugins"),
+        claude.join("skills/synced"),
+        claude.join("plugins"),
+        gemini.join("config/plugins"),
+        gemini.join("antigravity-cli/plugins"),
+    ]
+    .into_iter()
+    .map(|path| path.canonicalize().unwrap_or(path))
+    .collect()
+}
+
+impl Profiles {
+    pub fn reserved(&self, path: &Path) -> bool {
+        reserved(&self.home, &self.codex, &self.claude).iter().any(|root| path.starts_with(root))
+    }
+}
+
+pub(super) fn plugin(root: &Path) -> io::Result<bool> {
+    Ok(present(&root.join(".claude-plugin"))? || present(&root.join(".codex-plugin"))?)
+}
+
 fn scan<'a>(home: &'a Path, codex: &Path, claude: &Path, discovery: Option<Discovery>) -> Scan<'a> {
     let gemini = home.join(".gemini");
     let mut scan = Scan {
         home,
         discovery,
-        excluded: [
-            codex.join("skills/.system"),
-            codex.join("plugins"),
-            claude.join("skills/synced"),
-            claude.join("plugins"),
-            gemini.join("config/plugins"),
-            gemini.join("antigravity-cli/plugins"),
-        ]
-        .into_iter()
-        .map(|path| path.canonicalize().unwrap_or(path))
-        .collect(),
+        excluded: reserved(home, codex, claude),
         folders: BTreeMap::new(),
         report: PersonalSkills::default(),
     };
@@ -161,7 +175,7 @@ impl Scan<'_> {
             return Ok(());
         }
         // A plugin installed directly under Claude's personal skills is still a plugin.
-        if present(&root.join(".claude-plugin"))? || present(&root.join(".codex-plugin"))? {
+        if plugin(&root)? {
             return Ok(());
         }
         if !present(&root.join("SKILL.md"))? {

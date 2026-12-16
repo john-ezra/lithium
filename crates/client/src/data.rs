@@ -4,7 +4,7 @@
 
 pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
 pub use lithium_protocol::configuration::{
-    AgentFolder, Configuration, Configure, Harness, InstructionPreview, InstructionState, NativeSkills, PersonalSkill,
+    AgentFolder, Configuration, Configure, Harness, InstructionChange, InstructionPlan, NativeSkills, PersonalSkill,
     PersonalSkills, SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
 };
 pub use lithium_protocol::machines::{

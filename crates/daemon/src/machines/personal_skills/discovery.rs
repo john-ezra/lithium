@@ -1,11 +1,34 @@
-use super::{Profiles, package::declared_name, scan};
+use super::{package::declared_name, scan};
 use lithium_protocol::configuration::Harness;
+use std::env;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+pub(in crate::machines) struct Profiles {
+    pub home: PathBuf,
+    pub codex: PathBuf,
+    pub claude: PathBuf,
+}
+
 impl Profiles {
+    pub fn current() -> io::Result<Self> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("HOME is not set"))?
+            .canonicalize()?;
+        let profile = |key: &str, default: &str| {
+            let path = env::var_os(key).map(PathBuf::from).unwrap_or_else(|| home.join(default));
+            if !path.is_absolute() {
+                return Err(io::Error::other(format!("Use an absolute path for {key}.")));
+            }
+            Ok(path)
+        };
+        Ok(Self { codex: profile("CODEX_HOME", ".codex")?, claude: profile("CLAUDE_CONFIG_DIR", ".claude")?, home })
+    }
+
     pub fn discover(&self, harness: Harness) -> Discovery {
         let index = Discovery {
             harness,

@@ -1,12 +1,13 @@
-use super::{Action, AgentSettings, Configuration, Line, choice};
+use super::{Action, AgentSettings, Configuration, Line, choice, local_path};
 use crate::accounts::provider_name;
 use crate::fit::{one_line, wrapped};
-use lithium_client::data::{Harness, NativeSkills, SkillChange, SkillPlan, SkillSelection};
+use lithium_client::data::{Harness, InstructionChange, NativeSkills, SkillChange, SkillPlan, SkillSelection};
 use opentui::prelude::App;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Open(Harness),
+    Global,
     All,
     Selected,
     Toggle(usize),
@@ -14,12 +15,14 @@ pub enum Page {
     Back,
     Item(usize),
     Apply,
+    Overwrite,
     Stop,
 }
 
 pub(in crate::settings) struct Draft {
     harness: Harness,
     selection: SkillSelection,
+    instructions: bool,
     names: Vec<String>,
     detail: Option<usize>,
 }
@@ -29,8 +32,8 @@ fn row(page: Page, name: &str, detail: &str, selected: bool) -> Line {
 }
 
 pub(super) fn choices(status: &Configuration, lines: &mut Vec<Line>) {
-    lines.push(Line::Heading("Native skills".into()));
-    lines.push(Line::Said("Use the same skills here and in standalone sessions.".into()));
+    lines.push(Line::Heading("Harnesses".into()));
+    lines.push(Line::Said("Choose a harness to manage its links.".into()));
     for harness in Harness::ALL {
         let current = status.native_skills.get(&harness);
         let detail = if let Some(active) = current {
@@ -38,18 +41,29 @@ pub(super) fn choices(status: &Configuration, lines: &mut Vec<Line>) {
                 SkillSelection::All => "All skills".to_owned(),
                 SkillSelection::Selected(names) => format!("{} selected", names.len()),
             };
-            let blocked = active.changes.values().filter(|s| matches!(s, SkillChange::Blocked(_))).count();
+            let selected = if active.instructions.included { format!("Global file · {selected}") } else { selected };
+            let conflicts = active.changes.values().any(|c| matches!(c, SkillChange::Conflict(_)))
+                || matches!(active.instructions.change, InstructionChange::Conflict(_));
+            let blocked = active.changes.values().filter(|s| matches!(s, SkillChange::Blocked(_))).count()
+                + usize::from(matches!(active.instructions.change, InstructionChange::Blocked(_)));
             if active.problem.is_some() {
                 "Needs attention".into()
+            } else if conflicts {
+                format!("{selected} · conflict")
             } else if blocked > 0 {
                 format!("{selected} · {blocked} blocked")
-            } else if active.changes.values().any(|s| matches!(s, SkillChange::Link | SkillChange::Remove)) {
+            } else if active.changes.values().any(|s| matches!(s, SkillChange::Link | SkillChange::Remove))
+                || matches!(
+                    active.instructions.change,
+                    InstructionChange::Link | InstructionChange::Switch(_) | InstructionChange::Remove
+                )
+            {
                 format!("{selected} · pending")
             } else {
                 selected
             }
         } else {
-            "Unmanaged".into()
+            "Manual".into()
         };
         lines.push(row(Page::Open(harness), provider_name(harness.id()), &detail, current.is_some()));
     }
@@ -60,14 +74,17 @@ impl AgentSettings {
         let status = self.status.as_mut()?;
         if let Page::Open(harness) = page {
             status.skill_preview = None;
-            let selection = status.native_skills.get(&harness).map(|s| s.selection.clone()).unwrap_or_default();
-            let mut names = status.source.as_ref()?.skills.clone();
+            let active = status.native_skills.get(&harness);
+            let selection = active.map(|s| s.selection.clone()).unwrap_or_default();
+            let folder = status.source.as_ref()?;
+            let instructions = active.map_or(folder.instructions.is_some(), |s| s.instructions.included);
+            let mut names = folder.skills.clone();
             if let SkillSelection::Selected(selected) = &selection {
                 names.extend(selected.iter().cloned());
                 names.sort();
                 names.dedup();
             }
-            self.draft = Some(Draft { harness, selection, names, detail: None });
+            self.draft = Some(Draft { harness, selection, instructions, names, detail: None });
             return None;
         }
         let draft = self.draft.as_mut()?;
@@ -87,15 +104,30 @@ impl AgentSettings {
                     names.insert(name.clone());
                 }
             }
-            Page::Review => return Some(NativeSkills::Review { harness, selection: draft.selection.clone() }),
+            Page::Global | Page::Review => {
+                if page == Page::Global {
+                    draft.instructions = !draft.instructions;
+                    status.skill_preview.take()?;
+                }
+                draft.detail = None;
+                return Some(NativeSkills::Review {
+                    harness,
+                    selection: draft.selection.clone(),
+                    instructions: Some(draft.instructions),
+                });
+            }
             Page::Item(i) => draft.detail = (draft.detail != Some(i)).then_some(i),
             Page::Back => {
                 self.native_back();
             }
-            Page::Apply => {
+            Page::Apply | Page::Overwrite => {
                 let plan = status.skill_preview.take()?;
                 self.draft = None;
-                return Some(NativeSkills::Apply(*plan));
+                return Some(if page == Page::Overwrite {
+                    NativeSkills::Overwrite(*plan)
+                } else {
+                    NativeSkills::Apply(*plan)
+                });
             }
             Page::Stop => {
                 self.draft = None;
@@ -124,33 +156,91 @@ impl Draft {
         };
         if let Some(plan) = &status.skill_preview {
             lines.push(Line::Heading(format!("Review changes · {provider}")));
-            say(lines, &format!("From {}/skills", plan.library));
-            say(lines, &format!("To {}", plan.destination));
+            lines.push(row(Page::Back, "Back", "Adjust selection", false));
+            let global = &plan.instructions;
+            let label = match &global.change {
+                InstructionChange::Link => "Create link",
+                InstructionChange::Switch(_) => "Switch link",
+                InstructionChange::Linked => "Keep link",
+                InstructionChange::Remove => "Remove Lithium link",
+                InstructionChange::Existing(_) => "Keep existing link",
+                InstructionChange::Unchanged => "Leave as is",
+                InstructionChange::Conflict(_) => "Conflict",
+                InstructionChange::Blocked(_) => "Blocked",
+            };
+            lines.push(row(Page::Global, "Global file", label, global.included));
+            if let Some(source) = &global.source {
+                say(lines, &format!("From {}", local_path(source)));
+            }
+            let destination = match &global.change {
+                InstructionChange::Existing(path) => path,
+                _ => &global.destination,
+            };
+            say(lines, &format!("To {}", local_path(destination)));
+            if let InstructionChange::Switch(previous) = &global.change {
+                say(lines, &format!("Current file · {}", local_path(previous)));
+            }
+            if let InstructionChange::Conflict(original) = &global.change {
+                say(lines, &format!("Backup if replaced · {}", local_path(&original.backup)));
+            }
+            if let InstructionChange::Blocked(problem) = &global.change {
+                say(lines, problem);
+            }
+            for other in &global.other_files {
+                if other != destination {
+                    say(lines, &format!("Keep {}", local_path(other)));
+                }
+            }
+            if matches!(
+                global.change,
+                InstructionChange::Link | InstructionChange::Switch(_) | InstructionChange::Conflict(_)
+            ) {
+                say(lines, "Editing this file changes it for every linked harness.");
+            }
+            lines.push(Line::Heading("Skills".into()));
+            say(lines, &format!("From {}/skills", local_path(&plan.library)));
+            say(lines, &format!("To {}", local_path(&plan.destination)));
             say(
                 lines,
                 match plan.selection {
-                    SkillSelection::All => "All skills includes future additions. Existing files stay in place.",
-                    SkillSelection::Selected(_) => "Only selected skills will be linked. Existing files stay in place.",
+                    SkillSelection::All => "New skills will be linked automatically.",
+                    SkillSelection::Selected(_) => "Only selected skills will be linked.",
                 },
             );
-            lines.push(row(Page::Back, "Back", "Adjust selection", false));
             for (i, (name, change)) in plan.changes.iter().enumerate() {
                 let (label, detail) = match change {
                     SkillChange::Link => ("Create link", None),
                     SkillChange::Remove => ("Remove Lithium link", None),
                     SkillChange::Linked => ("Keep link", None),
                     SkillChange::Existing(path) => ("Keep existing · details", Some(path)),
+                    SkillChange::Conflict(original) => ("Conflict · details", Some(&original.backup)),
                     SkillChange::Blocked(problem) => ("Blocked · details", Some(problem)),
                 };
                 lines.push(row(Page::Item(i), &one_line(app, name), label, false));
                 if self.detail == Some(i) {
-                    say(lines, &format!("{}/{}", plan.destination, name));
+                    say(lines, &format!("{}/{}", local_path(&plan.destination), name));
                     if let Some(reason) = detail {
-                        say(lines, reason);
+                        if matches!(change, SkillChange::Conflict(_)) {
+                            say(lines, &format!("Backup if replaced · {}", local_path(reason)));
+                        } else {
+                            say(lines, reason);
+                        }
                     }
                 }
             }
-            let blocked = plan.changes.values().any(|change| matches!(change, SkillChange::Blocked(_)));
+            if matches!(global.change, InstructionChange::Conflict(_))
+                || plan.changes.values().any(|c| matches!(c, SkillChange::Conflict(_)))
+            {
+                say(
+                    lines,
+                    "Replace conflicting files with links to Lithium’s versions? Originals are saved outside the skills folder.",
+                );
+                lines.push(row(Page::Apply, "Keep existing files", "Apply other changes", false));
+                lines.push(row(Page::Overwrite, "Replace conflicts", "Use Lithium’s versions", false));
+                return;
+            }
+            let blocked = matches!(global.change, InstructionChange::Blocked(_))
+                || plan.changes.values().any(|change| matches!(change, SkillChange::Blocked(_)));
             lines.push(row(
                 Page::Apply,
                 if blocked { "Apply available changes" } else { "Apply changes" },
@@ -159,11 +249,20 @@ impl Draft {
             ));
             return;
         }
-        lines.push(Line::Heading(format!("Native skills · {provider}")));
+        lines.push(Line::Heading(format!("Manage {provider}")));
         let current = status.native_skills.get(&self.harness);
         if let Some(SkillPlan { problem: Some(problem), .. }) = current {
             say(lines, problem);
         }
+        let selected = status.source.as_ref().and_then(|f| f.instructions.as_deref());
+        let label = if self.instructions {
+            selected.unwrap_or("Choose a file first")
+        } else if current.is_some_and(|plan| plan.instructions.included) {
+            "Exclude from management"
+        } else {
+            "Leave as is"
+        };
+        lines.push(row(Page::Global, "Global file", &one_line(app, label), self.instructions));
         let all = self.selection == SkillSelection::All;
         lines.push(row(Page::All, "All skills", "Include future skills", all));
         lines.push(row(Page::Selected, "Selected skills", "Only the skills you pick", !all));

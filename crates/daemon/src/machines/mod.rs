@@ -9,7 +9,6 @@ mod link;
 mod noise;
 mod personal_skills;
 mod presence;
-mod profiles;
 mod reachable;
 mod release;
 mod roster;

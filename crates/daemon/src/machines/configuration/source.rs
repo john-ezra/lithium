@@ -1,18 +1,32 @@
+use crate::machines::personal_skills;
 use lithium_protocol::configuration::AgentFolder;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(super) fn create(path: &Path) -> io::Result<()> {
-    if path.try_exists()? && fs::read_dir(path)?.next().is_some() {
+const GLOBAL_FILES: [&str; 4] = ["GLOBAL-AGENTS.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+
+pub(super) fn create(path: &Path, home: &Path) -> io::Result<()> {
+    let default = path == home.canonicalize()?;
+    if !default && path.try_exists()? && fs::read_dir(path)?.next().is_some() {
         return Err(io::Error::other("Choose an empty folder or use the existing library."));
+    }
+    if default {
+        // The daemon already has data here. Only initialize missing guidance files.
+        for name in ["skills", "docs"] {
+            if path.join(name).symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+                return Err(io::Error::other(format!("Expected a directory at {}", path.join(name).display())));
+            }
+        }
     }
     fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
     for name in ["skills", "docs"] {
-        fs::DirBuilder::new().mode(0o700).create(path.join(name))?;
+        fs::DirBuilder::new().mode(0o700).recursive(true).create(path.join(name))?;
     }
-    fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path.join("AGENTS.md"))?;
+    if !GLOBAL_FILES.iter().any(|name| path.join(name).symlink_metadata().is_ok()) {
+        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path.join("AGENTS.md"))?;
+    }
     Ok(())
 }
 
@@ -26,12 +40,19 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::other("Use an absolute path or start with ~/"));
     }
     let resolved = projected(&path)?;
+    if personal_skills::Profiles::current()?.reserved(&resolved) {
+        return Err(io::Error::other("Choose a personal folder outside plugins, built-ins and synced skills."));
+    }
+    let explicit_home = path == home;
     let home = home.canonicalize()?;
+    if resolved == home && (explicit_home || path == home) {
+        return Ok(resolved);
+    }
     if resolved.starts_with(&home)
         || home.starts_with(resolved.join("docs"))
         || home.starts_with(resolved.join("skills"))
     {
-        return Err(io::Error::other("Keep the library and Lithium’s private data separate."));
+        return Err(io::Error::other("Choose the Lithium home itself or a folder outside its private data."));
     }
     Ok(resolved)
 }
@@ -117,8 +138,12 @@ impl NativePaths {
 }
 
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
-    if path.canonicalize()? != path || path.starts_with(home.canonicalize()?) {
+    let home = home.canonicalize()?;
+    if path.canonicalize()? != path || (path != home && path.starts_with(&home)) {
         return Err(io::Error::other("The library path now points elsewhere. Choose the folder again."));
+    }
+    if personal_skills::plugin(path)? {
+        return Err(io::Error::other("Choose a personal library outside the plugin."));
     }
     let mut folder = AgentFolder {
         unavailable: false,
@@ -133,7 +158,10 @@ pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
         if name.starts_with('.') {
             continue;
         }
-        if name.ends_with(".md") && entry.file_type()?.is_file() {
+        if name.ends_with(".md")
+            && (path != home || GLOBAL_FILES.contains(&name.as_str()))
+            && entry.file_type()?.is_file()
+        {
             folder.documents.push(name);
         } else if name == "skills" && entry.file_type()?.is_dir() {
             for skill in fs::read_dir(entry.path())? {
@@ -142,6 +170,7 @@ pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
                 if !name.starts_with('.')
                     && skill.file_type()?.is_dir()
                     && skill.path().join("SKILL.md").symlink_metadata().is_ok_and(|m| m.is_file())
+                    && !personal_skills::plugin(&skill.path())?
                 {
                     folder.skills.push(name);
                 }
@@ -151,4 +180,8 @@ pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
     folder.documents.sort();
     folder.skills.sort();
     Ok(folder)
+}
+
+pub(super) fn default_document(folder: &AgentFolder) -> Option<String> {
+    GLOBAL_FILES.iter().find_map(|name| folder.documents.iter().find(|doc| doc == name).cloned())
 }

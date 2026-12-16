@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 pub enum Configure {
     Status,
     NativeSkills(Box<NativeSkills>),
-    NativeInstructions { preview: Box<InstructionPreview>, enabled: bool },
     CreateAt(String),
     Use(String),
     Instructions(Option<String>),
@@ -17,8 +16,6 @@ pub struct Configuration {
     pub default_folder: String,
     pub source: Option<AgentFolder>,
     pub notices: Vec<String>,
-    #[serde(default)]
-    pub native_instructions: Vec<InstructionPreview>,
     pub native_skills: std::collections::BTreeMap<Harness, SkillPlan>,
     pub skill_preview: Option<Box<SkillPlan>>,
 }
@@ -111,26 +108,40 @@ impl Harness {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstructionPreview {
-    pub harness: Harness,
-    pub selected: Option<String>,
-    pub state: InstructionState,
+pub struct InstructionPlan {
+    pub included: bool,
+    pub source: Option<String>,
+    pub destination: String,
+    pub change: InstructionChange,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeConflict {
+    pub backup: String,
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum InstructionState {
-    Available { location: String },
-    Existing { location: String },
-    Managed { location: String, document: String, blocked_by: Option<String> },
+pub enum InstructionChange {
+    Link,
+    Linked,
+    Switch(String),
+    Remove,
+    Existing(String),
+    Conflict(NativeConflict),
+    Unchanged,
     Blocked(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeSkills {
-    Review { harness: Harness, selection: SkillSelection },
+    Review { harness: Harness, selection: SkillSelection, instructions: Option<bool> },
     Apply(SkillPlan),
+    Overwrite(SkillPlan),
     Stop(Harness),
 }
 
@@ -139,6 +150,7 @@ pub struct SkillPlan {
     pub problem: Option<String>,
     pub harness: Harness,
     pub selection: SkillSelection,
+    pub instructions: InstructionPlan,
     pub library: String,
     pub destination: String,
     pub changes: std::collections::BTreeMap<String, SkillChange>,
@@ -150,6 +162,7 @@ pub enum SkillChange {
     Link,
     Linked,
     Existing(String),
+    Conflict(NativeConflict),
     Remove,
     Blocked(String),
 }

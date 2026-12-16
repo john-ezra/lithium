@@ -390,7 +390,6 @@ impl Settings {
         self.configuration.input = None;
         self.configuration.preview = None;
         self.configuration.draft = None;
-        self.configuration.review = None;
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
         self.said = None;
         self.window.to_first();
@@ -446,11 +445,7 @@ impl Settings {
             return self.configuration.typed(key, back);
         }
         if (back || key.matches("escape"))
-            && let Some(action) = self
-                .configuration
-                .preview_back()
-                .or_else(|| self.configuration.native_back())
-                .or_else(|| self.configuration.review.take().map(ConfigAction::ReviewInstructions))
+            && let Some(action) = self.configuration.preview_back().or_else(|| self.configuration.native_back())
         {
             self.cursor = Some(Act::Configure(action));
             return None;

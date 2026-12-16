@@ -1,8 +1,7 @@
-mod instructions;
 mod native;
 mod source;
 
-use super::{Machines, lock, profiles::Profiles};
+use super::{Machines, lock, personal_skills::Profiles};
 use crate::store;
 use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
 use lithium_protocol::machines::MachinesAnswer;
@@ -26,8 +25,6 @@ pub(super) struct Configuration {
 struct Settings {
     #[serde(default)]
     native_skills: BTreeMap<Harness, native::Managed>,
-    #[serde(default)]
-    native_instructions: BTreeMap<Harness, instructions::Link>,
     source: Option<PathBuf>,
     instructions: Option<String>,
 }
@@ -41,12 +38,16 @@ struct LinkId {
 }
 
 impl LinkId {
-    fn at(path: &Path) -> io::Result<Self> {
+    fn at(path: &Path, target: &Path) -> io::Result<Self> {
         let meta = path.symlink_metadata()?;
-        if !meta.is_symlink() {
+        if !meta.is_symlink() || fs::read_link(path)? != target {
             return Err(io::Error::other("The native link has changed."));
         }
         Ok(Self { device: meta.dev(), inode: meta.ino(), changed: (meta.ctime(), meta.ctime_nsec()) })
+    }
+
+    fn owns(&self, path: &Path, target: &Path) -> bool {
+        Self::at(path, target).as_ref().ok() == Some(self)
     }
 }
 
@@ -104,14 +105,13 @@ impl Configuration {
         let mut notices = Vec::new();
         let mut selecting = false;
         let mut skill_preview = None;
-        let mut instruction_change = None;
         match action {
             Configure::NativeSkills(request) => {
                 skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
             }
             Configure::CreateAt(input) => {
                 let path = source::resolve(&input, self.home.path())?;
-                source::create(&path)?;
+                source::create(&path, self.home.path())?;
                 settings.source = Some(path);
                 selecting = true;
             }
@@ -120,7 +120,6 @@ impl Configuration {
                 selecting = true;
             }
             Configure::Instructions(name) => settings.instructions = name,
-            Configure::NativeInstructions { preview, enabled } => instruction_change = Some((preview, enabled)),
             Configure::Disconnect => settings = Settings::default(),
             Configure::Status => {}
         }
@@ -140,10 +139,11 @@ impl Configuration {
                 }
                 Err(e) => return Err(e),
             };
-            if selecting && before.source.is_none() {
-                settings.instructions = ["GLOBAL-AGENTS.md", "AGENTS.md"]
-                    .iter()
-                    .find_map(|name| folder.documents.iter().find(|doc| doc == name).cloned());
+            if selecting
+                && before.source != settings.source
+                && !settings.instructions.as_ref().is_some_and(|name| folder.documents.contains(name))
+            {
+                settings.instructions = source::default_document(&folder);
             }
             if !folder.unavailable
                 && let Some(name) = &settings.instructions
@@ -151,7 +151,7 @@ impl Configuration {
                 if folder.documents.contains(name) {
                     folder.instructions = Some(name.clone());
                 } else if before.instructions != settings.instructions {
-                    return Err(io::Error::other("Select a Markdown file in the source folder."));
+                    return Err(io::Error::other("Select a global file from the library."));
                 } else {
                     notices.push(format!("{name} is missing. Check the source folder."));
                 }
@@ -161,23 +161,14 @@ impl Configuration {
         if before.source != settings.source {
             settings.native_skills.clear();
         }
-        let native_instructions = Profiles::for_instructions().instruction_links(
-            &mut settings,
-            source.as_ref(),
-            self.home.path(),
-            instruction_change,
-        )?;
         let native_skills = settings.native_status(source.as_ref(), self.home.path());
         if before != settings {
             self.save(settings)?;
         }
-        Ok(Status {
-            native_instructions,
-            native_skills,
-            skill_preview,
-            default_folder: "~/Documents/Lithium".into(),
-            source,
-            notices,
-        })
+        let default_folder = match std::env::var_os("HOME") {
+            Some(home) if Path::new(&home).join(".lithium") == self.home.path() => "~/.lithium".into(),
+            _ => self.home.path().display().to_string(),
+        };
+        Ok(Status { native_skills, skill_preview, default_folder, source, notices })
     }
 }
