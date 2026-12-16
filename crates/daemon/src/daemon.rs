@@ -19,11 +19,12 @@ use crate::subagents::{Natives, Relay, SubagentEvent};
 use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Remake, SentMessage, Thread};
+use crate::usage::Reporting;
 use crate::writer::Writer;
 use lithium_protocol::{
     At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
     ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
-    ThreadNotLoaded, ThreadSummary,
+    ThreadNotLoaded, ThreadSummary, UsageReport,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -1111,6 +1112,18 @@ impl Daemon {
 
     pub(crate) fn not_loaded(&self) -> Vec<ThreadNotLoaded> {
         self.not_loaded.clone()
+    }
+
+    /// `starts` as [`lithium_protocol::request::Usage`] gives them.
+    pub(crate) async fn usage(self: &Arc<Self>, starts: Vec<u64>) -> Result<UsageReport, String> {
+        let (threads, store) = (self.threads(), self.store.clone());
+        let adding = tokio::task::spawn_blocking(move || {
+            let mut reporting = Reporting::new(starts);
+            threads.iter().for_each(|thread| thread.add_usage(&mut reporting));
+            store.add_deleted_usage(&mut reporting).map(|()| reporting.report())
+        });
+        let added = adding.await.unwrap_or_else(|error| Err(error.into()));
+        added.map_err(|error| format!("cannot read what deleted threads used: {error}"))
     }
 
     /// Not those being deleted.

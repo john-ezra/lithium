@@ -12,3 +12,4 @@ pub mod schedule;
 pub mod search;
 pub mod terminal;
 pub mod thread;
+pub mod usage;

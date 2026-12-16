@@ -8,7 +8,7 @@ mod journal;
 
 pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
-use crate::usage::{self, Usage, Used};
+use crate::usage::{self, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
@@ -676,6 +676,11 @@ impl Store {
             eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.display());
         }
         Ok(())
+    }
+
+    /// Blocks on the disk.
+    pub(crate) fn add_deleted_usage(&self, reporting: &mut Reporting) -> io::Result<()> {
+        reporting.add_deleted(&self.0.used.lock().expect("the totals are consistent"))
     }
 
     fn write_last_thread(&self) -> io::Result<()> {

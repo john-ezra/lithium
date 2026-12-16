@@ -7,7 +7,7 @@
 
 pub(crate) mod prices;
 
-use lithium_protocol::{ModelUsage, Tokens};
+use lithium_protocol::{Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
 pub use prices::Speed;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -78,6 +78,25 @@ struct Sum {
     cost: u64,
 }
 
+impl Slot {
+    /// Where the provider said what it costs, the list says only how that divides. `None` where neither has a price.
+    fn cost(&self, sum: &Sum) -> Option<Cost> {
+        let listed = prices::cost(&self.model, self.speed, self.above, &sum.tokens, sum.hour_writes);
+        if !self.told {
+            return listed;
+        }
+        let Some(listed) = listed.filter(|listed| listed.total() > 0) else {
+            return Some(Cost { unsplit: sum.cost, ..listed.unwrap_or_default() });
+        };
+        let part =
+            |listed_part: u64| (u128::from(listed_part) * u128::from(sum.cost) / u128::from(listed.total())) as u64;
+        let (input, cache_read) = (part(listed.input), part(listed.cache_read));
+        let cache_write = part(listed.cache_write);
+        // What rounding down left is in the output, so that the parts come to what the provider said.
+        Some(Cost { input, cache_read, cache_write, output: sum.cost - input - cache_read - cache_write, ..listed })
+    }
+}
+
 /// A thread's, or that of every thread deleted.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Usage(BTreeMap<Slot, Sum>);
@@ -105,17 +124,77 @@ impl Usage {
         for (slot, sum) in &self.0 {
             let (tokens, cost) = models.entry(&slot.model).or_insert((Tokens::NONE, None));
             *tokens += sum.tokens;
-            let more = if slot.told {
-                Some(sum.cost)
-            } else {
-                prices::cost(&slot.model, slot.speed, slot.above, &sum.tokens, sum.hour_writes)
-            };
+            let more = slot.cost(sum).map(|cost| cost.total());
             *cost = cost.map_or(more, |held| Some(held + more.unwrap_or(0)));
         }
         let said = |(model, (tokens, cost)): (&str, _)| ModelUsage { model: model.to_owned(), tokens, cost };
         let mut models: Vec<_> = models.into_iter().map(said).collect();
         models.sort_by_key(|used| Reverse((used.cost, used.tokens.total())));
         models
+    }
+}
+
+/// Adds up what threads used by the period, the provider, and the model.
+pub(crate) struct Reporting {
+    starts: Vec<u64>,
+    used: BTreeMap<(usize, String, String), (Tokens, Option<Cost>)>,
+    threads: BTreeMap<(usize, String), u64>,
+}
+
+impl Reporting {
+    /// As [`lithium_protocol::request::Usage`] gives them.
+    pub(crate) fn new(starts: Vec<u64>) -> Self {
+        Self { starts, used: BTreeMap::new(), threads: BTreeMap::new() }
+    }
+
+    /// `None` before the first.
+    fn period(&self, hour: u64) -> Option<usize> {
+        self.starts.partition_point(|start| *start <= hour * HOUR).checked_sub(1)
+    }
+
+    pub(crate) fn add(&mut self, thread: &Usage) {
+        let Some((last, _)) = thread.0.last_key_value() else { return };
+        self.add_threads(last.hour, &last.provider, 1);
+        for (slot, sum) in &thread.0 {
+            self.add_sum(slot, sum);
+        }
+    }
+
+    /// Those in the file [`keep`] writes. Blocks on the disk.
+    pub(crate) fn add_deleted(&mut self, path: &Path) -> io::Result<()> {
+        let kept = Kept::read(path)?;
+        for KeptThreads { hour, provider, threads } in kept.threads {
+            self.add_threads(hour, &provider, threads);
+        }
+        for KeptUse { slot, sum } in kept.used {
+            self.add_sum(&slot, &sum);
+        }
+        Ok(())
+    }
+
+    fn add_threads(&mut self, last_used: u64, provider: &str, threads: u64) {
+        if let Some(period) = self.period(last_used) {
+            *self.threads.entry((period, provider.to_owned())).or_default() += threads;
+        }
+    }
+
+    fn add_sum(&mut self, slot: &Slot, sum: &Sum) {
+        let Some(period) = self.period(slot.hour) else { return };
+        let of = (period, slot.provider.clone(), slot.model.clone());
+        let (tokens, cost) = self.used.entry(of).or_insert((Tokens::NONE, None));
+        *tokens += sum.tokens;
+        if let Some(more) = slot.cost(sum) {
+            *cost.get_or_insert_default() += more;
+        }
+    }
+
+    pub(crate) fn report(self) -> UsageReport {
+        let said = |((period, provider, model), (tokens, cost))| PeriodUsage { period, provider, model, tokens, cost };
+        let last_used = |((period, provider), threads)| PeriodThreads { period, provider, threads };
+        UsageReport {
+            used: self.used.into_iter().map(said).collect(),
+            threads: self.threads.into_iter().map(last_used).collect(),
+        }
     }
 }
 
@@ -129,6 +208,22 @@ struct Kept {
 }
 
 const VERSION: u32 = 1;
+
+impl Kept {
+    fn read(path: &Path) -> io::Result<Self> {
+        let kept = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Self { version: VERSION, used: Vec::new(), threads: Vec::new() }
+            }
+            Err(error) => return Err(error),
+        };
+        match kept.version {
+            VERSION => Ok(kept),
+            _ => Err(io::Error::other("it was written by another version of lithiumd")),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct KeptUse {
@@ -150,16 +245,7 @@ struct KeptThreads {
 pub(crate) fn keep(path: &Path, of: Usage) -> io::Result<()> {
     let Some((last, _)) = of.0.last_key_value() else { return Ok(()) };
     let (hour, provider) = (last.hour, last.provider.clone());
-    let mut kept = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<Kept>(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Kept { version: VERSION, used: Vec::new(), threads: Vec::new() }
-        }
-        Err(error) => return Err(error),
-    };
-    if kept.version != VERSION {
-        return Err(io::Error::other("it was written by another version of lithiumd"));
-    }
+    let mut kept = Kept::read(path)?;
     let mut totals = of;
     for KeptUse { slot, sum } in std::mem::take(&mut kept.used) {
         totals.sum(slot, sum);
@@ -187,35 +273,49 @@ mod tests {
         Tokens { output: tokens, ..Tokens::NONE }
     }
 
-    fn used(store: &Store, counts: [(u64, u64); 2]) -> ThreadId {
+    /// At each hour, and at what cost where the provider says one.
+    fn used(store: &Store, counts: [(u64, u64, Option<u64>); 2]) -> ThreadId {
         let stored = store.create("codex_work", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        for (hour, tokens) in counts {
-            let counts = vec![Count::of("gpt-6.2-sol", of(tokens))];
+        for (hour, tokens, cost) in counts {
+            let counts = vec![Count { cost, ..Count::of("gpt-6.2-sol", of(tokens)) }];
             assert!(stored.journal.used(&Used { at: hour * HOUR + 1, provider: "codex".to_owned(), counts }));
         }
         stored.thread.id
     }
 
+    /// Of each period the tokens, and what the provider said they cost.
+    fn reported(reporting: Reporting) -> (Vec<(usize, u64)>, Option<u64>) {
+        let report = reporting.report();
+        assert!(report.used.iter().all(|used| used.provider == "codex"));
+        let told = report.used.last().and_then(|used| used.cost).map(|cost| cost.total());
+        (report.used.iter().map(|used| (used.period, used.tokens.total())).collect(), told)
+    }
+
     #[tokio::test]
-    async fn what_a_thread_used_is_read_back_with_it_and_joins_the_totals_once_it_is_deleted() {
+    async fn what_threads_used_adds_up_the_same_by_period_before_they_are_deleted_and_after() {
         let directory = TestDirectory::new();
         let store = started(&directory);
-        let threads = [used(&store, [(5, 100), (6, 10)]), used(&store, [(6, 1), (6, 2)])];
+        let told = Some(1_000_003);
+        let threads = [used(&store, [(4, 7, None), (5, 100, None)]), used(&store, [(6, 1, told), (8, 2, told)])];
         store.close();
         drop(store);
+        // Hour 4 is before the first period, and hours 6 and 8 are in the second.
+        let starts = vec![5 * HOUR, 6 * HOUR];
 
         let store = started(&directory);
+        let mut before = Reporting::new(starts.clone());
         for thread in threads {
             let mut stored = store.resume(store.load(thread).unwrap());
+            before.add(&stored.usage);
             assert_eq!(stored.thread.usage, stored.usage.by_model());
             store.delete(thread, &stored.journal, &mut stored.usage).unwrap();
         }
+        let mut after = Reporting::new(starts);
+        store.add_deleted_usage(&mut after).unwrap();
 
-        let kept: Kept = serde_json::from_slice(&fs::read(directory.state().join("usage.json")).unwrap()).unwrap();
-        let of_hour = |KeptUse { slot, sum }: &KeptUse| (slot.hour, slot.provider.clone(), sum.tokens);
-        let totals: Vec<_> = kept.used.iter().map(of_hour).collect();
-        assert_eq!(totals, [(5, "codex".to_owned(), of(100)), (6, "codex".to_owned(), of(13))]);
-        let threads: Vec<_> = kept.threads.iter().map(|kept| (kept.hour, kept.threads)).collect();
-        assert_eq!(threads, [(6, 2)]);
+        let last_used = [0, 1].map(|period| ((period, "codex".to_owned()), 1));
+        assert_eq!((&before.threads, &after.threads), (&last_used.clone().into(), &last_used.into()));
+        let expected = (vec![(0, 100), (1, 3)], Some(2 * 1_000_003));
+        assert_eq!((reported(before), reported(after)), (expected.clone(), expected));
     }
 }

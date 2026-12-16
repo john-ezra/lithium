@@ -262,6 +262,14 @@ pub struct Search {
     pub query: String,
 }
 
+/// What the daemon's threads used in each of some periods.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// When each period begins, in milliseconds since the Unix epoch, the earliest first. Each lasts until the next,
+    /// and the last until now. The daemon counts by the hour, so an hour belongs to the period it begins in.
+    pub starts: Vec<u64>,
+}
+
 /// Against the commit the folder was at when the thread started, or its current one for a thread with no record of
 /// that; with `turn`, what that turn changed between its checkpoints. A new `Diff` ends any earlier one on the
 /// connection still unanswered, which then fails as overtaken.

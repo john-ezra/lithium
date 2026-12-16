@@ -4,7 +4,7 @@
 
 use super::{ListChange, ListSender};
 use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
-use crate::usage::{Count, Usage, Used};
+use crate::usage::{Count, Reporting, Usage, Used};
 use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, Source, TerminalActivity,
     TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
@@ -271,6 +271,10 @@ impl Log {
             self.usage.add(used);
             self.show(Shown::Usage(self.usage.by_model()));
         }
+    }
+
+    pub(super) fn add_usage(&self, reporting: &mut Reporting) {
+        reporting.add(&self.usage);
     }
 
     /// Of the changes told so far, the last of which a follower that follows now has seen.

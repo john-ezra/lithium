@@ -17,7 +17,6 @@ use crate::recall::{self, Direction};
 use crate::slash::{self, Does, Typed};
 use crate::theme::{self, Themed};
 use crate::tray::Tray;
-use crate::usage;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, ItemId, ThreadState};
 use lithium_client::link::DROPPED;
@@ -538,8 +537,8 @@ pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn 
 /// What the menu opens on as the page stands: its machine, folder, and agent, and what the page allows of the commands
 /// that are Lithium's own. `None` while the thread shown is not yet held.
 fn menu_context(model: &Model) -> Option<menu::MenuContext> {
-    let (machine, chooses, usage) = (model.on(), model.selection().is_some(), usage::follows(model));
-    let page = menu::MenuContext { machine, chooses, usage, ..Default::default() };
+    let (machine, chooses) = (model.on(), model.selection().is_some());
+    let page = menu::MenuContext { machine, chooses, ..Default::default() };
     if model.shown().is_none() {
         let (agent, folder) = (model.agent(), model.unsent().new_thread().working_folder().to_owned());
         return Some(menu::MenuContext { agent, folder, ..page });

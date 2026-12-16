@@ -2,18 +2,19 @@ use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Account, AccountChange, Action, Answer, At, Attachment, BackgroundCommand, Bytes, Change,
     ChangedFile, CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
-    ContextUsage, Cut, DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage,
+    ContextUsage, Cost, Cut, DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage,
     Discussion, Ended, Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage,
     FoundThread, GitAct, GitAction, GitDone, GitStatus, Goal, GoalStatus, Head, Hello, Hint, HintField, Input,
     IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
     MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewWorktree, OptionValue, Options,
-    OrganizeAction, Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome,
-    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch,
-    Question, Questions, Remark, RememberedChoice, RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer,
-    RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Source, StreamLine, Streamed, Subscription, Task,
-    TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId,
-    ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo, TodoState, Tokens, TurnEnd, UncommittedCounts,
-    UsedPercent, Verdict, WaitingMessage, WatchWake, Window, Workspace, WorkspaceUpdate, Writer, decode, encode,
+    OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct,
+    PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState,
+    PullRequestWatch, Question, Questions, Remark, RememberedChoice, RemovableWorktree, Replied, Reply, Request,
+    RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Source, StreamLine, Streamed,
+    Subscription, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
+    ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo, TodoState, Tokens, TurnEnd,
+    UncommittedCounts, UsageReport, UsedPercent, Verdict, WaitingMessage, WatchWake, Window, Workspace,
+    WorkspaceUpdate, Writer, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -400,6 +401,17 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let entries = vec![FileEntry { path: text.clone(), folder: true }];
     reply_round_trip(FileMatches { entries, truncated: true });
     round_trip(&ClientMessage::Search(request::Search { query: text.clone() }));
+    round_trip(&ClientMessage::Usage(request::Usage { starts: vec![1, u64::MAX] }));
+    let cost = Cost { input: 1, cache_read: 2, cache_write: 3, output: 4, unsplit: 5, saved: u64::MAX };
+    let used = [Some(cost), None].map(|cost| PeriodUsage {
+        period: 1,
+        provider: text.clone(),
+        model: text.clone(),
+        tokens: Tokens::NONE,
+        cost,
+    });
+    let threads = vec![PeriodThreads { period: 1, provider: text.clone(), threads: 2 }];
+    reply_round_trip(UsageReport { used: used.to_vec(), threads });
     let marks = vec![MarkedSpan { start: 0, end: u32::MAX }];
     let threads = [HintField::Branch, HintField::Project]
         .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });

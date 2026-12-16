@@ -1,7 +1,7 @@
 //! What each model costs through its provider's own API, from a list that comes with the daemon, which fetches none.
 //! `bin/prices` makes the list again.
 
-use lithium_protocol::Tokens;
+use lithium_protocol::{Cost, Tokens};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -52,10 +52,9 @@ pub(super) fn above(model: &str, prompt: u64) -> u64 {
     rates.map(|rate| rate.above).filter(|above| *above < prompt).max().unwrap_or(0)
 }
 
-/// In billionths of a US dollar. `None` for a model the list does not have.
-pub(super) fn cost(model: &str, speed: Speed, above: u64, tokens: &Tokens, hour_writes: u64) -> Option<u64> {
-    let rate = Rate::of(LIST.models.get(model)?, speed, above)?;
-    Some(rate.cost(tokens, hour_writes).round() as u64)
+/// `None` for a model the list does not have.
+pub(super) fn cost(model: &str, speed: Speed, above: u64, tokens: &Tokens, hour_writes: u64) -> Option<Cost> {
+    Some(Rate::of(LIST.models.get(model)?, speed, above)?.cost(tokens, hour_writes))
 }
 
 impl Rate {
@@ -65,16 +64,22 @@ impl Rate {
         at(speed).max_by_key(|rate| rate.above).or_else(|| at(Speed::Standard).max_by_key(|rate| rate.above))
     }
 
-    /// In billionths of a US dollar. A cache the list has no rate for costs what sending the tokens afresh does.
-    fn cost(&self, tokens: &Tokens, hour_writes: u64) -> f64 {
+    /// A cache the list has no rate for costs what sending the tokens afresh does.
+    fn cost(&self, tokens: &Tokens, hour_writes: u64) -> Cost {
+        // A dollar for a million tokens is a thousand billionths for each.
+        let of = |tokens: u64, rate: f64| (tokens as f64 * rate * 1e3).round() as u64;
+        let read = self.cache_read.unwrap_or(self.input);
         let write = self.cache_write.unwrap_or(self.input);
         let hour_writes = hour_writes.min(tokens.cache_write);
-        let dollars_per_million = tokens.input as f64 * self.input
-            + tokens.cache_read as f64 * self.cache_read.unwrap_or(self.input)
-            + (tokens.cache_write - hour_writes) as f64 * write
-            + hour_writes as f64 * self.hour_write.unwrap_or(write)
-            + tokens.output as f64 * self.output;
-        dollars_per_million * 1e3
+        Cost {
+            input: of(tokens.input, self.input),
+            cache_read: of(tokens.cache_read, read),
+            cache_write: of(tokens.cache_write - hour_writes, write)
+                + of(hour_writes, self.hour_write.unwrap_or(write)),
+            output: of(tokens.output, self.output),
+            unsplit: 0,
+            saved: of(tokens.cache_read, self.input - read),
+        }
     }
 }
 
@@ -103,7 +108,8 @@ mod tests {
         let million = 1_000_000;
         let tokens =
             Tokens { input: million, cache_read: million, cache_write: million, output: million, ..Tokens::NONE };
-        let dollars = |speed, above| Rate::of(&rates, speed, above).unwrap().cost(&tokens, million / 2) / 1e9;
+        let cost = |speed, above| Rate::of(&rates, speed, above).unwrap().cost(&tokens, million / 2);
+        let dollars = |speed, above| cost(speed, above).total() as f64 / 1e9;
 
         assert_eq!(dollars(Speed::Standard, 0), 2.0 + 0.1 + 1.25 + 2.0 + 10.0);
         assert_eq!(dollars(Speed::Priority, 0), 2.0 * 15.35);

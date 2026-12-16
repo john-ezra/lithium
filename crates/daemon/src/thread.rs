@@ -7,6 +7,7 @@ use crate::goal;
 use crate::machines::Standing;
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
+use crate::usage::Reporting;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Limits,
     OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
@@ -460,6 +461,11 @@ impl Thread {
     pub(crate) fn glance<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let state = self.record.peek();
         Some(read(state.log.live()?))
+    }
+
+    /// Nothing, once the thread is deleted.
+    pub(crate) fn add_usage(&self, reporting: &mut Reporting) {
+        self.record.peek().log.add_usage(reporting);
     }
 
     pub fn events(&self) -> Option<Changes> {

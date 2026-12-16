@@ -84,7 +84,7 @@ pub use terminal::{
     Bytes, Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalEvent, TerminalHint,
     TerminalId, TerminalNumber, TerminalSize,
 };
-pub use usage::{ModelUsage, Tokens};
+pub use usage::{Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -93,7 +93,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 112;
+pub const PROTOCOL_VERSION: u32 = 113;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +245,7 @@ requests! {
         Head => GitStanding,
         Branches => BranchList,
         Search => Found,
+        Usage => UsageReport,
         Diff => Diff,
         PullRequestDiff => DiffPage,
         Content => Bytes,

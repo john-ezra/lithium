@@ -21,8 +21,13 @@ pub fn dollars(billionths: u64) -> String {
     if cents == 0 && billionths > 0 {
         return "<$0.01".to_owned();
     }
-    let whole = (cents / 100).to_string();
-    let grouped: Vec<&str> =
-        whole.as_bytes().rchunks(3).rev().map(|digits| std::str::from_utf8(digits).unwrap_or_default()).collect();
-    format!("${}.{:02}", grouped.join(","), cents % 100)
+    format!("${}.{:02}", grouped(cents / 100), cents % 100)
+}
+
+/// As "1,145".
+pub fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let threes: Vec<&str> =
+        digits.as_bytes().rchunks(3).rev().map(|digits| std::str::from_utf8(digits).unwrap_or_default()).collect();
+    threes.join(",")
 }

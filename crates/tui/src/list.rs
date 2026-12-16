@@ -299,7 +299,7 @@ impl ConfirmQuestion {
 }
 
 const DELETES: &str = "Lithium removes its record from disk, for good. The provider's own transcript of it, if it \
-                       keeps one, is left alone.";
+                       keeps one, is left alone. What it used stays in the totals of /usage.";
 
 const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
                               out: the list shows whether the thread is still there once the link is back.";

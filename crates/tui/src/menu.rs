@@ -111,8 +111,6 @@ pub struct MenuContext {
     pub handoff: bool,
     /// A thread a side chat can be started beside, which `/side` and `/btw` need.
     pub side_chats: bool,
-    /// Whether any account on this machine supports `/usage`.
-    pub usage: bool,
 }
 
 impl MenuContext {

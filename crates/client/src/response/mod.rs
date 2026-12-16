@@ -12,6 +12,7 @@ pub mod schedule;
 pub mod search;
 pub mod terminal;
 pub mod thread;
+pub mod usage;
 
 use lithium_protocol::Failure;
 
@@ -31,6 +32,7 @@ pub enum Response {
     Search(search::SearchResponse),
     Terminal(terminal::TerminalResponse),
     Thread(thread::ThreadResponse),
+    Usage(usage::UsageResponse),
 }
 
 /// The reply as `read` reads it, or the daemon's refusal.

@@ -17,18 +17,19 @@ pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class,
 pub use lithium_protocol::request::CarriedProject;
 pub use lithium_protocol::{
     Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,
-    CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
+    CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cost, Cut,
     DefaultModel, Defaults, Diff, Discussion, FileDiff, FileEntry, Folder, FolderListing, FoundMessage, FoundThread,
     GitAct, GitAction, GitStanding, GitStatus, Goal, GoalStatus, Head, Hint, HintField, Input, IssueLink,
     IssueListState, IssueRow, Item, ItemId, ItemKind, ItemState, LimitReading, Limits, LinearAnswer, LinearAsk,
     LinearStatus, MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewSchedule,
-    NotLoadedReason, OptionValue, Options, OrganizeAction, Project, ProjectAction, ProjectId, PullRequestAccess,
-    PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge, PullRequestCheck, PullRequestDetail,
-    PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState, Question, Remark, RememberedChoice,
-    RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
-    Selection, SendId, Since, Skill, Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber,
-    TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, Tokens,
-    UncommittedCounts, Upload, Verdict, Writer, checks_standing, folded,
+    NotLoadedReason, OptionValue, Options, OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction,
+    ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge,
+    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,
+    Question, Remark, RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule,
+    ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Task, TaskStatus, TeamIssues,
+    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadPlace,
+    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, Writer,
+    checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
 

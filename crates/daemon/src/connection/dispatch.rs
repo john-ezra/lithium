@@ -377,6 +377,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     }
                 })
             }
+            ClientMessage::Usage(asked) => {
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                Replying::read(reply, async move { daemon.usage(asked.starts).await.map_err(Failure::failed) })
+            }
             ClientMessage::PullRequest(asked) => {
                 let reply = asked.replier(request);
                 let request::PullRequest { thread: id, host, repository, number } = asked;

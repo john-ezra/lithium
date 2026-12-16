@@ -320,14 +320,18 @@ The list appears after a successful skill call or a recognizable read of a `SKIL
 
 A thread's details show how many tokens it has used and what they would cost at the provider's API prices. With more than one model, each has a line of its own. The cost is an estimate. It is not what a subscription charges.
 
+Type `/usage` in the message box for the same across all your threads. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
+
+Days and weeks follow the clock of the machine you are looking from. Each machine counts by the hour, and a thread that was used on several days counts once. **Cache savings** is how much more the tokens read from the cache would have cost as new input.
+
 - **Tokens** count everything the model read and wrote: new input, input read from or written to the cache, and output. Reasoning is part of the output and is not added again.
-- **Subagents** are included for Claude and Codex. Antigravity does not report what its own subagents use, and the details say so for a thread that ran some.
-- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price", and the thread's cost leaves it out and says so.
+- **Subagents** are included for Claude and Codex. Antigravity does not report what its own subagents use, which both places say where it applies.
+- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price", and a cost that leaves it out says so.
 - **Starting point.** Only work that Lithium runs is counted, from the first version that counts. Lithium reads no transcripts, so sessions you run in a provider's own CLI are left out. A fork starts from zero, and rewinding a thread keeps what it had already used.
 
 Counting reads the totals each provider already sends as it works. A turn cut off before its provider reports is not counted. Neither is text Lithium has a provider write for it, such as titles and commit messages.
 
-When you delete a thread, its counts join `userdata/usage.json`. It holds token counts for each hour, provider and model, kept apart where speed or prompt length changes the price, with the cost where the provider gave one. Beside them is how many threads were last used in each hour.
+When you delete a thread, its counts stay in the totals of `/usage`, kept in `userdata/usage.json`. The file holds token counts for each hour, provider and model, kept apart where speed or prompt length changes the price, with the cost where the provider gave one. Beside them is how many threads were last used in each hour.
 
 ## Markdown files
 
