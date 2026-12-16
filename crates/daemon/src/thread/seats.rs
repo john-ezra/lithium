@@ -156,7 +156,7 @@ impl Seats {
         loop {
             let mut waiting: Vec<Waiting<'_>> = Vec::with_capacity(2 * self.seats.len());
             for (at, Seat { agent, enabled, listening, .. }) in self.seats.iter_mut().enumerate() {
-                let asked = works && *listening && *enabled.borrow_and_update();
+                let asked = works && *listening && *enabled.borrow();
                 waiting.push(Box::pin(async move {
                     match enabled.changed().await {
                         Ok(()) => Ok(()),

@@ -1131,7 +1131,7 @@ impl Daemons {
         contexts: Vec<MessageContext>,
         steer: Option<ItemId>,
     ) {
-        let (agent, selection) = self.chosen(id);
+        let (agent, selection) = self.next_choice(id);
         self.hand(id, SubmittedMessage { send_id, text, files, contexts, agent, selection, steer, handed: false });
         // The daemon leaves releasing held messages to the client, which knows a person sent this one.
         if self.thread(id).is_some_and(|thread| thread.holds_queue()) {
@@ -1227,18 +1227,23 @@ impl Daemons {
         Some(self.runs_next(id)?.0)
     }
 
-    /// What was chosen for it here, or else what the last message waiting was sent to run on, as the daemon hands each
-    /// its turn in order, or else what the thread is on.
+    /// What was chosen for the thread's next message here, or else what the last message waiting was sent to run on. The
+    /// next message says so itself, as it may join the turn that runs, pass those held, or outlast the one waiting.
+    fn next_choice(&self, id: ThreadAt) -> (Option<String>, Option<Selection>) {
+        let chosen = self.chosen(id);
+        if chosen.1.is_some() {
+            return chosen;
+        }
+        let Some(thread) = self.thread(id) else { return chosen };
+        let mut waiting = thread.waiting.iter().rev();
+        let last = waiting.find(|waiting| waiting.agent.is_some() || waiting.selection.is_some());
+        last.map(|last| (last.agent.clone(), last.selection.clone())).unwrap_or_default()
+    }
+
+    /// As [`Self::next_choice`] says, or else what the thread is on.
     fn runs_next(&self, id: ThreadAt) -> Option<(String, Option<Selection>)> {
         let thread = self.thread(id)?;
-        let (agent, selection) = match self.chosen(id) {
-            (agent, Some(chosen)) => (agent, Some(chosen)),
-            _ => {
-                let mut waiting = thread.waiting.iter().rev();
-                let last = waiting.find(|waiting| waiting.agent.is_some() || waiting.selection.is_some());
-                last.map(|last| (last.agent.clone(), last.selection.clone())).unwrap_or_default()
-            }
-        };
+        let (agent, selection) = self.next_choice(id);
         let another = agent.filter(|agent| *agent != thread.agent);
         let held = thread.selection.clone();
         Some(match another {
@@ -1327,7 +1332,7 @@ impl Daemons {
         let editing = self.unsent.edit(parent).is_some();
         let Draft { files, contexts, .. } = Arc::unwrap_or_clone(self.unsent.draft(of));
         let words = !editing && (!text.trim().is_empty() || !files.is_empty() || !contexts.is_empty());
-        let (agent, selection) = self.chosen(parent);
+        let (agent, selection) = self.next_choice(parent);
         let first = words.then(|| SubmittedMessage {
             send_id: first_id,
             text: text.to_owned(),

@@ -1160,14 +1160,34 @@ mod tests {
             app.proxy().send(models_offered(agent, models)).unwrap();
         }
         choose_shown(&app, "third");
-        app.type_text("Go on");
-        app.press("enter");
-        settled(&app);
+        let sends = |text: &str| {
+            app.type_text(text);
+            app.press("enter");
+            settled(&app);
+            let sent = sent.borrow();
+            let sent = sent.iter().rev().find_map(|sent| match sent {
+                ClientMessage::Send(send) => Some(send.clone()),
+                _ => None,
+            });
+            sent.expect("a message is sent")
+        };
+        let first = sends("Go on");
+        let on = |sent: &request::Send| {
+            let model = sent.selection.as_ref().and_then(|selection| selection.model.clone());
+            (sent.agent.clone(), model)
+        };
+        let chosen = (Some("other".to_owned()), Some("third".to_owned()));
+        assert_eq!(on(&first), chosen);
 
-        let sent = sent.borrow();
-        let Some(ClientMessage::Send(request::Send { agent, selection, .. })) = sent.last() else { panic!("not sent") };
-        let model = selection.as_ref().and_then(|selection| selection.model.as_deref());
-        assert_eq!((agent.as_deref(), model), (Some("other"), Some("third")));
+        // Taken by the daemon, and held there by an interrupt, it is passed by the next message, which has to say so too.
+        let request::Send { text, send_id, agent, selection, .. } = first;
+        let (item, send_id, held, unattended) = (ItemId(90), Some(send_id), true, false);
+        let attachments = Vec::new();
+        let waits =
+            ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended };
+        app.proxy().send(event(waits)).unwrap();
+        settled(&app);
+        assert_eq!(on(&sends("And then this")), chosen);
     }
 
     #[test]
