@@ -322,6 +322,8 @@ A thread's details show how many tokens it has used and what they would cost at 
 
 Type `/usage` in the message box for the same across all your threads. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
 
+![The Cost view of /usage over 30 days, with made-up figures](USAGE.png)
+
 Days and weeks follow the clock of the machine you are looking from. Each machine counts by the hour, and a thread that was used on several days counts once. **Cache savings** is how much more the tokens read from the cache would have cost as new input.
 
 - **Tokens** count everything the model read and wrote: new input, input read from or written to the cache, and output. Reasoning is part of the output and is not added again.
