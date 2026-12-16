@@ -186,7 +186,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
-    agent-configuration.json  the library, choices, managed instruction links and fingerprint of an offline copy
+    agent-configuration.json  the library, settings and managed instruction links
     agent-copy           a private link to the current offline copy on a receiving machine
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
@@ -233,7 +233,7 @@ To move the library, move the folder yourself and choose Change folder. If a lin
 
 ### Native instructions
 
-Select a document, then choose Codex, Claude or Antigravity under **Native instructions**. Review the selected document and the native file before choosing **Link instructions**. Esc leaves the files unchanged. Choose each harness independently of its skills and of the provider switch.
+Select a document, then choose Codex, Claude or Antigravity under **Native instructions**. Review the selected document and the native file before choosing **Link instructions**. Esc leaves the files unchanged. Choose each harness independently of its skills.
 
 | Harness | New link | Other locations checked |
 | --- | --- | --- |
@@ -241,7 +241,7 @@ Select a document, then choose Codex, Claude or Antigravity under **Native instr
 | Claude | `~/.claude/CLAUDE.md` | |
 | Antigravity | `~/.gemini/GEMINI.md` | `~/.gemini/AGENTS.md`, `~/.gemini/config/GEMINI.md` and `~/.gemini/config/AGENTS.md` |
 
-The daemon uses `CODEX_HOME` or `CLAUDE_CONFIG_DIR` when set. Use absolute paths. If a working link already points at your document, leave it as is or choose **Manage existing link**. Switching or removing a managed link requires a separate choice. Lithium blocks changes that would also affect another harness, including through a broken link. If a file, another link or an override blocks the change, keep it or reconcile it yourself and choose Refresh.
+The daemon uses `CODEX_HOME` or `CLAUDE_CONFIG_DIR` when set. Use absolute paths. A **Manual** link already points at your document. Keep it as it is or choose **Manage existing link** to let Lithium manage it in place. Switching or removing a **Managed** link requires a separate choice. Lithium blocks changes that would also affect another harness, including through a broken link. If a file, another link or an override blocks the change, keep it or reconcile it yourself and choose Refresh.
 
 Each participating harness reads the file itself in new sessions, including sessions outside Lithium. Editing through any link changes the same document. Choosing another document leaves each current link in place until you review that harness and choose **Switch to selected document**. **Remove link** keeps the document. Disconnecting or removing Lithium leaves the links and files usable.
 
@@ -255,9 +255,9 @@ The comparison includes supporting files, hidden files, links and execute permis
 
 ### Use in Lithium sessions
 
-This earlier option sends instructions and skills through Lithium alone. Turn it off for a provider before linking native instructions for that provider. To turn it back on, remove the managed link first. If you already removed or replaced that link yourself, Lithium leaves your files alone. When you turn this option on or select another document, Lithium checks whether the harness already reads that document. If it does, choose another document or use native instructions alone. Later changes outside Lithium leave your delivery settings unchanged. This option applies to all launch presets for the provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
+Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
 
-At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB). It also supplies a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
+At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) and a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
 
 Lithium leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
 

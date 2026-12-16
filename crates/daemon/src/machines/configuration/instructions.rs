@@ -5,7 +5,7 @@ use super::{Settings, source};
 use lithium_protocol::configuration::{AgentFolder, Harness, InstructionPreview, InstructionState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder};
-use std::io::{self, BufRead, Read};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -44,28 +44,6 @@ fn points_to(path: &Path, document: &Path) -> bool {
         || path.canonicalize().is_ok_and(|target| target == document)
 }
 
-fn overlap(harness: Harness, profile: &Path, names: &[&str], document: &Path) -> Option<PathBuf> {
-    let selected = document.metadata().ok()?;
-    let path =
-        names.iter().rev().map(|name| profile.join(name)).find(|path| {
-            path.metadata().is_ok_and(|file| file.dev() == selected.dev() && file.ino() == selected.ino())
-        })?;
-    // Codex skips a blank override. Check its contents only if the lower-priority file would overlap.
-    if harness == Harness::Codex && path == profile.join(names[0]) {
-        let entry = profile.join(names[1]);
-        if entry.is_file()
-            && let Ok(file) = fs::File::open(entry)
-            && io::BufReader::new(file.take(128 * 1024))
-                .lines()
-                .map_while(Result::ok)
-                .any(|line| !line.trim().is_empty())
-        {
-            return None;
-        }
-    }
-    Some(path)
-}
-
 fn utf8(path: &Path) -> io::Result<&str> {
     path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path for the harness profile."))
 }
@@ -94,46 +72,6 @@ impl Profiles {
         }
     }
 
-    // Existing setups stay as chosen. Only validate the change that would introduce a second delivery.
-    pub(super) fn check_lithium_only(
-        &self,
-        before: &Settings,
-        settings: &mut Settings,
-        folder: Option<&AgentFolder>,
-    ) -> io::Result<()> {
-        for harness in Harness::ALL {
-            let provider = harness.id();
-            let enabling = !before.enabled.contains(provider);
-            if !settings.enabled.contains(provider) || (!enabling && before.instructions == settings.instructions) {
-                continue;
-            }
-            let (profile, files) = self.locations(harness);
-            if !profile.is_absolute() {
-                continue;
-            }
-            if enabling
-                && let Some(link) = settings.native_instructions.get(&harness)
-                && let Ok(profile) = profile.canonicalize()
-                && files.iter().any(|name| link.owns(&profile.join(name)))
-            {
-                return Err(io::Error::other("Unlink shared instructions before enabling Lithium-only delivery."));
-            }
-            if let Some(folder) = folder
-                && let Some(name) = &folder.instructions
-                && let Some(path) = overlap(harness, &profile, files, &Path::new(&folder.path).join(name))
-            {
-                return Err(io::Error::other(format!(
-                    "This document is already active in {provider} through {}. Choose another document or use native instructions alone.",
-                    path.display()
-                )));
-            }
-            if enabling {
-                settings.native_instructions.remove(&harness);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn links(
         &self,
         settings: &mut Settings,
@@ -141,7 +79,7 @@ impl Profiles {
         private: &Path,
         change: Option<(Box<InstructionPreview>, bool)>,
     ) -> io::Result<Vec<InstructionPreview>> {
-        let Some(folder) = folder.filter(|f| !f.unavailable && settings.replica.is_none()) else {
+        let Some(folder) = folder.filter(|f| !f.unavailable) else {
             return if change.is_none() { Ok(Vec::new()) } else { Err(io::Error::other("Library unavailable.")) };
         };
         let selected =
@@ -196,9 +134,6 @@ impl Profiles {
         private: &Path,
         selected: Option<&str>,
     ) -> io::Result<InstructionState> {
-        if settings.enabled.contains(harness.id()) {
-            return Err(io::Error::other("This provider already receives instructions in Lithium sessions."));
-        }
         if Path::new(&folder.path).starts_with(private.canonicalize()?) {
             return Err(io::Error::other("Move the library outside Lithium’s private home before linking."));
         }
@@ -341,20 +276,6 @@ mod tests {
         let result = profiles.links(&mut settings, Some(&folder), &private, Some((plan, true)));
         assert!(!alias.try_exists().unwrap());
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn changing_a_lithium_only_document_cannot_duplicate_native_instructions() {
-        let temp = TestFolder::new("instructions", 0);
-        let (profiles, folder, _) = setup(temp.path());
-        fs::write(Path::new(&folder.path).join("AGENTS.md"), "User guidance").unwrap();
-        fs::create_dir(&profiles.codex).unwrap();
-        symlink("../library/AGENTS.md", profiles.codex.join("AGENTS.md")).unwrap();
-        fs::write(profiles.codex.join("AGENTS.override.md"), "  \n").unwrap();
-        let before =
-            Settings { enabled: ["codex".into()].into(), instructions: Some("other.md".into()), ..Settings::default() };
-        let mut changed = Settings { instructions: folder.instructions.clone(), ..before.clone() };
-        assert!(profiles.check_lithium_only(&before, &mut changed, Some(&folder)).is_err());
     }
 
     #[test]

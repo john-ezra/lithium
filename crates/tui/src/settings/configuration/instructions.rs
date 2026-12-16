@@ -13,10 +13,10 @@ pub(super) fn choices(app: &App, lines: &mut Vec<Line>, width: usize, previews: 
     lines.extend(wrapped(app, note, width).into_iter().map(Line::Said));
     for (i, preview) in previews.iter().enumerate() {
         let (label, linked) = match &preview.state {
-            InstructionState::Available { .. } => ("Off", false),
-            InstructionState::Existing { .. } => ("Already linked", true),
+            InstructionState::Available { .. } => ("Not linked", false),
+            InstructionState::Existing { .. } => ("Linked · Manual", true),
             InstructionState::Managed { document, .. } if Some(document) == preview.selected.as_ref() => {
-                ("Linked", true)
+                ("Linked · Managed", true)
             }
             InstructionState::Managed { .. } => ("Previous document", false),
             InstructionState::Blocked(_) => ("Blocked · Review", false),
@@ -65,7 +65,11 @@ pub(super) fn review(app: &App, lines: &mut Vec<Line>, width: usize, i: usize, p
         "Edits through this link change the shared document for every harness using it. The link keeps working after you disconnect or remove Lithium.",
     );
     if let Some(label) = action.filter(|_| preview.selected.is_some()) {
-        lines.push(choice(Action::NativeInstructions(true), label, "Use in new sessions", false));
+        let detail = match preview.state {
+            InstructionState::Existing { .. } => "Keep current link",
+            _ => "Use in new sessions",
+        };
+        lines.push(choice(Action::NativeInstructions(true), label, detail, false));
     }
     if matches!(preview.state, InstructionState::Managed { .. }) {
         lines.push(choice(Action::NativeInstructions(false), "Remove link", "Keep the document", false));

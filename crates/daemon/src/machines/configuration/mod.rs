@@ -103,7 +103,6 @@ impl Configuration {
         let mut notices = Vec::new();
         let mut selecting = false;
         let mut native = None;
-        let profiles = instructions::Profiles::local();
         if before.replica.is_some() && !matches!(action, Configure::Status) {
             return Err(io::Error::other("Edit the configuration on its source machine."));
         }
@@ -205,8 +204,8 @@ impl Configuration {
                 }
             }
         }
-        profiles.check_lithium_only(&before, &mut settings, source.as_ref())?;
-        let native_instructions = profiles.links(&mut settings, source.as_ref(), self.home.path(), native)?;
+        let native_instructions =
+            instructions::Profiles::local().links(&mut settings, source.as_ref(), self.home.path(), native)?;
         let changed = before != settings;
         if changed {
             self.save(settings.clone())?;
