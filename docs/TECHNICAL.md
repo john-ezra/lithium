@@ -143,7 +143,7 @@ lithiumd service (install | restart | uninstall)
 - `--resume <file>` brings back what an interface left when an update replaced it, as [Reopening after an update](#reopening-after-an-update) says.
 - `--on <machine>` opens on a linked machine. Without a thread ID, Lithium uses that machine's most recently active project.
 - The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
-- `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
+- `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages. Both commands clean plain text for terminal display. Pipes, files and `--json` preserve the original message text.
 
 ### A project's setup command
 

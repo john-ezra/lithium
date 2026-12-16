@@ -1,10 +1,11 @@
-//! Scripts read what these commands print, so it is printed exactly; only failures are cut to a printable line.
+//! Scripts rely on exact output, so only plain text going to a terminal is cleaned for display.
 
+use crate::fit::printable;
 use lithium_client::data::runs::{Run, RunStatus, is_message};
 use lithium_client::data::{ItemId, ItemKind, SendId, Thread, ThreadId};
 use lithium_client::link::{Followed, Link, Opened};
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 
 pub const HELP: &str = "\
@@ -102,6 +103,10 @@ pub async fn run(command: ThreadCommand, path: &Path, on: Option<&str>) -> Outco
             show((path, on), thread, messages, json).await.unwrap_or_else(Outcome::failed)
         }
     }
+}
+
+fn plain_text(text: String) -> String {
+    if std::io::stdout().is_terminal() { printable(&text) } else { text }
 }
 
 fn read_message(given: String) -> Result<String, String> {
@@ -211,7 +216,7 @@ async fn finish(
         true => Some(
             json!({"threadId": id.0, "runId": ended.0, "status": status, "reply": reply, "error": error}).to_string(),
         ),
-        false => reply.clone(),
+        false => reply.map(plain_text),
     };
     let failed = match waited {
         WaitOutcome::NeedsInput => {
@@ -303,7 +308,7 @@ async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Res
     for (role, _, text) in messages {
         shown.push(format!("\n[{role}]\n{text}"));
     }
-    Ok(Outcome::printed(shown.join("\n")))
+    Ok(Outcome::printed(plain_text(shown.join("\n"))))
 }
 
 #[cfg(test)]
