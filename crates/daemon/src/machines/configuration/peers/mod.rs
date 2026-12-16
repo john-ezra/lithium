@@ -334,13 +334,23 @@ impl Configuration {
             let working = match read {
                 Ok(copy) => copy,
                 Err(error) => {
-                    profile.pending = true;
+                    // Retain the peer version privately so the obstruction stays visible
+                    // on refresh and restart, even if no local skill was discovered.
+                    if record.receive(known, offered.remove(&unit).unwrap_or_default()) {
+                        record.save(&archive)?;
+                        result.changed = true;
+                    }
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        profile.conflict = true;
+                    } else {
+                        profile.pending = true;
+                    }
                     result.issues.push(format!("{name} · {error}"));
                     // A retry must wait for a filesystem change, not spin on this exchange.
                     if remote.profile.as_ref().is_some_and(|p| p.permits(&unit)) {
                         result.packet.blocked.insert(unit.clone());
                     }
-                    result.offer(&unit, &record, editor, remote);
+                    result.offer(&unit, &record, false, remote);
                     continue;
                 }
             };

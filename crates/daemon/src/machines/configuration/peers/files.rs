@@ -198,6 +198,16 @@ pub(super) fn read(root: &Path, name: &str, skill: bool) -> io::Result<Option<Wo
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
+    if skill {
+        // An incoming skill name can also be the name of an unrelated local folder.
+        let manifest = path.join("SKILL.md");
+        if !manifest.symlink_metadata().is_ok_and(|m| m.is_file()) || manifest.canonicalize()? != manifest {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "The local folder has no regular SKILL.md. Its files were left in place.",
+            ));
+        }
+    }
     let mut package = Package::default();
     let mut git = false;
     let mut external = Vec::new();

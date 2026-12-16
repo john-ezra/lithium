@@ -232,3 +232,68 @@ async fn a_replacement_library_inherits_neither_permission_to_share_nor_history(
     assert_eq!(fs::read_to_string(original).unwrap(), "shared");
     assert_eq!(fs::read_to_string(independent).unwrap(), "independent");
 }
+
+#[tokio::test]
+async fn promotion_shares_the_current_work_instead_of_reviving_superseded_drafts() {
+    let (first, second, _) = paired().await;
+    let serving = tokio::spawn(first.machines.keep_listening(
+        vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
+        tokio::sync::mpsc::unbounded_channel().0,
+    ));
+    let left = first.create_library().await.join("skills");
+    let right = second.create_library().await.join("skills");
+    let same = "review/SKILL.md";
+    let revised = "check/SKILL.md";
+    for file in [same, revised] {
+        fs::create_dir(left.join(file).parent().unwrap()).unwrap();
+        fs::write(left.join(file), "base").unwrap();
+    }
+    first.share(SkillSelection::All).await;
+    second.share(SkillSelection::All).await;
+    second.sync("Mac mini").await;
+    for file in [same, revised] {
+        fs::write(left.join(file), "offline").unwrap();
+    }
+    first.configure(Configure::Status).await;
+    first.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker }).await;
+    fs::write(left.join(revised), "latest").unwrap();
+    fs::write(right.join(same), "offline").unwrap();
+    fs::write(right.join(revised), "different").unwrap();
+    second.sync("Mac mini").await;
+    fs::write(right.join(same), "new").unwrap();
+    second.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(left.join(same)).unwrap(), "new");
+    assert_eq!(fs::read_to_string(left.join(revised)).unwrap(), "latest");
+    assert_eq!(fs::read_to_string(right.join(revised)).unwrap(), "different");
+
+    first.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Both }).await;
+    // Both machines independently reached the same content before reconnecting.
+    fs::write(right.join(revised), "latest").unwrap();
+    second.sync("Mac mini").await;
+    for machine in [&first, &second] {
+        let peers = machine.configure(Configure::Status).await.peers.unwrap();
+        assert!(peers.issues.is_empty(), "{:?}", peers.issues);
+    }
+    fs::write(left.join(revised), "following edit").unwrap();
+    second.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(right.join(revised)).unwrap(), "following edit");
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_folder_without_a_manifest_stays_in_place_and_blocks_the_incoming_skill() {
+    let (first, second, _) = paired().await;
+    let source = first.create_library().await.join("skills/review");
+    let destination = second.create_library().await.join("skills/review");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(source.join("SKILL.md"), "incoming").unwrap();
+    fs::write(destination.join("notes"), "unrelated").unwrap();
+    first.share(SkillSelection::All).await;
+    second.share(SkillSelection::All).await;
+    second.sync("Mac mini").await;
+    let status = second.configure(Configure::Status).await.peers.unwrap();
+    assert!(status.issues.iter().any(|issue| issue.contains("skills/review")));
+    assert_eq!(fs::read_to_string(destination.join("notes")).unwrap(), "unrelated");
+    assert!(!destination.join("SKILL.md").exists());
+}

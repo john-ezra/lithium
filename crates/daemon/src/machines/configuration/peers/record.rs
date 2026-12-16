@@ -67,9 +67,12 @@ fn add(versions: &mut Vec<Version>, incoming: Version) {
 }
 
 impl Record {
+    fn new_actor() -> io::Result<String> {
+        Ok(format!("{:032x}", u128::from_le_bytes(noise::random_id()?)))
+    }
+
     pub(super) fn new(name: String) -> io::Result<Self> {
-        let actor = format!("{:032x}", u128::from_le_bytes(noise::random_id()?));
-        Ok(Self { name, actor, ..Self::default() })
+        Ok(Self { name, actor: Self::new_actor()?, ..Self::default() })
     }
 
     pub(super) fn load(folder: &Path) -> io::Result<BTreeMap<String, Self>> {
@@ -132,7 +135,9 @@ impl Record {
     pub(super) fn observe(&mut self, working: &Working, author: PublicKey) -> bool {
         let digest = working.package.digest();
         let previous = self.draft.as_ref().map(|v| &v.revision).or(self.applied.as_ref());
-        if previous.is_some_and(|v| v.digest == digest) || self.conflict(true) {
+        // A later local edit can supersede an unpublished draft, even if another
+        // branch arrived while receive-only. Never choose between accepted branches.
+        if previous.is_some_and(|v| v.digest == digest) || self.conflict(false) {
             return false;
         }
         let mut clock = previous.map(|v| v.clock.clone()).unwrap_or_default();
@@ -172,6 +177,19 @@ impl Record {
         changed
     }
 
+    fn applied(&mut self, base: Revision, editor: bool) -> io::Result<bool> {
+        let retired = !editor && self.draft.is_some();
+        if retired {
+            // The working copy now agrees with the accepted version. Retire the old
+            // draft without reusing a counter a peer may have seen before disconnect.
+            self.actor = Self::new_actor()?;
+            self.draft = None;
+        }
+        let changed = self.applied.as_ref() != Some(&base);
+        self.applied = Some(base);
+        Ok(changed || retired)
+    }
+
     pub(super) fn reconcile(
         &mut self,
         root: &Path,
@@ -191,9 +209,7 @@ impl Record {
         }
         if let Some(digest) = digest {
             if let Some(base) = self.matching(digest) {
-                let changed = self.applied.as_ref() != Some(&base);
-                self.applied = Some(base);
-                return Ok(changed);
+                return self.applied(base, editor);
             }
             // Edits made during a conflict were deliberately not published. Even if
             // the remote versions now agree, they cannot replace that newer work.
@@ -213,7 +229,8 @@ impl Record {
         }
         let Some(next) = self.accepted.first() else { return Ok(false) };
         next.package.install(root, &self.name, working)?;
-        self.applied = self.matching(next.revision.digest);
+        let base = self.matching(next.revision.digest).expect("the installed revision is accepted");
+        self.applied(base, editor)?;
         Ok(true)
     }
 }
