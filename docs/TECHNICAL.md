@@ -229,6 +229,14 @@ Choose a top-level Markdown file for shared instructions. Lithium initially sele
 
 To move the source, move the folder yourself and choose Change folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
 
+### Preview personal skills
+
+Choose Import personal skills in Agent configuration, even before choosing a folder. Locations lists the personal skill directories on this machine. Open a skill to see each native path, any shared folder and the files that differ between versions. Refresh checks again. Esc goes back. The preview never imports, runs or shares a skill and saves no inventory.
+
+Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. Only the preview checks these locations. It works with providers disabled.
+
+The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. A link inside a skill that leads outside it leaves the comparison incomplete, as does an unreadable file.
+
 ### Use in Lithium sessions
 
 Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder turns sharing off until you enable it again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.

@@ -45,3 +45,43 @@ pub struct Destination {
     pub excluded: std::collections::BTreeSet<String>,
     pub status: String,
 }
+
+/// A read-only report for the local interface. Neither file contents nor their hashes leave the daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalSkills {
+    pub locations: Vec<SkillLocation>,
+    pub skills: Vec<PersonalSkill>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SkillLocation {
+    pub provider: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalSkill {
+    pub name: String,
+    pub versions: Vec<SkillVersion>,
+    pub differences: Vec<SkillDifference>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDifference {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Only complete comparisons can put separate folders in the same version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillVersion {
+    pub folders: Vec<SkillFolder>,
+    pub problems: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFolder {
+    pub directory: String,
+    pub uses: Vec<SkillLocation>,
+}

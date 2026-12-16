@@ -115,6 +115,8 @@ pub enum ConnectionHello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    /// Local inventory only. Never sent over a link.
+    PersonalSkills,
     /// The source directory belongs to the local daemon.
     Configure { action: Configure },
     /// Read with None or set the named machine's startup at login. No running daemon is stopped.
@@ -164,6 +166,9 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    PersonalSkills {
+        inventory: crate::configuration::PersonalSkills,
+    },
     Configuration {
         status: Configuration,
     },
