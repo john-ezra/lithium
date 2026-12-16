@@ -109,6 +109,23 @@ impl Record {
         versions.iter().any(|v| v.revision.digest != versions[0].revision.digest)
     }
 
+    pub(super) fn common(&self, package: &Package) -> bool {
+        self.applied.as_ref().is_some_and(|base| {
+            package.digest() == base.digest && self.versions(true).iter().all(|v| v.revision.covers(base))
+        })
+    }
+
+    // A decision follows every reviewed branch, including when the winner's bytes
+    // are unchanged. Peers can then retire all of them with the usual exchange.
+    pub(super) fn resolve(&mut self, author: PublicKey, package: Package) {
+        let mut revision = Revision { author, digest: package.digest(), clock: Clock::new() };
+        for version in self.versions(true) {
+            revision.join(&version.revision);
+        }
+        *revision.clock.entry(self.actor.clone()).or_default() += 1;
+        self.draft = Some(Version { revision, package });
+    }
+
     pub(super) fn incomplete(&self) -> bool {
         !self.awaiting.is_empty()
     }

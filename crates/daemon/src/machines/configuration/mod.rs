@@ -127,9 +127,18 @@ impl Configuration {
         let mut notices = Vec::new();
         let mut selecting = false;
         let mut skill_preview = None;
+        let mut conflict = None;
+        let mut resolved = false;
         let mut created_document = false;
         let refresh = matches!(action, Configure::Status);
         match action {
+            Configure::Resolve(request) => {
+                conflict = self.resolve(&settings, machines, roster, *request)?;
+                resolved = conflict.is_none();
+                if resolved {
+                    notices.push("Resolution accepted. Peer updates will share this version.".into());
+                }
+            }
             Configure::Peers { folder, instructions, plan } => {
                 settings.peers = plan
                     .map(|plan| settings.approve_peers(&folder, &instructions, plan, self.home.path()))
@@ -205,8 +214,8 @@ impl Configuration {
         }
         let native_skills = settings.native_status(source.as_ref(), self.home.path());
         let peers = self.peer_updates(&settings, roster, machines, source.as_ref());
-        let exchange = before.peers != settings.peers || refresh && peers.is_some();
-        let status = Status { native_skills, skill_preview, default_folder, source, notices, peers };
+        let exchange = resolved || before.peers != settings.peers || refresh && peers.is_some();
+        let status = Status { conflict, native_skills, skill_preview, default_folder, source, notices, peers };
         Ok((status, exchange))
     }
 }

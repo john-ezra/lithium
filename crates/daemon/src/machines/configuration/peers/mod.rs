@@ -4,6 +4,7 @@
 
 mod files;
 mod record;
+mod resolve;
 mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
@@ -172,6 +173,8 @@ impl Settings {
 struct Round {
     packet: Packet,
     issues: Vec<String>,
+    conflicts: Vec<String>,
+    selected: Option<resolve::Dispute>,
     changed: bool,
     size: usize,
 }
@@ -242,7 +245,7 @@ impl Configuration {
         folder: Option<&AgentFolder>,
     ) -> Option<Box<PeerUpdates>> {
         folder?;
-        let round = self.round(settings, machines, roster, Packet::default());
+        let round = self.round(settings, machines, roster, Packet::default(), None);
         let status = match &round.packet.profile {
             None => "Off",
             Some(p) if p.conflict => "Conflict",
@@ -254,11 +257,19 @@ impl Configuration {
             worker: machines.standing().kind == MachineKind::Worker,
             status: status.to_owned(),
             issues: round.issues,
+            conflicts: round.conflicts,
             machines: self.peer_status.members(roster, settings),
         }))
     }
 
-    fn round(&self, settings: &Settings, machines: &Machines, roster: &Roster, mut remote: Packet) -> Round {
+    fn round(
+        &self,
+        settings: &Settings,
+        machines: &Machines,
+        roster: &Roster,
+        mut remote: Packet,
+        review: Option<&str>,
+    ) -> Round {
         let Some(approval) = &settings.peers else { return Round::default() };
         let mut plan = approval.plan.clone();
         plan.receive_only |= machines.standing().kind == MachineKind::Worker;
@@ -270,11 +281,12 @@ impl Configuration {
             conflict: false,
             ready: true,
         };
-        let mut result = self.reconcile(settings, machines, roster, &mut remote, &mut profile).unwrap_or_else(|e| {
-            profile.ready = false;
-            profile.pending = true;
-            Round { issues: vec![format!("Pending · {e}")], ..Round::default() }
-        });
+        let mut result =
+            self.reconcile(settings, machines, roster, &mut remote, &mut profile, review).unwrap_or_else(|e| {
+                profile.ready = false;
+                profile.pending = true;
+                Round { issues: vec![format!("Pending · {e}")], ..Round::default() }
+            });
         result.packet.profile = Some(profile);
         result
     }
@@ -286,6 +298,7 @@ impl Configuration {
         roster: &Roster,
         remote: &mut Packet,
         profile: &mut Profile,
+        review: Option<&str>,
     ) -> io::Result<Round> {
         let mut result = Round::default();
         let editor = !profile.plan.receive_only;
@@ -386,6 +399,7 @@ impl Configuration {
                 .iter()
                 .map(|v| paths.aliases(v.package.names()))
                 .find(|pairs| !pairs.is_empty());
+            let eligible = !ambiguous && !held && package_conflict.is_none() && !record.incomplete();
             if let Some(pairs) = package_conflict {
                 result.report_aliases(profile, &format!("{name}/"), pairs);
             } else if !held && !ambiguous {
@@ -404,31 +418,24 @@ impl Configuration {
             if editor && record.unpublished() && remote.profile.as_ref().is_none_or(|p| p.permits(&unit)) {
                 profile.pending = true;
             }
-            if record.conflict(editor) {
-                let authors: Vec<_> = record
-                    .versions(editor)
-                    .iter()
-                    .map(|v| {
-                        let author = v.revision.author;
-                        if author == key {
-                            "this machine"
-                        } else {
-                            roster
-                                .of(&author)
-                                .and_then(|k| k.here.as_ref())
-                                .map_or("former member", |l| l.name.as_str())
-                        }
-                    })
-                    .collect();
-                profile.conflict = true;
-                result.issues.push(format!("Conflict · {name} · {}", authors.join(", ")));
-            }
             if let Some(skill) = unit.strip_prefix(SKILL)
                 && !record.versions(editor).is_empty()
             {
                 profile.available.push(skill.to_owned());
             }
             result.offer(&unit, &record, editor, remote);
+            if record.conflict(editor) {
+                let authors: Vec<_> =
+                    record.versions(editor).iter().map(|v| resolve::author(roster, key, v.revision.author)).collect();
+                profile.conflict = true;
+                result.issues.push(format!("Conflict · {name} · {}", authors.join(", ")));
+                if eligible {
+                    if review == Some(&unit) {
+                        result.selected = Some(resolve::Dispute { record, working, key, editor });
+                    }
+                    result.conflicts.push(unit);
+                }
+            }
         }
         Ok(result)
     }
@@ -447,7 +454,7 @@ impl Machines {
         let _guard = lock(&config.writing);
         let mut settings = config.read()?;
         let report = remote.as_ref().map(|r| r.profile.clone());
-        let round = config.round(&settings, self, &roster, remote.unwrap_or_default());
+        let round = config.round(&settings, self, &roster, remote.unwrap_or_default(), None);
         if let Some(profile) = report {
             let plan = profile.as_ref().map(|p| &p.plan);
             if settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {

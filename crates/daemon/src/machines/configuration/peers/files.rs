@@ -3,7 +3,7 @@
 
 use super::{Settings, noise, source};
 use crate::machines::personal_skills;
-use lithium_protocol::{Bytes, ContentHash, encode};
+use lithium_protocol::{Bytes, ContentHash, configuration::ConflictFile, encode};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ pub(super) struct Working {
 }
 
 impl Working {
-    fn protected(&self) -> bool {
+    pub(super) fn protected(&self) -> bool {
         self.git || !self.external.is_empty()
     }
 
@@ -372,4 +372,48 @@ impl Package {
         }
         Ok(())
     }
+}
+
+/// Compare the actual files, including removals and executable changes. Show the
+/// first differing text line inline. Review copies retain the full contents.
+pub(super) fn differences(local: Option<&Package>, others: &[&Package]) -> Vec<ConflictFile> {
+    let empty = Package::default();
+    let packages: Vec<_> = std::iter::once(local.unwrap_or(&empty)).chain(others.iter().copied()).collect();
+    let names: BTreeSet<_> = packages.iter().flat_map(|p| p.0.keys()).collect();
+    let mut files = Vec::new();
+    for path in names {
+        let items: Vec<_> = packages.iter().map(|p| p.0.get(path)).collect();
+        if items.iter().all(|i| *i == items[0]) {
+            continue;
+        }
+        let mut texts = items.iter().filter_map(|item| match item {
+            Some(Item::File { bytes, .. }) => Some(bytes.0.as_slice()),
+            _ => None,
+        });
+        let first = texts.next().unwrap_or_default();
+        let index = texts.map(|other| first.iter().zip(other).take_while(|(a, b)| a == b).count()).min().unwrap_or(0);
+        let line = first[..index].iter().filter(|c| **c == b'\n').count();
+        let values = items
+            .into_iter()
+            .map(|item| match item {
+                None => "Missing".to_string(),
+                Some(Item::Folder) => "Directory".to_string(),
+                Some(Item::Link(target)) => format!("Link to {target}"),
+                Some(Item::File { bytes, executable }) => {
+                    let mode = if *executable { " · executable" } else { "" };
+                    let summary = match std::str::from_utf8(&bytes.0) {
+                        Ok(text) if !text.contains('\0') => {
+                            let value = text.lines().nth(line).unwrap_or("(end of file)");
+                            let cut = if value.chars().count() > 120 { "…" } else { "" };
+                            format!("Line {} · {}{cut}", line + 1, value.chars().take(120).collect::<String>())
+                        }
+                        _ => format!("Binary · {:.12}", ContentHash(Sha256::digest(&bytes.0).into()).to_string()),
+                    };
+                    format!("{} B{mode} · {summary}", bytes.0.len())
+                }
+            })
+            .collect();
+        files.push(ConflictFile { path: path.clone(), values });
+    }
+    files
 }
