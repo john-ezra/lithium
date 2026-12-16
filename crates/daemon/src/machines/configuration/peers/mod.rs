@@ -423,12 +423,14 @@ impl Configuration {
                 profile.conflict = true;
                 result.issues.push(format!("Conflict · {name} · {}", authors.join(", ")));
             }
+            // A missing or paused item may still relay accepted history, never an earlier offline draft.
+            let offer_edits = editor && working.is_some() && !held;
             if let Some(skill) = unit.strip_prefix(SKILL)
-                && !record.versions(editor).is_empty()
+                && !record.versions(offer_edits).is_empty()
             {
                 profile.available.push(skill.to_owned());
             }
-            result.offer(&unit, &record, editor, remote);
+            result.offer(&unit, &record, offer_edits, remote);
         }
         Ok(result)
     }
