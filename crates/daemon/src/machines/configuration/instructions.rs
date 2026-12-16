@@ -19,6 +19,10 @@ pub(super) struct Link {
 }
 
 impl Link {
+    fn owns(&self, path: &Path) -> bool {
+        Path::new(&self.location) == path && Self::at(path, &self.document).as_ref().ok() == Some(self)
+    }
+
     // A user may replace a link with one of their own even when both happen to point at the same document.
     fn at(path: &Path, document: &str) -> io::Result<Self> {
         let meta = path.symlink_metadata()?;
@@ -66,6 +70,21 @@ impl Profiles {
                 (self.home.join(".gemini"), &["GEMINI.md", "AGENTS.md", "config/GEMINI.md", "config/AGENTS.md"])
             }
         }
+    }
+
+    pub(super) fn prepare_lithium_only(&self, settings: &mut Settings, provider: &str) -> io::Result<()> {
+        let Some((&harness, link)) = settings.native_instructions.iter().find(|(h, _)| h.id() == provider) else {
+            return Ok(());
+        };
+        let (profile, files) = self.locations(harness);
+        if profile.is_absolute()
+            && let Ok(profile) = profile.canonicalize()
+            && files.iter().any(|name| link.owns(&profile.join(name)))
+        {
+            return Err(io::Error::other("Unlink shared instructions before enabling Lithium-only delivery."));
+        }
+        settings.native_instructions.remove(&harness);
+        Ok(())
     }
 
     // An earlier Lithium-only setup may already have a native link, even after management stops.
@@ -187,7 +206,7 @@ impl Profiles {
             return Ok(InstructionState::Available { location });
         }
         if let Some(link) = settings.native_instructions.get(&harness)
-            && Link::at(path, &link.document).as_ref().ok() == Some(link)
+            && link.owns(path)
         {
             return Ok(InstructionState::Managed { location, document: link.document.clone() });
         }

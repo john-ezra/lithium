@@ -103,6 +103,7 @@ impl Configuration {
         let mut notices = Vec::new();
         let mut selecting = false;
         let mut native = None;
+        let profiles = instructions::Profiles::local();
         if before.replica.is_some() && !matches!(action, Configure::Status) {
             return Err(io::Error::other("Edit the configuration on its source machine."));
         }
@@ -141,11 +142,7 @@ impl Configuration {
             Configure::NativeInstructions { preview, enabled } => native = Some((preview, enabled)),
             Configure::Provider { provider, enabled } => {
                 if enabled {
-                    if settings.native_instructions.keys().any(|h| h.id() == provider) {
-                        return Err(io::Error::other(
-                            "Unlink shared instructions before enabling Lithium-only delivery.",
-                        ));
-                    }
+                    profiles.prepare_lithium_only(&mut settings, &provider)?;
                     settings.enabled.insert(provider.clone());
                     settings.providers.entry(provider).or_default();
                 } else {
@@ -209,8 +206,7 @@ impl Configuration {
                 }
             }
         }
-        let native_instructions =
-            instructions::Profiles::local().links(&mut settings, source.as_ref(), self.home.path(), native)?;
+        let native_instructions = profiles.links(&mut settings, source.as_ref(), self.home.path(), native)?;
         let changed = before != settings;
         if changed {
             self.save(settings.clone())?;
