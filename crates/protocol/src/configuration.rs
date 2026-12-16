@@ -234,6 +234,7 @@ pub struct Conflict {
     pub name: String,
     pub editable: bool,
     pub local: bool,
+    pub local_version: Option<usize>,
     pub versions: Vec<String>,
     pub workspace: Option<String>,
     pub common: bool,
