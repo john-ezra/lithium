@@ -527,6 +527,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(at, (kind, text))| Item {
+                switch: None,
                 id: ItemId(at as u64 + 1),
                 kind: *kind,
                 text: (*text).to_owned(),

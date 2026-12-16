@@ -5138,6 +5138,7 @@ mod tests {
     fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
         let mut thread = earlier();
         thread.apply(&ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(2),
             text: "Second".to_owned(),
             send_id: None,
@@ -5290,6 +5291,7 @@ mod tests {
             earlier(),
             &[
                 ThreadEvent::MessageWaiting {
+                    agent: None,
                     item: ItemId(2),
                     text: "Asked meanwhile".to_owned(),
                     send_id: None,
@@ -5408,6 +5410,7 @@ mod tests {
     fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
         let mut events = vec![
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item: ItemId(2),
                 text: "Pick a date library".to_owned(),
                 send_id: None,
@@ -5536,6 +5539,7 @@ mod tests {
             thread,
             &[
                 ThreadEvent::MessageWaiting {
+                    agent: None,
                     item: ItemId(0),
                     text: text.to_owned(),
                     send_id: None,
@@ -5704,6 +5708,7 @@ mod tests {
             app.proxy().send(dropped()).unwrap();
             app.proxy().send(Reconnected).unwrap();
             let waiting = ThreadEvent::MessageWaiting {
+                agent: None,
                 item: ItemId(2),
                 text: "Asked as it dropped".to_owned(),
                 send_id: held(send_id),
@@ -5729,6 +5734,7 @@ mod tests {
         assert_eq!(taken.matches("Asked as it dropped").count(), 1, "{taken}");
         let again = |send_id| {
             ClientMessage::Send(request::Send {
+                agent: None,
                 steer: None,
                 thread: THREAD,
                 text: "Asked as it dropped".to_owned(),
@@ -5816,6 +5822,7 @@ mod tests {
             earlier(),
             &[
                 ThreadEvent::MessageWaiting {
+                    agent: None,
                     item: ItemId(2),
                     text: "Asked before falling behind".to_owned(),
                     send_id: Some(send_id),
@@ -5926,6 +5933,7 @@ mod tests {
         let mut thread = Thread::new(ThreadId(id), "test", PROJECT);
         for event in [
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item: ItemId(0),
                 text: "Write the notes".to_owned(),
                 send_id: None,
@@ -6197,6 +6205,7 @@ mod tests {
         let sent_starting = unnamed(&sent.borrow());
         app.proxy().send(thread_given(Thread::new(ThreadId(7), "test", PROJECT))).unwrap();
         let hello = ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(0),
             text: "Hello".to_owned(),
             send_id: None,
@@ -6536,6 +6545,7 @@ mod tests {
         let first = settled(&app);
         let mut fixing = Thread::new(ThreadId(2), "test", PROJECT);
         fixing.apply(&ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(0),
             text: "Fix the flaky test".to_owned(),
             send_id: None,
@@ -6555,6 +6565,7 @@ mod tests {
         app.press("alt+l");
         let mut deploying = Thread::new(ThreadId(3), "test", "/srv/site");
         deploying.apply(&ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(0),
             text: "Deploy the site".to_owned(),
             send_id: None,
@@ -6683,6 +6694,7 @@ mod tests {
         let mut thread = Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/Lithium");
         let text = "Fix the flaky test in the socket module".to_owned();
         thread.apply(&ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(0),
             text,
             send_id: None,
@@ -6736,6 +6748,7 @@ mod tests {
         let moved = footer(&app);
         let full_access = Selection { mode: RuntimeMode::FullAccess, ..Selection::default() };
         let waiting = ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(1),
             text: "Then run the tests".to_owned(),
             send_id: None,
@@ -8045,6 +8058,7 @@ mod tests {
             _ => None,
         });
         let waits = ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(1),
             text: "Which file is it?".to_owned(),
             send_id: Some(first.expect("the side chat is sent its first message")),

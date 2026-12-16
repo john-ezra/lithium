@@ -184,6 +184,7 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
             ThreadUpdate::Snapshot { thread: whole } if thread.is_some() => thread = Some(*whole),
             ThreadUpdate::Snapshot { thread: opened } => {
                 let send = ClientMessage::Send(request::Send {
+                    agent: None,
                     steer: None,
                     thread: opened.id,
                     text: prompt.to_owned(),

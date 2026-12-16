@@ -4,6 +4,7 @@ use super::*;
 #[derive(PartialEq, Eq)]
 struct Origin {
     machine: Machine,
+    agent: Option<String>,
     thread: Option<ThreadAt>,
     draft: Option<Arc<NewThread>>,
     focus: Layer,
@@ -46,7 +47,14 @@ impl Screen {
         let thread = self.model().thread_shown();
         let focus = self.stack().keys();
         let row = (focus == Layer::Column(Column::Threads)).then(|| self.list.chosen(app)).flatten();
-        let origin = Origin { machine: self.on, thread: self.shown_id(), draft: self.new_shown(), focus, row };
+        let origin = Origin {
+            machine: self.on,
+            agent: self.model().agent(),
+            thread: self.shown_id(),
+            draft: self.new_shown(),
+            focus,
+            row,
+        };
         let child_turn = match focus {
             Layer::Pane(Companion::Child(id)) => self.daemons.thread(id).and_then(|child| child.running_turn),
             _ => None,

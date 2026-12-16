@@ -76,7 +76,8 @@ impl Thread {
             let asks = |item: &Item| item.kind.asks_the_user() && item.state == ItemState::Open;
             return if items.iter().any(asks) { RunStatus::Waiting } else { RunStatus::Running };
         }
-        match items.last().map(|item| item.kind) {
+        // The mark that the next turn ran on another agent is no part of this one.
+        match items.iter().map(|item| item.kind).rfind(|kind| *kind != ItemKind::Switched) {
             Some(ItemKind::Failure) => RunStatus::Failed,
             Some(ItemKind::Interruption) => RunStatus::Interrupted,
             _ => RunStatus::Completed,
@@ -171,6 +172,7 @@ pub fn item_type(kind: ItemKind) -> &'static str {
         ItemKind::Todos => "todo_list",
         ItemKind::Setup => "setup_script",
         ItemKind::Cleared => "fresh_session",
+        ItemKind::Switched => "handoff",
     }
 }
 
@@ -193,6 +195,7 @@ mod tests {
             item: ItemId(item),
             text: text.to_owned(),
             send_id: None,
+            agent: None,
             selection: None,
             attachments: Vec::new(),
             held: false,

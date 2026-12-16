@@ -55,7 +55,15 @@ fn noting(given: &Prompts) -> Agents {
 }
 
 fn send(thread: ThreadId, text: &str, send_id: SendId) -> request::Send {
-    request::Send { steer: None, attachments: Vec::new(), thread, text: text.to_owned(), send_id, selection: None }
+    request::Send {
+        agent: None,
+        steer: None,
+        attachments: Vec::new(),
+        thread,
+        text: text.to_owned(),
+        send_id,
+        selection: None,
+    }
 }
 
 fn start(folder: &str, send_id: SendId) -> request::Start {
@@ -115,6 +123,7 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
     // came would leave it.
     let file = path.state().join("threads").join(format!("{}.jsonl", id.0));
     let waiting = lithium_protocol::ThreadEvent::MessageWaiting {
+        agent: None,
         item: lithium_protocol::ItemId(2),
         text: "Waited".to_owned(),
         send_id: Some(waited),

@@ -16,6 +16,7 @@ use lithium_protocol::{
     Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -73,7 +74,8 @@ impl Drop for Lock {
 pub(crate) struct LoadedThread {
     pub thread: Thread,
     pub next_item: u64,
-    pub kept: Option<String>,
+    /// As [`StoredThread::kept`] says.
+    pub kept: HashMap<String, String>,
     pub origin: Origin,
     /// Set when the daemon stopped after handing the message over and before the agent took it up.
     pub handed: Option<ItemId>,
@@ -94,7 +96,8 @@ impl LoadedThread {
 pub(crate) struct StoredThread {
     pub thread: Thread,
     pub next_item: u64,
-    pub kept: Option<String>,
+    /// What each agent the thread has run on last kept, by the agent's name.
+    pub kept: HashMap<String, String>,
     pub origin: Origin,
     pub handed: Option<ItemId>,
     pub activity: Activity,
@@ -229,7 +232,8 @@ pub(crate) enum Change {
     Used(Used),
 }
 
-/// Only the daemon reads it. Each replaces the one before.
+/// Kept by the agent the thread is on at that line. Only the daemon reads it. Each replaces the one that agent kept
+/// before.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename = "agent_kept")]
 pub(crate) struct AgentSessionState {
@@ -563,7 +567,7 @@ impl Store {
         Ok(StoredThread {
             thread,
             next_item: first_item.unwrap_or(u64::from(first.is_some())),
-            kept: None,
+            kept: HashMap::new(),
             origin: origin.clone(),
             handed: None,
             activity,
@@ -785,7 +789,7 @@ struct ReplayedThread {
     thread: Thread,
     /// Counts items rewound since, so that no id is given again.
     next_item: u64,
-    kept: Option<String>,
+    kept: HashMap<String, String>,
     origin: Origin,
     handed: Option<ItemId>,
     activity: Activity,
@@ -823,7 +827,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
         project,
         ..Thread::new(id, header.agent, header.folder)
     };
-    let (mut kept, mut handed, mut visited) = (None, None, header.visits);
+    let (mut kept, mut handed, mut visited) = (HashMap::new(), None, header.visits);
     let mut next_item = header.first_item.unwrap_or(0);
     let mut activity = Activity { made: header.made, ..Activity::default() };
     let mut usage = Usage::default();
@@ -837,7 +841,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 | ThreadEvent::Woke { item, .. }
                 | ThreadEvent::MessageWaiting { item, .. }
                 | ThreadEvent::WakeWaiting { item, .. }
-                | ThreadEvent::Cleared { item, .. },
+                | ThreadEvent::Cleared { item, .. }
+                | ThreadEvent::Switched { item, .. },
             ) if item.0 > MAX_ID => {
                 return Err(format!(
                     "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
@@ -852,12 +857,13 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 | ThreadEvent::Woke { item, .. }
                 | ThreadEvent::MessageWaiting { item, .. }
                 | ThreadEvent::WakeWaiting { item, .. }
-                | ThreadEvent::Cleared { item, .. }),
+                | ThreadEvent::Cleared { item, .. }
+                | ThreadEvent::Switched { item, .. }),
             ) => {
                 next_item = next_item.max(item.0 + 1);
                 // What the agent kept before is of the conversation a clear ended.
                 if let ThreadEvent::Cleared { .. } = event {
-                    kept = None;
+                    kept.clear();
                 }
                 thread.apply(event);
             }
@@ -865,7 +871,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 visited |= matches!(event, ThreadEvent::Seen { .. });
                 thread.apply(&event);
             }
-            Change::Kept(AgentSessionState { kept: value }) => kept = Some(value),
+            Change::Kept(AgentSessionState { kept: value }) => drop(kept.insert(thread.agent.clone(), value)),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
             Change::Used(used) => usage.add(used),
@@ -953,6 +959,7 @@ pub(crate) mod tests {
             r#"{"type":"turn_completed","at":1764547204100}"#,
         ];
         let thread = Thread {
+            switching: None,
             id: ThreadId(1),
             started_by: None,
             agent: "test".to_owned(),
@@ -981,6 +988,7 @@ pub(crate) mod tests {
             watch_wakes: Vec::new(),
             items: vec![
                 Item {
+                    switch: None,
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Hi".to_owned(),
@@ -995,6 +1003,7 @@ pub(crate) mod tests {
                     ended: Some(1764547200000),
                 },
                 Item {
+                    switch: None,
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Hello there.".to_owned(),
@@ -1081,7 +1090,7 @@ pub(crate) mod tests {
 
         let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
 
-        assert_eq!((stored.thread, stored.kept.as_deref()), (thread, Some("second")));
+        assert_eq!((stored.thread, stored.kept), (thread, HashMap::from([("test".to_owned(), "second".to_owned())])));
         let kept = directory.changes(1).into_iter().filter(|line| line.contains("agent_kept")).collect::<Vec<_>>();
         assert_eq!(kept, [r#"{"type":"agent_kept","kept":"first"}"#, r#"{"type":"agent_kept","kept":"second"}"#]);
     }

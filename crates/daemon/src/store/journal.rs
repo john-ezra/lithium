@@ -429,7 +429,7 @@ pub(super) mod tests {
         let whole = std::fs::metadata(&path).unwrap().len();
         let synced = Arc::new(AtomicBool::new(false));
         let target = Arc::new(Failing { faults, synced: synced.clone() });
-        let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
+        let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), Default::default());
         let file = ThreadFile { path, target, length: whole, whole };
         (
             store.resume(LoadedThread {
@@ -451,6 +451,7 @@ pub(super) mod tests {
         let (message, reply) = (ItemId(first), ItemId(first + 1));
         let mut events = vec![
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item: message,
                 text: prompt.to_owned(),
                 send_id: None,
@@ -519,6 +520,7 @@ pub(super) mod tests {
                 let store = Store::open(&directory.0).unwrap();
                 let (journal, _) = failing_journal(&directory, &store, 1, vec![Fault::Succeeds, fault]);
                 let waiting = ThreadEvent::MessageWaiting {
+                    agent: None,
                     item: ItemId(0),
                     text: "One".to_owned(),
                     send_id: None,
@@ -532,6 +534,7 @@ pub(super) mod tests {
                 let handed = journal.hand_over(ItemId(0)).is_ok();
                 if changed_after {
                     journal.record(&ThreadEvent::MessageWaiting {
+                        agent: None,
                         item: ItemId(1),
                         text: "Two".to_owned(),
                         send_id: None,

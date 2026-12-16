@@ -175,6 +175,11 @@ impl Agents {
         self.read().active(name)?.constructor.clone()
     }
 
+    /// Fails, as [`Self::none_named`] says why, unless `name` may take work.
+    pub(crate) fn require(&self, name: &str) -> Result<(), String> {
+        self.constructor(name).map(drop).ok_or_else(|| self.none_named(name))
+    }
+
     /// Disabled providers still own their history. Restoring a thread starts no program.
     pub(crate) fn restore(&self, name: &str) -> Option<Constructor> {
         self.read().agents.get(name)?.constructor.clone()

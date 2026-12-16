@@ -93,7 +93,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 113;
+pub const PROTOCOL_VERSION: u32 = 114;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -797,7 +797,10 @@ pub enum ThreadEvent {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_id: Option<SendId>,
-        /// Absent where the thread's agent takes no such choice.
+        /// As [`WaitingMessage::agent`] says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        /// Absent where the agent takes no such choice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Selection>,
         /// Each an [`Attachment::File`], kept with the message as it joins the conversation.
@@ -954,6 +957,21 @@ pub enum ThreadEvent {
     /// run on it.
     Selected {
         selection: Selection,
+    },
+    /// The thread goes on with `agent`, whose own conversation here is begun or taken up again. The
+    /// [`ItemKind::Switched`] `item` joins the conversation as the next turn starts, as [`Thread::switching`] says. What
+    /// the agent before said of its settings, context, and goal is no longer the thread's.
+    Switched {
+        item: ItemId,
+        agent: String,
+        /// Absent where the agent takes no such choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<Selection>,
+        /// As [`Thread::rewinds`] says, of this agent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rewinds: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// The daemon starts the child on the task's text alone.
     TaskStarted {
@@ -1120,6 +1138,7 @@ impl ThreadEvent {
             | Self::Woke { at, .. }
             | Self::Steered { at, .. }
             | Self::Cleared { at, .. }
+            | Self::Switched { at, .. }
             | Self::ItemStarted { at, .. }
             | Self::Asked { at, .. }
             | Self::Questioned { at, .. }
@@ -1279,7 +1298,12 @@ pub struct Thread {
     /// were named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<SendId>,
+    /// The one its turns run on now, which [`ThreadEvent::Switched`] changes.
     pub agent: String,
+    /// The [`ItemKind::Switched`] that joins the conversation as the next turn starts, where the last one ran on another
+    /// agent: a thread back on that agent by then marks nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switching: Option<Box<Item>>,
     /// At first the project of the folder it was started in, or for a delegated thread its parent's, until
     /// [`ThreadEvent::ProjectChanged`] moves it.
     pub project: ProjectId,
@@ -1902,6 +1926,10 @@ pub struct WaitingMessage {
     /// What its client named it by, as [`ThreadEvent::MessageWaiting`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<SendId>,
+    /// The agent its turn runs on, which the thread goes on with from then; `None` for the one the thread is on as the
+    /// message's turn comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// What its turn runs on, as [`ThreadEvent::MessageWaiting`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
@@ -1938,6 +1966,9 @@ pub struct Item {
     /// Only on a [`ItemKind::Todos`], in the agent's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<Todo>,
+    /// Only on a [`ItemKind::Switched`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<Switch>,
     /// Only on a [`ItemKind::UserMessage`], as it waited with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<SendId>,
@@ -2000,11 +2031,19 @@ impl Item {
             request: None,
             questions: None,
             todos: Vec::new(),
+            switch: None,
             send_id: None,
             started: at,
             ended,
         }
     }
+}
+
+/// The agents, by name, that a thread went from and to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Switch {
+    pub from: String,
+    pub to: String,
 }
 
 /// One entry of the list an agent keeps of its own work as it goes, such as Claude's todos or Codex's plan.
@@ -2145,6 +2184,8 @@ pub enum ItemKind {
     /// Where the agent's conversation started afresh, as [`ThreadEvent::Cleared`] says: the agent knows nothing of the
     /// items before it. Its text is empty.
     Cleared,
+    /// Where the thread went on with another agent, as [`Item::switch`] says. Its text is empty.
+    Switched,
 }
 
 impl ItemKind {
@@ -2174,6 +2215,7 @@ impl Thread {
             id,
             started_by: None,
             agent: agent.into(),
+            switching: None,
             project: ProjectId::default(),
             folder: folder.into(),
             items: Vec::new(),
@@ -2216,13 +2258,14 @@ impl Thread {
     /// waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments, held, unattended } => {
+            ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended } => {
                 let (text, selection, attachments) = (text.clone(), selection.clone(), attachments.clone());
-                let (send_id, held, unattended) = (*send_id, *held, *unattended);
+                let (send_id, agent, held, unattended) = (*send_id, agent.clone(), *held, *unattended);
                 self.waiting.push(WaitingMessage {
                     id: *item,
                     text,
                     send_id,
+                    agent,
                     selection,
                     attachments,
                     held,
@@ -2232,6 +2275,7 @@ impl Thread {
             ThreadEvent::Held { items } => self.hold(items, true),
             ThreadEvent::Released { items } => self.hold(items, false),
             ThreadEvent::TurnStarted { message, at } => {
+                self.mark_switch();
                 self.running_turn = Some(*message);
                 self.turns.push(*message);
                 self.join(*message, *at);
@@ -2284,7 +2328,13 @@ impl Thread {
                 self.context = None;
                 self.goal = None;
             }
+            ThreadEvent::Switched { item, agent, selection, rewinds, at } => {
+                self.switch(*item, agent, *at);
+                (self.selection, self.rewinds) = (selection.clone(), *rewinds);
+                (self.settings, self.context, self.goal) = (Settings::default(), None, None);
+            }
             ThreadEvent::Woke { item, text, at } => {
+                self.mark_switch();
                 self.running_turn = Some(*item);
                 self.turns.push(*item);
                 self.items.push(Item::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at));
@@ -2304,6 +2354,9 @@ impl Thread {
                 }
                 if let Some(at) = self.items.iter().position(|item| item.id == *message) {
                     self.items.truncate(at);
+                }
+                if let Some(switched) = self.items.pop_if(|last| last.kind == ItemKind::Switched) {
+                    self.switching = Some(Box::new(switched));
                 }
                 // The user, who rewound, has seen where the thread now ends.
                 if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
@@ -2374,6 +2427,7 @@ impl Thread {
                     id: *item,
                     text,
                     send_id: None,
+                    agent: None,
                     selection: None,
                     attachments: Vec::new(),
                     held: *held,
@@ -2457,6 +2511,32 @@ impl Thread {
                 }
             }
         }
+    }
+
+    fn switch(&mut self, item: ItemId, agent: &str, at: Option<u64>) {
+        let left = std::mem::replace(&mut self.agent, agent.to_owned());
+        let from = self.switching.take().and_then(|switching| switching.switch).map_or(left, |switch| switch.from);
+        self.switching = (from != agent).then(|| {
+            let switch = Some(Switch { from, to: agent.to_owned() });
+            let switched = Item::new(item, ItemKind::Switched, String::new(), ItemState::Complete, at);
+            Box::new(Item { switch, ..switched })
+        });
+    }
+
+    fn mark_switch(&mut self) {
+        self.items.extend(self.switching.take().map(|switched| *switched));
+    }
+
+    /// The thread's own items, each with the agent its turn ran on.
+    pub fn items_by_agent(&self) -> impl Iterator<Item = (&Item, &str)> {
+        let switched = self.items.iter().chain(self.switching.as_deref()).find_map(|item| item.switch.as_ref());
+        let first = switched.map_or(self.agent.as_str(), |switch| switch.from.as_str());
+        self.items.iter().scan(first, |agent, item| {
+            if let Some(switch) = &item.switch {
+                *agent = &switch.to;
+            }
+            Some((item, *agent))
+        })
     }
 
     fn join(&mut self, message: ItemId, at: Option<u64>) {
@@ -2705,6 +2785,7 @@ mod tests {
 
     fn waits(item: u64, text: &str) -> ThreadEvent {
         ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(item),
             text: text.to_owned(),
             send_id: None,

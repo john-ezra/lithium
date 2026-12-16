@@ -99,7 +99,7 @@ pub fn reason(command: Command, model: &Model) -> Option<&'static str> {
         }
         let thread = model.thread_shown()?;
         let at = lithium_client::machine::FolderAt { machine: model.on(), folder: thread.folder.clone() };
-        compact_reason(model.commands(&at, &thread.agent))
+        compact_reason(model.commands(&at, &model.agent()?))
     })
 }
 

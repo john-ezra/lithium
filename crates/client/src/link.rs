@@ -561,7 +561,8 @@ impl Link {
     /// Only for a link never carried, and to a thread it opened: what comes of it is read with [`Self::follow`].
     pub async fn send_message(&mut self, thread: ThreadId, text: String, send_id: SendId) -> io::Result<()> {
         let attachments = Vec::new();
-        let asked = asking(request::Send { thread, text, send_id, selection: None, steer: None, attachments });
+        let asked =
+            asking(request::Send { agent: None, thread, text, send_id, selection: None, steer: None, attachments });
         self.writer.write_all(&encode(&asked)).await?;
         self.sending.insert(asked.id, (thread, send_id));
         Ok(())

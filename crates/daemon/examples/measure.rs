@@ -207,6 +207,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
         let text = words.prose(40, 240);
         writer
             .write_all(&asking(ClientMessage::Send(request::Send {
+                agent: None,
                 steer: None,
                 thread: thread.id,
                 text,

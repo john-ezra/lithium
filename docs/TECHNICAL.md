@@ -386,6 +386,8 @@ Before sending the first message in a new thread, press Esc to open the draft de
 
 In the model picker, press F on a model to add it to favorites or remove it.
 
+In a started thread the picker offers the models of every enabled provider on its machine. Choosing another provider takes effect with your next message. Its agent is given a written copy of the conversation ahead of that message, with long conversations shortened to fit, and the conversation marks the change. The thread keeps its session with each provider it has used, so going back continues that session and gives it only what it missed. A message for another provider waits for a running turn to end. Rewind reaches back as far as the last change of provider.
+
 Alt and Ctrl+Alt can run different commands. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
 
 Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and it answers what is asked: Ctrl+Y says yes, Ctrl+N no, Ctrl+S yes for the session, and Ctrl+W yes with the worktree or the files as well. Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.

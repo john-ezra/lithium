@@ -336,9 +336,10 @@ impl Search {
                 .iter()
                 .any(|choice| matches!(choice, Choice::Command(row) if *row == at))
             && let Some(thread) = cx.model().thread_shown()
+            && let Some(agent) = cx.model().agent()
         {
             let at = lithium_client::machine::FolderAt { machine: cx.on(), folder: thread.folder.clone() };
-            cx.daemons().ask_commands(at, thread.agent.clone());
+            cx.daemons().ask_commands(at, agent);
         }
         if query.trim().is_empty() || query.starts_with(ACTIONS_ONLY) || self.listed.is_some() {
             self.answer = None;

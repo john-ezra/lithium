@@ -4,7 +4,7 @@
 //! The app that reads it is the newer of the two, so a field added to anything held here is absent from what an older
 //! app wrote, and needs a default.
 
-use super::{Daemons, Page, SubmittedMessage};
+use super::{Choice, Daemons, Page, SubmittedMessage};
 use crate::machine::ThreadAt;
 use crate::new_thread::NewThread;
 use crate::unsent::{Draft, DraftOf, Start};
@@ -31,6 +31,9 @@ struct OfThread {
     sent: Vec<SubmittedMessage>,
     /// What its next message is to run on.
     chosen: Option<Selection>,
+    /// The one `chosen` is a choice of.
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,12 +69,14 @@ impl Daemons {
         let threads: HashSet<ThreadAt> = drafted.chain(held).collect();
         let threads = threads.into_iter().map(|id| {
             let daemon = self.each.get(&id.machine);
+            let (agent, chosen) = self.chosen(id);
             OfThread {
                 machine: self.machines().paired_name(id.machine),
                 thread: id.id,
                 draft: Arc::unwrap_or_clone(self.unsent().draft(DraftOf::Thread(id))),
                 sent: daemon.and_then(|daemon| daemon.submitted.get(&id.id)).cloned().unwrap_or_default(),
-                chosen: daemon.and_then(|daemon| daemon.chosen.get(&id.id)).cloned(),
+                chosen,
+                agent,
             }
         });
         let new = matches!(self.shows().page, Page::New(_)).then(|| {
@@ -90,13 +95,13 @@ impl Daemons {
     /// What was typed for a machine no longer in the group goes, as it does when one leaves.
     pub fn take_up(&mut self, untaken: Untaken) {
         let Untaken { threads, new, starting } = untaken;
-        for OfThread { machine, thread, draft, sent, chosen } in threads {
+        for OfThread { machine, thread, draft, sent, chosen, agent } in threads {
             let Some(machine) = self.machines().of_paired(machine.as_deref()) else { continue };
             let id = ThreadAt::new(machine, thread);
             self.unsent.hold(id, draft);
             let daemon = self.daemon(machine);
-            if let Some(chosen) = chosen {
-                daemon.chosen.insert(thread, chosen);
+            if let Some(selection) = chosen {
+                daemon.chosen.insert(thread, Choice { agent, selection });
             }
             if !sent.is_empty() {
                 daemon.submitted.insert(thread, sent);

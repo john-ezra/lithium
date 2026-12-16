@@ -640,6 +640,7 @@ async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_tu
 
     let id = thread.id;
     let send = |text: &str, steer| request::Send {
+        agent: None,
         attachments: Vec::new(),
         thread: id,
         text: text.to_owned(),

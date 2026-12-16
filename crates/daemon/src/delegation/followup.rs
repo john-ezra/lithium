@@ -23,24 +23,33 @@ pub(crate) fn send(
     sender: Option<ThreadId>,
 ) -> Result<Option<Taken>, String> {
     // One the thread holds already was taken, whatever it allows now, and is answered as before.
-    let refused = thread.read(|held| held.refuses(Action::Send).filter(|_| !held.holds(sent.send_id))).flatten();
+    let judged = thread.read(|held| match held.holds(sent.send_id) {
+        true => (None, None),
+        false => (held.refuses(Action::Send), sent.agent.clone().filter(|agent| *agent != held.agent)),
+    });
+    let (refused, another) = judged.unwrap_or_default();
     if let Some(refused) = refused {
         return Err(refused.to_owned());
+    }
+    if let Some(agent) = &another {
+        daemon.agents().require(agent)?;
     }
     let selection = sent.selection.clone();
     let Some(at) = thread.send(sent)? else {
         return Ok(None);
     };
-    Ok(Some(match task_of(daemon, thread, selection, sender) {
+    Ok(Some(match task_of(daemon, thread, another, selection, sender) {
         Some((task, begun)) => Taken { task: Some(task), at: at.and(begun) },
         None => Taken { task: None, at },
     }))
 }
 
-/// With where the parent took a task it began.
+/// With where the parent took a task it began. `another` is the agent the thread goes on with, where the message names
+/// one it is not on.
 fn task_of(
     daemon: &Daemon,
     thread: &Arc<Thread>,
+    another: Option<String>,
     selection: Option<Selection>,
     sender: Option<ThreadId>,
 ) -> Option<(u32, At)> {
@@ -52,8 +61,10 @@ fn task_of(
     if let Some(open) = parent.tasks().open_of(thread.id()) {
         return Some((open, At::default()));
     }
-    let (agent, _) = thread.runs_on();
-    let selection = thread.selection().map(|held| selection.unwrap_or(held));
+    let (agent, selection) = match another {
+        Some(agent) => (agent, selection),
+        None => (thread.runs_on().0, thread.selection().map(|held| selection.unwrap_or(held))),
+    };
     let begun = parent.tasks().start(None, |id, after| Task {
         id,
         child: thread.id(),

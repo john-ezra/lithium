@@ -1019,7 +1019,7 @@ impl Agent for AntigravityAgent {
                 }
                 Some(Plan::Nothing) => return Ok(()),
             };
-            let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
+            let carried = turn.ahead(self.history.as_deref()).map(|ahead| handoff::with_history(&ahead, text));
             let (connection, prompt) = self.deliver(carried.as_deref().unwrap_or(text), turn).await?;
             self.history = None;
             if let Some(objective) = pursued {
@@ -1032,6 +1032,11 @@ impl Agent for AntigravityAgent {
             }
             followed
         })
+    }
+
+    /// Nothing Antigravity runs outlives its turn.
+    fn rest(&mut self) {
+        self.connection = None;
     }
 
     /// Never returns: Antigravity starts no turn by itself. Between turns it reads the kept `agy`, which may still

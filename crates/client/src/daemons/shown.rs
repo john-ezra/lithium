@@ -110,7 +110,7 @@ impl Daemons {
     fn ask_shown_models(&mut self) {
         let mut named: Vec<(Machine, String)> = Vec::new();
         let page = match self.shown.page {
-            Page::Thread(id) => self.thread(id).map(|thread| (id.machine, thread.agent.clone())),
+            Page::Thread(id) => self.agent(id).map(|agent| (id.machine, agent)),
             Page::New(machine) => self.new_agent(machine).map(|agent| (machine, agent)),
         };
         named.extend(page);

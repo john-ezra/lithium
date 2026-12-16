@@ -982,8 +982,8 @@ impl ClaudeAgent {
     async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<LiveAdapter, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
         let mut prompt = attachments::with_paths(prompt, turn.attachments());
-        if let Some(history) = &self.history {
-            prompt = handoff::with_history(history, &prompt);
+        if let Some(ahead) = turn.ahead(self.history.as_deref()) {
+            prompt = handoff::with_history(&ahead, &prompt);
         }
         let prompt = &prompt;
         let on = SessionSettings::of(turn.selection());
@@ -1526,6 +1526,13 @@ impl Agent for ClaudeAgent {
                 }
             }
         })
+    }
+
+    /// A message handed over before Claude took it up is Claude's still.
+    fn rest(&mut self) {
+        if self.handed.is_none() {
+            self.kept = self.kept.take().filter(|kept| kept.background);
+        }
     }
 
     /// Claude Code resumes a session at any message of Claude's own in its transcript.

@@ -37,7 +37,15 @@ pub(crate) fn unnamed_id() -> SendId {
 pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     let unnamed = |message: &ClientMessage| match message.clone() {
         ClientMessage::Send(request::Send { thread, text, selection, steer, attachments, .. }) => {
-            ClientMessage::Send(request::Send { thread, text, send_id: unnamed_id(), selection, steer, attachments })
+            ClientMessage::Send(request::Send {
+                agent: None,
+                thread,
+                text,
+                send_id: unnamed_id(),
+                selection,
+                steer,
+                attachments,
+            })
         }
         ClientMessage::Start(request::Start { agent, folder, worktree, first, .. }) => {
             ClientMessage::Start(request::Start { agent, folder, worktree, first, send_id: unnamed_id() })
@@ -114,6 +122,7 @@ pub(crate) fn leaving(thread: ThreadId) -> ClientMessage {
 
 pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
     ClientMessage::Send(request::Send {
+        agent: None,
         steer: None,
         thread,
         text: text.to_owned(),
@@ -125,7 +134,15 @@ pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
 
 pub(crate) fn message_into(thread: ThreadId, text: &str, turn: ItemId) -> ClientMessage {
     let (text, send_id, steer) = (text.to_owned(), unnamed_id(), Some(turn));
-    ClientMessage::Send(request::Send { thread, text, send_id, selection: None, steer, attachments: Vec::new() })
+    ClientMessage::Send(request::Send {
+        agent: None,
+        thread,
+        text,
+        send_id,
+        selection: None,
+        steer,
+        attachments: Vec::new(),
+    })
 }
 
 pub(crate) fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
@@ -142,6 +159,7 @@ pub(crate) fn started_by() -> SendId {
 
 pub(crate) fn earlier() -> Thread {
     Thread {
+        switching: None,
         id: THREAD,
         started_by: Some(started_by()),
         agent: "test".to_owned(),
@@ -169,6 +187,7 @@ pub(crate) fn earlier() -> Thread {
         watch_wakes: Vec::new(),
         items: vec![
             Item {
+                switch: None,
                 id: ItemId(0),
                 kind: ItemKind::UserMessage,
                 text: "Earlier question".to_owned(),
@@ -183,6 +202,7 @@ pub(crate) fn earlier() -> Thread {
                 ended: None,
             },
             Item {
+                switch: None,
                 id: ItemId(1),
                 kind: ItemKind::AssistantText,
                 text: "Earlier answer".to_owned(),
@@ -770,6 +790,7 @@ pub(crate) fn event_of(thread: ThreadId, event: ThreadEvent) -> ThreadSaid {
 
 pub(crate) fn waiting(id: u64, text: &str) -> ThreadSaid {
     event(ThreadEvent::MessageWaiting {
+        agent: None,
         item: ItemId(id),
         text: text.to_owned(),
         send_id: None,

@@ -188,6 +188,7 @@ async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Op
     let send_id = SendId::new().unwrap();
     client
         .send(request::Send {
+            agent: None,
             steer: None,
             attachments: Vec::new(),
             thread: thread.id,
@@ -837,8 +838,16 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
 
     let mut user = Client::join(&path.0).await;
     let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
-    user.send(request::Send { steer: None, attachments: Vec::new(), thread: child, text, send_id, selection: None })
-        .await;
+    user.send(request::Send {
+        agent: None,
+        steer: None,
+        attachments: Vec::new(),
+        thread: child,
+        text,
+        send_id,
+        selection: None,
+    })
+    .await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
     send(&mut client, &thread, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;

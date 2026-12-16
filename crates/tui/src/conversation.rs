@@ -2,6 +2,7 @@
 //! that watched every event draws; only what the user opened is its own. It says what the user's keys ask of the daemon
 //! rather than act on it.
 
+use crate::accounts::provider_name;
 use crate::agents::elapsed;
 use crate::blocks;
 use crate::click::{Clicks, RowClick};
@@ -29,7 +30,7 @@ use lithium_client::change::ThreadChange;
 use lithium_client::comments;
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
-    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Switch, Task,
     TaskStatus, Thread, ThreadId, ThreadState, Todo,
 };
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
@@ -1161,7 +1162,7 @@ impl Conversation {
                 column.add(&line);
                 Body::Question { line, rows }
             }
-            ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared => {
+            ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared | ItemKind::Switched => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)
@@ -1219,9 +1220,15 @@ impl Conversation {
                 text.visible(!said.is_empty()).set_text(said);
             }
             Body::Note(text) => {
-                // As T3 Code marks where a new provider session started.
-                let words =
-                    if item.kind == ItemKind::Cleared { "New session".to_owned() } else { printable(&item.text) };
+                // As T3 Code marks where a new provider session started, and where the thread went on with another.
+                let words = match (&item.switch, item.kind) {
+                    (Some(Switch { from, to }), _) => {
+                        let (from, to) = (provider_name(from), provider_name(to));
+                        format!("Context handoff · {} → {}", one_line(app, from), one_line(app, to))
+                    }
+                    (None, ItemKind::Cleared) => "New session".to_owned(),
+                    (None, _) => printable(&item.text),
+                };
                 text.set_text(words);
             }
             Body::Wake(text) => {
@@ -1312,7 +1319,9 @@ impl Conversation {
             return;
         };
         let shows = self.gathered.get(&id).map_or(body.shows(item), |head| *head == id);
-        column.visible(shows && !self.hidden(id) && !self.delegations.contains_key(&id));
+        // A side chat whose first message went to another provider has no conversation to hand it from.
+        let opens = item.kind == ItemKind::Switched && thread.items.first().is_some_and(|first| first.id == id);
+        column.visible(shows && !opens && !self.hidden(id) && !self.delegations.contains_key(&id));
     }
 
     fn hidden(&self, id: ItemId) -> bool {
@@ -4450,6 +4459,7 @@ mod tests {
         let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item: ItemId(0),
                 text: "Running".to_owned(),
                 send_id: None,
@@ -4460,6 +4470,7 @@ mod tests {
             },
             ThreadEvent::TurnStarted { message: ItemId(0), at: None },
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item: ItemId(1),
                 text: "Next".to_owned(),
                 send_id: None,
@@ -4727,6 +4738,7 @@ mod tests {
         let mut thread = earlier();
         for id in 2..30 {
             thread.apply(&ThreadEvent::MessageWaiting {
+                agent: None,
                 item: ItemId(id),
                 text: format!("Message {id:02}"),
                 send_id: None,
@@ -5059,6 +5071,7 @@ mod tests {
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item: item(2),
                 text: text("Take notes"),
                 send_id: None,
@@ -5069,6 +5082,7 @@ mod tests {
             },
             ThreadEvent::TurnStarted { message: item(2), at: None },
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item: item(3),
                 text: text("And then?"),
                 send_id: None,

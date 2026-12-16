@@ -116,6 +116,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         watcher.open(thread.id).await;
         deleter
             .send(request::Send {
+                agent: None,
                 steer: None,
                 thread: thread.id,
                 text: "Run it".to_owned(),
@@ -147,6 +148,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         for client in [&mut deleter, &mut watcher] {
             client
                 .send(request::Send {
+                    agent: None,
                     steer: None,
                     thread: running.id,
                     text: "After".to_owned(),
@@ -268,6 +270,7 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_is_read_by_its_hash_an
         let (text, send_id) = ("Look".to_owned(), SendId::new().unwrap());
         client
             .send(request::Send {
+                agent: None,
                 steer: None,
                 thread: thread.id,
                 text,

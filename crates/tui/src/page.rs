@@ -414,7 +414,7 @@ struct Unmarked {
     draft: Arc<Draft>,
     new: Option<Arc<NewThread>>,
     switching: Option<String>,
-    selection: Option<Selection>,
+    runs_on: Option<(String, Option<Selection>)>,
     rewinding: bool,
 }
 
@@ -692,7 +692,7 @@ impl Page {
             draft: unsent.draft(self.draft_of(model.on())),
             switching: new.as_ref().and_then(|new| model.switching(new.working_folder())),
             new,
-            selection: model.shown().and_then(|_| model.selection()),
+            runs_on: model.shown().and_then(|_| Some((model.agent()?, model.selection()))),
             rewinding: self.rewinding(model),
         }
     }
@@ -997,14 +997,15 @@ impl Page {
                     Some(mut selection) => {
                         // A message sent in the mode the thread runs in goes to the program's session as it is, which
                         // the program may have moved into another mode by itself.
-                        let held = thread.selection.as_ref().map(|held| (held.mode, held.plan));
+                        let here = model.agent().as_ref() == Some(&thread.agent);
+                        let held = thread.selection.as_ref().filter(|_| here).map(|held| (held.mode, held.plan));
                         if held == Some((selection.mode, selection.plan)) {
                             match (thread.settings.runtime_mode, thread.settings.plan) {
                                 (Some(mode), _) => (selection.mode, selection.plan) = (mode, false),
                                 (None, plan) => selection.plan |= plan,
                             }
                         }
-                        chosen(selection, thread.settings.model.as_deref())
+                        chosen(selection, thread.settings.model.as_deref().filter(|_| here))
                     }
                     None => {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());

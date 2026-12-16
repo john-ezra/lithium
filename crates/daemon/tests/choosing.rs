@@ -37,6 +37,7 @@ fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_resta
             let (text, send_id, selection) = (text.to_owned(), SendId::new().unwrap(), selection.cloned());
             client
                 .send(request::Send {
+                    agent: None,
                     steer: None,
                     attachments: Vec::new(),
                     thread: thread.id,
