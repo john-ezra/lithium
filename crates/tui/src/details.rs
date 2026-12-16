@@ -405,7 +405,11 @@ impl Pen<'_> {
         let usage = &thread.usage;
         let cost = usage.iter().filter_map(|used| used.cost).reduce(|held, more| held + more);
         let total: u64 = usage.iter().map(|used| used.tokens.total()).sum();
-        let priced = if cost.is_some() { "API estimate" } else { UNPRICED };
+        let priced = match cost {
+            None => UNPRICED,
+            Some(_) if usage.iter().any(|used| used.cost.is_none()) => "part has no price",
+            Some(_) => "API estimate",
+        };
         let mut head = vec![
             self.heading("Usage", cost.map(|cost| dollars(cost).fg(muted))),
             self.muted(&format!("{} tokens · {priced}", tokens(total))),

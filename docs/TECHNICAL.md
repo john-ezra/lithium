@@ -322,12 +322,12 @@ A thread's details show how many tokens it has used and what they would cost at 
 
 - **Tokens** count everything the model read and wrote: new input, input read from or written to the cache, and output. Reasoning is part of the output and is not added again.
 - **Subagents** are included for Claude and Codex. Antigravity does not report what its own subagents use, and the details say so for a thread that ran some.
-- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price".
+- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price", and the thread's cost leaves it out and says so.
 - **Starting point.** Only work that Lithium runs is counted, from the first version that counts. Lithium reads no transcripts, so sessions you run in a provider's own CLI are left out. A fork starts from zero, and rewinding a thread keeps what it had already used.
 
 Counting reads the totals each provider already sends as it works. A turn cut off before its provider reports is not counted. Neither is text Lithium has a provider write for it, such as titles and commit messages.
 
-When you delete a thread, its counts join `userdata/usage.json`. Each entry there holds an hour, a provider, a model, token counts, a cost where the provider gave one, and how many threads were last used in that hour.
+When you delete a thread, its counts join `userdata/usage.json`. It holds token counts for each hour, provider and model, kept apart where speed or prompt length changes the price, with the cost where the provider gave one. Beside them is how many threads were last used in each hour.
 
 ## Markdown files
 
