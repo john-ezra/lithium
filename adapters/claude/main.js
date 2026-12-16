@@ -1,6 +1,6 @@
 // Hosts Anthropic's Agent SDK for the Lithium daemon, and decides nothing. One JSON message to a line.
 //
-// In, first the options for one query(), then any of:
+// In, first the options for one query() (mcpServers goes to setMcpServers), then any of:
 //   {"type":"interrupt"}
 //   {"type":"permission_result","id","result"}
 //   a call, each with "id" and "fields": supported_models, supported_commands, skills, set_model,
@@ -8,7 +8,8 @@
 //   anything else is a user message for the prompt
 //
 // Out, every message the SDK yields, whole, and:
-//   {"type":"initialized"}                  claude has started; carries nothing, since the SDK's answer names the account
+//   {"type":"registering_tools"}            claude has started and the SDK is connecting the tool servers
+//   {"type":"initialized"}                  ready for a prompt, with tools_unavailable:true if registration failed
 //   {"type":"call_result","id","result"}    only the fields the call named
 //   {"type":"call_error","id"}              no reason, since the SDK's error is free-form and may name the account
 //   {"type":"permission_request","id","tool_name","input","options"}
@@ -72,13 +73,38 @@ function parse(line) {
 const waiting = [];
 let wake = () => {};
 let inputEnded = false;
+let ready = false;
 
 async function* prompt() {
   for (;;) {
-    if (waiting.length > 0) yield waiting.shift();
-    else if (inputEnded) return;
+    if (ready && waiting.length > 0) yield waiting.shift();
+    else if (inputEnded && waiting.length === 0) return;
     else await new Promise((resolve) => (wake = resolve));
   }
+}
+
+// The daemon times out each phase separately. Keep dispatch and the SDK's output running through both.
+async function initialize(conversation, servers) {
+  try {
+    await conversation.initializationResult();
+  } catch {
+    // The failed query reports why as it ends.
+    return;
+  }
+  let unavailable = false;
+  if (servers && Object.keys(servers).length > 0) {
+    write({ type: "registering_tools" });
+    // Neither a thrown error nor a server's error text may leave here. Both can quote its credentials.
+    try {
+      const { errors } = await conversation.setMcpServers(servers);
+      unavailable = Object.keys(errors).length > 0;
+    } catch {
+      unavailable = true;
+    }
+  }
+  write({ type: "initialized", tools_unavailable: unavailable || undefined });
+  ready = true;
+  wake();
 }
 
 const asking = new Map();
@@ -119,6 +145,8 @@ async function dispatch(conversation) {
     const message = parse(line);
     if (message === undefined) return;
     if (message.type === "interrupt") {
+      // The SDK cannot interrupt a prompt still waiting here for the tools. Never release it after Stop.
+      if (!ready && waiting.length > 0) return exit(0);
       // The SDK refuses an interrupt once its query has closed, or if claude does, as for one that came just after
       // the turn it was meant for ended. Either way there is nothing left to stop, and a query that has closed says so
       // itself.
@@ -157,13 +185,10 @@ const first = await lines.next();
 const options = first.done ? undefined : parse(first.value);
 if (options !== undefined) {
   try {
-    const conversation = query({ prompt: prompt(), options: { ...options, canUseTool } });
-    // The SDK waits for claude to start for as long as it takes, which a prompt only its own machine shows can make for
-    // ever, so the daemon, which gives up on it, is told when it has. A query that fails first says so as it ends.
-    conversation.initializationResult().then(
-      () => write({ type: "initialized" }),
-      () => {},
-    );
+    // query() puts server credentials on Claude's command line. setMcpServers sends them on its input.
+    const { mcpServers, ...launch } = options;
+    const conversation = query({ prompt: prompt(), options: { ...launch, canUseTool } });
+    initialize(conversation, mcpServers);
     dispatch(conversation);
     for await (const message of conversation) write(message);
     // The prompt is still waiting on stdin, which the daemon leaves open between turns.

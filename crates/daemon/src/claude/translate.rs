@@ -287,7 +287,8 @@ const NOTHING: &[&str] = &[
     // Answers to the daemon's calls, which the call reads itself, so any that come here are late.
     "call_result",
     "call_error",
-    // Ends the start of a turn and nothing else.
+    // These only advance startup.
+    "registering_tools",
     "initialized",
 ];
 
@@ -448,8 +449,14 @@ pub enum Taking {
     Between(BetweenTurns),
 }
 
-pub fn initialized(line: &str) -> bool {
-    serde_json::from_str(line).is_ok_and(|Kind { kind, .. }| kind == "initialized")
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Startup {
+    RegisteringTools,
+    Initialized {
+        #[serde(default)]
+        tools_unavailable: bool,
+    },
 }
 
 pub fn requests(line: &str) -> bool {

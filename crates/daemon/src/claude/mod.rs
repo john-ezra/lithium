@@ -41,7 +41,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use translate::{BetweenTurns, CallAnswer, GoalSaid, NamelessFailure, Step, Taking, Todos, Translator};
+use translate::{BetweenTurns, CallAnswer, GoalSaid, NamelessFailure, Startup, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
 
@@ -84,6 +84,7 @@ const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or co
 /// The SDK leaves `initializationResult()` unbounded, and a prompt shown only on Claude Code's own machine can hold it
 /// for ever.
 const STARTS_WITHIN: Duration = Duration::from_secs(5 * 60);
+const REGISTERS_WITHIN: Duration = Duration::from_secs(90);
 
 const LAUNCHING: &str = "Starting Claude";
 const CONNECTING: &str = "Connecting to Claude";
@@ -489,12 +490,11 @@ struct LiveAdapter {
     starting: StartPhase,
 }
 
-/// From the adapter's start until the SDK says Claude Code has started, whatever Claude Code writes meanwhile, as of
-/// its hooks; then from its first request to Claude until anything comes of it. Only a new process's first request is
-/// part of its start.
+/// Claude Code's hooks can take most of its startup time, so the tools get a separate deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartPhase {
     Launching { since: Instant },
+    Registering { since: Instant },
     Started,
     Connecting,
     Over,
@@ -503,7 +503,16 @@ enum StartPhase {
 impl StartPhase {
     fn after(self, line: &str) -> Self {
         match self {
-            Self::Launching { .. } if translate::initialized(line) => Self::Started,
+            Self::Launching { .. } | Self::Registering { .. } => match serde_json::from_str(line) {
+                Ok(Startup::RegisteringTools) => Self::Registering { since: Instant::now() },
+                Ok(Startup::Initialized { tools_unavailable }) => {
+                    if tools_unavailable {
+                        eprintln!("lithiumd: Claude Code could not connect to Lithium's tools");
+                    }
+                    Self::Started
+                }
+                Err(_) => self,
+            },
             Self::Started if translate::requests(line) => Self::Connecting,
             Self::Connecting if !translate::requests(line) => Self::Over,
             starting => starting,
@@ -513,6 +522,7 @@ impl StartPhase {
     fn words(self) -> Option<&'static str> {
         match self {
             Self::Launching { .. } => Some(LAUNCHING),
+            Self::Registering { .. } => Some("Connecting Lithium's tools"),
             Self::Connecting => Some(CONNECTING),
             Self::Started | Self::Over => None,
         }
@@ -522,6 +532,7 @@ impl StartPhase {
     async fn overdue(self, within: Duration) {
         match self {
             Self::Launching { since } => tokio::time::sleep_until(since + within).await,
+            Self::Registering { since } => tokio::time::sleep_until(since + REGISTERS_WITHIN).await,
             _ => std::future::pending().await,
         }
     }
@@ -899,7 +910,7 @@ impl ClaudeAgent {
         }
     }
 
-    /// The adapter passes them to the SDK's `query()` untouched. The error is for the user.
+    /// The adapter passes the tools to `setMcpServers` and the other options to `query()`. The error is for the user.
     fn options(&self, on: &SessionSettings, tools: Option<&Server>) -> Result<Value, String> {
         let setup = self.claude.launching.now();
         // Claude Code holds a tool server's tools back until Claude loads them by its ToolSearch.
@@ -960,11 +971,6 @@ impl ClaudeAgent {
         if let Some(Server { command, args, env }) = tools {
             let env: Map<String, Value> = env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
             options["mcpServers"] = json!({"lithium": {"type": "stdio", "command": command, "args": args, "env": env}});
-            // On `claude`'s command line, which every Claude Code reads, rather than over its input, which one older
-            // than the SDK's own cannot read and ends the session on; and said, since the SDK warns on the adapter's
-            // stderr while it is not. Other accounts can read the token there but cannot use it, as the socket is the
-            // user's alone.
-            options["mcpServersDelivery"] = json!("argv");
             // Only those that read, so that Claude Code asks about one that acts as its mode asks about any tool that acts.
             let reading: Vec<String> = crate::tools::reading().map(|tool| format!("mcp__lithium__{tool}")).collect();
             options["allowedTools"] = json!(reading);
