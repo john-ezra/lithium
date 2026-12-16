@@ -53,12 +53,40 @@ pub(super) fn projected(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-pub(super) fn existing_parent(path: &Path) -> io::Result<&Path> {
+fn existing_parent(path: &Path) -> io::Result<&Path> {
     let mut ancestor = path;
     while ancestor.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
     }
     Ok(ancestor)
+}
+
+// Compare directory entries without resolving the link that might be changed.
+pub(super) fn entry_path(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| io::Error::other("Expected a native filename."))?;
+    Ok(projected(path.parent().unwrap())?.join(name))
+}
+
+// For comparison only. A dangling link may become usable after creation. An existing link about to change
+// must be treated as the end of the chain, even when its current target is shared.
+pub(super) fn future_path(path: &Path, changing: Option<&Path>) -> io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        let ancestor = existing_parent(&path)?;
+        if !ancestor.is_symlink() {
+            return projected(&path);
+        }
+        if let Some(link) = changing
+            && ancestor == path
+            && let entry = entry_path(ancestor)?
+            && entry.starts_with(link)
+        {
+            return Ok(entry);
+        }
+        let target = ancestor.parent().unwrap().join(fs::read_link(ancestor)?);
+        path = if ancestor == path { target } else { target.join(path.strip_prefix(ancestor).unwrap()) };
+    }
+    Err(io::Error::other("Cannot resolve the harness search path."))
 }
 
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {

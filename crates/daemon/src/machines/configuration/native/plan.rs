@@ -49,9 +49,11 @@ impl Settings {
         for name in &folder.skills {
             let target = skills.join(name);
             let owned = managed.is_some_and(|s| s.owns(name, &target));
+            let link = destination.join(name);
+            let restricted = restriction.as_ref().or_else(|| shared.get(&link));
             if !selection.includes(name) {
                 if owned {
-                    let change = match &restriction {
+                    let change = match restricted {
                         Some(reason) => SkillChange::Blocked(reason.clone()),
                         None => SkillChange::Remove,
                     };
@@ -78,7 +80,6 @@ impl Settings {
                 if harness == Harness::Antigravity && index.hidden.contains(name) {
                     return Err(io::Error::other("Excluded by Antigravity’s skills.json."));
                 }
-                let link = destination.join(name);
                 if disabled.iter().any(|p| p == &target || p == &link || p.canonicalize().is_ok_and(|p| p == target)) {
                     return Err(io::Error::other("Disabled in Codex settings."));
                 }
@@ -90,7 +91,7 @@ impl Settings {
                 if !owned && let Some(existing) = index.entries.iter().find(|e| e.root == target) {
                     return Ok(SkillChange::Existing(existing.path.display().to_string()));
                 }
-                if let Some(reason) = restriction.as_ref().or_else(|| shared.get(&link)) {
+                if let Some(reason) = restricted {
                     return Err(io::Error::other(reason.clone()));
                 }
                 if !owned {
@@ -126,14 +127,14 @@ impl Settings {
 }
 
 impl Discovery {
-    // Creating a missing directory or link can bring a dangling alias in another harness to life.
+    // A shared path can activate another harness on creation or break it on removal.
     fn shared_paths(&self, destination: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
         let mut shared = BTreeMap::new();
         if let Some(error) = &self.manifest_error {
             shared.insert(destination.to_owned(), error.clone());
         }
         for other in &self.other_roots {
-            let root = future_path(other)?;
+            let root = source::future_path(other, Some(destination))?;
             if destination.starts_with(&root) || root.starts_with(destination) {
                 shared.insert(destination.to_owned(), format!("Shared search path · {}", other.display()));
                 continue;
@@ -143,10 +144,10 @@ impl Discovery {
             }
             for entry in fs::read_dir(other)? {
                 let entry = entry?;
-                if !entry.file_type()?.is_symlink() || entry.path().try_exists()? {
+                if !entry.file_type()?.is_symlink() {
                     continue;
                 }
-                let path = future_path(&entry.path())?;
+                let path = source::future_path(&entry.path(), Some(destination))?;
                 if path.starts_with(destination) {
                     shared.insert(path, format!("Also linked from {}", entry.path().display()));
                 }
@@ -154,20 +155,6 @@ impl Discovery {
         }
         Ok(shared)
     }
-}
-
-// For comparison only. Creation requires all existing components to resolve normally.
-fn future_path(path: &Path) -> io::Result<PathBuf> {
-    let mut path = path.to_owned();
-    for _ in 0..40 {
-        let ancestor = source::existing_parent(&path)?;
-        if !ancestor.is_symlink() {
-            return source::projected(&path);
-        }
-        let target = ancestor.parent().unwrap().join(fs::read_link(ancestor)?);
-        path = if ancestor == path { target } else { target.join(path.strip_prefix(ancestor).unwrap()) };
-    }
-    Err(io::Error::other("Cannot resolve the harness search path."))
 }
 
 // Codex can disable a skill by the manifest path in either the profile or the library.

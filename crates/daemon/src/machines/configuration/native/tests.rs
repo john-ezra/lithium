@@ -59,3 +59,26 @@ fn deselection_preserves_a_user_replacement_even_when_it_points_to_the_same_pack
     assert!(settings.install(&plan, false).is_empty());
     assert_eq!(fs::read_link(&path).unwrap(), target);
 }
+
+#[test]
+fn removing_a_skill_must_not_break_another_harness_that_uses_its_link() {
+    let library = Library::new();
+    let mut settings = Settings::default();
+    let plan = library.review(&settings, SkillSelection::All);
+    assert!(settings.install(&plan, false).is_empty());
+    let codex = library.profiles.codex.join("skills/review");
+    let claude = library.profiles.claude.join("skills/review");
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    symlink("../../.codex/skills/review", &claude).unwrap();
+    let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
+    assert!(settings.install(&plan, false).is_empty());
+    assert!(claude.join("SKILL.md").is_file());
+    assert!(matches!(plan.changes["review"], SkillChange::Blocked(_)));
+
+    fs::remove_file(&claude).unwrap();
+    symlink(Path::new(&library.folder.path).join("skills/review"), &claude).unwrap();
+    let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
+    assert!(settings.install(&plan, false).is_empty());
+    assert!(!codex.is_symlink());
+    assert!(claude.join("SKILL.md").is_file());
+}
