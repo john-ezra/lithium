@@ -249,13 +249,19 @@ A shared search path, another global file or override, an invalid skill or a pro
 
 To withdraw a link Lithium created, deselect the skill or the global file and apply the change. Changing the selected global file requires reviewing the switch on each harness. **Stop managing**, **Disconnect** and removing Lithium leave working links and files in place. Moving or manually deleting the source folder can break links or remove your files. To reconnect a moved library, choose **Change folder** and review the new paths.
 
-### Preview personal skills
+### Import personal skills
 
-Choose Import personal skills in Agent configuration, even before choosing a folder. Locations lists the personal skill directories on this machine. Open a skill to see each native path, any shared folder and the files that differ between versions. Refresh checks again. Esc goes back. The preview never imports, runs or shares a skill and saves no inventory.
+Choose **Import personal skills** under Agent configuration. Locations lists the personal skill directories on this machine. Open a skill and choose **Compare copies** to see shared folders, identical copies and the files that differ between versions. Refresh checks again. You can inspect skills before choosing a library, even with the providers disabled.
 
-Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. The preview works with providers disabled.
+Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`.
 
-The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. A link inside a skill that leads outside it leaves the comparison incomplete, as does an unreadable file.
+The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. An unreadable file or a link inside a skill that leads outside it blocks import of that copy.
+
+Choose a source version and the installations that should follow library edits. A path shared by two harnesses changes for both. Leave a path clear to keep using its current copy. If no library is connected, choose the default location, a new folder or an existing library. Setup adds the same missing files and folders as **Create a library**. Import never installs a global link. If **Peer updates** excludes a skill on this machine, you can copy it into the local library with all native paths left alone. Include it in the machine selection before adding any links. **Review import** shows where the package will go, which originals will move, and which native links will change, including additions under an existing **All skills** selection. Open **Package contents** for the file list. Esc backs out without changing files or registrations.
+
+**Apply import** copies and checks the complete package or reuses a matching library entry. A different entry at the destination blocks the import. If a file or link changed during review, refresh and review again. At each selected native path, Lithium swaps the original for a link without a gap in access. For an existing symbolic link, the original target folder stays in place. New links at standard, unshared paths join **Selected skills** unless the harness already uses **All skills**. Existing registrations and links at shared or custom paths stay manual. Deselecting a skill leaves those links in place.
+
+The review shows each original’s location in a hidden `.lithium-originals/` folder outside the harness search path. A saved relative link works again when returned to its original location. If an import stops, open **Import personal skills** again, select the same folder and review the remaining installations. Use an existing folder if the import already created it. Completed links keep working. An unfinished copy may remain under `skills/.lithium-import-*` and is ignored.
 
 ### Peer updates
 

@@ -5,6 +5,7 @@ pub(super) use discovery::{Discovery, Profiles, header};
 
 use lithium_protocol::configuration::{PersonalSkill, PersonalSkills, SkillFolder, SkillLocation, SkillVersion};
 pub(super) use package::Package;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
@@ -13,7 +14,24 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn preview() -> Result<PersonalSkills, String> {
     let profiles = Profiles::current().map_err(|e| e.to_string())?;
-    Ok(inspect(&profiles.home, &profiles.codex, &profiles.claude))
+    Ok(profiles.inventory())
+}
+
+impl Profiles {
+    pub fn inventory(&self) -> PersonalSkills {
+        inspect(&self.home, &self.codex, &self.claude)
+    }
+
+    pub fn path(&self, shown: &str) -> io::Result<PathBuf> {
+        let path = Path::new(shown);
+        if let Ok(rest) = path.strip_prefix("~") {
+            return Ok(self.home.join(rest));
+        }
+        if path.is_absolute() {
+            return Ok(path.to_owned());
+        }
+        Err(io::Error::other("Use printable UTF-8 paths for import."))
+    }
 }
 
 fn inspect(home: &Path, codex: &Path, claude: &Path) -> PersonalSkills {
@@ -25,10 +43,12 @@ fn reserved(home: &Path, codex: &Path, claude: &Path) -> Vec<PathBuf> {
     [
         codex.join("skills/.system"),
         codex.join("plugins"),
+        home.join(".agents/plugins"),
         claude.join("skills/synced"),
         claude.join("plugins"),
         gemini.join("config/plugins"),
         gemini.join("antigravity-cli/plugins"),
+        gemini.join("antigravity-acp/builtin"),
     ]
     .into_iter()
     .map(|path| path.canonicalize().unwrap_or(path))
@@ -55,6 +75,7 @@ fn scan<'a>(home: &'a Path, codex: &Path, claude: &Path, discovery: Option<Disco
     let mut scan = Scan {
         home,
         discovery,
+        profiles: [codex.join("skills"), claude.join("skills")],
         excluded: reserved(home, codex, claude),
         folders: BTreeMap::new(),
         report: PersonalSkills::default(),
@@ -69,6 +90,7 @@ fn scan<'a>(home: &'a Path, codex: &Path, claude: &Path, discovery: Option<Disco
 struct Scan<'a> {
     home: &'a Path,
     discovery: Option<Discovery>,
+    profiles: [PathBuf; 2],
     excluded: Vec<PathBuf>,
     folders: BTreeMap<(u64, u64), (SkillFolder, Package, String)>,
     report: PersonalSkills,
@@ -148,22 +170,29 @@ impl Scan<'_> {
         Ok(())
     }
 
+    fn protected(&self, root: &Path) -> bool {
+        if self.excluded.iter().any(|dir| root.starts_with(dir)) {
+            return true;
+        }
+        root.ancestors().any(|dir| {
+            (dir.ends_with(".agents/skills")
+                || dir.ends_with(".claude/skills")
+                || dir.ends_with(".codex/skills")
+                || dir.ends_with(".gemini/skills")
+                || dir.ends_with(".agent/skills"))
+                && dir.parent().and_then(Path::parent) != Some(self.home)
+                && !self.profiles.iter().any(|profile| profile == dir)
+        })
+    }
+
     fn candidate(&mut self, provider: &str, path: &Path, named: &Path, depth: usize) -> io::Result<()> {
         let meta = path.symlink_metadata()?;
         if meta.is_file() {
             return Err(io::Error::other("Expected a skill folder"));
         }
         let root = path.canonicalize()?;
-        if self.excluded.iter().any(|dir| root.starts_with(dir)) {
-            return Ok(());
-        }
-        // A link can point back into a project's own skills instead of a personal collection.
-        if meta.is_symlink()
-            && root.ancestors().any(|dir| {
-                (dir.ends_with(".agents/skills") || dir.ends_with(".claude/skills"))
-                    && dir.parent().and_then(Path::parent) != Some(self.home)
-            })
-        {
+        // The link itself can belong to a plugin or project even when the target is personal.
+        if self.protected(&root) || (meta.is_symlink() && self.protected(&path.parent().unwrap().canonicalize()?)) {
             return Ok(());
         }
         let directory = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&root)?;
@@ -221,7 +250,13 @@ impl Scan<'_> {
                 }
             }
             let differences = Package::differences(&packages);
-            self.report.skills.push(PersonalSkill { name, versions, differences });
+            let mut digest = Sha256::new();
+            for package in &packages {
+                digest.update(package.revision());
+            }
+            digest.update(lithium_protocol::encode(&versions));
+            let revision = lithium_protocol::ContentHash(digest.finalize().into()).to_string();
+            self.report.skills.push(PersonalSkill { name, revision, versions, differences });
         }
         self.report.issues.sort();
         self.report

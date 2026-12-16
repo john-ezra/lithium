@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 const GLOBAL_FILES: [&str; 4] = ["GLOBAL-AGENTS.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
 
-pub(super) fn create(path: &Path, home: &Path) -> io::Result<bool> {
+pub(super) fn check_create(path: &Path, home: &Path) -> io::Result<()> {
     let default = path == home.canonicalize()?;
     if !default && path.try_exists()? && fs::read_dir(path)?.next().is_some() {
         return Err(io::Error::other("Choose an empty folder or use the existing library."));
@@ -21,6 +21,11 @@ pub(super) fn create(path: &Path, home: &Path) -> io::Result<bool> {
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn create(path: &Path, home: &Path) -> io::Result<bool> {
+    check_create(path, home)?;
     fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
     for name in ["skills", "docs"] {
         fs::DirBuilder::new().mode(0o700).recursive(true).create(path.join(name))?;
@@ -161,13 +166,7 @@ pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
     if personal_skills::plugin(path)? {
         return Err(io::Error::other("Choose a personal library outside the plugin."));
     }
-    let mut folder = AgentFolder {
-        unavailable: false,
-        path: path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path"))?.to_owned(),
-        instructions: None,
-        documents: Vec::new(),
-        skills: Vec::new(),
-    };
+    let mut folder = empty(path)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else { continue };
@@ -196,6 +195,16 @@ pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
     folder.documents.sort();
     folder.skills.sort();
     Ok(folder)
+}
+
+pub(super) fn empty(path: &Path) -> io::Result<AgentFolder> {
+    Ok(AgentFolder {
+        unavailable: false,
+        path: path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path"))?.to_owned(),
+        instructions: None,
+        documents: Vec::new(),
+        skills: Vec::new(),
+    })
 }
 
 pub(super) fn default_document(folder: &AgentFolder) -> Option<String> {
