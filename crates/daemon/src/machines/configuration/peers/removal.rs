@@ -67,7 +67,7 @@ impl Configuration {
         match (action, item.state) {
             (Removal::Restore(None), LibraryItemState::Missing) => {
                 record.restore(root, &archive)?;
-                Ok("Restored on this machine.")
+                Ok("Restored in this library.")
             }
             _ if !editor => Err(io::Error::other("Choose an editable machine to change the group library.")),
             (Removal::Delete, LibraryItemState::Present | LibraryItemState::Missing) => {

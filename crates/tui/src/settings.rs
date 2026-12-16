@@ -19,7 +19,9 @@ use crate::theme;
 use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, AccountChange, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_client::data::{
+    Account, AccountChange, Availability, DefaultModel, Defaults, Member, Project, RuntimeMode, Writer,
+};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
@@ -264,6 +266,16 @@ pub struct SettingsValues {
     pub unreached: bool,
 }
 
+fn availability(member: &Member) -> Result<Availability, &'static str> {
+    if member.off {
+        Err("Switched off here")
+    } else if !member.can_be_dialed() {
+        Err("No address. Check “Can be reached by” there.")
+    } else {
+        Ok(member.availability())
+    }
+}
+
 pub struct ProviderHost {
     pub machine: Machine,
     pub name: String,
@@ -396,10 +408,7 @@ impl Settings {
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
         self.refreshed.clear();
-        self.configuration.input = None;
-        self.configuration.preview = None;
-        self.configuration.draft = None;
-        self.configuration.peer_plan = None;
+        self.configuration = AgentSettings::default();
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
         self.said = None;
         self.window.to_first();
@@ -413,7 +422,7 @@ impl Settings {
         (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
         if section == Section::Configuration {
-            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Refresh)));
+            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
         (section == Section::Updates && self.updates.refresh_on_entry())
             .then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
@@ -465,6 +474,15 @@ impl Settings {
         {
             self.cursor = Some(Act::Configure(action));
             return None;
+        }
+        if self.page == Some(Section::Configuration)
+            && self.asking.is_none()
+            && (back || key.matches("escape"))
+            && self.configuration.selected()
+        {
+            self.cursor = Some(Act::Configure(ConfigAction::Select(self.configuration.machine())));
+            self.window.to_first();
+            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
         if self.configuration.reading_preview() {
             if key.matches("up") || key.matches("down") {
@@ -528,7 +546,10 @@ impl Settings {
                         if matches!(
                             act,
                             Act::Configure(
-                                ConfigAction::Preview(_) | ConfigAction::Native(_) | ConfigAction::Conflict(_)
+                                ConfigAction::Select(_)
+                                    | ConfigAction::Preview(_)
+                                    | ConfigAction::Native(_)
+                                    | ConfigAction::Conflict(_)
                             )
                         ) {
                             self.window.to_first();
@@ -640,6 +661,7 @@ impl Settings {
         let title = match self.page {
             None => "Settings".to_owned(),
             Some(_) if homing.is_some() => format!("Home of {}", homing.map_or("", |held| &held.name)),
+            Some(Section::Configuration) => self.configuration.title(app),
             Some(section) => match &held.machine {
                 Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
                 _ => section.name().to_owned(),
@@ -752,7 +774,9 @@ impl Settings {
                 }));
             }
             Some(Section::Configuration) => {
-                let can_run = held.providers.iter().any(|host| host.machine == Machine::HERE && !host.controller);
+                let can_run = held.providers.iter().any(|host| {
+                    host.machine == self.configuration.machine() && !host.controller && host.accounts.is_some()
+                });
                 self.configuration.lines(app, &mut lines, inside, can_run);
             }
             Some(Section::Updates) => {
@@ -1018,6 +1042,8 @@ impl Feature for Settings {
         }
         if self.page == Some(Section::Updates) {
             self.updates.follow_group(cx);
+        } else if self.page == Some(Section::Configuration) {
+            self.configuration.follow_group(cx);
         }
         let on = cx.model().on();
         let writer = cx.model().offered(on).and_then(|offered| Some(offered.writer?.writer.agent));

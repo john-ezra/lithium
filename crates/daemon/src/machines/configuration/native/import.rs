@@ -166,7 +166,7 @@ impl Settings {
                 }
                 if !self.includes_skill(&name) {
                     return Err(io::Error::other(format!(
-                        "{name} is excluded on this machine. Include it in Peer updates or leave the native paths alone."
+                        "{name} is excluded from peer updates. Include it or leave the native paths alone."
                     )));
                 }
                 if entry.starts_with(&skills) || skills.starts_with(&entry) {

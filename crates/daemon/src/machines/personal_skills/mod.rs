@@ -12,9 +12,10 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(super) fn preview() -> Result<PersonalSkills, String> {
-    let profiles = Profiles::current().map_err(|e| e.to_string())?;
-    Ok(profiles.inventory())
+pub(super) async fn preview() -> Result<PersonalSkills, String> {
+    tokio::task::spawn_blocking(|| Profiles::current().map(|profiles| profiles.inventory()).map_err(|e| e.to_string()))
+        .await
+        .map_err(|_| "Skill inspection interrupted")?
 }
 
 impl Profiles {

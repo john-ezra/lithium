@@ -40,7 +40,7 @@ pub struct AgentFolder {
     pub skills: Vec<String>,
 }
 
-/// A read-only report for the local interface. Neither file contents nor their hashes leave the daemon.
+/// A read-only report for the requesting interface. File contents stay on the machine being inspected.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonalSkills {
     pub locations: Vec<SkillLocation>,

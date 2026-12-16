@@ -1,8 +1,7 @@
-use super::{Action, AgentSettings, Line, choice, local_path};
+use super::{Action, AgentSettings, Line, Target, choice};
 use crate::feature::{Ask, Context};
 use crate::fit::{one_line, wrapped};
 use lithium_client::data::{Conflict, ResolutionChoice as Pick, Resolve};
-use lithium_client::machine::Machine;
 use opentui::prelude::App;
 use std::path::Path;
 
@@ -53,23 +52,25 @@ impl AgentSettings {
             Page::Prepare => Some(Resolve::Prepare(key)),
             Page::AskAgent => {
                 let folder = conflict.workspace.as_ref()?;
-                if !conflict.editable || !cx.daemons().machines().hosts_projects(Machine::HERE) {
+                let machine = self.machine();
+                if !conflict.editable || !cx.daemons().machines().hosts_projects(machine) {
                     self.error = Some("Ask on an editable machine set to Both.".into());
-                } else if !Path::new(folder).canonicalize().is_ok_and(|path| path == Path::new(folder)) {
+                } else if !cx.model().up(machine) {
+                    self.error = Some("Reconnect to open a draft on the selected machine.".into());
+                } else if self.target.remote().is_none()
+                    && !Path::new(folder).canonicalize().is_ok_and(|path| path == Path::new(folder))
+                {
                     self.error = Some("The merge folder changed. Refresh the conflict.".into());
                 } else {
                     cx.close();
-                    cx.queue(Ask::New {
-                        machine: Machine::HERE,
-                        folder: folder.clone(),
-                        text: Some(proposal(conflict)),
-                    });
+                    cx.queue(Ask::New { machine, folder: folder.clone(), text: Some(proposal(conflict)) });
                 }
                 None
             }
             Page::Preview(choice) => Some(Resolve::Preview { key, choice }),
             Page::Accept => Some(Resolve::Accept(conflict.preview.clone()?)),
             Page::Refresh => Some(Resolve::Review(key.unit)),
+            Page::Edit if self.target.remote().is_some() => None,
             Page::Edit => {
                 let path = Path::new(conflict.workspace.as_ref()?).join("merged").join(&conflict.name);
                 if path.canonicalize().is_ok_and(|p| p == path) {
@@ -116,6 +117,7 @@ pub(super) fn lines(
     conflict: &Conflict,
     detail: Option<usize>,
     can_run: bool,
+    target: &Target,
 ) {
     let say = |lines: &mut Vec<Line>, text: &str| {
         lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
@@ -127,7 +129,10 @@ pub(super) fn lines(
         lines.push(row(Page::Refresh, "Back", "Compare versions"));
         let choice = match result.choice {
             Pick::Delete => "Delete the entire item on participating machines?".to_owned(),
-            Pick::Local => "Share this machine’s current copy with participating machines?".into(),
+            Pick::Local => format!(
+                "Share the current copy from {} with participating machines?",
+                target.name().unwrap_or("this machine")
+            ),
             Pick::Version(i) => {
                 format!("Share the complete version from {} with participating machines?", conflict.versions[i])
             }
@@ -150,7 +155,7 @@ pub(super) fn lines(
     }
     lines.push(Line::Heading(format!("File differences · {}", conflict.files.len())));
     if conflict.files.is_empty() {
-        say(lines, "The result matches the current local files.");
+        say(lines, "The result matches the current files in this library.");
     }
     for (i, file) in conflict.files.iter().enumerate() {
         let path = if file.path.is_empty() { &name } else { &file.path };
@@ -165,7 +170,7 @@ pub(super) fn lines(
                     continue;
                 }
                 let version = if j == 0 {
-                    "Local"
+                    target.remote().unwrap_or("Local")
                 } else if preview.is_some() {
                     "Result"
                 } else {
@@ -188,17 +193,18 @@ pub(super) fn lines(
         return;
     }
     lines.push(Line::Heading("Review a choice".into()));
+    let keep = target.remote().map_or_else(|| "Keep local".to_owned(), |name| format!("Keep {}", one_line(app, name)));
     if conflict.local && conflict.local_version.is_none() {
-        lines.push(row(Page::Preview(Pick::Local), "Keep local", "Current files"));
+        lines.push(row(Page::Preview(Pick::Local), &keep, "Current files"));
     }
-    for (i, author) in conflict.versions.iter().enumerate() {
+    for (i, label) in conflict.versions.iter().enumerate() {
         if conflict.deletions.contains(&i) {
             continue;
         }
+        let machine = one_line(app, label);
         let label = format!("Version {}", i + 1);
-        let machine = one_line(app, author);
         if conflict.local_version == Some(i) {
-            lines.push(row(Page::Preview(Pick::Local), "Keep local", &format!("{label} · {machine}")));
+            lines.push(row(Page::Preview(Pick::Local), &keep, &format!("{label} · {machine}")));
         } else {
             lines.push(row(Page::Preview(Pick::Version(i)), &label, &machine));
         }
@@ -208,9 +214,11 @@ pub(super) fn lines(
     }
     if let Some(folder) = &conflict.workspace {
         lines.push(Line::Heading("Merge copies".into()));
-        say(lines, &local_path(folder));
+        say(lines, &target.path(folder));
         say(lines, "Compare version-1, version-2 and any other copies. Edit only the copy in merged/.");
-        lines.push(row(Page::Edit, "Edit merge", "Open in editor"));
+        if target.remote().is_none() {
+            lines.push(row(Page::Edit, "Edit merge", "Open in editor"));
+        }
         if can_run {
             lines.push(row(Page::AskAgent, "Ask an agent", "Open a draft thread"));
         }
@@ -219,7 +227,7 @@ pub(super) fn lines(
         lines.push(row(
             Page::Prepare,
             "Prepare merge",
-            if can_run { "Edit or ask an agent" } else { "Open separate copies" },
+            if can_run { "Compare or ask an agent" } else { "Prepare separate copies" },
         ));
     }
     lines.push(row(Page::Refresh, "Refresh", "Check for changes"));

@@ -1,4 +1,4 @@
-use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
+use super::{Act, Answer, Context, Line, Mark, Response, Ticket, availability};
 use crate::fit::one_line;
 use lithium_client::data::{Availability, Channel, Member, ReleaseAction, ReleaseStatus};
 use lithium_client::response::machines::MachinesResponse;
@@ -23,16 +23,6 @@ pub struct Updates {
     rows: Vec<Row>,
     error: Option<String>,
     local_last: bool,
-}
-
-fn availability(member: &Member) -> Result<Availability, &'static str> {
-    if member.off {
-        Err("Switched off here")
-    } else if !member.can_be_dialed() {
-        Err("No address. Check “Can be reached by” there.")
-    } else {
-        Ok(member.availability())
-    }
 }
 
 struct Row {

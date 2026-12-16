@@ -2,6 +2,7 @@ mod native;
 pub(super) mod peers;
 mod source;
 
+use super::exchange::{Answer, ExchangeFailure, Request};
 use super::{Machines, lock, noise::PublicKey, personal_skills::Profiles, roster::Roster};
 use crate::store;
 use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
@@ -66,7 +67,22 @@ enum Saved {
 }
 
 impl Machines {
-    pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<MachinesAnswer, String> {
+    pub(super) async fn remote_configuration(&self, name: &str, request: &Request) -> Result<MachinesAnswer, String> {
+        let (key, addresses) = self.settings_target(name)?;
+        match self.ask(&key, addresses, request).await {
+            Ok(Answer::Configuration { result }) => result.map(|status| MachinesAnswer::Configuration { status }),
+            Ok(Answer::PersonalSkills { result }) => {
+                result.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
+            }
+            Ok(_) => Err("Update Lithium on that machine first".into()),
+            Err(ExchangeFailure::NotTaken) => Err("Connection refused".into()),
+            Err(_) => Ok(MachinesAnswer::Unreachable {
+                reason: "No reply. Refresh to check the configuration before trying again.".into(),
+            }),
+        }
+    }
+
+    pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<Box<Status>, String> {
         let machines = self.clone();
         let (status, exchange) = tokio::task::spawn_blocking(move || {
             if matches!(action, Configure::Peers { plan: Some(_), .. }) {
@@ -82,7 +98,7 @@ impl Machines {
             self.library_changed();
         }
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
-        Ok(MachinesAnswer::Configuration { status: Box::new(status) })
+        Ok(Box::new(status))
     }
 }
 

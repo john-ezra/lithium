@@ -1,6 +1,6 @@
-use super::{Action, AgentSettings, Answer, Context, Line, Response, Ticket, choice};
+use super::{Action, AgentSettings, Answer, Context, Line, Response, Target, Ticket, choice};
 use crate::accounts::provider_name;
-use crate::fit::{cut_end, folder_as_shown, one_line, pre_wrapped, shown_reason};
+use crate::fit::{cut_end, one_line, pre_wrapped, shown_reason};
 use lithium_client::data::{
     Configuration, Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, PeerUpdates, PersonalSkill,
     PersonalSkills,
@@ -70,7 +70,7 @@ impl AgentSettings {
             if let Some(status) = &mut self.status {
                 status.import_preview = None;
             }
-            let ticket = cx.daemons().personal_skills();
+            let ticket = cx.daemons().personal_skills(self.target.remote().map(str::to_owned));
             cx.hear(ticket);
             self.preview = Some(Preview { pending: Some(ticket), result: None, detail: None, draft: None });
             return None;
@@ -147,7 +147,14 @@ impl Preview {
         true
     }
 
-    pub(super) fn lines(&self, app: &App, status: Option<&Configuration>, lines: &mut Vec<Line>, width: usize) {
+    pub(super) fn lines(
+        &self,
+        app: &App,
+        status: Option<&Configuration>,
+        lines: &mut Vec<Line>,
+        width: usize,
+        target: &Target,
+    ) {
         let say = |lines: &mut Vec<Line>, text: &str| {
             lines.extend(pre_wrapped(app, text, width).into_iter().map(Line::Said));
         };
@@ -156,7 +163,7 @@ impl Preview {
             choice(Action::Preview(page), &name, detail, false)
         };
         if self.detail.is_none() && self.draft.is_none() {
-            lines.push(Line::Heading("Import personal skills · This machine".into()));
+            lines.push(Line::Heading("Import personal skills".into()));
             say(lines, "Choose a skill to compare copies. Review changes before importing.");
         }
         let Some(result) = &self.result else {
@@ -175,7 +182,7 @@ impl Preview {
                             say(lines, file);
                         }
                     } else {
-                        review(app, lines, plan, status.peers.as_deref(), width);
+                        review(app, lines, plan, status.peers.as_deref(), width, target);
                     }
                 } else if self.detail == Some(Page::Compare) {
                     details(app, lines, skill, width);
@@ -374,7 +381,14 @@ impl Draft {
     }
 }
 
-fn review(app: &App, lines: &mut Vec<Line>, plan: &ImportPlan, peers: Option<&PeerUpdates>, width: usize) {
+fn review(
+    app: &App,
+    lines: &mut Vec<Line>,
+    plan: &ImportPlan,
+    peers: Option<&PeerUpdates>,
+    width: usize,
+    target: &Target,
+) {
     let say = |lines: &mut Vec<Line>, text: &str| {
         lines.extend(pre_wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
     };
@@ -391,18 +405,16 @@ fn review(app: &App, lines: &mut Vec<Line>, plan: &ImportPlan, peers: Option<&Pe
             },
         );
     }
-    let home = std::env::var("HOME").ok();
-    let local = |path: &str| folder_as_shown(path, home.as_deref());
     let action = if plan.reuse { "Reuse matching package" } else { "Copy complete package to" };
-    say(lines, &format!("{action} {}", local(&plan.destination)));
+    say(lines, &format!("{action} {}", target.path(&plan.destination)));
     if !plan.reuse
         && let Some(peers) = peers
         && let Some(selection) = &peers.plan
     {
         let sharing = if !selection.skills.includes(&plan.choice.name) {
-            "Excluded from Peer updates. This copy stays on this machine."
+            "Peer updates exclude this skill. The import stays in the selected library."
         } else if peers.worker || selection.receive_only {
-            "Peer updates are receive-only. Local edits stay on this machine."
+            "Peer updates are receive-only. This import stays in the selected library."
         } else {
             "Peer updates can share this skill with machines that include it."
         };
@@ -423,7 +435,7 @@ fn review(app: &App, lines: &mut Vec<Line>, plan: &ImportPlan, peers: Option<&Pe
             ImportChange::Reuse => say(lines, "Keep existing registration"),
             ImportChange::Automatic => say(lines, "Create link under the existing selection"),
             ImportChange::Replace { backup, managed } => {
-                say(lines, &format!("Move original to {}", local(backup)));
+                say(lines, &format!("Move original to {}", target.path(backup)));
                 say(
                     lines,
                     if *managed {
