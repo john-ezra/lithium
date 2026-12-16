@@ -45,6 +45,7 @@ impl Daemons {
                 }
             }
             WorkspaceUpdate::Favorites { favorites } => self.favorites(machine, favorites),
+            WorkspaceUpdate::Models { agent, models } => self.listed_models(machine, agent, models),
             WorkspaceUpdate::Accounts { agents, choosing, accounts } => {
                 self.accounts_told(machine, &accounts);
                 self.offered_mut(machine, |offered| {

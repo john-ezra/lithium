@@ -13,7 +13,7 @@ impl Daemons {
     }
 
     /// Asked even where the list is held or already asked for, unlike [`Daemons::ask_models`]: the daemon answers from
-    /// what it holds, which it lists afresh once the agent's account changes. The answer is held in
+    /// what it holds until the provider is refreshed or the account changes. The answer is held in
     /// [`Daemons::models`].
     pub fn refresh_models(&self, machine: Machine, agent: String) -> Result<(), NotSent> {
         let agent_named = agent.clone();
@@ -23,6 +23,15 @@ impl Daemons {
             }
         };
         self.call_quietly(machine, request::Models { agent }, listed).map(drop)
+    }
+
+    /// Recheck this machine's providers. The workspace carries each new model list and limit reading.
+    pub fn refresh_providers(&self, machine: Machine) -> Result<Ticket, NotSent> {
+        self.call(machine, request::RefreshProviders {}, |_, _, refreshed| {
+            Some(response::read(refreshed, |unavailable| {
+                Response::Agent(AgentResponse::ProvidersRefreshed { unavailable })
+            }))
+        })
     }
 
     /// Answered once the daemon's file of accounts holds the change, or refused when nothing changes. The accounts as

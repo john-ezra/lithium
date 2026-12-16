@@ -207,7 +207,11 @@ pub struct Look {
     pub thread: ThreadId,
 }
 
-/// The provider is asked once; later asks are answered at once.
+/// Recheck programs, models and usage on this machine. The reply names any unavailable readings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshProviders {}
+
+/// Providers can reuse their list until a launch change or an explicit refresh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Models {
     pub agent: String,

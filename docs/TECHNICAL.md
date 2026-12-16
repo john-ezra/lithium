@@ -41,6 +41,8 @@ In a new thread with no available provider, press `Alt+M` or try to send a messa
 
 **Detected** means the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
 
+After changing accounts or subscriptions in a provider’s CLI, open **Settings > Providers** and choose **Refresh providers** under the machine that runs it. Lithium checks the programs on that machine’s current daemon `PATH` and asks enabled, detected providers for models and usage limits. Connected interfaces receive the results as they arrive. A missing reading is marked unavailable. Refresh leaves provider switches and running conversations alone.
+
 Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
 
 Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
@@ -192,6 +194,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     library-merges/      private review copies and unfinished proposals
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
+    usage.json           what deleted threads used, as hourly totals by model
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
@@ -207,7 +210,7 @@ Shells with OSC 133 integration can tell Lithium when a foreground command start
 
 When the terminal running Lithium advertises OSC 7501 support, it receives Lithium's overall status and the kind of input needed. Commands, titles, machine names and message text stay out of that report.
 
-Deleting a thread removes its file and keeps nothing of it. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
+Deleting a thread removes its file. All that stays is what it used, added to [hourly totals](#tokens-and-cost) that do not say which thread it was. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
 
 Each program's log is its standard error. Neither writes conversation content there, nor anything typed into a thread's terminal.
 
@@ -312,6 +315,19 @@ The details column shows loaded skills by default. It lists each skill once acro
 In Settings (Alt+,), open General and choose Hide loaded skills or Show loaded skills. The choice applies to all threads on this interface. Upgrades keep saved settings, including the previous default of Hide.
 
 The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
+
+## Tokens and cost
+
+A thread's details show how many tokens it has used and what they would cost at the provider's API prices. With more than one model, each has a line of its own. The cost is an estimate. It is not what a subscription charges.
+
+- **Tokens** count everything the model read and wrote: new input, input read from or written to the cache, and output. Reasoning is part of the output and is not added again.
+- **Subagents** are included for Claude and Codex. Antigravity does not report what its own subagents use, and the details say so for a thread that ran some.
+- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price".
+- **Starting point.** Only work that Lithium runs is counted, from the first version that counts. Lithium reads no transcripts, so sessions you run in a provider's own CLI are left out. A fork starts from zero, and rewinding a thread keeps what it had already used.
+
+Counting reads the totals each provider already sends as it works. A turn cut off before its provider reports is not counted. Neither is text Lithium has a provider write for it, such as titles and commit messages.
+
+When you delete a thread, its counts join `userdata/usage.json`. Each entry there holds an hour, a provider, a model, token counts, a cost where the provider gave one, and how many threads were last used in that hour.
 
 ## Markdown files
 
@@ -662,6 +678,14 @@ bin/codex-schema --check
 The first makes `crates/daemon/src/codex/schema/schema.json` again from the `codex` on `PATH`. Then run the daemon's tests, which say whether its types still match, and set `SCHEMA_OF` in `crates/daemon/src/codex/protocol.rs` to the version the script names. The second writes nothing and fails, naming each mismatch, if the types do not match what this `codex` prints.
 
 A session with Codex is recorded by `cargo run -p lithiumd --example codex-record`, whose documentation says how to use it. A recording holds the paths, machine, and account it was made on. So record a throwaway conversation in a scratch folder, read every line, and replace anything identifying before it is kept. `crates/daemon/tests/fixtures/codex/lithium/SOURCES.md` lists what was replaced in each.
+
+### Updating prices
+
+```sh
+bin/prices
+```
+
+It writes `crates/daemon/src/usage/prices.json` again from [LiteLLM](https://github.com/BerriAI/litellm)'s public price list and records the commit it came from. It needs `curl` and `jq`. Run it when a provider brings out a model or changes a price, and read the difference before committing it. Threads keep token counts rather than prices, so a corrected price also corrects what earlier work shows.
 
 ### Releasing
 

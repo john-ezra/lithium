@@ -33,9 +33,9 @@ impl LimitsPoller {
     }
 
     /// Takes those it returns as asked now.
-    fn due(&self, ids: impl IntoIterator<Item = String>) -> (Instant, Vec<String>) {
+    fn due(&self, ids: impl IntoIterator<Item = String>, refresh: bool) -> (Instant, Vec<String>) {
         let (mut asked, now) = (self.lock(), Instant::now());
-        let due = |id: &String| asked.get(id).is_none_or(|at| now.duration_since(*at) >= EVERY);
+        let due = |id: &String| refresh || asked.get(id).is_none_or(|at| now.duration_since(*at) >= EVERY);
         let due: Vec<String> = ids.into_iter().filter(due).collect();
         for id in &due {
             asked.insert(id.clone(), now);
@@ -70,24 +70,33 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             looking.await;
             continue;
         }
-        let asking = daemon.accounts().asking();
-        let askers: HashMap<String, _> = daemon.agents().askers().into_iter().collect();
-        let mut asked = JoinSet::new();
-        let (at, due) = asking.due(askers.keys().cloned());
-        for id in due {
-            let (daemon, account, asker) = (daemon.clone(), daemon.accounts().asked(&id), askers[&id].clone());
-            asked.spawn(async move {
-                let said = asker().await;
-                daemon.accounts().asking().answered(&id, at, || match said {
-                    Some(windows) => account.hear(windows),
-                    None => account.none_said(),
-                });
-            });
-        }
-        asked.join_all().await;
+        let next = poll(&daemon, false).await;
         tokio::select! {
-            () = tokio::time::sleep_until(asking.next(askers.into_keys())) => {}
+            () = tokio::time::sleep_until(next) => {}
             () = looking => {}
         }
     }
+}
+
+/// A manual refresh can follow a change of login. Discard windows that the new plan may never report.
+pub(crate) async fn poll(daemon: &Arc<Daemon>, refresh: bool) -> Instant {
+    let asking = daemon.accounts().asking();
+    let askers: HashMap<String, _> = daemon.agents().askers().into_iter().collect();
+    let mut asked = JoinSet::new();
+    let (at, due) = asking.due(askers.keys().cloned(), refresh);
+    for id in due {
+        let (daemon, account, asker) = (daemon.clone(), daemon.accounts().asked(&id), askers[&id].clone());
+        if refresh {
+            account.forget();
+        }
+        asked.spawn(async move {
+            let said = asker().await;
+            daemon.accounts().asking().answered(&id, at, || match said {
+                Some(windows) => account.hear(windows),
+                None => account.none_said(),
+            });
+        });
+    }
+    asked.join_all().await;
+    asking.next(askers.into_keys())
 }

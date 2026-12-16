@@ -64,10 +64,14 @@ struct Daemon {
 
 impl Daemon {
     fn start(places: &Places) -> Self {
+        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_millis(1))));
+        Self::with_agents(places, agents)
+    }
+
+    fn with_agents(places: &Places, agents: Agents) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store = Store::open(&places.folder.path().join("lithium")).unwrap();
         let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_millis(1))));
         let git = Git::with_settings("/dev/null");
         let home = places.folder.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -215,6 +219,62 @@ impl Client {
 
 fn replied(item: &lithium_protocol::Item) -> bool {
     item.kind == ItemKind::AssistantText && item.text == lithiumd::REPLY
+}
+
+#[test]
+fn refreshing_providers_replaces_the_previous_logins_models_and_limits() {
+    use lithium_protocol::{AccountChange, CommandList, Limit, Limits, Model, ModelList, Window};
+    use lithiumd::{Provider, ProviderParts};
+    let (login, current) = tokio::sync::watch::channel(("old", 300u32));
+    let provider = Provider {
+        name: "Example".into(),
+        programs: &[],
+        hears_limits: true,
+        takes_arguments: false,
+        agent: Arc::new(move |_| {
+            let (models, limits) = (current.clone(), current.clone());
+            ProviderParts {
+                constructor: Arc::new(|_, _| Box::new(TestAgent::default())),
+                commander: Arc::new(|_| Box::pin(async { CommandList::Listed { commands: vec![], skills: vec![] } })),
+                lister: Arc::new(move || {
+                    let id = models.borrow().0.to_owned();
+                    let model = Model { name: id.clone(), id, description: String::new() };
+                    Box::pin(async {
+                        ModelList::Listed {
+                            models: vec![model],
+                            options: Default::default(),
+                            default: None,
+                            resolved: Default::default(),
+                        }
+                    })
+                }),
+                asker: Some(Arc::new(move || {
+                    let window = Window { minutes: limits.borrow().1.try_into().unwrap(), models: None };
+                    Box::pin(async move { Some(vec![Limit::new(window, None, Some(100)).unwrap()]) })
+                })),
+                live: false,
+                changed: None,
+                writer: None,
+            }
+        }),
+    };
+    let places = Places::new("refresh");
+    let daemon = Daemon::with_agents(&places, Agents::new().provide("example", provider));
+    let mut client = Client::new(&places);
+    let change = AccountChange::SetProviderEnabled { provider: "example".into(), enabled: true };
+    client.answer(client.daemons.change_account(Machine::HERE, change).unwrap());
+    for (model, minutes) in [("old", 300), ("new", 10080)] {
+        login.send_replace((model, minutes));
+        let ticket = client.daemons.refresh_providers(Machine::HERE).unwrap();
+        client.answer(ticket);
+        let listed = client.daemons.models().list(Machine::HERE, "example").unwrap();
+        let ModelList::Listed { models, .. } = listed else { panic!("missing models") };
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [model]);
+        let account = client.daemons.offered(Machine::HERE).unwrap().accounts.remove(0);
+        let Limits::Heard { windows } = account.limits else { panic!("missing plan limits") };
+        assert_eq!(windows.iter().map(|w| w.limit.window().minutes.get()).collect::<Vec<_>>(), [minutes]);
+    }
+    daemon.stop();
 }
 
 /// A refusal is ready at once and a fork is not, so the daemon answers these out of the order asked.

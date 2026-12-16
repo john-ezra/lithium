@@ -25,11 +25,13 @@ use lithium_client::data::{
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
+use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use updates::{Manage, Updates};
 
@@ -130,6 +132,8 @@ impl Section {
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Configuration => &["import", "instructions", "skills", "AGENTS.md", "CLAUDE.md", "GEMINI.md"],
             Section::Providers => &[
+                "refresh providers",
+                "usage",
                 "enable",
                 "disable",
                 "accounts",
@@ -195,6 +199,7 @@ pub enum Act {
     Readable(bool),
     EveryProject(bool),
     Provider(Machine, usize),
+    RefreshProviders(Machine),
     Accounts,
     Writer,
     Mode(RuntimeMode),
@@ -226,6 +231,7 @@ impl Act {
             | Act::EveryProject(_)
             | Act::Mode(_) => "choose",
             Act::Provider(..) => "toggle",
+            Act::RefreshProviders(_) => "refresh",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
             Act::MakeHome { .. } => "choose",
@@ -357,7 +363,8 @@ pub struct Settings {
     from_list: bool,
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
-    toggles: Vec<(Ticket, Act)>,
+    provider_requests: Vec<(Ticket, Act)>,
+    refreshed: HashMap<Machine, Result<(), String>>,
     moves: Moves,
 }
 
@@ -392,13 +399,15 @@ impl Settings {
             room: room.clone(),
             from_list: false,
             removals: Vec::new(),
-            toggles: Vec::new(),
+            provider_requests: Vec::new(),
+            refreshed: Default::default(),
             moves: Moves::default(),
         }
     }
 
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
+        self.refreshed.clear();
         self.configuration = AgentSettings::default();
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
         self.said = None;
@@ -789,7 +798,7 @@ impl Settings {
                     for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
                         let act = Act::Provider(host.machine, index);
                         let name = provider_name(&account.provider);
-                        let said = if self.toggles.iter().any(|(_, pending)| *pending == act) {
+                        let said = if self.provider_pending(act) {
                             "Saving…".to_owned()
                         } else {
                             let state = if account.enabled { "On" } else { "Off" };
@@ -801,6 +810,18 @@ impl Settings {
                             }
                         };
                         lines.push(choice(act, name, said, account.enabled));
+                    }
+                    let refresh = Act::RefreshProviders(host.machine);
+                    let result = self.refreshed.get(&host.machine);
+                    let status = match result {
+                        Some(Ok(())) => "Refreshed",
+                        Some(Err(_)) => "Incomplete",
+                        None if self.provider_pending(refresh) => "Refreshing…",
+                        None => "Detection, models and usage",
+                    };
+                    lines.push(choice(refresh, "Refresh providers", status.to_owned(), false));
+                    if let Some(Err(reason)) = result {
+                        lines.extend(wrapped(app, reason, inside).into_iter().map(Line::Said));
                     }
                     if host.machine == held.on {
                         lines.push(choice(Act::Accounts, "Launch options", "Names and arguments".to_owned(), false));
@@ -907,9 +928,9 @@ impl Dialog for Settings {
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Settings::key(self, app, key, back) {
-            Some(SettingsChoice::Act(Act::Provider(machine, index))) => {
-                if key.kind != KeyEventKind::Repeat {
-                    self.toggle(machine, index, around);
+            Some(SettingsChoice::Act(act @ (Act::Provider(machine, _) | Act::RefreshProviders(machine)))) => {
+                if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
+                    self.provider_action(machine, act, around);
                 }
                 DialogOutcome::Took
             }
@@ -945,23 +966,32 @@ impl Dialog for Settings {
 }
 
 impl Settings {
-    fn toggle(&mut self, machine: Machine, index: usize, cx: &mut dyn DialogSurroundings) {
-        let act = Act::Provider(machine, index);
-        if self.toggles.iter().any(|(_, pending)| *pending == act) {
-            return;
-        }
-        let account = cx
-            .model()
-            .offered(machine)
-            .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index));
-        let Some(account) = account.filter(|_| cx.up(machine)) else {
-            return self.tell("Cannot reach this machine.");
+    fn provider_pending(&self, act: Act) -> bool {
+        self.provider_requests.iter().any(|(_, pending)| *pending == act)
+    }
+
+    fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
+        let sent = match act {
+            Act::Provider(_, index) => {
+                let account = cx
+                    .model()
+                    .offered(machine)
+                    .and_then(|offer| offer.accounts.into_iter().filter(Account::is_first).nth(index));
+                let Some(account) = account.filter(|_| cx.up(machine)) else {
+                    return self.tell("Cannot reach this machine.");
+                };
+                let change =
+                    AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
+                cx.daemons().change_account(machine, change)
+            }
+            Act::RefreshProviders(_) => cx.daemons().refresh_providers(machine),
+            _ => return,
         };
-        let change = AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
-        match cx.daemons().change_account(machine, change) {
+        self.refreshed.remove(&machine);
+        match sent {
             Ok(ticket) => {
                 cx.hear(ticket);
-                self.toggles.push((ticket, act));
+                self.provider_requests.push((ticket, act));
             }
             Err(_) => self.tell("Cannot reach this machine."),
         }
@@ -1048,8 +1078,24 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        if let Some(at) = self.toggles.iter().position(|(asked, _)| *asked == ticket) {
-            self.toggles.remove(at);
+        if let Some(at) = self.provider_requests.iter().position(|(asked, _)| *asked == ticket) {
+            let (_, act) = self.provider_requests.remove(at);
+            if let Act::RefreshProviders(_) = act {
+                let status = match answer {
+                    Answer::Response(Response::Agent(AgentResponse::ProvidersRefreshed { unavailable })) => {
+                        if unavailable.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(format!("Unavailable · {}", one_line(app, &unavailable.join(", "))))
+                        }
+                    }
+                    Answer::Response(Response::Refused(reason)) => Err(shown_reason(app, &reason)),
+                    Answer::Dropped => Err("Connection lost. Try again.".to_owned()),
+                    _ => return,
+                };
+                self.refreshed.insert(machine, status);
+                return;
+            }
             let name = one_line(app, &cx.model().machine_name(machine));
             match answer {
                 Answer::Response(Response::Refused(reason)) => {

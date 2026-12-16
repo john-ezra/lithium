@@ -93,7 +93,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 111;
+pub const PROTOCOL_VERSION: u32 = 112;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +232,7 @@ requests! {
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
+        RefreshProviders => Vec<String>,
         Schedule => (),
     }
     replied {
@@ -416,6 +417,11 @@ pub struct Workspace {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkspaceUpdate {
     ConfigurationChanged,
+    /// Replaces the list held by every connected interface after a manual refresh.
+    Models {
+        agent: String,
+        models: ModelList,
+    },
     LinearChanged,
     Favorites {
         favorites: Favorites,

@@ -4,6 +4,7 @@
 
 use super::translate::{self, CallAnswer};
 use crate::account::Account;
+use crate::accounts::ProviderGeneration;
 use crate::agent::reading::{Each, lenient};
 use lithium_protocol::{Limit, Models, UsedPercent, Window};
 use serde::Deserialize;
@@ -20,29 +21,39 @@ pub(super) fn fields() -> Value {
 }
 
 pub(super) struct Usage {
-    account: Option<Account>,
+    account: Option<(Account, ProviderGeneration)>,
     /// Until it is answered. An answer to a call made before this one is passed over.
     asked: Option<u64>,
 }
 
 impl Usage {
-    pub(super) fn new(account: Option<Account>) -> Self {
+    pub(super) fn new(account: Option<(Account, ProviderGeneration)>) -> Self {
         Self { account, asked: None }
     }
 
+    fn current(&self) -> Option<&Account> {
+        self.account.as_ref().and_then(|(account, provider)| provider.current().then_some(account))
+    }
+
+    pub(super) fn report(&self, windows: Vec<Limit>) {
+        if let Some(account) = self.current() {
+            account.hear(windows);
+        }
+    }
+
     pub(super) fn ask(&mut self, id: u64) -> Option<Value> {
-        self.account.as_ref()?;
+        self.current()?;
         self.asked = Some(id);
         Some(json!({"type": "usage", "id": id, "fields": fields()}))
     }
 
     /// An answer that refuses, as one for an account that is not on a plan does, says nothing.
     pub(super) fn hear(&mut self, line: &str) {
-        let (Some(account), Some(id)) = (&self.account, self.asked) else { return };
+        let Some(id) = self.asked else { return };
         let Some(answered) = translate::answer(line, id) else { return };
         self.asked = None;
         if let CallAnswer::With(answer) = answered {
-            account.hear(limits(answer));
+            self.report(limits(answer));
         }
     }
 }
