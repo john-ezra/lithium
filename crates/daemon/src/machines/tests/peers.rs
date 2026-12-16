@@ -204,6 +204,28 @@ async fn an_interrupted_transfer_cannot_install_just_one_of_the_competing_versio
 }
 
 #[tokio::test]
+async fn moving_files_out_of_the_library_while_offline_keeps_their_drafts_private() {
+    let (desk, laptop, _) = paired().await;
+    let left = desk.create_library().await;
+    let right = laptop.create_library().await;
+    let skill = "skills/review";
+    let guide = "docs/draft.md";
+    fs::create_dir(left.join(skill)).unwrap();
+    fs::write(left.join(skill).join("SKILL.md"), "shared").unwrap();
+    desk.share(SkillSelection::All).await;
+    laptop.share(SkillSelection::All).await;
+    laptop.sync("Mac mini").await;
+    fs::write(left.join(skill).join("SKILL.md"), "offline edit").unwrap();
+    fs::write(left.join(guide), "private").unwrap();
+    desk.configure(Configure::Status).await;
+    fs::rename(left.join(skill), left.join("aside")).unwrap();
+    fs::rename(left.join(guide), left.join("private.md")).unwrap();
+    laptop.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(right.join(skill).join("SKILL.md")).unwrap(), "shared");
+    assert!(!right.join(guide).exists());
+}
+
+#[tokio::test]
 async fn an_external_link_cannot_withdraw_a_working_script_from_another_machine() {
     let (left, right, _) = paired().await;
     let sender = left.create_library().await;
@@ -215,6 +237,8 @@ async fn an_external_link_cannot_withdraw_a_working_script_from_another_machine(
     left.share(SkillSelection::All).await;
     right.share(SkillSelection::All).await;
     right.sync("Mac mini").await;
+    fs::write(folder.join("run"), "offline edit").unwrap();
+    left.configure(Configure::Status).await;
     fs::write(sender.join("private"), "private").unwrap();
     let replacement = if folder.join("RUN").exists() { "RUN" } else { "run" };
     fs::remove_file(folder.join("run")).unwrap();
