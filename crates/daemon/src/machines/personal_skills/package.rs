@@ -4,27 +4,115 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, readlinkat, stata
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Item {
     Directory,
     File { hash: [u8; 32], execute: u32 },
     Link(OsString),
 }
 
-#[derive(Default)]
-pub(super) struct Package {
+#[derive(Clone, Default)]
+pub(in crate::machines) struct Package {
     items: BTreeMap<PathBuf, Item>,
     pub name: Option<String>,
     pub problems: Vec<String>,
 }
 
 impl Package {
+    pub fn read(root: &Path) -> io::Result<Self> {
+        let directory = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root)?;
+        let package = Self::inspect(&directory, root);
+        if let Some(problem) = package.problems.first() {
+            return Err(io::Error::other(format!("{} · {problem}", shown(root))));
+        }
+        Ok(package)
+    }
+
+    pub fn files(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .map(|(path, item)| match item {
+                Item::Directory => format!("{}/", shown(path)),
+                Item::Link(target) => format!("{} → {}", shown(path), shown(Path::new(target))),
+                Item::File { execute, .. } if *execute != 0 => format!("{} · executable", shown(path)),
+                _ => shown(path),
+            })
+            .collect()
+    }
+
+    pub fn revision(&self) -> String {
+        let mut digest = Sha256::new();
+        for (path, item) in &self.items {
+            digest.update(path.as_os_str().as_bytes());
+            match item {
+                Item::Directory => digest.update(b"\0D"),
+                Item::File { hash, execute } => {
+                    digest.update(b"\0F");
+                    digest.update(hash);
+                    digest.update(execute.to_be_bytes());
+                }
+                Item::Link(target) => {
+                    digest.update(b"\0L");
+                    digest.update(target.as_bytes());
+                    digest.update([0]);
+                }
+            }
+        }
+        lithium_protocol::ContentHash(digest.finalize().into()).to_string()
+    }
+
+    /// Absolute links inside the source must still lead inside the copy after the move.
+    pub fn portable(&self, root: &Path) -> Self {
+        let mut package = self.clone();
+        for (path, item) in &mut package.items {
+            if let Item::Link(target) = item
+                && let Ok(relative) = Path::new(target).strip_prefix(root)
+            {
+                let up = PathBuf::from_iter(path.parent().unwrap().components().map(|_| ".."));
+                *target = up.join(".").join(relative).into_os_string();
+            }
+        }
+        package
+    }
+
+    /// Copy only inventoried entries. A parent replaced with a link during the copy cannot redirect a read.
+    pub fn copy_to(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        let root = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(source)?;
+        let flags = OFlags::CLOEXEC | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        for (path, item) in &self.items {
+            let to = destination.join(path);
+            match item {
+                Item::Directory => fs::DirBuilder::new().mode(0o700).create(to)?,
+                Item::Link(target) => symlink(target, to)?,
+                Item::File { .. } => {
+                    let mut parent = root.try_clone()?;
+                    for part in path.parent().unwrap() {
+                        parent = File::from(openat(&parent, part, flags | OFlags::DIRECTORY, Mode::empty())?);
+                    }
+                    let mut file = File::from(openat(&parent, path.file_name().unwrap(), flags, Mode::empty())?);
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(io::Error::other("The source changed during import."));
+                    }
+                    let mut copy = File::options().create_new(true).write(true).mode(0o600).open(to)?;
+                    io::copy(&mut file, &mut copy)?;
+                    copy.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
+                    copy.sync_all()?;
+                }
+            }
+        }
+        if !self.identical(&Self::read(destination)?) {
+            return Err(io::Error::other("The staged package differs from the reviewed version."));
+        }
+        Ok(())
+    }
+
     pub fn inspect(directory: &File, root: &Path) -> Self {
         let mut package = Self::default();
         if let Err(error) = package.visit(directory, Path::new(""), 0) {

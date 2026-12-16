@@ -229,13 +229,19 @@ Choose a top-level Markdown file for shared instructions. Lithium initially sele
 
 To move the library, move the folder yourself and choose Change folder. If a link redirects the saved path, Lithium stops using it until you choose the new location or restore the original folder. Lithium keeps your choice of instructions by filename. Disconnect forgets the selection and leaves your files alone.
 
-### Preview personal skills
+### Import personal skills
 
-Choose Import personal skills in Agent configuration, even before choosing a folder. Locations lists the personal skill directories on this machine. Open a skill to see each native path, any shared folder and the files that differ between versions. Refresh checks again. Esc goes back. The preview never imports, runs or shares a skill and saves no inventory.
+Choose **Import personal skills** under Agent configuration. Locations lists the personal skill directories on this machine. Open a skill and choose **Compare copies** to see shared folders, identical copies and the files that differ between versions. Refresh checks again. You can inspect skills before choosing a library, even with the providers disabled.
 
-Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. The preview works with providers disabled.
+Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`.
 
-The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. A link inside a skill that leads outside it leaves the comparison incomplete, as does an unreadable file.
+The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. An unreadable file or a link inside a skill that leads outside it blocks import of that copy.
+
+Choose a source version and the installations that should follow library edits. A path shared by two harnesses changes for both. Leave a path clear to keep using its current copy. If no library is connected, choose a new or existing folder. **Review import** shows where the package will go, which originals will move, and which native links will change, including additions under an existing **All skills** selection. Open **Package contents** for the file list. Esc backs out without changing files or registrations.
+
+**Apply import** copies and checks the complete package or reuses a matching library entry. A different entry at the destination blocks the import. If a file or link changed during review, refresh and review again. At each selected native path, Lithium swaps the original for a link without a gap in access. For an existing symbolic link, the original target folder stays in place. New links at standard, unshared paths join **Selected skills** unless the harness already uses **All skills**. Existing registrations and links at shared or custom paths stay manual. Deselecting a skill leaves those links in place.
+
+The review shows each original’s location in a hidden `.lithium-skill-originals/` folder outside the harness search path. A saved relative link works again when returned to its original location. If an import stops, open **Import personal skills** again, select the same folder and review the remaining installations. Use an existing folder if the import already created it. Completed links keep working. An unfinished copy may remain under `skills/.lithium-import-*` and is ignored.
 
 ### Use skills in Lithium and standalone sessions
 

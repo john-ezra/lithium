@@ -4,10 +4,15 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(super) fn create(path: &Path) -> io::Result<()> {
+pub(super) fn check_empty(path: &Path) -> io::Result<()> {
     if path.try_exists()? && fs::read_dir(path)?.next().is_some() {
         return Err(io::Error::other("Choose an empty folder or use the existing library."));
     }
+    Ok(())
+}
+
+pub(super) fn create(path: &Path) -> io::Result<()> {
+    check_empty(path)?;
     fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
     for name in ["skills", "docs"] {
         fs::DirBuilder::new().mode(0o700).create(path.join(name))?;
@@ -120,13 +125,7 @@ pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
     if path.canonicalize()? != path || path.starts_with(home.canonicalize()?) {
         return Err(io::Error::other("The library path now points elsewhere. Choose the folder again."));
     }
-    let mut folder = AgentFolder {
-        unavailable: false,
-        path: path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path"))?.to_owned(),
-        instructions: None,
-        documents: Vec::new(),
-        skills: Vec::new(),
-    };
+    let mut folder = empty(path)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else { continue };
@@ -151,4 +150,14 @@ pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
     folder.documents.sort();
     folder.skills.sort();
     Ok(folder)
+}
+
+pub(super) fn empty(path: &Path) -> io::Result<AgentFolder> {
+    Ok(AgentFolder {
+        unavailable: false,
+        path: path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path"))?.to_owned(),
+        instructions: None,
+        documents: Vec::new(),
+        skills: Vec::new(),
+    })
 }

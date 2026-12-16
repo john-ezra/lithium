@@ -50,7 +50,10 @@ impl AgentSettings {
                 let Some(action) = self.native(page) else { return };
                 Configure::NativeSkills(Box::new(action))
             }
-            Action::Preview(page) => return self.show(page, cx),
+            Action::Preview(page) => {
+                let Some(action) = self.show(page, cx) else { return };
+                Configure::Import(Box::new(action))
+            }
             Action::Refresh => Configure::Status,
             Action::Disconnect => Configure::Disconnect,
             Action::Create | Action::Use => {
@@ -66,6 +69,10 @@ impl AgentSettings {
             }
             Action::Submit => {
                 let Some(input) = self.input.take() else { return };
+                if let Some(preview) = &mut self.preview {
+                    preview.choose_library(input);
+                    return;
+                }
                 if input.creating { Configure::CreateAt(input.path) } else { Configure::Use(input.path) }
             }
             Action::Clear => Configure::Instructions(None),
@@ -135,7 +142,10 @@ impl AgentSettings {
 
     pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize) {
         if let Some(input) = &self.input {
-            let (heading, help) = if input.creating {
+            let (heading, help) = if self.preview.is_some() {
+                let heading = if input.creating { "New library · Use an empty folder" } else { "Existing library" };
+                (heading, "Choose where to import. No files or settings will change until you approve.")
+            } else if input.creating {
                 ("Create a library", "Creates AGENTS.md, skills/ and docs/ in a new or empty folder.")
             } else {
                 ("Use an existing library", "Choose your library folder. Your files stay in place.")
@@ -147,7 +157,7 @@ impl AgentSettings {
             return;
         }
         if let Some(preview) = &self.preview {
-            return preview.lines(app, lines, width);
+            return preview.lines(app, self.status.as_ref(), lines, width);
         }
         if self.pending.is_some() {
             lines.push(Line::Said("Reading configuration…".into()));

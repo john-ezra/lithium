@@ -1,3 +1,4 @@
+mod import;
 mod plan;
 
 use super::{Configuration, Settings, lock, source};

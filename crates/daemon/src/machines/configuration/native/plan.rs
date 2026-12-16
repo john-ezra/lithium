@@ -15,6 +15,18 @@ impl Settings {
         harness: Harness,
         selection: SkillSelection,
     ) -> io::Result<SkillPlan> {
+        self.skill_plan_including(profiles, folder, home, harness, selection, None)
+    }
+
+    pub(super) fn skill_plan_including(
+        &self,
+        profiles: &Profiles,
+        folder: &AgentFolder,
+        home: &Path,
+        harness: Harness,
+        selection: SkillSelection,
+        extra: Option<(&str, &Path)>,
+    ) -> io::Result<SkillPlan> {
         let library = Path::new(&folder.path);
         source::resolve(&folder.path, home)?;
         let index = profiles.discover(harness);
@@ -76,27 +88,10 @@ impl Settings {
                 continue;
             }
             let mut change = || -> io::Result<SkillChange> {
-                let (declared, described) = header(&target)?;
-                let native = declared.as_deref().unwrap_or(name);
-                if native.contains(char::is_control) || name.contains(char::is_control) {
-                    return Err(io::Error::other("Use a printable skill name."));
-                }
-                if harness == Harness::Claude
-                    && (name.eq_ignore_ascii_case("synced") || name.eq_ignore_ascii_case("anthropic-skills"))
-                {
-                    return Err(io::Error::other("Reserved for provider-synchronized skills."));
-                }
-                if harness != Harness::Claude && (!described || native.chars().count() > 64) {
-                    return Err(io::Error::other("Check the name and description in SKILL.md frontmatter."));
-                }
-                if harness == Harness::Antigravity && index.hidden.contains(name) {
-                    return Err(io::Error::other("Excluded by Antigravity’s skills.json."));
-                }
-                if disabled_at(&disabled, &target, &link) {
-                    return Err(io::Error::other("Disabled in Codex settings."));
-                }
+                let package = extra.filter(|(key, _)| name == key).map_or(target.as_path(), |(_, path)| path);
+                let native = index.validate(package, name, &target, &link, &disabled)?;
                 if let Some(other) =
-                    index.entries.iter().find(|e| e.root != target && e.name.eq_ignore_ascii_case(native))
+                    index.entries.iter().find(|e| e.root != target && e.name.eq_ignore_ascii_case(&native))
                 {
                     return Err(io::Error::other(format!("Another skill uses this name at {}", other.path.display())));
                 }
@@ -132,8 +127,42 @@ impl Settings {
 }
 
 impl Discovery {
+    pub(super) fn validate(
+        &self,
+        package: &Path,
+        name: &str,
+        target: &Path,
+        link: &Path,
+        disabled: &[PathBuf],
+    ) -> io::Result<String> {
+        let (declared, described) = header(package)?;
+        let native = declared.as_deref().unwrap_or(name);
+        if native.contains(char::is_control) || name.contains(char::is_control) {
+            return Err(io::Error::other("Use a printable skill name."));
+        }
+        if self.harness == Harness::Claude
+            && (name.eq_ignore_ascii_case("synced") || name.eq_ignore_ascii_case("anthropic-skills"))
+        {
+            return Err(io::Error::other("Reserved for provider-synchronized skills."));
+        }
+        if self.harness != Harness::Claude && (!described || native.chars().count() > 64) {
+            return Err(io::Error::other("Check the name and description in SKILL.md frontmatter."));
+        }
+        if self.harness == Harness::Antigravity && self.hidden.iter().any(|n| n == name) {
+            return Err(io::Error::other("Excluded by Antigravity’s skills.json."));
+        }
+        if disabled_at(disabled, target, link) {
+            return Err(io::Error::other("Disabled in Codex settings."));
+        }
+        Ok(native.to_owned())
+    }
+
     // A shared path can activate another harness on creation or break it on removal.
-    fn shared_paths(&self, paths: &source::NativePaths, destination: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
+    pub(super) fn shared_paths(
+        &self,
+        paths: &source::NativePaths,
+        destination: &Path,
+    ) -> io::Result<BTreeMap<PathBuf, String>> {
         let mut shared = BTreeMap::new();
         if let Some(error) = &self.manifest_error {
             shared.insert(destination.to_owned(), error.clone());
@@ -144,7 +173,7 @@ impl Discovery {
                 shared.insert(destination.to_owned(), format!("Shared search path · {}", other.display()));
                 continue;
             }
-            if !other.try_exists()? || !other.is_dir() {
+            if !other.try_exists()? || !other.is_dir() || other.join("SKILL.md").symlink_metadata().is_ok() {
                 continue;
             }
             for entry in fs::read_dir(other)? {
@@ -167,7 +196,7 @@ fn disabled_at(disabled: &[PathBuf], target: &Path, link: &Path) -> bool {
 }
 
 // Codex can disable a skill by the manifest path in either the profile or the library.
-fn disabled_skills(profile: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn disabled_skills(profile: &Path) -> io::Result<Vec<PathBuf>> {
     #[derive(Deserialize)]
     struct Config {
         skills: Option<Skills>,

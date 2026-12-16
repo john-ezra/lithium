@@ -1,7 +1,7 @@
 mod native;
 mod source;
 
-use super::{Machines, lock};
+use super::{Machines, lock, personal_skills::Profiles};
 use crate::store;
 use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
 use lithium_protocol::machines::MachinesAnswer;
@@ -82,7 +82,11 @@ impl Configuration {
         let mut notices = Vec::new();
         let mut selecting = false;
         let mut skill_preview = None;
+        let mut import_preview = None;
         match action {
+            Configure::Import(request) => {
+                import_preview = settings.import(&Profiles::current()?, *request, self.home.path(), &mut notices)?;
+            }
             Configure::NativeSkills(request) => {
                 skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
             }
@@ -134,13 +138,20 @@ impl Configuration {
             }
             source = Some(folder);
         }
-        if before.source != settings.source {
+        if before.source.is_some() && before.source != settings.source {
             settings.native_skills.clear();
         }
         let native_skills = settings.native_status(source.as_ref(), self.home.path());
         if before != settings {
             self.save(settings)?;
         }
-        Ok(Status { native_skills, skill_preview, default_folder: "~/Documents/Lithium".into(), source, notices })
+        Ok(Status {
+            native_skills,
+            skill_preview,
+            import_preview,
+            default_folder: "~/Documents/Lithium".into(),
+            source,
+            notices,
+        })
     }
 }
