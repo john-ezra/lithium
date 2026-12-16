@@ -90,3 +90,21 @@ fn removing_a_skill_must_not_break_another_harness_that_uses_its_link() {
     assert!(!codex.is_symlink());
     assert!(claude.join("SKILL.md").is_file());
 }
+
+#[test]
+fn a_deselected_skill_stays_out_of_the_harness_when_the_package_returns() {
+    let mut library = Library::new();
+    let mut settings = Settings::default();
+    let plan = library.review(&settings, SkillSelection::All);
+    assert!(settings.install(&plan, false).is_empty());
+    let root = PathBuf::from(&library.folder.path);
+    let package = root.join("skills/review");
+    let link = library.profiles.codex.join("skills/review");
+    assert!(link.join("SKILL.md").is_file());
+    fs::rename(&package, root.join("aside")).unwrap();
+    library.folder = source::inspect(&root, &library.private).unwrap();
+    let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
+    assert!(settings.install(&plan, false).is_empty());
+    fs::rename(root.join("aside"), package).unwrap();
+    assert!(!link.join("SKILL.md").exists());
+}

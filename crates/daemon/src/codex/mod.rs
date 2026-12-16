@@ -380,7 +380,6 @@ impl Server {
         turn: &mut Turn,
         begin: TurnInput<'_>,
         summary: String,
-        instructions: &str,
     ) -> Result<(RequestId, OwedAnswer), TurnFailed> {
         let input = match begin {
             TurnInput::Message(text) => input(text, turn.attachments()).await?,
@@ -406,21 +405,7 @@ impl Server {
         let runs_on = model.as_deref().or(self.model.as_deref());
         let tools = if self.tools { Tools::Attached } else { Tools::Absent };
         let guidance = Guidance { harness: "Codex", model: runs_on, effort: effort.as_deref(), tools };
-        let mut additional_context = additional_context(&guidance);
-        // Older app-servers silently shorten long entries. Keep paragraphs together where possible.
-        let mut rest = instructions;
-        let mut index = 0;
-        while !rest.is_empty() {
-            let end = rest.floor_char_boundary(4000);
-            let split = if end == rest.len() { end } else { rest[..end].rfind('\n').map_or(end, |i| i + 1) };
-            let (chunk, tail) = rest.split_at(split);
-            additional_context.insert(
-                format!("lithium_user_{index:06}"),
-                AdditionalContextEntry { kind: AdditionalContextKind::Application, value: chunk.to_owned() },
-            );
-            rest = tail;
-            index += 1;
-        }
+        let additional_context = additional_context(&guidance);
         let params = TurnStartParams {
             summary,
             thread_id: self.conversation.clone(),
@@ -755,11 +740,6 @@ impl CodexAgent {
     /// `None` if the user interrupts first, letting go of the app-server, which has not read all of the message.
     /// Writing the message counts toward the time Codex has to answer it.
     async fn deliver(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<Option<Delivered>, TurnFailed> {
-        let instructions = if matches!(begin, TurnInput::Compact) {
-            String::new()
-        } else {
-            self.codex.launching.library().await?.guidance
-        };
         let mut kept = self.server.take();
         if let Some(server) = &mut kept
             && server.adapter.written().await.is_none()
@@ -787,16 +767,15 @@ impl CodexAgent {
                     Some(Err(CallFailure::Refused(_) | CallFailure::Unreadable)) => {}
                 }
             }
-            let (started, owed) =
-                match server.start(turn, begin, summary.unwrap_or_else(|| "auto".to_owned()), &instructions).await {
-                    Ok(started) => started,
-                    Err(failed) => {
-                        if reused {
-                            self.server = Some(server);
-                        }
-                        return Err(failed);
+            let (started, owed) = match server.start(turn, begin, summary.unwrap_or_else(|| "auto".to_owned())).await {
+                Ok(started) => started,
+                Err(failed) => {
+                    if reused {
+                        self.server = Some(server);
                     }
-                };
+                    return Err(failed);
+                }
+            };
             let Some(given) = until_interrupted(turn, server.adapter.give(&owed)).await else {
                 return Ok(None);
             };

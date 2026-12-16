@@ -20,6 +20,7 @@ pub enum Page {
 pub(in crate::settings) struct Draft {
     harness: Harness,
     selection: SkillSelection,
+    names: Vec<String>,
     detail: Option<usize>,
 }
 
@@ -47,8 +48,6 @@ pub(super) fn choices(status: &Configuration, lines: &mut Vec<Line>) {
             } else {
                 selected
             }
-        } else if status.providers.contains_key(harness.id()) {
-            "Lithium only".into()
         } else {
             "Unmanaged".into()
         };
@@ -62,7 +61,13 @@ impl AgentSettings {
         if let Page::Open(harness) = page {
             status.skill_preview = None;
             let selection = status.native_skills.get(&harness).map(|s| s.selection.clone()).unwrap_or_default();
-            self.draft = Some(Draft { harness, selection, detail: None });
+            let mut names = status.source.as_ref()?.skills.clone();
+            if let SkillSelection::Selected(selected) = &selection {
+                names.extend(selected.iter().cloned());
+                names.sort();
+                names.dedup();
+            }
+            self.draft = Some(Draft { harness, selection, names, detail: None });
             return None;
         }
         let draft = self.draft.as_mut()?;
@@ -75,7 +80,7 @@ impl AgentSettings {
                 }
             }
             Page::Toggle(i) => {
-                let name = status.source.as_ref()?.skills.get(i)?;
+                let name = draft.names.get(i)?;
                 if let SkillSelection::Selected(names) = &mut draft.selection
                     && !names.remove(name)
                 {
@@ -159,11 +164,6 @@ impl Draft {
         if let Some(SkillPlan { problem: Some(problem), .. }) = current {
             say(lines, problem);
         }
-        if status.providers.contains_key(self.harness.id()) {
-            say(lines, "Turn off Lithium-only delivery for this provider before linking native skills.");
-            lines.push(row(Page::Back, "Back", "Agent configuration", false));
-            return;
-        }
         let all = self.selection == SkillSelection::All;
         lines.push(row(Page::All, "All skills", "Include future skills", all));
         lines.push(row(Page::Selected, "Selected skills", "Only the skills you pick", !all));
@@ -171,11 +171,9 @@ impl Draft {
         if current.is_some() {
             lines.push(row(Page::Stop, "Stop managing", "Leave links in place", false));
         }
-        if let Some(folder) = &status.source
-            && !all
-        {
+        if !all {
             lines.push(Line::Heading("Select skills".into()));
-            for (i, name) in folder.skills.iter().enumerate() {
+            for (i, name) in self.names.iter().enumerate() {
                 let on = self.selection.includes(name);
                 lines.push(row(Page::Toggle(i), &one_line(app, name), if on { "Included" } else { "Excluded" }, on));
             }

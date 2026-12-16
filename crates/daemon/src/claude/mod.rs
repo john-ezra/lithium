@@ -118,7 +118,6 @@ fn runtime_mode(mode: &str) -> Option<RuntimeMode> {
 /// Code's own settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SessionSettings {
-    instructions: String,
     model: Option<String>,
     mode: &'static str,
     effort: Option<String>,
@@ -129,7 +128,7 @@ impl SessionSettings {
     fn of(selection: Selection) -> Self {
         let options::ResolvedOptions { model, effort, fast } =
             options::compile(selection.model.as_deref(), &selection.options);
-        Self { mode: permission_mode(&selection), model, effort, fast, instructions: String::new() }
+        Self { mode: permission_mode(&selection), model, effort, fast }
     }
 
     fn flags(&self) -> Value {
@@ -603,11 +602,7 @@ impl LiveAdapter {
         // An ordinary follow-up keeps a session grant. A fresh choice can narrow it again, even to the mode
         // the query originally started in. Leave a stricter fallback from Claude alone.
         let narrows = has_selection && runtime_mode(self.mode()) > runtime_mode(on.mode);
-        self.on.instructions == on.instructions
-            && self.on.mode == on.mode
-            && (self.mode() != PLAN || on.mode == PLAN)
-            && !narrows
-            && !clears_effort
+        self.on.mode == on.mode && (self.mode() != PLAN || on.mode == PLAN) && !narrows && !clears_effort
     }
 
     fn mode(&self) -> &str {
@@ -891,11 +886,7 @@ impl ClaudeAgent {
         let held_back = if tools.is_some() { Tools::Deferred } else { Tools::Absent };
         // The model and effort can change within the session after these options are sent, so Claude is told of
         // neither.
-        let mut guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools: held_back }.text();
-        if !on.instructions.is_empty() {
-            guidance.push_str("\n\n");
-            guidance.push_str(&on.instructions);
-        }
+        let guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools: held_back }.text();
         let appended = match launch::appended(&setup.arguments, &self.folder)? {
             Some(text) => format!("{guidance}\n\n{text}"),
             None => guidance,
@@ -969,8 +960,7 @@ impl ClaudeAgent {
             prompt = handoff::with_history(history, &prompt);
         }
         let prompt = &prompt;
-        let mut on = SessionSettings::of(turn.selection());
-        on.instructions = self.claude.launching.library().await?.guidance;
+        let on = SessionSettings::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await
         {

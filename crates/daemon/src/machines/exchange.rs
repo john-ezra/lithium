@@ -2,7 +2,6 @@
 //! Each is one attempt, at the member's addresses in order until one answers; one that fails is left to the next time.
 //! Which roster each member was given is known in memory alone, so a daemon started again exchanges with every member.
 
-use super::configuration::{Have, Receipt, Update};
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
@@ -21,19 +20,10 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-/// One JSON object per request. Large copies span multiple authenticated frames.
+/// One JSON object per request. Large messages span multiple authenticated frames.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
-    Configuration {
-        have: Have,
-    },
-    Deliver {
-        update: Update,
-    },
-    Received {
-        receipt: Receipt,
-    },
     Startup {
         enabled: Option<bool>,
     },
@@ -53,13 +43,6 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
-    Configuration {
-        have: Have,
-        update: Option<Update>,
-    },
-    Received {
-        receipt: Receipt,
-    },
     Startup {
         result: Result<bool, String>,
         uses_linger: bool,
@@ -135,13 +118,10 @@ impl Machines {
         async move {
             let Some(mut asked) = asked else { return };
             let mut running = JoinSet::new();
-            let watching = machines.clone().watch_configuration();
-            tokio::pin!(watching);
             loop {
                 tokio::select! {
-                    _=&mut watching => return,
                     due = asked.recv() => match due {
-                        Some(due) => drop(running.spawn(machines.clone().exchange(due.key,due.addresses))),
+                        Some(due) => drop(running.spawn(machines.clone().exchange(due))),
                         None => return,
                     },
                     Some(_) = running.join_next() => {}
@@ -203,26 +183,18 @@ impl Machines {
         }
     }
 
-    pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
+    async fn exchange(self: Arc<Self>, Due { key, addresses }: Due) {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
                 let given = self.give_roster(&key, &mut connection).await;
-                if let Ok(remote) = given {
+                if given.is_ok() {
                     self.identify_link(key, &connection.stream);
-                    if (remote || self.configuration.exchanges_with(key))
-                        && self.share_configuration(key, &mut connection).await.is_err()
-                    {
-                        self.configuration.report(key, Receipt::Unavailable);
-                    }
                 }
                 connection.close().await;
-                given.map(|_| ())
+                given
             }
             Err(unasked) => Err(unasked),
         };
-        if given.is_err() && self.configuration.exchanges_with(key) {
-            self.configuration.report(key, Receipt::Unavailable);
-        }
         if let Err(ExchangeFailure::Failed(error)) = given {
             eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
         }
@@ -252,7 +224,7 @@ impl Machines {
         let mut connection = self.connect(key, addresses).await?;
         let given = match self.exchanges.has_present(key) {
             true => Ok(()),
-            false => self.give_roster(key, &mut connection).await.map(|_| ()),
+            false => self.give_roster(key, &mut connection).await,
         };
         let answered = match given {
             Ok(()) => connection.ask(request).await,
@@ -275,11 +247,10 @@ impl Machines {
         Err(ExchangeFailure::Unanswered)
     }
 
-    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<bool, ExchangeFailure> {
+    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), ExchangeFailure> {
         let roster = self.roster().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
         let failed = |error: String| ExchangeFailure::Failed(io::Error::other(error));
         if let Answer::Roster(members) = connection.ask(&Request::Roster(roster.told_to(key))).await? {
-            let remote = members.configuration;
             self.take(*key, members).map_err(failed)?;
             // Removed machines can still exchange removal notices. Only send credentials once
             // both sides have exchanged membership, including any removal of this machine.
@@ -287,33 +258,6 @@ impl Machines {
                 && let Answer::Linear(other) = connection.ask(&Request::Linear(shared)).await?
             {
                 self.linear_for(key, Some(other)).map_err(failed)?;
-            }
-            return Ok(remote);
-        }
-        Ok(false)
-    }
-
-    // Either end can be the source. Exchange fingerprints before sending any files, even when only
-    // the recipient can dial. An older daemon answers Unknown and never sees a bundle.
-    async fn share_configuration(
-        self: &Arc<Self>,
-        key: PublicKey,
-        connection: &mut Connection,
-    ) -> Result<(), ExchangeFailure> {
-        let failed = |error: String| ExchangeFailure::Failed(io::Error::other(error));
-        let have = self.have(key).await.map_err(failed)?;
-        let answer = connection.ask(&Request::Configuration { have }).await?;
-        if matches!(answer, Answer::Unknown) {
-            self.configuration.report(key, Receipt::Unsupported);
-        }
-        if let Answer::Configuration { have, update } = answer {
-            if let Some(update) = update {
-                let receipt = self.receive_configuration(key, update).await;
-                connection.ask(&Request::Received { receipt }).await?;
-            } else if let Some(update) = self.offer(key, have).await.map_err(failed)?
-                && let Answer::Received { receipt } = connection.ask(&Request::Deliver { update }).await?
-            {
-                self.configuration.report(key, receipt);
             }
         }
         Ok(())
@@ -341,13 +285,13 @@ impl Machines {
 
     pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
-        let mut within = ANSWERED_WITHIN;
         loop {
-            let request = match tokio::time::timeout(within, receive::<Request>(&mut stream, &mut transport)).await {
-                Ok(Ok(Some(request))) => Some(request),
-                Ok(Ok(None)) => None,
-                Ok(Err(_)) | Err(_) => return,
-            };
+            let request =
+                match tokio::time::timeout(ANSWERED_WITHIN, receive::<Request>(&mut stream, &mut transport)).await {
+                    Ok(Ok(Some(request))) => Some(request),
+                    Ok(Ok(None)) => None,
+                    Ok(Err(_)) | Err(_) => return,
+                };
             if matches!(request, Some(Request::Release { .. } | Request::Startup { .. } | Request::SetKind { .. })) {
                 let allowed = self.roster().is_ok_and(|roster| {
                     roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
@@ -357,17 +301,6 @@ impl Machines {
                 }
             }
             let answered = match request {
-                Some(Request::Configuration { have }) => {
-                    let Ok(local) = self.have(caller).await else { return };
-                    self.offer(caller, have).await.map(|update| Answer::Configuration { have: local, update })
-                }
-                Some(Request::Deliver { update }) => {
-                    Ok(Answer::Received { receipt: self.receive_configuration(caller, update).await })
-                }
-                Some(Request::Received { receipt }) => {
-                    self.configuration.report(caller, receipt);
-                    Ok(Answer::Received { receipt })
-                }
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
                 }
@@ -392,12 +325,7 @@ impl Machines {
                     return;
                 }
             };
-            within = if matches!(answer, Answer::Configuration { .. }) {
-                std::time::Duration::from_secs(180)
-            } else {
-                ANSWERED_WITHIN
-            };
-            if !matches!(tokio::time::timeout(within, send(&mut stream, &mut transport, &answer)).await, Ok(Ok(()))) {
+            if send(&mut stream, &mut transport, &answer).await.is_err() {
                 return;
             }
         }
@@ -405,12 +333,7 @@ impl Machines {
 
     /// To a machine removed here, answers its own entry alone and takes nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
-        let roster = self.take(caller, members)?;
-        let mut answer = roster.told_to(&caller);
-        if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
-            answer.configuration = self.configuration.exchanges_with(caller);
-        }
-        Ok(answer)
+        Ok(self.take(caller, members)?.told_to(&caller))
     }
 }
 
@@ -427,7 +350,6 @@ impl Connection {
         };
         // Checking can make two GitHub requests. Installing also downloads the archive.
         let within = match request {
-            Request::Configuration { .. } | Request::Deliver { .. } => std::time::Duration::from_secs(180),
             Request::Release { action: ReleaseAction::Install { .. } } => std::time::Duration::from_secs(600),
             Request::Release { action: ReleaseAction::Check } => std::time::Duration::from_secs(90),
             _ => ANSWERED_WITHIN,

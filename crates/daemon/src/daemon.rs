@@ -247,9 +247,6 @@ impl Daemon {
         let list = ListSender::new(LIST_BACKLOG);
         let endpoint = agents.linear_endpoint().unwrap_or(linear::ENDPOINT);
         let machines = Arc::new(Machines::new(&store, list.clone(), endpoint).with_threads(&table));
-        for (kind, _, setup) in agents.providers() {
-            setup.configure(kind, machines.configuration.clone());
-        }
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
         let remembered = Remembered::open(&store, list.clone());

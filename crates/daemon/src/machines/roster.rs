@@ -200,8 +200,6 @@ pub(super) struct Roster {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Shared {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub configuration: bool,
     members: Vec<Entry>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     notice: BTreeSet<[u8; 32]>,

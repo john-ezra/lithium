@@ -42,9 +42,7 @@ fn scan<'a>(home: &'a Path, codex: &Path, claude: &Path, discovery: Option<Disco
     scan.collection("codex", &codex.join("skills"), &[]);
     scan.collection("codex", &home.join(".agents/skills"), &[]);
     scan.collection("claude", &claude.join("skills"), &[]);
-    if scan.discovery.as_ref().is_none_or(|d| d.library.is_none() || d.harness.id() == "antigravity") {
-        scan.antigravity(&gemini);
-    }
+    scan.antigravity(&gemini);
     scan
 }
 

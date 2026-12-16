@@ -336,7 +336,6 @@ pub struct AntigravityAgent {
 }
 
 struct Connection {
-    instructions: String,
     adapter: Adapter,
     calls: Calls,
     session: String,
@@ -541,12 +540,8 @@ const TOOL_SERVER: &str = "lithium";
 /// All of Lithium's guidance goes in the session's prompt, where it stays through a compaction; T3 Code adds only how
 /// to link pull requests there and sends the rest with the user's message. It names no model: the prompt is set as the
 /// session opens, and the user may change the model after.
-fn appending(tools: Tools, instructions: &str) -> Meta {
-    let mut guidance = Guidance { harness: "Antigravity", model: None, effort: None, tools }.text();
-    if !instructions.is_empty() {
-        guidance.push_str("\n\n");
-        guidance.push_str(instructions);
-    }
+fn appending(tools: Tools) -> Meta {
+    let guidance = Guidance { harness: "Antigravity", model: None, effort: None, tools }.text();
     Meta::from_iter([("antigravity".to_owned(), serde_json::json!({"systemPrompt": {"append": guidance}}))])
 }
 
@@ -597,8 +592,7 @@ impl AntigravityAgent {
     /// session if there is one. The prompt is written whole once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64), TurnFailed> {
         let selection = turn.selection();
-        let instructions = self.antigravity.launching.library().await?.guidance;
-        if let Some(mut connection) = self.connection.take().filter(|c| c.instructions == instructions) {
+        if let Some(mut connection) = self.connection.take() {
             match connection.choose(&selection, turn).await {
                 Ok(()) => {
                     if let Err(failed) = turn.handing_over() {
@@ -621,7 +615,7 @@ impl AntigravityAgent {
                 }
             }
         }
-        let mut connection = self.connect(turn, instructions).await?;
+        let mut connection = self.connect(turn).await?;
         if let Err(unanswered) = connection.choose(&selection, turn).await {
             return Err(Self::unanswered(&mut connection, unanswered, UNCHOSEN).await);
         }
@@ -632,7 +626,7 @@ impl AntigravityAgent {
         }
     }
 
-    async fn connect(&mut self, turn: &mut Turn, instructions: String) -> Result<Connection, TurnFailed> {
+    async fn connect(&mut self, turn: &mut Turn) -> Result<Connection, TurnFailed> {
         let would_not_start = |error: io::Error| TurnFailed(format!("Antigravity would not start: {error}"));
         let issued = self.antigravity.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
@@ -643,7 +637,6 @@ impl AntigravityAgent {
             .await
             .map_err(would_not_start)?;
         let mut connection = Connection {
-            instructions,
             adapter,
             calls: Calls::default(),
             session: String::new(),
@@ -671,10 +664,7 @@ impl AntigravityAgent {
         connection.prompts = agreed.prompts;
         connection.steers = agreed.steers;
         // An `agy` that adds nothing to a session's prompt is told nothing of Lithium.
-        if !agreed.appends && !connection.instructions.is_empty() {
-            return Err(TurnFailed("This Antigravity version cannot load agent configuration. Update it or turn off sharing for Antigravity.".into()));
-        }
-        let appended = agreed.appends.then(|| appending(tools, &connection.instructions));
+        let appended = agreed.appends.then(|| appending(tools));
         let Some(session) = self.session.clone() else {
             let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers).meta(appended);
             let opened = match connection.call("session/new", params, turn).await {

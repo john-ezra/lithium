@@ -1,44 +1,29 @@
-mod bundle;
 mod native;
-mod sharing;
-pub(super) use sharing::{Have, Receipt, Update};
-mod session;
 mod source;
-pub(crate) use session::Library;
 
-use super::{Machines, lock, noise::PublicKey, roster::Roster};
+use super::{Machines, lock};
 use crate::store;
 use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
 use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{Home, encode};
 use serde::{Deserialize, Serialize};
-use sharing::{Destination, Replica};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub(crate) struct Configuration {
+pub(super) struct Configuration {
     file: PathBuf,
     home: Home,
     writing: Mutex<()>,
-    progress: Mutex<BTreeMap<PublicKey, String>>,
-    watching: tokio::sync::watch::Sender<bool>,
     native_active: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Settings {
     #[serde(default)]
-    providers: lithium_protocol::configuration::Providers,
-    #[serde(default)]
-    enabled: std::collections::BTreeSet<String>,
-    #[serde(default)]
-    destinations: BTreeMap<PublicKey, Destination>,
-    #[serde(default)]
     native_skills: BTreeMap<Harness, native::Managed>,
-    replica: Option<Replica>,
     source: Option<PathBuf>,
     instructions: Option<String>,
 }
@@ -51,16 +36,10 @@ enum Saved {
 impl Machines {
     pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<MachinesAnswer, String> {
         let machines = self.clone();
-        let (status, changed) = tokio::task::spawn_blocking(move || {
-            let _guard = lock(&machines.writing);
-            let roster = machines.roster()?;
-            machines.configuration.apply(action, &roster).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|_| "Agent configuration interrupted")??;
-        if changed || status.received_from.is_some() || status.destinations.iter().any(|d| d.enabled) {
-            self.configuration_changed();
-        }
+        let status = tokio::task::spawn_blocking(move || machines.configuration.apply(action))
+            .await
+            .map_err(|_| "Agent configuration interrupted")?
+            .map_err(|e| e.to_string())?;
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
         Ok(MachinesAnswer::Configuration { status: Box::new(status) })
     }
@@ -72,8 +51,6 @@ impl Configuration {
             file: home.userdata().join("agent-configuration.json"),
             home: home.clone(),
             writing: Mutex::new(()),
-            progress: Mutex::default(),
-            watching: tokio::sync::watch::channel(false).0,
             native_active: tokio::sync::watch::channel(false).0,
         }
     }
@@ -92,49 +69,23 @@ impl Configuration {
     }
 
     fn save(&self, settings: Settings) -> io::Result<()> {
-        let watching = settings.sharing();
         let active = !settings.native_skills.is_empty();
         store::replace(&self.file, &encode(&Saved::V1(settings)))?;
-        self.watching.send_replace(watching);
         self.native_active.send_replace(active);
         Ok(())
     }
 
-    fn apply(&self, action: Configure, roster: &Roster) -> io::Result<(Status, bool)> {
+    fn apply(&self, action: Configure) -> io::Result<Status> {
         let _guard = lock(&self.writing);
         let before = self.read()?;
         let mut settings = before.clone();
         let mut notices = Vec::new();
         let mut selecting = false;
-        if before.replica.is_some() && !matches!(action, Configure::Status) {
-            return Err(io::Error::other("Edit the configuration on its source machine."));
-        }
         let mut skill_preview = None;
-        let mut check_delivery = None;
         match action {
             Configure::NativeSkills(request) => {
                 skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
             }
-            Configure::Share { machine, enabled } => {
-                let (entry, local) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
-                if enabled && (local.off || settings.enabled.is_empty()) {
-                    return Err(io::Error::other("Turn on the machine and at least one provider first."));
-                }
-                let destination = settings.destinations.entry(entry.key).or_default();
-                destination.enabled = enabled;
-                destination.paused = false;
-            }
-            Configure::MachineSkill { machine, name, enabled } => {
-                let (entry, _) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
-                let excluded = &mut settings.destinations.entry(entry.key).or_default().excluded;
-                if enabled {
-                    excluded.remove(&name);
-                } else {
-                    excluded.insert(name);
-                }
-            }
-            // Previous interfaces cannot ask where the library should be created.
-            Configure::Create => return Err(io::Error::other("Update Lithium to choose a library folder.")),
             Configure::CreateAt(input) => {
                 let path = source::resolve(&input, self.home.path())?;
                 source::create(&path)?;
@@ -146,27 +97,6 @@ impl Configuration {
                 selecting = true;
             }
             Configure::Instructions(name) => settings.instructions = name,
-            Configure::Provider { provider, enabled } => {
-                if enabled {
-                    check_delivery = Some(provider.clone());
-                    settings.enabled.insert(provider.clone());
-                    settings.providers.entry(provider).or_default();
-                } else {
-                    settings.enabled.remove(&provider);
-                }
-            }
-            Configure::Skill { provider, name, enabled } => {
-                let excluded = settings
-                    .providers
-                    .get_mut(&provider)
-                    .ok_or_else(|| io::Error::other("Enable this provider first."))?;
-                if enabled {
-                    excluded.remove(&name);
-                    check_delivery = Some(provider);
-                } else {
-                    excluded.insert(name);
-                }
-            }
             Configure::Disconnect => settings = Settings::default(),
             Configure::Status => {}
         }
@@ -205,49 +135,12 @@ impl Configuration {
             source = Some(folder);
         }
         if before.source != settings.source {
-            settings.enabled.clear();
             settings.native_skills.clear();
-            for destination in settings.destinations.values_mut() {
-                if destination.enabled {
-                    destination.enabled = false;
-                    destination.paused = true;
-                }
-            }
         }
-        if let Some(provider) = check_delivery
-            && settings.enabled.contains(&provider)
-        {
-            settings.check_legacy_skills(&provider, source.as_ref())?;
-        }
-        let changed = before != settings;
-        if changed {
-            self.save(settings.clone())?;
-            lock(&self.progress).clear();
-        }
-        let received_from = settings.replica.as_ref().map(|r| {
-            roster
-                .of(&r.from)
-                .and_then(|m| m.here.as_ref())
-                .map(|local| local.name.clone())
-                .unwrap_or_else(|| "former member".into())
-        });
-        if settings.replica.is_some() && !settings.unchanged().unwrap_or(false) {
-            notices
-                .push("Local changes. Move this folder aside to keep your edits and refresh from the source.".into());
-        }
-        let destinations = self.destinations(&settings, roster);
         let native_skills = settings.native_status(source.as_ref(), self.home.path());
-        let status = Status {
-            native_skills,
-            skill_preview,
-            default_folder: "~/Documents/Lithium".into(),
-            source,
-            providers: settings.providers(),
-            legacy_providers: settings.providers.keys().cloned().collect(),
-            notices,
-            destinations,
-            received_from,
-        };
-        Ok((status, changed))
+        if before != settings {
+            self.save(settings)?;
+        }
+        Ok(Status { native_skills, skill_preview, default_folder: "~/Documents/Lithium".into(), source, notices })
     }
 }

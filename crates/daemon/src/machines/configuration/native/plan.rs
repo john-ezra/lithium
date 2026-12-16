@@ -1,46 +1,12 @@
 use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, source};
 use crate::machines::personal_skills::{Discovery, header};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 impl Settings {
-    // A stopped integration leaves native links in place. Reject overlapping delivery at
-    // configuration time so neither the composer nor a turn has to scan for duplicates.
-    pub(in crate::machines::configuration) fn check_legacy_skills(
-        &self,
-        provider: &str,
-        folder: Option<&AgentFolder>,
-    ) -> io::Result<()> {
-        let Some(harness) = Harness::ALL.into_iter().find(|h| h.id() == provider) else { return Ok(()) };
-        if self.native_skills.contains_key(&harness) {
-            return Err(io::Error::other("This harness already uses native skills."));
-        }
-        let Some(folder) = folder.filter(|f| !f.skills.is_empty()) else { return Ok(()) };
-        let profiles = Profiles::current()?;
-        let directory = Path::new(&folder.path).join("skills");
-        let index = profiles.discover(harness, Some(&directory));
-        let disabled = if harness == Harness::Codex && !index.entries.is_empty() {
-            disabled_skills(&profiles.codex)?
-        } else {
-            Vec::new()
-        };
-        for entry in index.entries {
-            if let Some(name) = entry.root.file_name().and_then(|n| n.to_str())
-                && !self.providers[provider].contains(name)
-                && !disabled_at(&disabled, &entry.root, &entry.path)
-            {
-                return Err(io::Error::other(format!(
-                    "Already available at {}. Keep native delivery or withdraw the link before switching back.",
-                    entry.path.display()
-                )));
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn skill_plan(
         &self,
         profiles: &Profiles,
@@ -49,12 +15,9 @@ impl Settings {
         harness: Harness,
         selection: SkillSelection,
     ) -> io::Result<SkillPlan> {
-        if self.enabled.contains(harness.id()) {
-            return Err(io::Error::other("Turn off Lithium-only delivery for this harness before linking skills."));
-        }
         let library = Path::new(&folder.path);
         source::resolve(&folder.path, home)?;
-        let index = profiles.discover(harness, None);
+        let index = profiles.discover(harness);
         let destination = source::projected(&index.destination)?;
         if destination.try_exists()? && !destination.is_dir() {
             return Err(io::Error::other(format!("Expected a skill folder at {}", destination.display())));
@@ -82,7 +45,20 @@ impl Settings {
         let disabled = if harness == Harness::Codex { disabled_skills(&profiles.codex)? } else { Vec::new() };
         let mut changes = BTreeMap::new();
         let mut names = BTreeMap::<String, Vec<String>>::new();
-        for name in &folder.skills {
+        // An owned link can outlive a temporarily missing package. Deselecting it must
+        // still withdraw the link before a restored package becomes visible again.
+        let mut packages: BTreeSet<_> = folder.skills.iter().collect();
+        if let Some(managed) = managed {
+            packages.extend(managed.links.keys());
+        }
+        if let SkillSelection::Selected(selected) = &selection {
+            packages.extend(selected);
+        }
+        for name in packages {
+            if selection.includes(name) && folder.skills.binary_search(name).is_err() {
+                changes.insert(name.clone(), SkillChange::Blocked("Missing from the library.".into()));
+                continue;
+            }
             let target = skills.join(name);
             let owned = managed.is_some_and(|s| s.owns(name, &target));
             let link = destination.join(name);
@@ -148,13 +124,6 @@ impl Settings {
         for group in names.into_values().filter(|g| g.len() > 1) {
             for name in group {
                 changes.insert(name, SkillChange::Blocked("More than one selected package declares this name.".into()));
-            }
-        }
-        if let SkillSelection::Selected(selected) = &selection {
-            for name in selected {
-                if !folder.skills.contains(name) {
-                    changes.insert(name.clone(), SkillChange::Blocked("Missing from the library.".into()));
-                }
             }
         }
         let destination = destination.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 harness path."))?.to_owned();

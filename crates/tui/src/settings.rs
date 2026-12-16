@@ -388,7 +388,6 @@ impl Settings {
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
         self.configuration.input = None;
-        self.configuration.filter = None;
         self.configuration.preview = None;
         self.configuration.draft = None;
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
@@ -471,10 +470,6 @@ impl Settings {
         let by = match () {
             () if back => return Some(SettingsChoice::Close),
             () if key.matches("escape") => {
-                if let Some(provider) = self.configuration.filter.take() {
-                    self.cursor = Some(Act::Configure(ConfigAction::Filter(provider)));
-                    return None;
-                }
                 if let Some(project) = self.homing.take() {
                     self.cursor = Some(Act::Home(project));
                     return None;
