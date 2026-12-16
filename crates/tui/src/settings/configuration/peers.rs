@@ -119,7 +119,8 @@ pub(super) fn lines(
             LibraryItemState::Present => {}
             LibraryItemState::Missing => {
                 lines.push(Line::Heading(format!("Missing here · {name}")));
-                lines.push(choice(Action::Restore(i, None), "Restore", "Only on this machine", false));
+                let detail = if editable { "Resume peer updates" } else { "Only on this machine" };
+                lines.push(choice(Action::Restore(i, None), "Restore", detail, false));
                 if editable {
                     lines.push(choice(Action::Delete(Some(i)), "Confirm deletion", "Remove from group", false));
                 }
