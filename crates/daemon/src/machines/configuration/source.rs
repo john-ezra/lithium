@@ -25,10 +25,22 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other("Use an absolute path or start with ~/"));
     }
+    let resolved = projected(&path)?;
+    let home = home.canonicalize()?;
+    if resolved.starts_with(&home)
+        || home.starts_with(resolved.join("docs"))
+        || home.starts_with(resolved.join("skills"))
+    {
+        return Err(io::Error::other("Keep the library and Lithium’s private data separate."));
+    }
+    Ok(resolved)
+}
+
+pub(super) fn projected(path: &Path) -> io::Result<PathBuf> {
     // Resolve existing parents before creating anything. A link can lead back into disposable application data.
-    let mut ancestor = path.as_path();
-    while !ancestor.try_exists()? {
-        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
+    let ancestor = existing_parent(path)?;
+    if ancestor != path && !ancestor.metadata()?.is_dir() {
+        return Err(io::Error::other("A file is in the way of this folder."));
     }
     let suffix = path.strip_prefix(ancestor).unwrap();
     if suffix.components().any(|part| part == std::path::Component::ParentDir) {
@@ -38,14 +50,15 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     if ancestor != path {
         resolved.push(suffix);
     }
-    let home = home.canonicalize()?;
-    if resolved.starts_with(&home)
-        || home.starts_with(resolved.join("docs"))
-        || home.starts_with(resolved.join("skills"))
-    {
-        return Err(io::Error::other("Keep the library and Lithium’s private data separate."));
-    }
     Ok(resolved)
+}
+
+pub(super) fn existing_parent(path: &Path) -> io::Result<&Path> {
+    let mut ancestor = path;
+    while ancestor.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
+    }
+    Ok(ancestor)
 }
 
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {

@@ -1,7 +1,8 @@
+mod native;
 mod preview;
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
 use crate::fit::{one_line, shown_reason, wrapped};
-use lithium_client::data::{Configuration, Configure};
+use lithium_client::data::{Configuration, Configure, Harness};
 use lithium_client::response::machines::MachinesResponse;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::prelude::App;
@@ -16,6 +17,7 @@ pub enum Filter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Preview(preview::Page),
+    Native(native::Page),
     Share(usize),
     Provider(&'static str),
     Filter(Filter),
@@ -39,6 +41,7 @@ pub(super) struct FolderInput {
 
 #[derive(Default)]
 pub struct AgentSettings {
+    pub(super) draft: Option<native::Draft>,
     pub(super) preview: Option<preview::Preview>,
     pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
@@ -55,6 +58,10 @@ impl AgentSettings {
         self.error = None;
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
+            Action::Native(page) => {
+                let Some(action) = self.native(page) else { return };
+                Configure::NativeSkills(Box::new(action))
+            }
             Action::Preview(page) => return self.show(page, cx),
             Action::Back => {
                 self.filter = None;
@@ -194,6 +201,9 @@ impl AgentSettings {
             }
             return;
         };
+        if let Some(draft) = &self.draft {
+            return draft.lines(app, status, lines, width);
+        }
         for notice in &status.notices {
             lines.extend(wrapped(app, &one_line(app, notice), width).into_iter().map(Line::Said));
         }
@@ -297,18 +307,22 @@ impl AgentSettings {
         if folder.instructions.is_some() {
             lines.push(choice(Action::Edit, "Edit instructions", "Open in editor", false));
         }
-        lines.push(Line::Heading("Use in Lithium sessions".into()));
-        lines.push(Line::Said("Share instructions and skill descriptions with selected providers.".into()));
-        for provider in ["claude", "codex", "antigravity"] {
-            let name = super::provider_name(provider);
-            let enabled = status.providers.get(provider);
-            lines.push(choice(
-                Action::Provider(provider),
-                name,
-                if enabled.is_some() { "On" } else { "Off" },
-                enabled.is_some(),
-            ));
-            if let Some(excluded) = enabled {
+        native::choices(status, lines);
+        let mut legacy = Harness::ALL
+            .into_iter()
+            .filter(|h| status.legacy_providers.contains(h.id()) && !status.native_skills.contains_key(h))
+            .peekable();
+        if legacy.peek().is_some() {
+            lines.push(Line::Heading("Lithium-only delivery".into()));
+            lines.push(Line::Said("Share instructions and skill descriptions with selected providers.".into()));
+            for harness in legacy {
+                let provider = harness.id();
+                let name = super::provider_name(provider);
+                let Some(excluded) = status.providers.get(provider) else {
+                    lines.push(choice(Action::Provider(provider), name, "Off", false));
+                    continue;
+                };
+                lines.push(choice(Action::Provider(provider), name, "On · Turn off", true));
                 let count = folder.skills.iter().filter(|s| !excluded.contains(*s)).count();
                 lines.push(choice(
                     Action::Filter(Filter::Provider(provider)),
@@ -318,7 +332,7 @@ impl AgentSettings {
                 ));
             }
         }
-        if !status.destinations.is_empty() {
+        if !status.destinations.is_empty() && !status.providers.is_empty() {
             lines.push(Line::Heading("Linked machines".into()));
             for (i, dest) in status.destinations.iter().enumerate() {
                 lines.push(choice(

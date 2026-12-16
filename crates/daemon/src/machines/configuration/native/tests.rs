@@ -1,0 +1,61 @@
+use super::*;
+use lithium_testing::TestFolder;
+
+struct Library {
+    _temp: TestFolder,
+    profiles: Profiles,
+    private: PathBuf,
+    folder: AgentFolder,
+}
+
+impl Library {
+    fn new() -> Self {
+        let temp = TestFolder::new("native", 0);
+        let home = temp.path().canonicalize().unwrap();
+        let private = home.join(".lithium");
+        fs::create_dir(&private).unwrap();
+        let library = home.join("library");
+        let package = library.join("skills/review");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("SKILL.md"), "---\nname: review\ndescription: Review changes\n---\n").unwrap();
+        let folder = source::inspect(&library, &private).unwrap();
+        let profiles = Profiles { codex: home.join(".codex"), claude: home.join(".claude"), home };
+        Self { _temp: temp, profiles, private, folder }
+    }
+
+    fn review(&self, settings: &Settings, selection: SkillSelection) -> SkillPlan {
+        settings.skill_plan(&self.profiles, &self.folder, &self.private, Harness::Codex, selection).unwrap()
+    }
+}
+
+#[test]
+fn linking_a_skill_cannot_activate_another_harness_through_a_dangling_alias() {
+    for (path, target) in [(".agents/skills", "../.codex/skills"), (".claude/skills/old", "../../.codex/skills/review")]
+    {
+        let library = Library::new();
+        let link = library.profiles.home.join(path);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(target, &link).unwrap();
+        let mut settings = Settings::default();
+        let plan = library.review(&settings, SkillSelection::All);
+        assert!(settings.install(&plan, false).is_empty());
+        assert!(!link.exists(), "{path} now exposes an unselected skill");
+        assert!(matches!(plan.changes["review"], SkillChange::Blocked(_)));
+    }
+}
+
+#[test]
+fn deselection_preserves_a_user_replacement_even_when_it_points_to_the_same_package() {
+    let library = Library::new();
+    let mut settings = Settings::default();
+    let plan = library.review(&settings, SkillSelection::All);
+    assert!(settings.install(&plan, false).is_empty());
+    let path = library.profiles.codex.join("skills/review");
+    let target = fs::read_link(&path).unwrap();
+    let other = path.with_file_name("replacement");
+    symlink(&target, &other).unwrap();
+    fs::rename(other, &path).unwrap();
+    let plan = library.review(&settings, SkillSelection::Selected(Default::default()));
+    assert!(settings.install(&plan, false).is_empty());
+    assert_eq!(fs::read_link(&path).unwrap(), target);
+}

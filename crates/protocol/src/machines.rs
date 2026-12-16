@@ -170,7 +170,7 @@ pub enum MachinesAnswer {
         inventory: crate::configuration::PersonalSkills,
     },
     Configuration {
-        status: Configuration,
+        status: Box<Configuration>,
     },
     Startup {
         enabled: bool,

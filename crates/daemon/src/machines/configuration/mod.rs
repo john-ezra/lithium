@@ -1,4 +1,5 @@
 mod bundle;
+mod native;
 mod sharing;
 pub(super) use sharing::{Have, Receipt, Update};
 mod session;
@@ -7,7 +8,7 @@ pub(crate) use session::Library;
 
 use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::store;
-use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure};
+use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
 use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{Home, encode};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,7 @@ pub(crate) struct Configuration {
     writing: Mutex<()>,
     progress: Mutex<BTreeMap<PublicKey, String>>,
     watching: tokio::sync::watch::Sender<bool>,
+    native_active: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -34,6 +36,8 @@ struct Settings {
     enabled: std::collections::BTreeSet<String>,
     #[serde(default)]
     destinations: BTreeMap<PublicKey, Destination>,
+    #[serde(default)]
+    native_skills: BTreeMap<Harness, native::Managed>,
     replica: Option<Replica>,
     source: Option<PathBuf>,
     instructions: Option<String>,
@@ -58,7 +62,7 @@ impl Machines {
             self.configuration_changed();
         }
         self.list.send(crate::thread::ListChange::ConfigurationChanged);
-        Ok(MachinesAnswer::Configuration { status })
+        Ok(MachinesAnswer::Configuration { status: Box::new(status) })
     }
 }
 
@@ -70,6 +74,7 @@ impl Configuration {
             writing: Mutex::new(()),
             progress: Mutex::default(),
             watching: tokio::sync::watch::channel(false).0,
+            native_active: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -88,8 +93,10 @@ impl Configuration {
 
     fn save(&self, settings: Settings) -> io::Result<()> {
         let watching = settings.sharing();
+        let active = !settings.native_skills.is_empty();
         store::replace(&self.file, &encode(&Saved::V1(settings)))?;
         self.watching.send_replace(watching);
+        self.native_active.send_replace(active);
         Ok(())
     }
 
@@ -102,7 +109,11 @@ impl Configuration {
         if before.replica.is_some() && !matches!(action, Configure::Status) {
             return Err(io::Error::other("Edit the configuration on its source machine."));
         }
+        let mut skill_preview = None;
         match action {
+            Configure::NativeSkills(request) => {
+                skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
+            }
             Configure::Share { machine, enabled } => {
                 let (entry, local) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
                 if enabled && (local.off || settings.enabled.is_empty()) {
@@ -136,6 +147,9 @@ impl Configuration {
             Configure::Instructions(name) => settings.instructions = name,
             Configure::Provider { provider, enabled } => {
                 if enabled {
+                    if settings.native_skills.keys().any(|h| h.id() == provider) {
+                        return Err(io::Error::other("This harness already uses native skills."));
+                    }
                     settings.enabled.insert(provider.clone());
                     settings.providers.entry(provider).or_default();
                 } else {
@@ -192,6 +206,7 @@ impl Configuration {
         }
         if before.source != settings.source {
             settings.enabled.clear();
+            settings.native_skills.clear();
             for destination in settings.destinations.values_mut() {
                 if destination.enabled {
                     destination.enabled = false;
@@ -216,10 +231,14 @@ impl Configuration {
                 .push("Local changes. Move this folder aside to keep your edits and refresh from the source.".into());
         }
         let destinations = self.destinations(&settings, roster);
+        let native_skills = settings.native_status(source.as_ref(), self.home.path());
         let status = Status {
+            native_skills,
+            skill_preview,
             default_folder: "~/Documents/Lithium".into(),
             source,
             providers: settings.providers(),
+            legacy_providers: settings.providers.keys().cloned().collect(),
             notices,
             destinations,
             received_from,

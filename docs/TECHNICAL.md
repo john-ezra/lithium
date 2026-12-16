@@ -235,17 +235,27 @@ To move the library, move the folder yourself and choose Change folder. If a lin
 
 Choose Import personal skills in Agent configuration, even before choosing a folder. Locations lists the personal skill directories on this machine. Open a skill to see each native path, any shared folder and the files that differ between versions. Refresh checks again. Esc goes back. The preview never imports, runs or shares a skill and saves no inventory.
 
-Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. Only the preview checks these locations. It works with providers disabled.
+Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`. The preview works with providers disabled.
 
 The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. A link inside a skill that leads outside it leaves the comparison incomplete, as does an unreadable file.
 
-### Use in Lithium sessions
+### Use skills in Lithium and standalone sessions
 
-Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
+Choose a harness under Native skills. Each starts off. **All skills** includes future additions while the daemon is running and catches up when it starts again. **Selected skills** includes only the packages you pick. Choose Review changes to see the library, the destination and each proposed link. Select a row for details. Escape goes back without applying changes.
+
+Apply changes links each available skill directory into the harness’s own personal skills folder. Antigravity uses `~/.gemini/config/skills`. Open a fresh session to use the native names in the composer. Edits to the library also affect standalone sessions. Each harness still needs its own permissions and any programs a skill requires.
+
+Lithium checks personal skill names and paths for conflicts. It checks Antigravity’s registrations in `skills.json` for shared paths and Codex’s skill exclusions in `config.toml` when linking Codex. A valid existing link stays in place. Review blocked items for a name collision, a disabled skill, an invalid manifest or a shared search path. Resolve the problem and review again. Apply available changes skips blocked items.
+
+To withdraw a link Lithium created, pick Selected skills, leave that skill out and apply the change. Links you created stay in place, so those skills may still be available. **Stop managing** leaves every link in place. Disconnecting the library or removing Lithium also leaves those links and the library intact. Moving the library can break existing links. Check their destinations before reconnecting.
+
+### Existing Lithium-only delivery
+
+If you previously used Lithium-only delivery, you can still choose which skills to include there. Turn it off for a provider before linking native skills for that provider. The old setting applies to all accounts of that provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
 
 At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) and a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
 
-Lithium leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
+Lithium-only delivery leaves project instructions, native skills and standalone CLI settings alone. Excluding a skill removes it from Lithium's list. It does not block the agent from reading files it already has access to or erase information from an existing conversation.
 
 ### Share with linked machines
 
