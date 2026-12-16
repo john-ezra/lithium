@@ -865,6 +865,10 @@ impl CodexAgent {
             Ok(Changed::Done(notice)) => notice,
             Ok(Changed::Started(text)) => {
                 self.server = Some(server);
+                let text = match (turn.ahead(self.history.as_deref()), text) {
+                    (Some(ahead), Some(text)) => Some(handoff::with_history(&ahead, &text)),
+                    (ahead, text) => ahead.or(text),
+                };
                 let begin = text.as_deref().map_or(TurnInput::Resume, TurnInput::Message);
                 return self.run(turn, begin, true).await;
             }
@@ -1559,7 +1563,7 @@ impl Agent for CodexAgent {
             if let Some(command) = goal::command(text).filter(|_| bare) {
                 return self.goal(command, turn).await;
             }
-            let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
+            let carried = turn.ahead(self.history.as_deref()).map(|ahead| handoff::with_history(&ahead, text));
             let text = carried.as_deref().unwrap_or(text);
             let begin = if bare && commands::compacts(text) { TurnInput::Compact } else { TurnInput::Message(text) };
             self.run(turn, begin, false).await
@@ -1594,6 +1598,10 @@ impl Agent for CodexAgent {
                 }
             }
         })
+    }
+
+    fn rest(&mut self) {
+        self.server = self.server.take().filter(|server| !server.commands.running.is_empty() || server.natives.run());
     }
 
     /// Codex drops a conversation's history from any turn on.

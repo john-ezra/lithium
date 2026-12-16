@@ -41,8 +41,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Handoff(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
-                let request::Handoff { thread, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Handoff } };
+                let request::Handoff { thread, send_id, agent } = asked;
+                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Handoff(agent) } };
                 Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::SideChat(asked) => {
@@ -186,25 +186,31 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             // A client may name a thread another client has just deleted.
             ClientMessage::Send(asked) => {
                 let reply = asked.replier(request);
-                let request::Send { thread: id, text, send_id, selection, steer, attachments } = asked;
+                let request::Send { thread: id, text, send_id, agent, selection, steer, attachments } = asked;
                 let Some(thread) = daemon.thread(id) else {
                     return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
                 };
                 // Kept before the message is sent, since the message refers to them.
                 let kept = crate::attachments::keep(daemon.store(), id, attachments).await;
                 let sent = kept.and_then(|kept| {
-                    let (chosen, unattended) = (selection.clone(), false);
-                    let message =
-                        SentMessage { text, send_id, selection: chosen, steer, attachments: kept, unattended };
+                    let message = SentMessage {
+                        text,
+                        send_id,
+                        agent: agent.clone(),
+                        selection: selection.clone(),
+                        steer,
+                        attachments: kept,
+                        unattended: false,
+                    };
                     let sent = crate::delegation::send(daemon, &thread, message, None)?;
                     // A message sent again after a dropped link is answered as before, at the thread as it stands, and
                     // starts nothing.
                     let Some(taken) = sent else { return Ok(thread.at()) };
                     let listed =
                         |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));
-                    let remembered = selection
-                        .as_ref()
-                        .and_then(|selection| daemon.remembered().remember(&thread.runs_on().0, selection));
+                    let on = agent.unwrap_or_else(|| thread.runs_on().0);
+                    let remembered =
+                        selection.as_ref().and_then(|selection| daemon.remembered().remember(&on, selection));
                     let touched = daemon.projects().touch(thread.project());
                     let titling = crate::naming::title_first(daemon, &thread, send_id);
                     Ok(taken.at.and(listed(remembered)).and(listed(touched)).and(titling))

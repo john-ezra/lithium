@@ -385,6 +385,7 @@ impl Client {
 
     pub async fn say_on(&mut self, thread: ThreadId, text: &str, selection: Option<Selection>) -> RequestId {
         self.send(request::Send {
+            agent: None,
             steer: None,
             attachments: Vec::new(),
             thread,

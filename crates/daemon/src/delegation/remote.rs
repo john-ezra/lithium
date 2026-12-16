@@ -322,6 +322,7 @@ pub(crate) async fn delegate(
     let renaming = request::Organize { thread: child.thread.id, change: OrganizeAction::Rename(title.clone()) };
     let _ = far.call(renaming, Some(&mut child)).await.map_err(dropped)?;
     let send = request::Send {
+        agent: None,
         thread: child.thread.id,
         text: prompt,
         send_id: message,

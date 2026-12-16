@@ -832,6 +832,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_tha
         pasted: false,
     };
     let send = |text: &str, steer, attachments| request::Send {
+        agent: None,
         thread: id,
         text: text.to_owned(),
         send_id: SendId::new().unwrap(),
@@ -1668,6 +1669,7 @@ async fn requests_open_after_claude_ends_its_turn_keep_it_open_for_their_answers
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let id = thread.id;
     let send = |text: &str, steer| request::Send {
+        agent: None,
         steer,
         thread: id,
         text: text.to_owned(),
@@ -1716,6 +1718,7 @@ async fn a_recorded_request_of_a_background_agent_between_turns_opens_a_turn_and
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let send = request::Send {
+        agent: None,
         steer: None,
         thread: thread.id,
         text: prompt.clone(),
@@ -2156,6 +2159,7 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let send = |text: &String| request::Send {
+        agent: None,
         steer: None,
         thread: thread.id,
         text: text.clone(),
@@ -3115,7 +3119,9 @@ async fn a_foreground_subagent_the_user_stops_ends_stopped_once_claude_code_says
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         let (text, send_id) = ("Count".to_owned(), SendId::new().unwrap());
         let (steer, attachments, selection) = (None, Vec::new(), None);
-        client.send(request::Send { thread: thread.id, text, send_id, selection, steer, attachments }).await;
+        client
+            .send(request::Send { agent: None, thread: thread.id, text, send_id, selection, steer, attachments })
+            .await;
         client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
 
         let asked = client.send(request::StopSubagent { thread: thread.id, task: thread.tasks[0].id }).await;

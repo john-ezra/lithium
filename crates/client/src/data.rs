@@ -26,7 +26,7 @@ pub use lithium_protocol::{
     ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge,
     PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,
     Question, Remark, RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule,
-    ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Task, TaskStatus, TeamIssues,
+    ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues,
     TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadPlace,
     ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, Writer,
     checks_standing, folded,

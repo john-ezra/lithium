@@ -186,6 +186,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     };
     let found = PullRequestLink { source: LinkSource::Branch, snapshot: Some(read.clone()), ..link.clone() };
     let snapshot = Thread {
+        switching: None,
         pull_requests: vec![link.clone(), watched],
         branch_pull_request: Some(found.clone()),
         watch_wakes: vec![WatchWake { item: ItemId(7), summary: text.clone() }],
@@ -210,10 +211,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Todos,
             ItemKind::Setup,
             ItemKind::Cleared,
+            ItemKind::Switched,
         ]
         .into_iter()
         .zip(0..)
         .map(|(kind, id)| Item {
+            switch: (kind == ItemKind::Switched)
+                .then(|| lithium_protocol::Switch { from: "one".to_owned(), to: "another".to_owned() }),
             id: ItemId(id),
             kind,
             text: text.clone(),
@@ -235,6 +239,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .collect(),
         waiting: vec![
             WaitingMessage {
+                agent: None,
                 id: ItemId(5),
                 text: text.clone(),
                 send_id: Some(send_id),
@@ -244,6 +249,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 unattended: false,
             },
             WaitingMessage {
+                agent: None,
                 id: ItemId(6),
                 text: text.clone(),
                 send_id: None,
@@ -343,6 +349,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         }));
     }
     round_trip(&ClientMessage::Send(request::Send {
+        agent: Some("another".to_owned()),
         thread,
         text: text.clone(),
         send_id,
@@ -353,6 +360,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for selection in &selections {
         let selection = Some(selection.clone());
         round_trip(&ClientMessage::Send(request::Send {
+            agent: None,
             thread,
             text: text.clone(),
             send_id,
@@ -832,6 +840,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     stream_round_trip(&request::Open { thread }, snapshots, Ended::Deleted);
     let events = [
         ThreadEvent::MessageWaiting {
+            agent: Some("another".to_owned()),
             item,
             text: text.clone(),
             send_id: Some(send_id),
@@ -841,6 +850,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             unattended: false,
         },
         ThreadEvent::MessageWaiting {
+            agent: None,
             item,
             text: text.clone(),
             send_id: None,
@@ -855,6 +865,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::WaitingRemoved { item },
         ThreadEvent::Rewound { message: item },
         ThreadEvent::Cleared { item, at: None },
+        ThreadEvent::Switched {
+            item,
+            agent: "another".to_owned(),
+            selection: Some(selections[0].clone()),
+            rewinds: true,
+            at: None,
+        },
         ThreadEvent::WaitingMoved { item, before: Some(ItemId(2)) },
         ThreadEvent::WaitingMoved { item, before: None },
         ThreadEvent::Seen { turn: Some(item) },
@@ -1011,6 +1028,7 @@ fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
 fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items_before_it() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
     let waiting = |item: u64, text: &str| ThreadEvent::MessageWaiting {
+        agent: None,
         item: ItemId(item),
         text: text.to_owned(),
         send_id: None,
@@ -1042,6 +1060,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
     assert_eq!(
         while_first_runs.waiting,
         [WaitingMessage {
+            agent: None,
             id: ItemId(1),
             text: "Second".to_owned(),
             send_id: None,
@@ -1070,6 +1089,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     for event in [
         woke,
         ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(1),
             text: "Second".to_owned(),
             send_id: None,
@@ -1099,6 +1119,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     assert_eq!(
         while_woken.waiting,
         [WaitingMessage {
+            agent: None,
             id: ItemId(1),
             text: "Second".to_owned(),
             send_id: None,
@@ -1162,6 +1183,7 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
     for event in [
         ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(0),
             text: "Same".to_owned(),
             send_id: Some(first),
@@ -1171,6 +1193,7 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             unattended: false,
         },
         ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(1),
             text: "Same".to_owned(),
             send_id: Some(second),
@@ -1180,6 +1203,7 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             unattended: false,
         },
         ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(2),
             text: "Kept before identifiers".to_owned(),
             send_id: None,

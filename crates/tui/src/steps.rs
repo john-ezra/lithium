@@ -310,6 +310,7 @@ fn is_work(item: &Item) -> bool {
             | ItemKind::Interruption
             | ItemKind::Failure
             | ItemKind::Cleared
+            | ItemKind::Switched
     )
 }
 

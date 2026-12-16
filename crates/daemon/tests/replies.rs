@@ -107,9 +107,10 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Open { thread }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),
         request::SideChat { thread, send_id: send_id() }.into(),
-        request::Handoff { thread, send_id: send_id() }.into(),
+        request::Handoff { agent: None, thread, send_id: send_id() }.into(),
         request::MergeFavorites { favorites: Default::default() }.into(),
         request::Send {
+            agent: None,
             thread,
             text: "Hello".to_owned(),
             send_id: send_id(),

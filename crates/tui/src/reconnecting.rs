@@ -570,6 +570,7 @@ impl Client {
 
     async fn exchange(&mut self, thread: ThreadId, text: &str) {
         self.send(request::Send {
+            agent: None,
             steer: None,
             thread,
             text: text.to_owned(),

@@ -658,17 +658,14 @@ impl Dialog for Chooser {
             (_, None) => return,
             (Command::Mode, Some((selection, agent))) => ChooserSubject::Mode { agent, selection },
             (_, Some((selection, agent))) => {
-                let (agents, reported) = match model.shown().and_then(|id| model.thread(id)) {
-                    Some(thread) => (vec![agent.clone()], thread.settings.model.as_deref().map(str::to_owned)),
-                    None if command == Command::Effort || model.unsent().new_thread().handoff.is_some() => {
-                        (vec![agent.clone()], None)
-                    }
-                    None => (
-                        offered.as_ref().map(|offered| offered.offered_to_choose(Some(&agent))).unwrap_or_default(),
-                        None,
-                    ),
+                let effort = command == Command::Effort;
+                let agents = match &offered {
+                    Some(offered) if !effort => offered.offered_to_choose(Some(&agent)),
+                    _ => vec![agent.clone()],
                 };
-                ChooserSubject::Model { agents, agent, selection, reported, effort: command == Command::Effort }
+                let shown = model.shown().and_then(|id| model.thread(id)).filter(|thread| thread.agent == agent);
+                let reported = shown.and_then(|thread| thread.settings.model.as_deref().map(str::to_owned));
+                ChooserSubject::Model { agents, agent, selection, reported, effort }
             }
         };
         let remembered = offered.as_ref().map(|offered| offered.remembered.clone()).unwrap_or_default();
@@ -817,21 +814,16 @@ fn choosing(model: &feature::Model, command: Command) -> Option<(Selection, Stri
     if let Some(offered) = model.offered(model.on())
         && offered.accounts.iter().any(|account| account.id == agent && !account.active())
     {
-        // Let the user redirect an unsent draft explicitly, without silently switching its destination.
-        let new = model.unsent().new_thread();
-        if command == Command::Model
-            && model.shown().is_none()
-            && new.handoff.is_none()
-            && offered.accounts.iter().any(|account| account.active())
-        {
-            let selection = Selection {
-                mode: new.mode.unwrap_or(offered.default_mode),
-                plan: new.plan.unwrap_or(false),
-                ..Selection::default()
-            };
-            return Some((selection, agent));
+        // Let the user redirect an unsent draft or a thread explicitly, without silently switching where it goes.
+        if command != Command::Model || !offered.accounts.iter().any(|account| account.active()) {
+            return None;
         }
-        return None;
+        let new = model.unsent().new_thread();
+        let (mode, plan) = match model.shown() {
+            Some(_) => model.selection().map(|held| (held.mode, held.plan))?,
+            None => (new.mode.unwrap_or(offered.default_mode), new.plan.unwrap_or(false)),
+        };
+        return Some((Selection { mode, plan, ..Selection::default() }, agent));
     }
     Some((model.selection()?, agent))
 }
@@ -848,7 +840,7 @@ fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
 /// The thread shown takes the choice from its next message, or the new thread takes the part chosen.
 fn take(cx: &mut (impl Context + ?Sized), agent: String, selection: Selection, part: Part) {
     if let Some(id) = cx.model().shown() {
-        return cx.daemons().choose(id, selection);
+        return cx.daemons().choose(id, agent, selection);
     }
     let daemons = cx.daemons();
     match part {
@@ -1049,6 +1041,7 @@ mod tests {
         let (item, selection) = (ItemId(2), Some(supervised.clone()));
         for taken in [
             ThreadEvent::MessageWaiting {
+                agent: None,
                 item,
                 text: "First".to_owned(),
                 send_id: Some(send_id),
@@ -1144,6 +1137,7 @@ mod tests {
     #[test]
     fn a_model_chosen_for_the_thread_shown_shows_on_the_page_while_the_chooser_stays_open() {
         let (app, _) = showing(100, 24, Thread { selection: Some(Selection::default()), ..earlier() });
+        app.proxy().send(list(&["test"], PROJECT, Defaults::default())).unwrap();
         settled(&app);
 
         choose_model(&app, "first");
@@ -1154,24 +1148,26 @@ mod tests {
     }
 
     #[test]
-    fn the_model_picker_marks_the_current_model_and_only_asks_the_threads_agent() {
-        let (app, sent) = showing(100, 24, Thread { selection: Some(Selection::default()), ..earlier() });
+    fn a_started_thread_offers_every_agent_and_its_next_message_names_the_one_chosen() {
+        let (app, sent) = showing(100, 30, Thread { selection: Some(Selection::default()), ..earlier() });
         app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
         settled(&app);
-        sent.borrow_mut().clear();
 
         app.press("alt+m");
-        app.proxy().send(models_offered("test", listed(Some("first")))).unwrap();
-        let frame = settled(&app);
+        let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
+        let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
+        for (agent, models) in [("test", listed(Some("first"))), ("other", third)] {
+            app.proxy().send(models_offered(agent, models)).unwrap();
+        }
+        choose_shown(&app, "third");
+        app.type_text("Go on");
+        app.press("enter");
+        settled(&app);
 
-        assert!(frame.lines().any(|line| line.contains("● first")), "{frame}");
-        let asked: Vec<_> = sent
-            .borrow()
-            .iter()
-            .filter(|sent| matches!(sent, ClientMessage::Models(request::Models { .. })))
-            .cloned()
-            .collect();
-        assert_eq!(asked, [ClientMessage::Models(request::Models { agent: "test".to_owned() })]);
+        let sent = sent.borrow();
+        let Some(ClientMessage::Send(request::Send { agent, selection, .. })) = sent.last() else { panic!("not sent") };
+        let model = selection.as_ref().and_then(|selection| selection.model.as_deref());
+        assert_eq!((agent.as_deref(), model), (Some("other"), Some("third")));
     }
 
     #[test]

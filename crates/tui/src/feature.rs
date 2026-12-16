@@ -301,10 +301,10 @@ impl<'a> Model<'a> {
             && self.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
     }
 
-    /// The agent of the thread shown, or the one the new thread would start on.
+    /// The agent the next message of the thread shown would run on, or the one the new thread would start on.
     pub fn agent(&self) -> Option<String> {
         match self.shown {
-            Some(id) => self.thread(id).map(|thread| thread.agent.clone()),
+            Some(id) => self.daemons.agent(id),
             None => self.daemons.new_agent(self.on),
         }
     }

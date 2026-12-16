@@ -74,6 +74,7 @@ mod tests {
             .unwrap();
         for message in [
             event(ThreadEvent::MessageWaiting {
+                agent: None,
                 item: ItemId(2),
                 text: request.text,
                 send_id: Some(request.send_id),

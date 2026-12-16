@@ -546,7 +546,7 @@ fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let thread = model.thread_shown()?;
     let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
     let compacts = at_rest && !thread.items.is_empty();
-    let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
+    let (agent, folder) = (model.agent(), thread.folder.clone());
     let (renames, side_chats) = (true, side_chats(model));
     let handoff = thread.running_turn.is_none()
         && !thread.items.is_empty()

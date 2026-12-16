@@ -53,6 +53,7 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let sent = SentMessage {
             text: message,
             send_id,
+            agent: None,
             selection: None,
             steer: None,
             attachments: Vec::new(),

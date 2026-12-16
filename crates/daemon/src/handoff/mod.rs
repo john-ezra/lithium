@@ -1,11 +1,13 @@
-//! What a fork gives an agent that cannot carry the conversation on natively, as T3 Code's portable handoff does: a
-//! budgeted selection of the conversation from Lithium's own record, never the provider's transcript. Short
+//! What an agent is given of a conversation it did not hold itself, as T3 Code's portable handoff does: of a thread that
+//! went on with it from another agent, or of the one a fork was made from, where it cannot carry that on natively. It is
+//! a budgeted selection of the conversation from Lithium's own record, never the provider's transcript. Short
 //! conversations go whole. Longer ones keep the latest request and reply, the first request, and then as many of the
 //! latest messages as fit; each goes whole or not at all, and those left out are named so that the agent can read them.
 //! A side chat is also given a note, T3 Code's too, that says what it is and what the thread beside it has done since.
 
 use crate::thread::ForkPoint;
-use lithium_protocol::{Item, ItemKind, ThreadId, since_cleared};
+use lithium_protocol::{Item, ItemId, ItemKind, Thread, ThreadId, since_cleared};
+use std::collections::HashSet;
 
 /// T3 Code's default allowance, 16,000 tokens at four bytes each, which is also its ceiling for history it imports.
 const BUDGET: usize = 64_000;
@@ -19,7 +21,67 @@ const LISTED_OMITTED: usize = 20;
 /// The conversation through the turn the fork was made at, from where it last started afresh, as T3 Code hands off
 /// only what follows its latest context boundary.
 pub(crate) fn history(point: &ForkPoint) -> String {
-    let said: Vec<HandoffItem> = since_cleared(&point.items).iter().filter_map(HandoffItem::of).collect();
+    let thread = point.from.thread;
+    let what = format!("Context handoff from thread {}, through the turn this thread was forked at.", thread.0);
+    selected(thread, &what, since_cleared(&point.items))
+}
+
+/// What the thread has said on other agents since the one it is on last answered a message in it, as T3 Code hands a
+/// provider a thread comes back to only what it missed, and one new to the thread all of it. A turn that came to nothing
+/// may never have reached the agent, so what went ahead of its message is given again. `None` where nothing was missed.
+pub(crate) fn owed(thread: &Thread) -> Option<String> {
+    let turns: HashSet<ItemId> = thread.turns.iter().copied().collect();
+    let cleared = thread.items.len() - since_cleared(&thread.items).len();
+    let (mut heard, mut answering, mut seen) = (false, false, cleared);
+    for (at, (item, agent)) in thread.items_by_agent().enumerate().skip(cleared) {
+        if item.kind == ItemKind::Switched {
+            (heard, answering) = (false, false);
+        }
+        if turns.contains(&item.id) {
+            // A turn an agent began by itself was given no message for what it missed to go ahead of.
+            answering = item.kind == ItemKind::UserMessage;
+        }
+        heard |= answering && agent == thread.agent && by_agent(item.kind);
+        if heard {
+            seen = at + 1;
+        }
+    }
+    let missed = &thread.items[seen..];
+    let switched = thread.switching.is_some() || missed.iter().any(|item| item.kind == ItemKind::Switched);
+    if !switched || !missed.iter().any(|item| HandoffItem::of(item).is_some()) {
+        return None;
+    }
+    let covers = match seen > cleared {
+        true => "what was said in it on other agents since you last answered in it",
+        false => "all that was said in it on other agents",
+    };
+    let what = format!("Context handoff in thread {}, covering {covers}.", thread.id.0);
+    Some(selected(thread.id, &what, missed))
+}
+
+fn by_agent(kind: ItemKind) -> bool {
+    match kind {
+        ItemKind::AssistantText
+        | ItemKind::Thinking
+        | ItemKind::ToolCall
+        | ItemKind::PermissionRequest
+        | ItemKind::Question
+        | ItemKind::Compaction
+        | ItemKind::Todos => true,
+        ItemKind::UserMessage
+        | ItemKind::Failure
+        | ItemKind::Interruption
+        | ItemKind::Wake
+        | ItemKind::Notice
+        | ItemKind::Setup
+        | ItemKind::Cleared
+        | ItemKind::Switched => false,
+    }
+}
+
+/// `what` says which of `thread` the `items` are.
+fn selected(thread: ThreadId, what: &str, items: &[Item]) -> String {
+    let said: Vec<HandoffItem> = items.iter().filter_map(HandoffItem::of).collect();
     let mut chosen = vec![false; said.len()];
     let mut room = BUDGET - COVERAGE;
     let mut choose = |at: Option<usize>, chosen: &mut Vec<bool>| {
@@ -43,9 +105,7 @@ pub(crate) fn history(point: &ForkPoint) -> String {
     let kept = said.len() - omitted.len();
     let listed = &omitted[omitted.len().saturating_sub(LISTED_OMITTED)..];
     let mut coverage = format!(
-        "Context handoff from thread {}, through the turn this thread was forked at.\nSelected {kept} intact {}; \
-         omitted {} {}.",
-        point.from.thread.0,
+        "{what}\nSelected {kept} intact {}; omitted {} {}.",
         plural(kept, "item", "items"),
         omitted.len(),
         plural(omitted.len(), "item", "items"),
@@ -59,7 +119,7 @@ pub(crate) fn history(point: &ForkPoint) -> String {
         coverage.push_str(&format!(
             " Recover an omitted item only when the request needs it, with Lithium's thread_read tool, threadId {} \
              and the item's itemId.",
-            point.from.thread.0
+            thread.0
         ));
     }
     coverage.push_str(
@@ -70,7 +130,7 @@ pub(crate) fn history(point: &ForkPoint) -> String {
     std::iter::once(coverage.as_str()).chain(blocks).collect::<Vec<_>>().join("\n\n")
 }
 
-/// The fork's first message as an agent is given it, after what goes ahead of it.
+/// A message as an agent is given it, after what goes ahead of it.
 pub(crate) fn with_history(history: &str, message: &str) -> String {
     format!("{history}\n\nUser message:\n{message}")
 }

@@ -52,6 +52,10 @@ pub trait Agent: Send + 'static {
         Box::pin(std::future::ready(true))
     }
 
+    /// The thread goes on with another agent, and may come back to this one, which keeps what it holds of the
+    /// conversation. One whose program runs nothing in the background lets the program go.
+    fn rest(&mut self) {}
+
     fn rewinds(&self) -> bool {
         false
     }
@@ -313,6 +317,8 @@ pub struct Turn {
     from_user: mpsc::UnboundedReceiver<FromUser>,
     opening: ItemId,
     chose: Option<Selection>,
+    /// What the thread has said on other agents that this one has yet to hear, in words for it.
+    handoff: Option<String>,
     attached: Vec<Attached>,
     set_aside: bool,
     /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
@@ -322,18 +328,19 @@ pub struct Turn {
 /// Kept with the provider's program; dropped, it tells that none runs.
 pub struct Background {
     record: TurnRecord,
+    agent: String,
 }
 
 impl Background {
     /// In place of those told before.
     pub fn tell(&self, commands: Vec<BackgroundCommand>) {
-        self.record.show_commands(commands);
+        self.record.show_commands(&self.agent, commands);
     }
 }
 
 impl Drop for Background {
     fn drop(&mut self) {
-        self.record.end_commands();
+        self.record.end_commands(&self.agent);
     }
 }
 
@@ -413,21 +420,23 @@ impl Turn {
         store: Store,
         account: Account,
         opening: &TurnOpener,
+        handoff: Option<String>,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
         let attached = match opening {
             TurnOpener::Message(message) => attached(&store, &message.attachments),
             TurnOpener::Woke(_) => Vec::new(),
         };
         let (opening, from_user, interrupted, chose) = record.begin(opening)?;
-        let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
+        let (set_aside, todos) = (false, None);
+        let turn = Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos };
         Some((turn, interrupted))
     }
 
     pub(crate) fn left_running(record: TurnRecord, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        let (chose, attached, set_aside, todos) = (None, Vec::new(), false, None);
-        Some(Self { record, store, account, from_user, opening, chose, attached, set_aside, todos })
+        let (chose, handoff, attached, set_aside, todos) = (None, None, Vec::new(), false, None);
+        Some(Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos })
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
@@ -513,6 +522,14 @@ impl Turn {
         self.record.select(selection);
     }
 
+    /// What the agent gives its program ahead of the message: `preface`, a fork's [`Fork::preface`] until the thread has
+    /// a conversation of its own with that program, then what the thread has said on other agents since the program last
+    /// answered in it. The thread gives that again, where it still lacks it, with the next message.
+    pub fn ahead(&self, preface: Option<&str>) -> Option<String> {
+        let parts: Vec<&str> = preface.into_iter().chain(self.handoff.as_deref()).collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
     /// In the order attached.
     pub fn attachments(&self) -> &[Attached] {
         &self.attached
@@ -525,7 +542,7 @@ impl Turn {
 
     /// Usable during this turn and after it.
     pub fn background(&self) -> Background {
-        Background { record: self.record.clone() }
+        Background { record: self.record.clone(), agent: self.record.agent() }
     }
 
     /// Usable during this turn and after it. The thread may name its agent by an account of the provider's.

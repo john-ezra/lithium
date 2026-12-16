@@ -68,6 +68,11 @@ impl Natives {
         self.agents.contains_key(conversation)
     }
 
+    /// Whether any of them still runs.
+    pub(super) fn run(&self) -> bool {
+        self.agents.values().any(|native| native.running)
+    }
+
     pub(super) fn model(&self, conversation: &str) -> Option<String> {
         self.agents.get(conversation)?.model.clone()
     }

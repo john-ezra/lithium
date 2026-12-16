@@ -9,6 +9,7 @@ use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, Source, TerminalActivity,
     TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
+use std::collections::HashMap;
 use std::io;
 use tokio::sync::broadcast;
 
@@ -36,8 +37,8 @@ pub(super) struct Log {
     /// reached the list by then.
     listed: u64,
     activity: Activity,
-    /// What the thread's agent last kept, as its file holds it.
-    kept: Option<String>,
+    /// What each agent the thread has run on last kept, by the agent's name, as its file holds it.
+    kept: HashMap<String, String>,
     /// As its file holds it, conversation set aside or not.
     usage: Usage,
 }
@@ -153,8 +154,8 @@ impl Log {
         self.activity
     }
 
-    pub(super) fn kept(&self) -> Option<&String> {
-        self.kept.as_ref()
+    pub(super) fn kept(&self, agent: &str) -> Option<&String> {
+        self.kept.get(agent)
     }
 
     /// Whether the store has closed, after which the file takes nothing more.
@@ -230,6 +231,7 @@ impl Log {
             )) && thread.activity() != *summary.activity
         };
         if thread.state() != summary.state
+            || thread.agent != summary.agent
             || thread.project != summary.project
             || thread.title() != summary.title
             || thread.head != summary.head
@@ -258,10 +260,10 @@ impl Log {
         self.journal.hand_over(message)
     }
 
-    /// For the agent alone, never told: what it last kept.
+    /// For the agent the thread is on alone, never told: what it last kept.
     pub(super) fn keep(&mut self, kept: &str) {
         self.journal.keep(kept);
-        self.kept = Some(kept.to_owned());
+        self.kept.insert(self.thread.agent.clone(), kept.to_owned());
     }
 
     /// The file keeps each count, and the thread's followers are told what they come to.

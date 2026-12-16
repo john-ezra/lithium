@@ -66,6 +66,7 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
         let text = "Once more".to_owned();
         let sent = client
             .call(request::Send {
+                agent: None,
                 thread: thread.id,
                 text,
                 send_id,

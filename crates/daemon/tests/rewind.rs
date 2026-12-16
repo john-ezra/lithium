@@ -288,7 +288,15 @@ async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent
 
     held.arm();
     let (text, send_id) = ("first".to_owned(), SendId::new().unwrap());
-    let send = request::Send { thread: thread.id, text, send_id, selection: None, steer: None, attachments: vec![] };
+    let send = request::Send {
+        agent: None,
+        thread: thread.id,
+        text,
+        send_id,
+        selection: None,
+        steer: None,
+        attachments: vec![],
+    };
     client.send(send).await;
     held.entered().await;
     client.send(request::Stop { thread: thread.id }).await;

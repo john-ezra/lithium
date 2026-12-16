@@ -1108,6 +1108,7 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
         let id = thread.id;
         let send = |text: &str, steer| request::Send {
+            agent: None,
             attachments: Vec::new(),
             thread: id,
             text: text.to_owned(),

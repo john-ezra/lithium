@@ -131,6 +131,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
             text: task.prompt.clone(),
             send_id: sent,
             // Like a follow-up from the user, it inherits the thread's choice when its turn starts.
+            agent: None,
             selection: None,
             steer: None,
             attachments: Vec::new(),
@@ -269,7 +270,8 @@ fn ended(thread: &Snapshot, sent: SendId) -> Option<Outcome> {
     let opens = |item: &Item| matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake);
     let after = &thread.items[at + 1..];
     let turn = &after[..after.iter().position(opens).unwrap_or(after.len())];
-    Some(match turn.last() {
+    // A switch to another provider right after the turn is no part of it.
+    Some(match turn.iter().rfind(|item| item.kind != ItemKind::Switched) {
         Some(failure) if failure.kind == ItemKind::Failure => match child::holds_stderr(&failure.text) {
             true => Outcome::Failed("The run failed."),
             false => Outcome::FailedWith(failure.text.clone()),

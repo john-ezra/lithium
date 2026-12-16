@@ -49,12 +49,15 @@ pub struct Fork {
     pub send_id: SendId,
 }
 
-/// Starts a fresh conversation in the source thread's workspace, with its agent, choices and links.
-/// Opens the new thread's stream as a start does. The client sends the edited briefing separately.
+/// Starts a fresh conversation in the source thread's workspace, with its links, and its agent and choices unless
+/// `agent` names another. Opens the new thread's stream as a start does. The client sends the edited briefing
+/// separately.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
     pub thread: ThreadId,
     pub send_id: SendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended whole,
@@ -79,12 +82,16 @@ pub struct Group {}
 /// the text, and is answered as taken. A message the daemon cannot keep in the thread's file is not taken, and fails.
 /// `steer` names the item that opened a running turn, steered as by [`SendNow`]. While messages are held, one sent
 /// during a turn is held too, and one sent while none runs is not. A message releases nothing: a client a person types
-/// into follows it with [`Resume`].
+/// into follows it with [`Resume`]. `agent`, which `selection` is then a choice of, may be any the daemon offers; one
+/// other than the thread's waits for a turn of its own, whatever `steer` says, and the thread goes on with that agent
+/// from there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Send {
     pub thread: ThreadId,
     pub text: String,
     pub send_id: SendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -262,6 +262,7 @@ mod tests {
     fn two_turns() -> Thread {
         let mut thread = earlier();
         let item = |id: u64, kind: ItemKind, text: &str| Item {
+            switch: None,
             id: ItemId(id),
             kind,
             text: text.to_owned(),
