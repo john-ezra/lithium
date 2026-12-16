@@ -514,10 +514,10 @@ impl TurnRecord {
     }
 
     /// Those of no tokens say nothing, and are not kept.
-    pub(crate) fn used(&self, mut counts: Vec<Count>) {
+    pub(crate) fn used(&self, provider: &str, mut counts: Vec<Count>) {
         counts.retain(|count| count.tokens.total() > 0);
         if !counts.is_empty() {
-            self.0.peek().log.used(counts);
+            self.0.peek().log.used(provider, counts);
         }
     }
 

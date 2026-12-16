@@ -47,6 +47,7 @@ impl Count {
 pub(crate) struct Used {
     /// Milliseconds since the Unix epoch by the daemon's clock.
     pub at: u64,
+    pub provider: String,
     pub counts: Vec<Count>,
 }
 
@@ -82,10 +83,10 @@ struct Sum {
 pub(crate) struct Usage(BTreeMap<Slot, Sum>);
 
 impl Usage {
-    pub(crate) fn add(&mut self, provider: &str, used: Used) {
+    pub(crate) fn add(&mut self, used: Used) {
         for Count { model, tokens, hour_writes, speed, prompt, cost } in used.counts {
             let above = prices::above(&model, prompt);
-            let (hour, provider, told) = (used.at / HOUR, provider.to_owned(), cost.is_some());
+            let (hour, provider, told) = (used.at / HOUR, used.provider.clone(), cost.is_some());
             let slot = Slot { hour, provider, model, speed, above, told };
             self.sum(slot, Sum { tokens, hour_writes, cost: cost.unwrap_or(0) });
         }
@@ -187,10 +188,10 @@ mod tests {
     }
 
     fn used(store: &Store, counts: [(u64, u64); 2]) -> ThreadId {
-        let stored = store.create("codex", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let stored = store.create("codex_work", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         for (hour, tokens) in counts {
             let counts = vec![Count::of("gpt-6.2-sol", of(tokens))];
-            assert!(stored.journal.used(&Used { at: hour * HOUR + 1, counts }));
+            assert!(stored.journal.used(&Used { at: hour * HOUR + 1, provider: "codex".to_owned(), counts }));
         }
         stored.thread.id
     }
@@ -211,8 +212,9 @@ mod tests {
         }
 
         let kept: Kept = serde_json::from_slice(&fs::read(directory.state().join("usage.json")).unwrap()).unwrap();
-        let totals: Vec<_> = kept.used.iter().map(|KeptUse { slot, sum }| (slot.hour, sum.tokens)).collect();
-        assert_eq!(totals, [(5, of(100)), (6, of(13))]);
+        let of_hour = |KeptUse { slot, sum }: &KeptUse| (slot.hour, slot.provider.clone(), sum.tokens);
+        let totals: Vec<_> = kept.used.iter().map(of_hour).collect();
+        assert_eq!(totals, [(5, "codex".to_owned(), of(100)), (6, "codex".to_owned(), of(13))]);
         let threads: Vec<_> = kept.threads.iter().map(|kept| (kept.hour, kept.threads)).collect();
         assert_eq!(threads, [(6, 2)]);
     }

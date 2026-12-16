@@ -340,12 +340,13 @@ impl Drop for Background {
 /// What the thread's agent used, which its provider may say after the turn, as of a subagent that outlives it.
 pub struct Meter {
     record: TurnRecord,
+    provider: &'static str,
 }
 
 impl Meter {
     /// Added to what was counted before, so nothing may be counted twice.
     pub fn count(&self, counts: Vec<Count>) {
-        self.record.used(counts);
+        self.record.used(self.provider, counts);
     }
 }
 
@@ -527,9 +528,9 @@ impl Turn {
         Background { record: self.record.clone() }
     }
 
-    /// Usable during this turn and after it.
-    pub fn meter(&self) -> Meter {
-        Meter { record: self.record.clone() }
+    /// Usable during this turn and after it. The thread may name its agent by an account of the provider's.
+    pub fn meter(&self, provider: &'static str) -> Meter {
+        Meter { record: self.record.clone(), provider }
     }
 
     pub fn thread(&self) -> ThreadId {

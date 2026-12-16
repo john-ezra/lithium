@@ -265,10 +265,10 @@ impl Log {
     }
 
     /// The file keeps each count, and the thread's followers are told what they come to.
-    pub(super) fn used(&mut self, counts: Vec<Count>) {
-        let used = Used { at: crate::projects::now(), counts };
+    pub(super) fn used(&mut self, provider: &str, counts: Vec<Count>) {
+        let used = Used { at: crate::projects::now(), provider: provider.to_owned(), counts };
         if self.journal.used(&used) {
-            self.usage.add(&self.thread.agent, used);
+            self.usage.add(used);
             self.show(Shown::Usage(self.usage.by_model()));
         }
     }

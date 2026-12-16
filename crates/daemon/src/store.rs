@@ -863,7 +863,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
             Change::Kept(AgentSessionState { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
-            Change::Used(used) => usage.add(&thread.agent, used),
+            Change::Used(used) => usage.add(used),
         }
     }
     if !visited {

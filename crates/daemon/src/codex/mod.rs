@@ -889,7 +889,7 @@ impl CodexAgent {
             return Ok(());
         };
         server.commands.told.get_or_insert_with(|| turn.background());
-        server.meter.get_or_insert_with(|| turn.meter());
+        server.meter.get_or_insert_with(|| turn.meter("codex"));
         let following = Following {
             server,
             turn,

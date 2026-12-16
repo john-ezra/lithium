@@ -839,7 +839,7 @@ impl AntigravityAgent {
                 && (*id == prompt || superseded.contains(id))
                 && let (Some(used), Some(model)) = (translate::used(result), &connection.config.model)
             {
-                turn.meter().count(vec![Count::of(model, used)]);
+                turn.meter("antigravity").count(vec![Count::of(model, used)]);
             }
             match incoming {
                 Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {

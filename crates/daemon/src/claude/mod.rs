@@ -1030,7 +1030,7 @@ impl ClaudeAgent {
             subagents: turn.subagents(),
             account: (turn.account().clone(), provider),
             commands: turn.background(),
-            meter: turn.meter(),
+            meter: turn.meter("claude"),
         };
         let mut kept = LiveAdapter::new(adapter, on, Some(told));
         if self.session.is_some() {
