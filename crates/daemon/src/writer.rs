@@ -194,11 +194,17 @@ mod tests {
         let bin = directory.beside("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let claude = bin.join("claude");
-        let script = concat!(
-            "#!/bin/sh\nfor argument in \"$@\"; do printf '[%s]' \"$argument\" >> \"$0.args\"; done\ncat > /dev/null\n",
-            "echo '[{\"type\":\"system\"},{\"type\":\"result\",\"result\":\"Done.\",",
-            "\"structured_output\":{\"subject\":\"Add the greeting\",\"body\":\"\"}}]'\n",
-        );
+        let script = r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    printf '[%s]' "$1" >> "$0.args"
+    if [ "$1" = --settings ] && [ -f "$2" ]; then
+        cat "$2" > "$0.settings"
+    fi
+    shift
+done
+cat > /dev/null
+echo '[{"type":"system"},{"type":"result","result":"Done.","structured_output":{"subject":"Add the greeting","body":""}}]'
+"#;
         std::fs::write(&claude, script).unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
@@ -226,7 +232,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn claude_writes_under_the_accounts_own_settings() {
+    async fn claude_gets_the_accounts_settings_without_their_contents_in_its_arguments() {
         let directory = TestDirectory::new();
         let arguments = vec!["--settings".to_owned(), "account.json".to_owned()];
         let launching = LaunchSetup::of(crate::accounts::Setup { arguments });
@@ -242,8 +248,8 @@ mod tests {
         writer.write(&bin, &asked).await.unwrap();
 
         let args = std::fs::read_to_string(bin.join("claude.args")).unwrap();
-        let settings = args.split_once("[--settings][").and_then(|(_, rest)| rest.split_once("][--tools]"));
-        let settings: Value = serde_json::from_str(settings.expect("claude is given settings").0).unwrap();
+        assert!(!args.contains("http://127.0.0.1:9"));
+        let settings: Value = serde_json::from_slice(&std::fs::read(bin.join("claude.settings")).unwrap()).unwrap();
         let expected = json!({ "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:9" }, "disableAllHooks": true });
         assert_eq!(settings, expected);
     }

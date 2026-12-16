@@ -5,6 +5,9 @@ use crate::git::Git;
 use crate::git::actions::Scratch;
 use lithium_protocol::Bytes;
 use serde_json::{Value, json};
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,7 +33,9 @@ struct CommandOutput {
 
 async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<Value, String> {
     // Over the account's own, which may name its endpoint or credentials, so that Claude writes as the account does.
-    let mut settings = Value::Object(launch::settings(arguments, &writing.folder)?.unwrap_or_default());
+    let preset = launch::settings(arguments, &writing.folder)?;
+    let custom = preset.is_some();
+    let mut settings = Value::Object(preset.unwrap_or_default());
     settings["disableAllHooks"] = json!(true);
     if writing.options.get("fastMode").is_some_and(|value| value.id == "on") {
         settings["fastMode"] = json!(true);
@@ -43,6 +48,8 @@ async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<V
     let folder = apart.as_ref().map_or(writing.folder.as_path(), |apart| apart.0.as_path());
     let images = image_blocks(&writing).await;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
+    // A preset can contain credentials. Only Lithium's own flags can go on the command line.
+    let settings = if custom { settings_file(&scratch.0, &settings)? } else { settings };
     let mut ran = attempt(git, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
@@ -67,6 +74,15 @@ async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<V
         Some(written) if written.is_object() => Ok(written.clone()),
         _ => Err("Claude returned invalid structured output.".to_owned()),
     }
+}
+
+fn settings_file(scratch: &Path, settings: &str) -> Result<String, String> {
+    let cannot = |error: std::io::Error| format!("the daemon cannot write Claude's private settings file: {error}");
+    let path = std::path::absolute(scratch.join("settings.json")).map_err(cannot)?;
+    let path = path.to_str().ok_or("The temporary path for Claude's settings is not UTF-8.")?;
+    let mut file = File::options().write(true).create_new(true).mode(0o600).open(path).map_err(cannot)?;
+    file.write_all(settings.as_bytes()).map_err(cannot)?;
+    Ok(path.to_owned())
 }
 
 async fn attempt(
@@ -128,7 +144,7 @@ async fn run(
     let file = scratch.join("input");
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
     std::fs::write(&file, input).map_err(cannot)?;
-    let input = std::fs::File::open(&file).map_err(cannot)?;
+    let input = File::open(&file).map_err(cannot)?;
     let ran = git.program("claude", folder, &args, Some(input), &[], WRITING_LIMIT).await?;
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     // A stream of JSON is a message to a line, the result last.
