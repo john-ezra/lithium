@@ -125,7 +125,7 @@ On the laptop, press `Alt+L` and open the desktop's project.
 
 - Start without a project and turn the conversation's folder into one later.
 - Fork from a reply or open a side chat while your agent works.
-- Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, usage limits, and [tokens and estimated cost](docs/TECHNICAL.md#tokens-and-cost), by thread or across all your machines.
+- Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, usage limits, and each thread’s estimated API cost. Use `/usage` to see [tokens and estimated cost](docs/TECHNICAL.md#tokens-and-cost) across all your machines.
 - Arrange a [workspace for each thread](docs/TECHNICAL.md#thread-workspaces). Press `Alt+R` to split, resize or move panes.
 - Run multiple terminals per thread. See what a shell or program reports even while its pane is hidden.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.

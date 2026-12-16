@@ -7,7 +7,7 @@
 //! does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
-use crate::amounts::{dollars, tokens};
+use crate::amounts::dollars;
 use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
@@ -403,26 +403,18 @@ impl Pen<'_> {
     fn usage(&self, thread: &Thread) -> Option<Section> {
         let muted = self.theme.muted;
         let usage = &thread.usage;
-        let cost = usage.iter().filter_map(|used| used.cost).reduce(|held, more| held + more);
-        let total: u64 = usage.iter().map(|used| used.tokens.total()).sum();
-        let priced = match cost {
-            None => UNPRICED,
-            Some(_) if usage.iter().any(|used| used.cost.is_none()) => "part has no price",
-            Some(_) => "API estimate",
-        };
-        let mut head = vec![
-            self.heading("Usage", cost.map(|cost| dollars(cost).fg(muted))),
-            self.muted(&format!("{} tokens · {priced}", tokens(total))),
-        ];
+        let price = |cost: Option<u64>| cost.map_or_else(|| UNPRICED.fg(muted), |cost| dollars(cost).fg(muted));
+        let total = usage.iter().filter_map(|used| used.cost).reduce(|held, more| held + more);
+        let mut head = vec![self.heading("Estimated API cost", Some(price(total)))];
+        if total.is_some() && usage.iter().any(|used| used.cost.is_none()) {
+            head.push(self.muted("part has no price"));
+        }
         // Antigravity does not say what the subagents it runs by itself use.
         if thread.agent == "antigravity" && thread.tasks.iter().any(|task| task.is_native()) {
             head.push(self.muted("subagents not included"));
         }
-        let entry = |used: &ModelUsage| {
-            let cost = used.cost.map_or(UNPRICED.to_owned(), dollars);
-            let right = format!("{} · {cost}", tokens(used.tokens.total()));
-            vec![self.spread(one_line(self.app, &used.model).fg(muted), Some(right.fg(muted)))]
-        };
+        let entry =
+            |used: &ModelUsage| vec![self.spread(one_line(self.app, &used.model).fg(muted), Some(price(used.cost)))];
         let entries = if usage.len() > 1 { usage.iter().map(entry).collect() } else { Vec::new() };
         (!usage.is_empty()).then(|| Section::listed(head, entries, MODELS_MOST))
     }
