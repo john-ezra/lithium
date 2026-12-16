@@ -38,25 +38,40 @@ fn inspect(home: &Path, codex: &Path, claude: &Path) -> PersonalSkills {
     scan(home, codex, claude, None).finish()
 }
 
+fn reserved(home: &Path, codex: &Path, claude: &Path) -> Vec<PathBuf> {
+    let gemini = home.join(".gemini");
+    [
+        codex.join("skills/.system"),
+        codex.join("plugins"),
+        home.join(".agents/plugins"),
+        claude.join("skills/synced"),
+        claude.join("plugins"),
+        gemini.join("config/plugins"),
+        gemini.join("antigravity-cli/plugins"),
+        gemini.join("antigravity-acp/builtin"),
+    ]
+    .into_iter()
+    .map(|path| path.canonicalize().unwrap_or(path))
+    .collect()
+}
+
+impl Profiles {
+    pub fn reserved(&self, path: &Path) -> bool {
+        reserved(&self.home, &self.codex, &self.claude).iter().any(|root| path.starts_with(root))
+    }
+}
+
+pub(super) fn plugin(root: &Path) -> io::Result<bool> {
+    Ok(present(&root.join(".claude-plugin"))? || present(&root.join(".codex-plugin"))?)
+}
+
 fn scan<'a>(home: &'a Path, codex: &Path, claude: &Path, discovery: Option<Discovery>) -> Scan<'a> {
     let gemini = home.join(".gemini");
     let mut scan = Scan {
         home,
         discovery,
         profiles: [codex.join("skills"), claude.join("skills")],
-        excluded: [
-            codex.join("skills/.system"),
-            codex.join("plugins"),
-            home.join(".agents/plugins"),
-            claude.join("skills/synced"),
-            claude.join("plugins"),
-            gemini.join("config/plugins"),
-            gemini.join("antigravity-cli/plugins"),
-            gemini.join("antigravity-acp/builtin"),
-        ]
-        .into_iter()
-        .map(|path| path.canonicalize().unwrap_or(path))
-        .collect(),
+        excluded: reserved(home, codex, claude),
         folders: BTreeMap::new(),
         report: PersonalSkills::default(),
     };
@@ -185,7 +200,7 @@ impl Scan<'_> {
             return Ok(());
         }
         // A plugin installed directly under Claude's personal skills is still a plugin.
-        if present(&root.join(".claude-plugin"))? || present(&root.join(".codex-plugin"))? {
+        if plugin(&root)? {
             return Ok(());
         }
         if !present(&root.join("SKILL.md"))? {

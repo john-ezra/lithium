@@ -5,8 +5,8 @@
 pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
 pub use lithium_protocol::configuration::{
     AgentFolder, Configuration, Configure, Harness, Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan,
-    NativeSkills, PersonalSkill, PersonalSkills, SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan,
-    SkillSelection, SkillVersion,
+    InstructionChange, InstructionPlan, NativeSkills, PersonalSkill, PersonalSkills, SkillChange, SkillDifference,
+    SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
 };
 pub use lithium_protocol::machines::{
     Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,

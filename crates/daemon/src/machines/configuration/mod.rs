@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub(super) struct Configuration {
@@ -26,6 +27,28 @@ struct Settings {
     native_skills: BTreeMap<Harness, native::Managed>,
     source: Option<PathBuf>,
     instructions: Option<String>,
+}
+
+// Matching a path or a target alone must never authorize deleting a user's replacement link.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct LinkId {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl LinkId {
+    fn at(path: &Path, target: &Path) -> io::Result<Self> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_symlink() || fs::read_link(path)? != target {
+            return Err(io::Error::other("The native link has changed."));
+        }
+        Ok(Self { device: meta.dev(), inode: meta.ino(), changed: (meta.ctime(), meta.ctime_nsec()) })
+    }
+
+    fn owns(&self, path: &Path, target: &Path) -> bool {
+        Self::at(path, target).as_ref().ok() == Some(self)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,13 +109,14 @@ impl Configuration {
         match action {
             Configure::Import(request) => {
                 import_preview = settings.import(&Profiles::current()?, *request, self.home.path(), &mut notices)?;
+                selecting = before.source.is_none() && settings.source.is_some();
             }
             Configure::NativeSkills(request) => {
                 skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
             }
             Configure::CreateAt(input) => {
                 let path = source::resolve(&input, self.home.path())?;
-                source::create(&path)?;
+                source::create(&path, self.home.path())?;
                 settings.source = Some(path);
                 selecting = true;
             }
@@ -120,10 +144,11 @@ impl Configuration {
                 }
                 Err(e) => return Err(e),
             };
-            if selecting && before.source.is_none() {
-                settings.instructions = ["GLOBAL-AGENTS.md", "AGENTS.md"]
-                    .iter()
-                    .find_map(|name| folder.documents.iter().find(|doc| doc == name).cloned());
+            if selecting
+                && before.source != settings.source
+                && !settings.instructions.as_ref().is_some_and(|name| folder.documents.contains(name))
+            {
+                settings.instructions = source::default_document(&folder);
             }
             if !folder.unavailable
                 && let Some(name) = &settings.instructions
@@ -131,7 +156,7 @@ impl Configuration {
                 if folder.documents.contains(name) {
                     folder.instructions = Some(name.clone());
                 } else if before.instructions != settings.instructions {
-                    return Err(io::Error::other("Select a Markdown file in the source folder."));
+                    return Err(io::Error::other("Select a global file from the library."));
                 } else {
                     notices.push(format!("{name} is missing. Check the source folder."));
                 }
@@ -145,13 +170,10 @@ impl Configuration {
         if before != settings {
             self.save(settings)?;
         }
-        Ok(Status {
-            native_skills,
-            skill_preview,
-            import_preview,
-            default_folder: "~/Documents/Lithium".into(),
-            source,
-            notices,
-        })
+        let default_folder = match std::env::var_os("HOME") {
+            Some(home) if Path::new(&home).join(".lithium") == self.home.path() => "~/.lithium".into(),
+            _ => self.home.path().display().to_string(),
+        };
+        Ok(Status { native_skills, skill_preview, import_preview, default_folder, source, notices })
     }
 }

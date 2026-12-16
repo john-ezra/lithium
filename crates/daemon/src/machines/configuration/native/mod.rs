@@ -1,46 +1,42 @@
 mod import;
+mod instructions;
 mod plan;
+mod replacement;
 
-use super::{Configuration, Settings, lock, source};
-use crate::machines::{Machines, personal_skills::Profiles};
-use lithium_protocol::configuration::{AgentFolder, Harness, NativeSkills, SkillChange, SkillPlan, SkillSelection};
+use super::{Configuration, LinkId, Profiles, Settings, lock, source};
+use crate::machines::Machines;
+use lithium_protocol::configuration::{
+    AgentFolder, Harness, InstructionChange, InstructionPlan, NativeSkills, SkillChange, SkillPlan, SkillSelection,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Install {
+    Automatic,
+    Keep,
+    Overwrite,
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Managed {
     selection: SkillSelection,
     destination: PathBuf,
-    links: BTreeMap<String, Link>,
-}
-
-// Matching a path or a target alone must never authorize deleting a user's replacement link.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Link {
-    device: u64,
-    inode: u64,
-    changed: (i64, i64),
-}
-
-impl Link {
-    fn at(path: &Path, target: &Path) -> io::Result<Self> {
-        let meta = path.symlink_metadata()?;
-        if !meta.is_symlink() || fs::read_link(path)? != target {
-            return Err(io::Error::other("The skill link has changed."));
-        }
-        Ok(Self { device: meta.dev(), inode: meta.ino(), changed: (meta.ctime(), meta.ctime_nsec()) })
-    }
+    links: BTreeMap<String, LinkId>,
+    #[serde(default)]
+    include_instructions: bool,
+    global: Option<instructions::GlobalLink>,
 }
 
 impl Managed {
     fn owns(&self, name: &str, target: &Path) -> bool {
-        self.links.get(name).is_some_and(|id| Link::at(&self.destination.join(name), target).as_ref().ok() == Some(id))
+        self.links.get(name).is_some_and(|id| id.owns(&self.destination.join(name), target))
     }
 }
 
@@ -51,17 +47,23 @@ impl Settings {
         home: &Path,
         notices: &mut Vec<String>,
     ) -> io::Result<Option<Box<SkillPlan>>> {
+        let overwrite = matches!(action, NativeSkills::Overwrite(_));
         match action {
             NativeSkills::Stop(harness) => {
                 self.native_skills.remove(&harness);
                 Ok(None)
             }
-            NativeSkills::Review { harness, selection } => {
+            NativeSkills::Review { harness, selection, instructions } => {
                 let folder = self.local_folder(home)?;
-                let plan = self.skill_plan(&Profiles::current()?, &folder, home, harness, selection)?;
-                Ok(Some(Box::new(plan)))
+                let include = instructions.unwrap_or_else(|| {
+                    self.native_skills
+                        .get(&harness)
+                        .map_or(self.instructions.is_some(), |managed| managed.include_instructions)
+                });
+                let plan = self.skill_plan(&Profiles::current()?, &folder, home, harness, selection, include)?;
+                Ok(Some(Box::new(replacement::review(plan))))
             }
-            NativeSkills::Apply(approved) => {
+            NativeSkills::Apply(approved) | NativeSkills::Overwrite(approved) => {
                 let folder = self.local_folder(home)?;
                 let current = self.skill_plan(
                     &Profiles::current()?,
@@ -69,11 +71,13 @@ impl Settings {
                     home,
                     approved.harness,
                     approved.selection.clone(),
+                    approved.instructions.included,
                 )?;
+                let current = replacement::review(current);
                 if current != approved {
-                    return Err(io::Error::other("The library or native skills changed. Review the changes again."));
+                    return Err(io::Error::other("The library or native files changed. Review the changes again."));
                 }
-                notices.extend(self.install(&current, false));
+                notices.extend(self.install(&current, if overwrite { Install::Overwrite } else { Install::Keep }));
                 Ok(None)
             }
         }
@@ -91,11 +95,25 @@ impl Settings {
                 let read = || {
                     let folder =
                         folder.filter(|f| !f.unavailable).ok_or_else(|| io::Error::other("Library unavailable"))?;
-                    self.skill_plan(&Profiles::current()?, folder, home, harness, managed.selection.clone())
+                    self.skill_plan(
+                        &Profiles::current()?,
+                        folder,
+                        home,
+                        harness,
+                        managed.selection.clone(),
+                        managed.include_instructions,
+                    )
                 };
                 let plan = read().unwrap_or_else(|error| SkillPlan {
                     harness,
                     selection: managed.selection.clone(),
+                    instructions: InstructionPlan {
+                        included: managed.include_instructions,
+                        source: None,
+                        destination: String::new(),
+                        change: InstructionChange::Blocked(error.to_string()),
+                        other_files: Vec::new(),
+                    },
                     library: folder.map(|f| f.path.clone()).unwrap_or_default(),
                     destination: managed.destination.display().to_string(),
                     problem: Some(error.to_string()),
@@ -106,16 +124,26 @@ impl Settings {
             .collect()
     }
 
-    fn install(&mut self, plan: &SkillPlan, automatic: bool) -> Vec<String> {
+    fn install(&mut self, plan: &SkillPlan, mode: Install) -> Vec<String> {
+        let automatic = mode == Install::Automatic;
         let destination = Path::new(&plan.destination);
         let skills = Path::new(&plan.library).join("skills");
         let managed = self.native_skills.entry(plan.harness).or_insert_with(|| Managed {
             selection: plan.selection.clone(),
             destination: destination.to_owned(),
             links: BTreeMap::new(),
+            include_instructions: false,
+            global: None,
         });
         managed.selection = plan.selection.clone();
         let mut notices = Vec::new();
+        // The background watcher is authorized to add new skills only.
+        if !automatic {
+            managed.include_instructions = plan.instructions.included;
+            if let Err(error) = managed.install_instructions(&plan.instructions, mode, &mut notices) {
+                notices.push(format!("Cannot change {}. {error}", plan.instructions.destination));
+            }
+        }
         for (name, change) in &plan.changes {
             let path = destination.join(name);
             let target = skills.join(name);
@@ -127,7 +155,11 @@ impl Settings {
                             return Err(io::Error::other("A skill location changed. Review the changes again."));
                         }
                         symlink(&target, &path)?;
-                        managed.links.insert(name.clone(), Link::at(&path, &target)?);
+                        managed.links.insert(name.clone(), LinkId::at(&path, &target)?);
+                    }
+                    SkillChange::Conflict(original) if mode == Install::Overwrite => {
+                        replacement::exchange(&path, &target, original, &mut notices)?;
+                        managed.links.insert(name.clone(), LinkId::at(&path, &target)?);
                     }
                     SkillChange::Remove if !automatic && managed.owns(name, &target) => {
                         fs::remove_file(&path)?;
@@ -174,7 +206,7 @@ impl Configuration {
         let before = settings.clone();
         for plan in settings.native_status(Some(&folder), self.home.path()).values() {
             if plan.problem.is_none() {
-                settings.install(plan, true);
+                settings.install(plan, Install::Automatic);
             }
         }
         if settings != before {

@@ -1,4 +1,4 @@
-use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, source};
+use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, replacement, source};
 use crate::machines::personal_skills::{Discovery, header};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +14,9 @@ impl Settings {
         home: &Path,
         harness: Harness,
         selection: SkillSelection,
+        include_instructions: bool,
     ) -> io::Result<SkillPlan> {
-        self.skill_plan_including(profiles, folder, home, harness, selection, None)
+        self.skill_plan_including(profiles, folder, home, harness, (selection, include_instructions), None)
     }
 
     pub(super) fn skill_plan_including(
@@ -24,7 +25,7 @@ impl Settings {
         folder: &AgentFolder,
         home: &Path,
         harness: Harness,
-        selection: SkillSelection,
+        (selection, include_instructions): (SkillSelection, bool),
         extra: Option<(&str, &Path)>,
     ) -> io::Result<SkillPlan> {
         let library = Path::new(&folder.path);
@@ -45,7 +46,9 @@ impl Settings {
         let paths = source::NativePaths::at(&destination)?;
         let destination_key = paths.key(&destination);
         let shared = index.shared_paths(&paths, &destination_key)?;
-        let restriction = if destination.starts_with(&private)
+        let restriction = if profiles.reserved(&destination) {
+            Some("The harness location belongs to a plugin or a built-in or synced collection.".into())
+        } else if destination.starts_with(&private)
             || destination.starts_with(&skills)
             || destination.starts_with(library.join("docs"))
             || library.starts_with(&destination)
@@ -74,6 +77,7 @@ impl Settings {
             let target = skills.join(name);
             let owned = managed.is_some_and(|s| s.owns(name, &target));
             let link = destination.join(name);
+            let native_path = index.destination.join(name);
             let restricted = restriction.as_ref().or_else(|| shared.get(&paths.key(&link)));
             if !selection.includes(name) {
                 if owned {
@@ -90,8 +94,10 @@ impl Settings {
             let mut change = || -> io::Result<SkillChange> {
                 let package = extra.filter(|(key, _)| name == key).map_or(target.as_path(), |(_, path)| path);
                 let native = index.validate(package, name, &target, &link, &disabled)?;
-                if let Some(other) =
-                    index.entries.iter().find(|e| e.root != target && e.name.eq_ignore_ascii_case(&native))
+                if let Some(other) = index
+                    .entries
+                    .iter()
+                    .find(|e| e.root != target && e.path != native_path && e.name.eq_ignore_ascii_case(&native))
                 {
                     return Err(io::Error::other(format!("Another skill uses this name at {}", other.path.display())));
                 }
@@ -103,6 +109,16 @@ impl Settings {
                 }
                 if !owned {
                     match link.symlink_metadata() {
+                        Ok(_)
+                            if index
+                                .entries
+                                .iter()
+                                .any(|e| e.path == native_path && e.name.eq_ignore_ascii_case(&native)) =>
+                        {
+                            let conflict = replacement::conflict(&link, destination.parent().unwrap())?;
+                            names.entry(native.to_lowercase()).or_default().push(name.clone());
+                            return Ok(SkillChange::Conflict(conflict));
+                        }
                         Ok(_) => {
                             return Err(io::Error::other(format!("Already in use or broken · {}", link.display())));
                         }
@@ -122,7 +138,24 @@ impl Settings {
             }
         }
         let destination = destination.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 harness path."))?.to_owned();
-        Ok(SkillPlan { harness, selection, library: folder.path.clone(), destination, changes, problem: None })
+        let selected =
+            self.instructions.as_ref().filter(|name| folder.documents.contains(name)).map(|name| library.join(name));
+        let instructions = profiles.instruction_plan(
+            harness,
+            home,
+            managed.and_then(|m| m.global.as_ref()),
+            selected,
+            include_instructions,
+        );
+        Ok(SkillPlan {
+            harness,
+            selection,
+            instructions,
+            library: folder.path.clone(),
+            destination,
+            changes,
+            problem: None,
+        })
     }
 }
 

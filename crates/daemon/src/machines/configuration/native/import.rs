@@ -1,25 +1,23 @@
 // Each published state is usable on its own. A restart needs only another review:
 // a complete library entry can be reused and registrations already pointing to it stay in place.
 use super::{
-    AgentFolder, Harness, Link, Managed, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, plan, source,
+    AgentFolder, Harness, Install, LinkId, Managed, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, plan,
+    replacement, source,
 };
 use crate::machines::personal_skills::{Package, header};
-use lithium_protocol::configuration::{Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, SkillLocation};
+use lithium_protocol::configuration::{
+    Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, NativeConflict, SkillLocation,
+};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 fn changed() -> io::Error {
     io::Error::other("The skill, library or a native location changed. Refresh personal skills and review again.")
-}
-
-fn stamp(path: &Path) -> io::Result<(u64, u64, i64, i64)> {
-    let meta = path.symlink_metadata()?;
-    Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
 
 struct Review {
@@ -33,9 +31,7 @@ struct Review {
 }
 
 struct Replacement {
-    backup: PathBuf,
-    stamp: (u64, u64, i64, i64),
-    version: String,
+    original: NativeConflict,
     owner: Option<Harness>,
 }
 
@@ -55,17 +51,14 @@ impl Settings {
                     return Err(changed());
                 }
                 // Keep the ownership of completed links even when a later registration fails.
-                match current.install(self, profiles) {
+                let mut saved = Vec::new();
+                match current.install(self, profiles, home, &mut saved) {
                     Ok(()) => {
                         notices.push(format!("Verified {} and its selected installations.", approved.destination))
                     }
                     Err(e) => notices.push(format!("Import incomplete. {e} Refresh personal skills and review again.")),
                 }
-                for replacement in current.replacements.values() {
-                    if replacement.backup.symlink_metadata().is_ok() {
-                        notices.push(format!("Original saved at {}", replacement.backup.display()));
-                    }
-                }
+                notices.extend(saved);
                 Ok(None)
             }
         }
@@ -77,8 +70,8 @@ impl Settings {
             (None, Some(ImportLibrary::Use(input))) => source::inspect(&source::resolve(input, home)?, home)?,
             (None, Some(ImportLibrary::CreateAt(input))) => {
                 let path = source::resolve(input, home)?;
-                source::check_empty(&path)?;
-                source::empty(&path)?
+                source::check_create(&path, home)?;
+                if path.try_exists()? { source::inspect(&path, home)? } else { source::empty(&path)? }
             }
             _ => return Err(changed()),
         };
@@ -118,16 +111,16 @@ impl Settings {
         // In addition to version equality, require the same directories and links even on a retry after restart.
         let mut digest = Sha256::new();
         digest.update(lithium_protocol::encode(self));
-        digest.update(lithium_protocol::encode(&stamp(&root)?));
+        digest.update(replacement::revision(&root, false)?);
         if Path::new(&library.path).exists() {
-            digest.update(lithium_protocol::encode(&stamp(Path::new(&library.path))?));
+            digest.update(replacement::revision(Path::new(&library.path), false)?);
         }
         if skills.exists() {
-            digest.update(lithium_protocol::encode(&stamp(&skills)?));
+            digest.update(replacement::revision(&skills, false)?);
         }
         let (package, reuse) = destination(&mut library, &target, &name, source_package.portable(&root), &root)?;
         if reuse {
-            digest.update(lithium_protocol::encode(&stamp(&target)?));
+            digest.update(replacement::revision(&target, false)?);
         }
         let mut registrations = Vec::new();
         let mut replacements = BTreeMap::new();
@@ -162,8 +155,11 @@ impl Settings {
                         )));
                     }
                 }
-                let identity = stamp(&entry)?;
-                digest.update(lithium_protocol::encode(&(&entry, identity, stamp(&from)?)));
+                digest.update(lithium_protocol::encode(&(
+                    &entry,
+                    replacement::revision(&entry, false)?,
+                    replacement::revision(&from, false)?,
+                )));
                 if from == target {
                     registrations.push((usage.clone(), ImportChange::Reuse));
                     continue;
@@ -184,15 +180,10 @@ impl Settings {
                 if managed && self.native_skills.get(&harness).is_some_and(|m| m.destination != destination) {
                     return Err(io::Error::other("The harness location changed. Check Native skills first."));
                 }
-                let backup = backup_path(&path, &locations)?;
-                registrations
-                    .push((usage.clone(), ImportChange::Replace { backup: backup.display().to_string(), managed }));
-                replacements.entry(entry).or_insert(Replacement {
-                    backup,
-                    stamp: identity,
-                    version: Package::read(&from)?.revision(),
-                    owner: managed.then_some(harness),
-                });
+                let mut original = replacement::conflict(&entry, &profile_root(&path, &locations)?)?;
+                original.revision = replacement::revision(&entry, true)?;
+                registrations.push((usage.clone(), ImportChange::Replace { backup: original.backup.clone(), managed }));
+                replacements.entry(entry).or_insert(Replacement { original, owner: managed.then_some(harness) });
             }
         }
         check_aliases(profiles, &mut registrations, &mut replacements)?;
@@ -219,7 +210,7 @@ impl Settings {
                 &library,
                 home,
                 harness,
-                managed.selection.clone(),
+                (managed.selection.clone(), managed.include_instructions),
                 Some((&name, &root)),
             )?;
             if plan.changes.get(&name) == Some(&SkillChange::Link) {
@@ -327,7 +318,7 @@ fn physical_entry(path: &Path) -> io::Result<PathBuf> {
 }
 
 // Keep originals outside discovery, on the native filesystem so exchanging a directory and its link is atomic.
-fn backup_path(path: &Path, locations: &[PathBuf]) -> io::Result<PathBuf> {
+fn profile_root(path: &Path, locations: &[PathBuf]) -> io::Result<PathBuf> {
     let root = locations
         .iter()
         .map(|p| if p.ends_with("SKILL.md") { p.parent().unwrap() } else { p })
@@ -335,24 +326,20 @@ fn backup_path(path: &Path, locations: &[PathBuf]) -> io::Result<PathBuf> {
         .min_by_key(|dir| dir.components().count())
         .ok_or_else(changed)?;
     let root = if root == path { physical_entry(path)? } else { root.canonicalize()? };
-    let parent = root.parent().ok_or_else(changed)?.join(".lithium-skill-originals");
-    if source::projected(&parent)? != parent {
-        return Err(io::Error::other("The originals folder is a link. Check it before importing."));
-    }
-    let name = path.file_name().ok_or_else(changed)?.to_string_lossy();
-    for n in 1..=u32::MAX {
-        let backup = parent.join(format!("{name}-{n}"));
-        match backup.symlink_metadata() {
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(backup),
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::other("Cannot find a free backup path."))
+    root.parent().map(Path::to_owned).ok_or_else(changed)
 }
 
 impl Review {
-    fn install(&self, settings: &mut Settings, profiles: &Profiles) -> io::Result<()> {
+    fn install(
+        &self,
+        settings: &mut Settings,
+        profiles: &Profiles,
+        home: &Path,
+        notices: &mut Vec<String>,
+    ) -> io::Result<()> {
+        if matches!(self.plan.choice.library, Some(ImportLibrary::CreateAt(_))) {
+            source::create(&self.library, home)?;
+        }
         let target = Path::new(&self.plan.destination);
         if !self.plan.reuse {
             let skills = target.parent().unwrap();
@@ -379,21 +366,23 @@ impl Review {
             if !self.package.identical(&Package::read(target)?) {
                 return Err(changed());
             }
-            replacement.exchange(path, target)?;
+            replacement::exchange(path, target, &replacement.original, notices)?;
             if let Some(harness) = replacement.owner {
                 let managed = settings.native_skills.entry(harness).or_insert_with(|| Managed {
                     destination: path.parent().unwrap().to_owned(),
                     selection: SkillSelection::Selected(BTreeSet::new()),
                     links: BTreeMap::new(),
+                    include_instructions: false,
+                    global: None,
                 });
                 if let SkillSelection::Selected(names) = &mut managed.selection {
                     names.insert(name.clone());
                 }
-                managed.links.insert(name.clone(), Link::at(path, target)?);
+                managed.links.insert(name.clone(), LinkId::at(path, target)?);
             }
         }
         for plan in &self.automatic {
-            if let Some(reason) = settings.install(plan, true).first() {
+            if let Some(reason) = settings.install(plan, Install::Automatic).first() {
                 return Err(io::Error::other(reason.clone()));
             }
         }
@@ -412,27 +401,6 @@ impl Review {
             {
                 return Err(io::Error::other(format!("Check {} discovery at {}", usage.provider, usage.path)));
             }
-        }
-        Ok(())
-    }
-}
-
-impl Replacement {
-    fn exchange(&self, path: &Path, target: &Path) -> io::Result<()> {
-        let backup = &self.backup;
-        let originals = backup.parent().unwrap();
-        fs::DirBuilder::new().mode(0o700).recursive(true).create(originals)?;
-        if originals.canonicalize()? != originals
-            || physical_entry(path)? != path
-            || Package::read(&path.canonicalize()?)?.revision() != self.version
-            || stamp(path)? != self.stamp
-        {
-            return Err(changed());
-        }
-        symlink(target, backup)?;
-        if let Err(error) = renameat_with(CWD, backup, CWD, path, RenameFlags::EXCHANGE) {
-            let _ = fs::remove_file(backup);
-            return Err(error.into());
         }
         Ok(())
     }

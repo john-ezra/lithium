@@ -351,7 +351,7 @@ impl Draft {
             lines.push(choice(
                 Action::Create,
                 "Create a library",
-                "New or empty folder",
+                "Default location or an empty folder",
                 matches!(self.choice.library, Some(ImportLibrary::CreateAt(_))),
             ));
             lines.push(choice(
@@ -381,7 +381,9 @@ fn review(app: &App, lines: &mut Vec<Line>, plan: &ImportPlan, width: usize) {
         say(
             lines,
             match library {
-                ImportLibrary::CreateAt(_) => "Create and connect this library",
+                ImportLibrary::CreateAt(_) => {
+                    "Set up this library, adding docs/ and AGENTS.md if needed. No global links will change."
+                }
                 ImportLibrary::Use(_) => "Connect this existing library",
             },
         );

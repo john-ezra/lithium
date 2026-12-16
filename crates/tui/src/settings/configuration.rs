@@ -143,10 +143,13 @@ impl AgentSettings {
     pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize) {
         if let Some(input) = &self.input {
             let (heading, help) = if self.preview.is_some() {
-                let heading = if input.creating { "New library · Use an empty folder" } else { "Existing library" };
+                let heading = if input.creating { "Set up a library" } else { "Existing library" };
                 (heading, "Choose where to import. No files or settings will change until you approve.")
             } else if input.creating {
-                ("Create a library", "Creates AGENTS.md, skills/ and docs/ in a new or empty folder.")
+                (
+                    "Create a library",
+                    "Set up AGENTS.md and skills/ here, or enter another folder. Existing files stay in place.",
+                )
             } else {
                 ("Use an existing library", "Choose your library folder. Your files stay in place.")
             };
@@ -191,9 +194,9 @@ impl AgentSettings {
         if folder.unavailable {
             return;
         }
-        lines.push(Line::Heading("Shared instructions".into()));
+        lines.push(Line::Heading("Global file".into()));
         if folder.instructions.is_none() && !status.notices.is_empty() {
-            lines.push(choice(Action::Clear, "Clear instructions", "Use skills alone", false));
+            lines.push(choice(Action::Clear, "Clear selection", "Use skills alone", false));
         }
         if folder.documents.is_empty() {
             lines.push(Line::Said("Add AGENTS.md to the library and refresh.".into()));
@@ -208,7 +211,9 @@ impl AgentSettings {
             ));
         }
         if folder.instructions.is_some() {
-            lines.push(choice(Action::Edit, "Edit instructions", "Open in editor", false));
+            lines.push(choice(Action::Edit, "Edit global file", "Open in editor", false));
+        } else if !folder.documents.is_empty() {
+            lines.push(Line::Said("Choose one file to share across harnesses.".into()));
         }
         native::choices(status, lines);
         lines.push(Line::Heading(format!("Skills · {}", folder.skills.len())));
@@ -219,6 +224,10 @@ impl AgentSettings {
             lines.push(choice(Action::Skill(i), &one_line(app, name), "Open in editor", false));
         }
     }
+}
+
+fn local_path(path: &str) -> String {
+    crate::fit::folder_as_shown(path, std::env::var("HOME").ok().as_deref())
 }
 
 fn choice(action: Action, name: &str, said: &str, chosen: bool) -> Line {
