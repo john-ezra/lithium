@@ -117,13 +117,7 @@ impl NativePaths {
 }
 
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {
-    // Chosen folders are saved resolved. Legacy defaults and replicas kept the spelling of LITHIUM_HOME.
-    let expected = match path.strip_prefix(home) {
-        Ok(relative) => home.canonicalize()?.join(relative),
-        Err(_) => path.to_owned(),
-    };
-    let path = path.canonicalize()?;
-    if path != expected {
+    if path.canonicalize()? != path || path.starts_with(home.canonicalize()?) {
         return Err(io::Error::other("The library path now points elsewhere. Choose the folder again."));
     }
     let mut folder = AgentFolder {

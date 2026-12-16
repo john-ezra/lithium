@@ -1,21 +1,20 @@
 //! The harnesses read these links themselves. Selecting a different document or disconnecting a library never
 //! changes a native file. Only a fresh preview, approved for one harness, can do that.
 
-use super::{Settings, source};
+use super::{LinkId, Profiles, Settings, source};
 use lithium_protocol::configuration::{AgentFolder, Harness, InstructionPreview, InstructionState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Link {
     location: String,
     document: String,
-    device: u64,
-    inode: u64,
-    changed: (i64, i64),
+    #[serde(flatten)]
+    id: LinkId,
 }
 
 impl Link {
@@ -23,19 +22,12 @@ impl Link {
         Path::new(&self.location) == path && Self::at(path, &self.document).as_ref().ok() == Some(self)
     }
 
-    // A user may replace a link with one of their own even when both happen to point at the same document.
     fn at(path: &Path, document: &str) -> io::Result<Self> {
-        let meta = path.symlink_metadata()?;
-        if !meta.is_symlink() || !points_to(path, Path::new(document)) {
+        let id = LinkId::at(path)?;
+        if !points_to(path, Path::new(document)) {
             return Err(io::Error::other("The instructions link has changed."));
         }
-        Ok(Self {
-            location: utf8(path)?.into(),
-            document: document.to_owned(),
-            device: meta.dev(),
-            inode: meta.ino(),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        })
+        Ok(Self { location: utf8(path)?.into(), document: document.to_owned(), id })
     }
 }
 
@@ -48,19 +40,7 @@ fn utf8(path: &Path) -> io::Result<&str> {
     path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path for the harness profile."))
 }
 
-pub(super) struct Profiles {
-    home: PathBuf,
-    codex: PathBuf,
-    claude: PathBuf,
-}
-
 impl Profiles {
-    pub(super) fn local() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let profile = |key, name| std::env::var_os(key).map(PathBuf::from).unwrap_or_else(|| home.join(name));
-        Self { codex: profile("CODEX_HOME", ".codex"), claude: profile("CLAUDE_CONFIG_DIR", ".claude"), home }
-    }
-
     fn locations(&self, harness: Harness) -> (PathBuf, &'static [&'static str]) {
         match harness {
             Harness::Codex => (self.codex.clone(), &["AGENTS.md", "AGENTS.override.md"]),
@@ -72,7 +52,7 @@ impl Profiles {
         }
     }
 
-    pub(super) fn links(
+    pub(super) fn instruction_links(
         &self,
         settings: &mut Settings,
         folder: Option<&AgentFolder>,
@@ -86,7 +66,7 @@ impl Profiles {
             folder.instructions.as_ref().map(|name| Path::new(&folder.path).join(name).display().to_string());
         let inspect = |settings: &Settings, harness| {
             let state = self
-                .inspect(harness, settings, folder, private, selected.as_deref())
+                .inspect(harness, settings, private, selected.as_deref())
                 .unwrap_or_else(|error| InstructionState::Blocked(error.to_string()));
             InstructionPreview { harness, selected: selected.clone(), state }
         };
@@ -131,13 +111,9 @@ impl Profiles {
         &self,
         harness: Harness,
         settings: &Settings,
-        folder: &AgentFolder,
         private: &Path,
         selected: Option<&str>,
     ) -> io::Result<InstructionState> {
-        if Path::new(&folder.path).starts_with(private.canonicalize()?) {
-            return Err(io::Error::other("Move the library outside Lithium’s private home before linking."));
-        }
         let (profile, files) = self.locations(harness);
         if !profile.is_absolute() {
             return Err(io::Error::other("Use an absolute path for the harness profile."));
@@ -267,15 +243,15 @@ mod tests {
         let temp = TestFolder::new("instructions", 0);
         let (profiles, mut folder, private) = setup(temp.path());
         let mut settings = Settings::default();
-        let first = codex(profiles.links(&mut settings, Some(&folder), &private, None).unwrap());
-        profiles.links(&mut settings, Some(&folder), &private, Some((first, true))).unwrap();
+        let first = codex(profiles.instruction_links(&mut settings, Some(&folder), &private, None).unwrap());
+        profiles.instruction_links(&mut settings, Some(&folder), &private, Some((first, true))).unwrap();
         folder.instructions = Some("other.md".into());
-        let switch = codex(profiles.links(&mut settings, Some(&folder), &private, None).unwrap());
+        let switch = codex(profiles.instruction_links(&mut settings, Some(&folder), &private, None).unwrap());
         let native = profiles.codex.join("AGENTS.md");
         fs::remove_file(&native).unwrap();
         fs::write(&native, "my local edits").unwrap();
 
-        let result = profiles.links(&mut settings, Some(&folder), &private, Some((switch, true)));
+        let result = profiles.instruction_links(&mut settings, Some(&folder), &private, Some((switch, true)));
         assert_eq!(fs::read_to_string(native).unwrap(), "my local edits");
         assert!(result.is_err());
     }
@@ -289,8 +265,8 @@ mod tests {
         symlink("../.codex/AGENTS.md", &alias).unwrap();
 
         let mut settings = Settings::default();
-        let plan = codex(profiles.links(&mut settings, Some(&folder), &private, None).unwrap());
-        let result = profiles.links(&mut settings, Some(&folder), &private, Some((plan, true)));
+        let plan = codex(profiles.instruction_links(&mut settings, Some(&folder), &private, None).unwrap());
+        let result = profiles.instruction_links(&mut settings, Some(&folder), &private, Some((plan, true)));
         assert!(!alias.try_exists().unwrap());
         assert!(result.is_err());
     }
@@ -303,7 +279,7 @@ mod tests {
         symlink("../library/AGENTS.md", profiles.codex.join("AGENTS.md")).unwrap();
         fs::write(profiles.codex.join("AGENTS.override.md"), "use my own instructions").unwrap();
 
-        let previews = profiles.links(&mut Settings::default(), Some(&folder), &private, None).unwrap();
+        let previews = profiles.instruction_links(&mut Settings::default(), Some(&folder), &private, None).unwrap();
         assert!(matches!(codex(previews).state, InstructionState::Blocked(_)));
     }
 }

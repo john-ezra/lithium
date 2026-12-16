@@ -46,16 +46,26 @@ impl Scan<'_> {
         if !matches!(present(&manifest), Ok(false)) {
             match read(&manifest) {
                 Ok(data) => {
+                    if let Some(index) = &mut self.discovery {
+                        index.hidden = data.exclude.clone();
+                    }
                     filter.exclude = data.exclude.clone();
                     self.registered(&config, data, &[&filter]);
                 }
-                Err(error) => self.issue(PROVIDER, &manifest, error),
+                Err(error) => self.manifest_error(&manifest, error),
             }
         }
         self.collection(PROVIDER, &config.join("skills"), &[&filter]);
         self.collection(PROVIDER, &self.home.join(".agents/skills"), &[&filter]);
-        self.collection(PROVIDER, &gemini.join("antigravity-cli/skills"), &[]);
-        self.collection(PROVIDER, &gemini.join("skills"), &[]);
+        self.collection(PROVIDER, &gemini.join("antigravity-cli/skills"), &[&filter]);
+        self.collection(PROVIDER, &gemini.join("skills"), &[&filter]);
+    }
+
+    fn manifest_error(&mut self, path: &Path, error: io::Error) {
+        if let Some(index) = &mut self.discovery {
+            index.manifest_error = Some(format!("Cannot check {}. {error}", path.display()));
+        }
+        self.issue(PROVIDER, path, error);
     }
 
     fn registered(&mut self, base: &Path, manifest: Manifest, filters: &[&Filter]) {
@@ -77,7 +87,7 @@ impl Scan<'_> {
                     narrowed.push(&entry.filter);
                     self.registered(base, data, &narrowed);
                 }
-                Err(error) => self.issue(PROVIDER, &path, error),
+                Err(error) => self.manifest_error(&path, error),
             }
         }
         for entry in manifest.entries {
@@ -92,6 +102,11 @@ impl Scan<'_> {
 
     fn registered_path(&mut self, path: &Path, filters: &[&Filter]) -> io::Result<()> {
         let dir = if path.ends_with("SKILL.md") { path.parent().unwrap() } else { path };
+        if let Some(index) = &mut self.discovery
+            && !index.location(PROVIDER, dir)
+        {
+            return Ok(());
+        }
         self.report.locations.push(SkillLocation { provider: PROVIDER.into(), path: self.path(path) });
         if present(&dir.join("SKILL.md"))? {
             let name = dir.file_name().unwrap_or_default().to_string_lossy();

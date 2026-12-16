@@ -71,7 +71,6 @@ pub struct ProviderParts {
 /// Read as each program starts, so that a change applies to the programs started after it.
 #[derive(Clone)]
 pub struct LaunchSetup {
-    library: Arc<std::sync::OnceLock<(String, Arc<crate::machines::configuration::Configuration>)>>,
     setup: Arc<Mutex<Setup>>,
     /// Shared by all accounts of this provider, including threads already open.
     enabled: watch::Sender<bool>,
@@ -79,25 +78,13 @@ pub struct LaunchSetup {
 
 impl Default for LaunchSetup {
     fn default() -> Self {
-        Self { setup: Arc::default(), enabled: watch::Sender::new(true), library: Arc::default() }
+        Self { setup: Arc::default(), enabled: watch::Sender::new(true) }
     }
 }
 
 impl LaunchSetup {
-    pub(crate) fn configure(&self, kind: &str, configuration: Arc<crate::machines::configuration::Configuration>) {
-        let _ = self.library.set((kind.to_owned(), configuration));
-    }
-
-    pub(crate) async fn library(&self) -> Result<crate::machines::configuration::Library, crate::agent::TurnFailed> {
-        let Some((provider, config)) = self.library.get().cloned() else { return Ok(Default::default()) };
-        tokio::task::spawn_blocking(move || config.library(&provider))
-            .await
-            .map_err(|_| crate::agent::TurnFailed("Reading agent configuration was interrupted.".into()))?
-            .map_err(|err| crate::agent::TurnFailed(format!("Check Agent configuration in Settings. {err}")))
-    }
-
     fn another_account(&self) -> Self {
-        Self { setup: Arc::default(), ..self.clone() }
+        Self { setup: Arc::default(), enabled: self.enabled.clone() }
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {

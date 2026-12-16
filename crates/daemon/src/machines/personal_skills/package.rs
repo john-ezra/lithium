@@ -220,7 +220,7 @@ fn fingerprint(mut file: File, header: Option<&mut Vec<u8>>) -> io::Result<Item>
     Ok(Item::File { hash: digest.finalize().into(), execute: before.mode() & 0o111 })
 }
 
-fn declared_name(header: &[u8]) -> Option<String> {
+pub(super) fn declared_name(header: &[u8]) -> Option<String> {
     let mut lines = header.split(|&byte| byte == b'\n');
     if lines.next()?.trim_ascii() != b"---" {
         return None;

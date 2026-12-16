@@ -1,28 +1,31 @@
 mod antigravity;
+mod discovery;
 mod package;
+use super::profiles::Profiles;
+pub(super) use discovery::{Discovery, header};
 
 use lithium_protocol::configuration::{PersonalSkill, PersonalSkills, SkillFolder, SkillLocation, SkillVersion};
 use package::Package;
 use std::collections::BTreeMap;
-use std::env;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) fn preview() -> Result<PersonalSkills, String> {
-    let home = env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("HOME is not set")?;
-    let home = home.canonicalize().map_err(|e| e.to_string())?;
-    let profile = |key, default| {
-        env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(default))
-    };
-    Ok(inspect(&home, &profile("CODEX_HOME", ".codex"), &profile("CLAUDE_CONFIG_DIR", ".claude")))
+    let profiles = Profiles::for_skills().map_err(|e| e.to_string())?;
+    Ok(inspect(&profiles.home, &profiles.codex, &profiles.claude))
 }
 
 fn inspect(home: &Path, codex: &Path, claude: &Path) -> PersonalSkills {
+    scan(home, codex, claude, None).finish()
+}
+
+fn scan<'a>(home: &'a Path, codex: &Path, claude: &Path, discovery: Option<Discovery>) -> Scan<'a> {
     let gemini = home.join(".gemini");
     let mut scan = Scan {
         home,
+        discovery,
         excluded: [
             codex.join("skills/.system"),
             codex.join("plugins"),
@@ -41,11 +44,12 @@ fn inspect(home: &Path, codex: &Path, claude: &Path) -> PersonalSkills {
     scan.collection("codex", &home.join(".agents/skills"), &[]);
     scan.collection("claude", &claude.join("skills"), &[]);
     scan.antigravity(&gemini);
-    scan.finish()
+    scan
 }
 
 struct Scan<'a> {
     home: &'a Path,
+    discovery: Option<Discovery>,
     excluded: Vec<PathBuf>,
     folders: BTreeMap<(u64, u64), (SkillFolder, Package, String)>,
     report: PersonalSkills,
@@ -72,6 +76,11 @@ impl Scan<'_> {
     }
 
     fn collection(&mut self, provider: &str, root: &Path, filters: &[&antigravity::Filter]) {
+        if let Some(index) = &mut self.discovery
+            && !index.location(provider, root)
+        {
+            return;
+        }
         self.report.locations.push(SkillLocation { provider: provider.into(), path: self.path(root) });
         if root.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return;
@@ -166,6 +175,9 @@ impl Scan<'_> {
                 return self.candidate(provider, &version, path, depth + 1);
             }
             return Err(io::Error::other("Missing SKILL.md"));
+        }
+        if let Some(index) = &mut self.discovery {
+            return index.register(&root, path, named);
         }
         let package = Package::inspect(&directory, &root);
         let name = package.name.clone().unwrap_or_else(|| shown(Path::new(named.file_name().unwrap_or_default())));
