@@ -1,4 +1,5 @@
 use lithium_protocol::configuration::AgentFolder;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -46,6 +47,63 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::other("Keep the library and Lithium’s private data separate."));
     }
     Ok(resolved)
+}
+
+#[cfg(target_os = "macos")]
+fn existing_parent(path: &Path) -> io::Result<&Path> {
+    let mut ancestor = path;
+    while ancestor.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
+    }
+    Ok(ancestor)
+}
+
+// A registration can be missing at review time. Compare its spelling using the destination
+// volume's rules, but always use the original paths to create or remove entries.
+pub(super) struct NativePaths {
+    insensitive: bool,
+}
+
+impl NativePaths {
+    #[cfg(target_os = "macos")]
+    pub fn at(directory: &Path) -> io::Result<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let parent = existing_parent(directory)?;
+        let path = CString::new(parent.as_os_str().as_bytes())?;
+        // SAFETY: path remains a valid NUL-terminated string throughout pathconf.
+        let sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        Ok(Self { insensitive: sensitive != 1 })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn at(_directory: &Path) -> io::Result<Self> {
+        Ok(Self { insensitive: false })
+    }
+
+    pub fn key(&self, path: &Path) -> PathBuf {
+        use unicode_normalization::UnicodeNormalization;
+        if self.insensitive
+            && let Some(text) = path.to_str()
+        {
+            return PathBuf::from(text.to_lowercase().nfd().collect::<String>());
+        }
+        path.to_owned()
+    }
+
+    pub fn aliases<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> BTreeMap<PathBuf, PathBuf> {
+        let mut aliases = BTreeMap::new();
+        if self.insensitive {
+            let mut seen = BTreeMap::new();
+            for path in paths {
+                let first = *seen.entry(self.key(path)).or_insert(path);
+                if first != path {
+                    aliases.insert(path.to_owned(), first.to_owned());
+                }
+            }
+        }
+        aliases
+    }
 }
 
 pub(super) fn inspect(path: &Path, home: &Path) -> io::Result<AgentFolder> {

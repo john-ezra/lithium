@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -162,6 +162,25 @@ struct Round {
 }
 
 impl Round {
+    fn report_aliases(
+        &mut self,
+        profile: &mut Profile,
+        prefix: &str,
+        pairs: BTreeMap<PathBuf, PathBuf>,
+    ) -> BTreeSet<PathBuf> {
+        let mut blocked = BTreeSet::new();
+        for (a, b) in pairs {
+            profile.conflict = true;
+            self.issues.push(format!(
+                "Conflict · {prefix}{} and {prefix}{} share a name on this volume.",
+                a.display(),
+                b.display()
+            ));
+            blocked.extend([a, b]);
+        }
+        blocked
+    }
+
     // Stay below the encrypted exchange's 32 MiB frame limit, including JSON and the inventory.
     fn offer(&mut self, unit: &str, record: &Record, editor: bool, remote: &Packet) {
         let Some(inventory) = self.packet.inventory.as_mut() else { return };
@@ -251,10 +270,12 @@ impl Configuration {
         let archive = self.file.with_file_name("library-peers").join(
             lithium_protocol::ContentHash(Sha256::digest(root.as_os_str().as_encoded_bytes()).into()).to_string(),
         );
-        let mut units = settings.units(root, self.home.path())?;
+        let paths = source::NativePaths::at(root)?;
+        let local = settings.units(root, self.home.path())?;
+        let mut units = local.clone();
         let mut records = Record::load(&archive)?;
         for name in records.keys() {
-            if name.starts_with(SKILL) || name.starts_with("docs/") {
+            if settings.permits(name) {
                 units.insert(name.clone());
             }
         }
@@ -272,14 +293,26 @@ impl Configuration {
                 }
             }
         }
+        // Include the whole announced inventory even if the versions span several batches.
+        let advertised = remote.inventory.iter().flat_map(|m| m.keys()).filter(|name| settings.permits(name));
+        let names = units.iter().chain(advertised).flat_map(|u| Path::new(settings.local_name(u)).ancestors());
+        let aliases = result.report_aliases(profile, "", paths.aliases(names));
         for unit in units.into_iter().filter(|unit| settings.permits(unit)) {
             let name = settings.local_name(&unit);
+            let ambiguous = Path::new(name).ancestors().any(|p| aliases.contains(p));
             let mut record = match records.remove(name) {
                 Some(record) => record,
                 None => Record::new(name.to_owned())?,
             };
             let known = remote.inventory.as_ref().and_then(|i| i.get(&unit)).map(Vec::as_slice).unwrap_or_default();
-            let working = match files::read(root, name, unit.starts_with(SKILL)) {
+            // Only the spelling actually listed on disk can supply a local edit. Keep
+            // a colliding peer version under its own name in the private archive.
+            let read = if ambiguous && !local.contains(&unit) {
+                Ok(None)
+            } else {
+                files::read(root, name, unit.starts_with(SKILL))
+            };
+            let working = match read {
                 Ok(copy) => copy,
                 Err(error) => {
                     profile.pending = true;
@@ -297,7 +330,7 @@ impl Configuration {
                     return false;
                 }
                 profile.pending = true;
-                let replaces = record.versions(editor).iter().any(|v| w.hides(&v.package));
+                let replaces = record.versions(editor).iter().any(|v| w.hides(&v.package, &paths));
                 let reason = if replaces {
                     "Update paused. A shared file became an external link"
                 } else {
@@ -316,7 +349,14 @@ impl Configuration {
                 record.save(&archive)?;
                 result.changed |= learned;
             }
-            if !held {
+            let package_conflict = record
+                .versions(editor)
+                .iter()
+                .map(|v| paths.aliases(v.package.names()))
+                .find(|pairs| !pairs.is_empty());
+            if let Some(pairs) = package_conflict {
+                result.report_aliases(profile, &format!("{name}/"), pairs);
+            } else if !held && !ambiguous {
                 match record.reconcile(root, working.as_ref(), placeholder, editor) {
                     Ok(true) => {
                         record.save(&archive)?;

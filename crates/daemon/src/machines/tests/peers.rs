@@ -168,9 +168,42 @@ async fn an_external_link_cannot_withdraw_a_working_script_from_another_machine(
     right.share(SkillSelection::All).await;
     right.sync("Mac mini").await;
     fs::write(sender.join("private"), "private").unwrap();
+    let replacement = if folder.join("RUN").exists() { "RUN" } else { "run" };
     fs::remove_file(folder.join("run")).unwrap();
-    std::os::unix::fs::symlink(sender.join("private"), folder.join("run")).unwrap();
+    std::os::unix::fs::symlink(sender.join("private"), folder.join(replacement)).unwrap();
     right.sync("Mac mini").await;
     assert_eq!(fs::read_to_string(receiver.join("skills/review/run")).unwrap(), "executable");
     assert!(!left.configure(Configure::Status).await.peers.unwrap().issues.is_empty());
+}
+
+#[tokio::test]
+async fn a_case_only_move_keeps_the_previous_copy_and_never_hides_the_new_one() {
+    let (left, right, _) = paired().await;
+    let sender = left.create_library().await;
+    let receiver = right.create_library().await;
+    let old = sender.join("skills/Review");
+    let new = sender.join("skills/review");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("SKILL.md"), "first").unwrap();
+    left.share(SkillSelection::All).await;
+    right.share(SkillSelection::All).await;
+    right.sync("Mac mini").await;
+    let insensitive = new.exists();
+    fs::rename(&old, &new).unwrap();
+    fs::write(new.join("SKILL.md"), "second").unwrap();
+    fs::write(sender.join("docs/guide.md"), "unrelated").unwrap();
+    right.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(receiver.join("docs/guide.md")).unwrap(), "unrelated");
+    assert_eq!(fs::read_to_string(receiver.join("skills/Review/SKILL.md")).unwrap(), "first");
+    assert_eq!(fs::read_to_string(new.join("SKILL.md")).unwrap(), "second");
+    if insensitive {
+        for machine in [&left, &right] {
+            let status = machine.configure(Configure::Status).await.peers.unwrap();
+            assert_eq!(status.status, "Conflict");
+            assert!(status.issues.iter().any(|s| s.contains("skills/Review") && s.contains("skills/review")));
+        }
+    } else {
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(receiver.join("skills/review/SKILL.md")).unwrap(), "second");
+    }
 }

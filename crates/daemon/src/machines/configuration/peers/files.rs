@@ -38,8 +38,9 @@ impl Working {
         self.git || !self.external.is_empty()
     }
 
-    pub(super) fn hides(&self, previous: &Package) -> bool {
-        self.external.iter().any(|name| previous.0.contains_key(name))
+    pub(super) fn hides(&self, previous: &Package, paths: &source::NativePaths) -> bool {
+        let hidden: BTreeSet<_> = self.external.iter().map(|name| paths.key(Path::new(name))).collect();
+        previous.names().any(|name| hidden.contains(&paths.key(name)))
     }
 }
 
@@ -84,10 +85,9 @@ impl Settings {
         if self.instructions.is_some() {
             units.insert(INSTRUCTIONS.to_owned());
         }
+        // Keep the spelling of excluded skills for name checks without reading their contents.
         for name in folder.skills {
-            if self.includes_skill(&name) {
-                units.insert(format!("{SKILL}{name}"));
-            }
+            units.insert(format!("{SKILL}{name}"));
         }
         let mut pending = vec![PathBuf::from("docs")];
         while let Some(relative) = pending.pop() {
@@ -116,7 +116,7 @@ impl Settings {
     pub(in crate::machines::configuration) fn peer_stamp(&self, home: &Path) -> io::Result<ContentHash> {
         let root = self.source.as_deref().ok_or_else(invalid)?;
         let mut hash = Sha256::new();
-        for unit in self.units(root, home)? {
+        for unit in self.units(root, home)?.into_iter().filter(|u| self.permits(u)) {
             let mut pending = vec![root.join(self.local_name(&unit))];
             while let Some(path) = pending.pop() {
                 hash.update(path.as_os_str().as_encoded_bytes());
@@ -243,6 +243,10 @@ pub(super) fn read(root: &Path, name: &str, skill: bool) -> io::Result<Option<Wo
 }
 
 impl Package {
+    pub(super) fn names(&self) -> impl Iterator<Item = &Path> {
+        self.0.keys().map(Path::new)
+    }
+
     pub(super) fn blank(&self) -> bool {
         matches!(self.0.get(""),Some(Item::File{bytes,..}) if bytes.0.is_empty())
     }

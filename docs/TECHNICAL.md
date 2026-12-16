@@ -260,6 +260,8 @@ Share only what belongs in the selected instructions, `docs/` and included skill
 
 **Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
 
+When this volume treats two names as the same path, Lithium shows both names as a conflict and keeps the working files in place. This includes a skill renamed from `Review` to `review` on a case-insensitive volume, or a package containing both `run` and `Run`. A rename never authorizes removal on another machine.
+
 **Stop peer updates** keeps the library connected locally. **Disconnect** stops managing the folder. Both leave your working files in place.
 
 ### One-way copies
