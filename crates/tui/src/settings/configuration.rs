@@ -53,7 +53,7 @@ impl AgentSettings {
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
             Action::Conflict(page) => {
-                let Some(request) = self.resolve(app, page) else { return };
+                let Some(request) = self.resolve(app, page, cx) else { return };
                 Configure::Resolve(Box::new(request))
             }
             Action::Peers(edit) => {
@@ -147,7 +147,7 @@ impl AgentSettings {
         true
     }
 
-    pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize) {
+    pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize, can_run: bool) {
         if let Some(input) = &self.input {
             let (heading, help) = if input.creating {
                 (
@@ -191,7 +191,7 @@ impl AgentSettings {
         };
         if let (Some(peers), Some(draft)) = (&status.peers, &self.peer_plan) {
             if let Some(review) = &status.conflict {
-                return conflict::lines(app, lines, width, review, self.conflict_file);
+                return conflict::lines(app, lines, width, review, self.conflict_file, can_run);
             }
             return peers::lines(app, lines, width, folder, peers, draft);
         }

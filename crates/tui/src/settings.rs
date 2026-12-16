@@ -738,7 +738,10 @@ impl Settings {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
             }
-            Some(Section::Configuration) => self.configuration.lines(app, &mut lines, inside),
+            Some(Section::Configuration) => {
+                let can_run = held.providers.iter().any(|host| host.machine == Machine::HERE && !host.controller);
+                self.configuration.lines(app, &mut lines, inside, can_run);
+            }
             Some(Section::Updates) => {
                 let confirming_all =
                     matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));

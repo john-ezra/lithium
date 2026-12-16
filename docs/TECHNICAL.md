@@ -189,7 +189,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     schedules.json       the scheduled tasks
     agent-configuration.json  the library, instructions, peer choices and native links managed here
     library-peers/       private revision records and copies of synchronized skills and documents
-    library-merges/      private review copies and unfinished manual merges
+    library-merges/      private review copies and unfinished proposals
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -273,7 +273,9 @@ While peer updates are on, Lithium checks local file metadata every three second
 
 Select a conflict under **Peer updates**. Open a changed file to compare its presence, size, execute permission and first differing line, or the content hash for binary files. **Decide later** leaves the local version in use, including after a restart. On an editable machine, choose **Keep local** or a numbered version to review the entire skill or document.
 
-For a full comparison, choose **Merge manually**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first competing version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
+For a full comparison, choose **Prepare merge**. The private folder holds numbered copies matching the versions on screen, the local copy when present and a common version when available. **Edit merge** opens the working proposal in `merged/` with your editor. It starts as the local copy or, when missing, the first competing version. Edit only that proposal. Select **Review merge** to compare the result with your live files.
+
+On an editable machine set to Both, **Ask an agent** opens a draft in the comparison folder. Choose your provider, check the permissions and edit the request before sending. This is a normal thread under **No project**. The agent works with copies and has the permissions you give that thread. Return to **Peer updates**, open the conflict and choose **Review merge** to check the proposal in `merged/`. You can edit it again or leave the conflict open.
 
 Only **Accept resolution** publishes the choice. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Participating machines can receive the decision later through another peer.
 
