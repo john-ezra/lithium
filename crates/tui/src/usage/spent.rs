@@ -145,12 +145,14 @@ impl Spent<'_> {
         lines
     }
 
+    /// The processed tokens are the next four together.
     fn totals(&self, all: &Sum) -> Vec<Line> {
         let of = all.tokens;
         let mut parts = vec![
             ("Processed", tokens(of.total())),
             ("Cached input", tokens(of.cache_read)),
             ("Uncached input", tokens(of.input)),
+            ("Cache writes", tokens(of.cache_write)),
             ("Output", tokens(of.output)),
         ];
         parts.extend(all.cost.map(|cost| ("Cache savings", dollars(cost.saved))));
@@ -313,8 +315,10 @@ impl Spent<'_> {
     }
 }
 
+/// With a plus where part of it has no price.
 fn cost(sum: &Sum) -> String {
-    sum.cost.map_or(UNPRICED.to_owned(), |cost| dollars(cost.total()))
+    let more = if sum.unpriced { "+" } else { "" };
+    sum.cost.map_or(UNPRICED.to_owned(), |cost| format!("{}{more}", dollars(cost.total())))
 }
 
 fn threads(count: u64) -> String {

@@ -326,7 +326,7 @@ Days and weeks follow the clock of the machine you are looking from. Each machin
 
 - **Tokens** count everything the model read and wrote: new input, input read from or written to the cache, and output. Reasoning is part of the output and is not added again.
 - **Subagents** are included for Claude and Codex. Antigravity does not report what its own subagents use, which both places say where it applies.
-- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price", and a cost that leaves it out says so.
+- **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows its tokens and "no price", and a cost that leaves it out says so or ends in a plus, as in "$12.40+".
 - **Starting point.** Only work that Lithium runs is counted, from the first version that counts. Lithium reads no transcripts, so sessions you run in a provider's own CLI are left out. A fork starts from zero, and rewinding a thread keeps what it had already used.
 
 Counting reads the totals each provider already sends as it works. A turn cut off before its provider reports is not counted. Neither is text Lithium has a provider write for it, such as titles and commit messages.

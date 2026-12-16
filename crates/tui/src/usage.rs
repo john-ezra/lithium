@@ -195,7 +195,7 @@ impl Usage {
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, Some(&aside), &rows, &keys);
-        // Only the view chosen is.
+        // Only the view chosen is bold.
         title.attributes(Attributes::NONE);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
