@@ -662,6 +662,8 @@ pub struct ThreadResponse {
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    pub service_tier: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     pub approval_policy: Option<Approval>,
     #[serde(default, deserialize_with = "lenient")]
     pub sandbox: Option<Sandbox>,
@@ -1221,15 +1223,27 @@ pub struct TokenUsageNotification {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTokenUsage {
+    /// Since the conversation began, on whichever app-server.
+    pub total: TokenUsageBreakdown,
+    /// The last request's.
     pub last: TokenUsageBreakdown,
     #[serde(default)]
     pub model_context_window: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsageBreakdown {
+    /// The next two are within it.
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    /// A Codex older than this says none.
+    #[serde(default)]
+    pub cache_write_input_tokens: u64,
+    pub output_tokens: u64,
+    /// Within `output_tokens`.
+    pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
 }
 
@@ -1544,6 +1558,8 @@ pub struct SettingsNotification {
 pub struct ThreadSettings {
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub service_tier: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub approval_policy: Option<Approval>,
     #[serde(default, deserialize_with = "lenient")]
@@ -2169,6 +2185,7 @@ mod tests {
                 let response = ThreadResponse {
                     thread: ThreadRef { id: "thread".to_owned() },
                     model: Some("gpt-6.2-sol".to_owned()),
+                    service_tier: Some("priority".to_owned()),
                     approval_policy: policy(),
                     sandbox: sandbox(),
                 };
@@ -2176,6 +2193,7 @@ mod tests {
             }
             let thread_settings = ThreadSettings {
                 model: Some("gpt-6.2-sol".to_owned()),
+                service_tier: Some("priority".to_owned()),
                 approval_policy: policy(),
                 sandbox_policy: sandbox(),
             };
@@ -2397,8 +2415,15 @@ mod tests {
             .extend(goals.into_iter().map(|goal| value(Notification::GoalUpdated(GoalUpdatedNotification { goal }))));
         notifications.push(value(Notification::GoalCleared));
         for model_context_window in [Some(258_400), None] {
-            let last = TokenUsageBreakdown { total_tokens: 45_120 };
-            let token_usage = ThreadTokenUsage { last, model_context_window };
+            let last = TokenUsageBreakdown {
+                input_tokens: 45_000,
+                cached_input_tokens: 40_000,
+                cache_write_input_tokens: 2_000,
+                output_tokens: 120,
+                reasoning_output_tokens: 20,
+                total_tokens: 45_120,
+            };
+            let token_usage = ThreadTokenUsage { total: last, last, model_context_window };
             notifications.push(value(Notification::TokenUsageUpdated(TokenUsageNotification { token_usage })));
         }
         let statuses = [PlanStepStatus::Pending, PlanStepStatus::InProgress, PlanStepStatus::Completed];

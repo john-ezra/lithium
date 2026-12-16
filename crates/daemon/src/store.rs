@@ -1,5 +1,6 @@
 //! A thread's file is its only copy, and it is only ever appended to, never rewritten. Deleting a thread removes its
-//! file and each content file no other thread refers to, and leaves no other trace. `last-thread` exists so that a
+//! file and each content file no other thread refers to, and leaves no other trace than what it used, in totals that
+//! do not name it. `last-thread` exists so that a
 //! deleted thread's id, even the highest, is never given again.
 
 mod content;
@@ -7,6 +8,7 @@ mod journal;
 
 pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
+use crate::usage::{self, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
@@ -46,6 +48,8 @@ struct Inner {
     defaults: PathBuf,
     writer: PathBuf,
     schedules: PathBuf,
+    /// What deleted threads used, held while it is added to.
+    used: Mutex<PathBuf>,
     content: Content,
     next_thread: AtomicU64,
     last_thread: (PathBuf, Mutex<u64>),
@@ -74,6 +78,7 @@ pub(crate) struct LoadedThread {
     /// Set when the daemon stopped after handing the message over and before the agent took it up.
     pub handed: Option<ItemId>,
     pub activity: Activity,
+    pub usage: Usage,
     /// As [`StoredThread::rested`] says.
     pub rested: bool,
     file: ThreadFile,
@@ -93,6 +98,7 @@ pub(crate) struct StoredThread {
     pub origin: Origin,
     pub handed: Option<ItemId>,
     pub activity: Activity,
+    pub usage: Usage,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
     pub rested: bool,
     pub journal: Journal,
@@ -220,6 +226,7 @@ pub(crate) enum Change {
     Kept(AgentSessionState),
     HandedOver(HandedOver),
     Activity(Activity),
+    Used(Used),
 }
 
 /// Only the daemon reads it. Each replaces the one before.
@@ -317,10 +324,12 @@ impl Store {
         let defaults = directory.join("defaults.json");
         let writer = directory.join("writer.json");
         let schedules = directory.join("schedules.json");
+        let used = directory.join("usage.json");
         // Left by a daemon that died as it wrote one of them.
         let _ = std::fs::remove_file(incoming(&projects));
         let _ = std::fs::remove_file(incoming(&accounts));
         let _ = std::fs::remove_file(incoming(&schedules));
+        let _ = std::fs::remove_file(incoming(&used));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
         let _ = std::fs::remove_file(incoming(&linear));
@@ -341,6 +350,7 @@ impl Store {
             defaults,
             writer,
             schedules,
+            used: Mutex::new(used),
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -557,6 +567,7 @@ impl Store {
             origin: origin.clone(),
             handed: None,
             activity,
+            usage: Usage::default(),
             rested: false,
             journal: self.journal(open, file),
         })
@@ -582,11 +593,11 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}").into()));
         }
-        let ReplayedThread { thread, next_item, kept, origin, handed, activity, whole } =
+        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, whole } =
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, rested: false, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: false, file })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -597,12 +608,13 @@ impl Store {
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, activity, rested, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, origin, handed, activity, rested, journal: self.journal(&open, file) }
+        let journal = self.journal(&open, file);
+        StoredThread { thread, next_item, kept, origin, handed, activity, usage, rested, journal }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.
@@ -648,8 +660,9 @@ impl Store {
 
     /// The id is written as given first, so that no thread is given it again. A crash before the file's removal is on
     /// disk leaves the thread whole; one after leaves at most content no thread refers to, which the next daemon's
-    /// [`Self::sweep`] removes. Blocks on the disk.
-    pub(crate) fn delete(&self, id: ThreadId, journal: &Journal) -> io::Result<()> {
+    /// [`Self::sweep`] removes. What the thread used joins the totals once it is gone, when a full disk has room again.
+    /// Blocks on the disk.
+    pub(crate) fn delete(&self, id: ThreadId, journal: &Journal, usage: &mut Usage) -> io::Result<()> {
         let _open = self.writing()?;
         self.write_last_thread()?;
         journal.remove()?;
@@ -658,6 +671,10 @@ impl Store {
             eprintln!("lithiumd: cannot sync a thread's removal to disk: {error}");
         }
         self.0.content.forget(id);
+        let used = self.0.used.lock().expect("the totals are consistent");
+        if let Err(error) = usage::keep(&used, std::mem::take(usage)) {
+            eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.display());
+        }
         Ok(())
     }
 
@@ -767,6 +784,7 @@ struct ReplayedThread {
     origin: Origin,
     handed: Option<ItemId>,
     activity: Activity,
+    usage: Usage,
     whole: usize,
 }
 
@@ -803,6 +821,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     let (mut kept, mut handed, mut visited) = (None, None, header.visits);
     let mut next_item = header.first_item.unwrap_or(0);
     let mut activity = Activity { made: header.made, ..Activity::default() };
+    let mut usage = Usage::default();
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -844,13 +863,15 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
             Change::Kept(AgentSessionState { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
+            Change::Used(used) => usage.add(&thread.agent, used),
         }
     }
     if !visited {
         thread.seen = thread.ended;
     }
+    thread.usage = usage.by_model();
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, whole })
+    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, whole })
 }
 
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
@@ -941,6 +962,7 @@ pub(crate) mod tests {
             turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1764547204100 }],
             issues: Vec::new(),
             context: None,
+            usage: Vec::new(),
             goal: None,
             starting: None,
             setup_printed: Vec::new(),
@@ -1359,9 +1381,9 @@ pub(crate) mod tests {
                     [first_loaded, second_loaded].map(|loaded| store.resume(loaded).journal);
             }
 
-            store.delete(first, &first_journal).unwrap();
+            store.delete(first, &first_journal, &mut Usage::default()).unwrap();
             let after_first = image.exists();
-            store.delete(second, &second_journal).unwrap();
+            store.delete(second, &second_journal, &mut Usage::default()).unwrap();
 
             assert!(after_first, "reopened: {reopened}: the image went with the first thread");
             assert!(!image.exists(), "reopened: {reopened}: the image stayed once neither thread was left");
@@ -1377,7 +1399,7 @@ pub(crate) mod tests {
             let StoredThread { thread, journal, .. } =
                 store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             given.push(thread.id.0);
-            store.delete(thread.id, &journal).unwrap();
+            store.delete(thread.id, &journal, &mut Usage::default()).unwrap();
             store.close();
         }
         given.push(
@@ -1446,7 +1468,7 @@ pub(crate) mod tests {
         assert!(kept.exists(), "startup removed the image");
 
         let (other, journal, _) = showing(&directory, &store, &[1; 1000]);
-        store.delete(other, &journal).unwrap();
+        store.delete(other, &journal, &mut Usage::default()).unwrap();
         assert!(kept.exists(), "deleting another thread removed the shared image");
         store.close();
         drop(store);
@@ -1456,7 +1478,7 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let mut restored = None;
         store.load_threads(|loaded| restored = Some(store.resume(loaded.unwrap()))).unwrap();
-        store.delete(thread, &restored.unwrap().journal).unwrap();
+        store.delete(thread, &restored.unwrap().journal, &mut Usage::default()).unwrap();
         assert!(!kept.exists(), "cleanup did not resume after the file became readable");
     }
 

@@ -23,6 +23,7 @@ use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::skills;
 use crate::tools::{Bridge, Server, ToolToken};
+use crate::usage::Count;
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities, EnvVariable,
@@ -828,7 +829,15 @@ impl AntigravityAgent {
                     return Err(TurnFailed(connection.adapter.stopped(Some(STOPPED.to_owned())).await));
                 }
             };
-            match connection.calls.read(&line) {
+            let incoming = connection.calls.read(&line);
+            // Each prompt sent into the turn is answered with what it used itself.
+            if let Ok(Incoming::Answer { id, outcome: Ok(result), .. }) = &incoming
+                && (*id == prompt || superseded.contains(id))
+                && let (Some(used), Some(model)) = (translate::used(result), &connection.config.model)
+            {
+                turn.meter().count(vec![Count::of(model, used)]);
+            }
+            match incoming {
                 Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
                     for (_, open) in asked {
                         eprintln!(

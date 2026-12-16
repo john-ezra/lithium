@@ -47,6 +47,7 @@ mod send_id;
 mod stream;
 mod terminal;
 pub mod tools;
+mod usage;
 
 pub use account::{Account, AccountChange};
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
@@ -83,6 +84,7 @@ pub use terminal::{
     Bytes, Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalEvent, TerminalHint,
     TerminalId, TerminalNumber, TerminalSize,
 };
+pub use usage::{ModelUsage, Tokens};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -91,7 +93,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 110;
+pub const PROTOCOL_VERSION: u32 = 111;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -914,6 +916,10 @@ pub enum ThreadEvent {
     ContextChanged {
         context: ContextUsage,
     },
+    /// In place of what was said before. The daemon keeps each count it is made of, and not this.
+    UsageChanged {
+        usage: Vec<ModelUsage>,
+    },
     /// In place of the goal said before; `None` where the thread has none.
     GoalChanged {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1296,6 +1302,9 @@ pub struct Thread {
     /// As the provider last said during a turn. Not kept: unknown after a restart until a turn says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    /// The dearest model first. What was used stays used, whatever the conversation is taken back to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<ModelUsage>,
     /// As the agent last said it, and none from where its conversation last started afresh until it says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<Goal>,
@@ -2170,6 +2179,7 @@ impl Thread {
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
             context: None,
+            usage: Vec::new(),
             goal: None,
             starting: None,
             commands: Vec::new(),
@@ -2311,6 +2321,7 @@ impl Thread {
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
+            ThreadEvent::UsageChanged { usage } => self.usage.clone_from(usage),
             ThreadEvent::GoalChanged { goal } => self.goal.clone_from(goal),
             ThreadEvent::Starting { starting } => self.starting.clone_from(starting),
             ThreadEvent::Commands { commands } => self.commands.clone_from(commands),

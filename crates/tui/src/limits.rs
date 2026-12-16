@@ -1,3 +1,4 @@
+use crate::amounts::tokens;
 use crate::fit::columns;
 use lithium_client::data::{ContextUsage, LimitReading, Limits, Models};
 use opentui::prelude::*;
@@ -132,19 +133,6 @@ pub fn with_context(mut said: LimitsText, context: Option<ContextUsage>, theme: 
     }
     said.fuller.insert(0, Form(spans));
     said
-}
-
-fn tokens(count: u64) -> String {
-    let tenths = |value: f64, unit: &str| format!("{}{unit}", format!("{value:.1}").trim_end_matches(".0"));
-    if count < 1_000 {
-        count.to_string()
-    } else if count < 10_000 {
-        tenths(count as f64 / 1_000.0, "k")
-    } else if count < 999_500 {
-        format!("{}k", (count as f64 / 1_000.0).round())
-    } else {
-        tenths(count as f64 / 1_000_000.0, "m")
-    }
 }
 
 fn form(windows: &[&Window], theme: &Theme, said: fn(&Window) -> String) -> Form {

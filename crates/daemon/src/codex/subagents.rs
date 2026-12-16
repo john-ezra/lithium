@@ -43,6 +43,8 @@ impl Turns {
 
 struct Native {
     told: Subagent,
+    /// As Codex said it was started on.
+    model: Option<String>,
     /// None where the thread's own conversation started it.
     within: Option<String>,
     /// The parent's turn it was started in, or that was running as its latest turn started.
@@ -64,6 +66,10 @@ impl Natives {
 
     pub(super) fn knows(&self, conversation: &str) -> bool {
         self.agents.contains_key(conversation)
+    }
+
+    pub(super) fn model(&self, conversation: &str) -> Option<String> {
+        self.agents.get(conversation)?.model.clone()
     }
 
     pub(super) fn translator(&self, conversation: &str) -> Option<&Translator> {
@@ -228,6 +234,7 @@ impl Natives {
         if self.agents.contains_key(conversation) {
             return;
         }
+        let model = started.model.clone();
         let told = match within {
             None => self.told.as_ref().map(|told| told.start(started)),
             Some(within) => self.agents.get(within).map(|parent| parent.told.start(started)),
@@ -235,6 +242,7 @@ impl Natives {
         let Some(told) = told else { return };
         let native = Native {
             told,
+            model,
             within: within.map(str::to_owned),
             asked_in: turn.map(str::to_owned),
             translator: None,

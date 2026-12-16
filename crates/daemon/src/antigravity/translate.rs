@@ -9,7 +9,7 @@ use crate::agent::item::{self, Key, Keys, TextBlock, image_type};
 use crate::agent::reading::{Each, Fields, Maybe, lenient};
 use lithium_protocol::{
     Bytes, Command, ContextUsage, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting,
-    Settings, Skill, Todo, TodoState,
+    Settings, Skill, Todo, TodoState, Tokens,
 };
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
@@ -727,6 +727,19 @@ pub(crate) fn turn_ended(result: &RawValue) -> Result<(), &'static str> {
     }
 }
 
+/// What the prompt answered used, or `None` where Antigravity does not say. Its subagents' is not in it, nor said
+/// anywhere.
+pub(crate) fn used(result: &RawValue) -> Option<Tokens> {
+    let usage = serde_json::from_str::<PromptAnswer>(result.get()).ok()?.usage?;
+    Some(Tokens {
+        input: usage.input_tokens,
+        cache_read: usage.cached_read_tokens.unwrap_or(0),
+        cache_write: usage.cached_write_tokens.unwrap_or(0),
+        output: usage.output_tokens,
+        thinking: usage.thought_tokens,
+    })
+}
+
 // The parts of Antigravity's messages this module reads. Every other field and kind is left unread.
 
 #[derive(Deserialize)]
@@ -885,6 +898,22 @@ struct AvailableCommandInput {
 struct PromptAnswer {
     #[serde(default, deserialize_with = "lenient")]
     stop_reason: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    usage: Option<PromptUsage>,
+}
+
+/// None of it is within another but for the thoughts, which are within the output.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    cached_read_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    cached_write_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    thought_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]

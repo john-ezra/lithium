@@ -1,0 +1,60 @@
+#!/bin/sh
+# Makes crates/daemon/src/usage/prices.json again from LiteLLM's public price list: what Anthropic, OpenAI, and Google
+# charge through their own APIs for each text model, in US dollars per million tokens. The daemon prices by this file
+# alone and downloads none, so run this when a provider brings out a model or changes a price.
+#
+# Each model has a rate for requests whose prompt is `above` so many tokens, 0 where unsaid, at each `speed`, standard
+# where unsaid.
+set -eu
+cd "$(dirname "$0")/.."
+
+repository=BerriAI/litellm
+prices=crates/daemon/src/usage/prices.json
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fetch() {
+    curl --fail --location --silent --show-error --output "$work/$1" "$2"
+}
+fetch commit.json "https://api.github.com/repos/$repository/commits/main"
+commit=$(jq --exit-status --raw-output .sha "$work/commit.json")
+fetch listed.json "https://raw.githubusercontent.com/$repository/$commit/model_prices_and_context_window.json"
+
+jq --arg from "https://github.com/$repository/blob/$commit/model_prices_and_context_window.json" '
+    def per_million: if . == null then null else . * 1e12 | round / 1e6 end;
+    [ to_entries[]
+        | select((.value | type) == "object")
+        | select(.value.litellm_provider | IN("anthropic", "openai", "gemini"))
+        | select(.value.mode | IN("chat", "responses"))
+        | (.value.litellm_provider + "/") as $provider
+        | .value as $listed
+        | { key: (.key | ltrimstr($provider)), value: [
+            ([$listed | keys[] | capture("^input_cost_per_token_above_(?<k>[0-9]+)k_tokens$").k | tonumber]
+                | [0] + sort | .[]) as $thousands
+            | ("standard", "priority", "ultrafast") as $speed
+            | ((if $thousands == 0 then "" else "_above_\($thousands)k_tokens" end)
+                + (if $speed == "standard" then "" else "_" + $speed end)) as $at
+            | select($listed["input_cost_per_token" + $at] != null)
+            | {
+                above: (if $thousands == 0 then null else $thousands * 1000 end),
+                speed: (if $speed == "standard" then null else $speed end),
+                input: ($listed["input_cost_per_token" + $at] | per_million),
+                cache_read: ($listed["cache_read_input_token_cost" + $at] | per_million),
+                cache_write: ($listed["cache_creation_input_token_cost" + $at] | per_million),
+                hour_write: ($listed["cache_creation_input_token_cost_above_1hr" + $at] | per_million),
+                output: ($listed["output_cost_per_token" + $at] | per_million)
+            }
+            | with_entries(select(.value != null))
+        ] }
+        | select(.value != [])
+    ] | unique_by(.key) | { from: $from, models: from_entries }
+' "$work/listed.json" > "$work/made.json"
+
+# A model to a line, so that a change of price reads as one.
+jq --raw-output '
+    "{\"from\": \(.from | tojson), \"models\": {",
+    ([.models | to_entries[] | "\(.key | tojson): \(.value | tojson)"] | join(",\n")),
+    "}}"
+' "$work/made.json" > "$work/prices.json"
+mv "$work/prices.json" "$prices"
+echo "bin/prices: wrote $prices with $(jq '.models | length' "$prices") models" >&2

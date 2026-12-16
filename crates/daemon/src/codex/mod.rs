@@ -2,6 +2,7 @@
 
 mod ask;
 mod commands;
+mod meter;
 mod options;
 mod protocol;
 mod subagents;
@@ -10,7 +11,7 @@ mod translate;
 use crate::accounts::{LaunchSetup, Setup};
 use crate::agent::item;
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
     RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
 };
 use crate::attachments::{self, Attached};
@@ -27,6 +28,7 @@ use lithium_protocol::{
     Answer, BackgroundCommand, Goal, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings,
     ThreadId,
 };
+use meter::Totals;
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer,
@@ -310,6 +312,9 @@ struct Server {
     natives: Natives,
     /// They run no more once the app-server is dropped.
     commands: Commands,
+    totals: Totals,
+    /// None until the app-server's first turn.
+    meter: Option<Meter>,
 }
 
 /// Codex leaves a background command's item open past its turn, and completes it only once the command ends, between
@@ -442,8 +447,16 @@ impl Server {
         result
     }
 
+    /// Of every notification, once, as it is read.
+    fn measure(&mut self, kind: NotificationMethod, message: &Unread) {
+        if let (Some(used), Some(meter)) = (self.totals.hear(kind, message, &self.natives), &self.meter) {
+            meter.count(vec![used]);
+        }
+    }
+
     // Commands and subagents can finish between turns, even while Codex is answering config/read.
     fn between(&mut self, kind: NotificationMethod, message: &Unread) {
+        self.measure(kind, message);
         if message.about.conversation.as_ref().is_some_and(|of| *of != self.conversation) {
             match kind.read(message) {
                 Ok(notification) => drop(self.hear_of_subagent(&message.about, notification)),
@@ -663,6 +676,7 @@ impl Codex {
         if !account.signed_in() {
             return Err(NOBODY_SIGNED_IN.to_owned());
         }
+        let resumed = matches!(opening, ConversationStart::Resume(_));
         let (request, doing) = match opening {
             ConversationStart::Resume(id) => {
                 let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
@@ -693,8 +707,21 @@ impl Codex {
         let model = loaded.model.clone();
         let tools = bridged.is_some();
         let natives = Natives::new(subagents);
+        let totals = Totals::new(&loaded, resumed);
         let (conversation, commands) = (loaded.thread.id, Commands::default());
-        let server = Server { adapter, conversation, version, model, tools, next: 3, goal: None, natives, commands };
+        let server = Server {
+            adapter,
+            conversation,
+            version,
+            model,
+            tools,
+            next: 3,
+            goal: None,
+            natives,
+            commands,
+            totals,
+            meter: None,
+        };
         Ok((server, settings))
     }
 }
@@ -859,6 +886,7 @@ impl CodexAgent {
             return Ok(());
         };
         server.commands.told.get_or_insert_with(|| turn.background());
+        server.meter.get_or_insert_with(|| turn.meter());
         let following = Following {
             server,
             turn,
@@ -918,6 +946,9 @@ impl CodexAgent {
             (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
         let reverted =
             call::<IgnoredAny>(&mut server.adapter, id, ClientRequest::ThreadRevert(params), REVERTING).await;
+        if reverted.is_ok() {
+            server.totals.reverted();
+        }
         let version = server.version.clone();
         if !matches!(reverted, Err(CallFailure::Stopped(_))) {
             self.server = Some(server);
@@ -1098,7 +1129,12 @@ impl Following<'_> {
             }
         };
         match Incoming::read(&line) {
-            Ok(incoming) => Ok(Some(incoming)),
+            Ok(incoming) => {
+                if let Incoming::Notification { kind, message } = &incoming {
+                    self.server.measure(*kind, message);
+                }
+                Ok(Some(incoming))
+            }
             Err(error) => {
                 eprintln!("lithiumd: skipped a line from Codex, which is {error}");
                 Ok(None)

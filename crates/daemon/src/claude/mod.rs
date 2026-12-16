@@ -3,6 +3,7 @@
 mod attach;
 mod commands;
 pub(crate) mod launch;
+mod meter;
 mod options;
 mod subagents;
 mod translate;
@@ -14,8 +15,8 @@ use crate::account::Account;
 use crate::accounts::{LaunchSetup, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, RewindFuture, Turn,
-    TurnFailed, TurnFuture, TurnStart, WakeFuture,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, RewindFuture,
+    Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -459,6 +460,7 @@ struct TurnHandles {
     subagents: Subagents,
     account: Account,
     commands: Background,
+    meter: Meter,
 }
 
 /// What it wrote that is still to be read goes with it.
@@ -480,6 +482,8 @@ struct LiveAdapter {
     commands: Option<Background>,
     natives: subagents::Natives,
     usage: usage::Usage,
+    totals: meter::Totals,
+    meter: Option<Meter>,
     /// They go to the adapter as it is read.
     stopping: mpsc::UnboundedReceiver<String>,
     starting: StartPhase,
@@ -526,9 +530,11 @@ impl StartPhase {
 impl LiveAdapter {
     fn new(adapter: Adapter, on: SessionSettings, told: Option<TurnHandles>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
-        let (subagents, account, commands) = match told {
-            Some(TurnHandles { subagents, account, commands }) => (Some(subagents), Some(account), Some(commands)),
-            None => (None, None, None),
+        let (subagents, account, commands, meter) = match told {
+            Some(TurnHandles { subagents, account, commands, meter }) => {
+                (Some(subagents), Some(account), Some(commands), Some(meter))
+            }
+            None => (None, None, None, None),
         };
         let natives = subagents::Natives::new(subagents, stops);
         Self {
@@ -542,15 +548,21 @@ impl LiveAdapter {
             commands,
             natives,
             usage: usage::Usage::new(account),
+            totals: meter::Totals::new(),
+            meter,
             stopping,
             starting: StartPhase::Launching { since: Instant::now() },
         }
     }
 
-    /// What the adapter writes of subagents, limits, and Claude Code's start may come at any time.
+    /// What the adapter writes of subagents, limits, tokens used, and Claude Code's start may come at any time.
     fn observe(&mut self, line: &str) {
         self.natives.hear(line);
         self.usage.hear(line);
+        let used = self.totals.hear(line);
+        if let Some(meter) = &self.meter {
+            meter.count(used);
+        }
         self.starting = self.starting.after(line);
     }
 
@@ -560,6 +572,14 @@ impl LiveAdapter {
             self.calls = id;
             self.adapter.send(&call);
         }
+    }
+
+    /// Nothing waits on the answer, which comes ahead of anything of Claude's, since Claude Code reads its input in
+    /// order.
+    fn ask_totals(&mut self) {
+        self.calls += 1;
+        let call = self.totals.ask(self.calls);
+        self.adapter.send(&call);
     }
 
     /// The adapter's answer says no more, and is passed over as late.
@@ -1005,9 +1025,16 @@ impl ClaudeAgent {
         launch::summaries(&mut options);
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
-        let told =
-            TurnHandles { subagents: turn.subagents(), account: turn.account().clone(), commands: turn.background() };
+        let told = TurnHandles {
+            subagents: turn.subagents(),
+            account: turn.account().clone(),
+            commands: turn.background(),
+            meter: turn.meter(),
+        };
         let mut kept = LiveAdapter::new(adapter, on, Some(told));
+        if self.session.is_some() {
+            kept.ask_totals();
+        }
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;

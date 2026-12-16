@@ -1098,10 +1098,9 @@ impl State {
 
 impl Record {
     fn open(stored: StoredThread, list: ListSender) -> Self {
-        let StoredThread { thread, next_item, journal, activity, kept, rested, .. } = stored;
         Self {
             state: Arc::new(Mutex::new(State {
-                log: Log::open(thread, next_item, journal, activity, kept, rested, list),
+                log: Log::open(stored, list),
                 turn: TurnState::default(),
                 commands: CommandsState::default(),
                 setup: SetupState::default(),

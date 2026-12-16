@@ -1,4 +1,5 @@
 use super::{Activity, AgentSessionState, Change, HandedOver};
+use crate::usage::Used;
 use lithium_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -198,6 +199,18 @@ impl Journal {
     }
 
     /// Must be called inside a Tokio runtime.
+    pub(crate) fn used(&self, used: &Used) -> bool {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return false;
+        }
+        open.end_run();
+        open.pending.extend(encode(&Change::Used(used.clone())));
+        let _ = open.catch_up();
+        true
+    }
+
+    /// Must be called inside a Tokio runtime.
     pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
         self.write_whole(&Change::HandedOver(HandedOver { message })).map_err(|unrecorded| match unrecorded {
             RecordFailure::Closed => "the daemon is stopping".to_owned(),
@@ -342,6 +355,7 @@ pub(super) mod tests {
     use super::{COMBINE_FOR, Journal, OnDisk, PartialWrite, Target, ThreadFile};
     use crate::store::tests::{TestDirectory, header};
     use crate::store::{Activity, LoadedThread, Origin, Store, StoredThread, VERSION};
+    use crate::usage::Usage;
     use lithium_protocol::{ItemId, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::io;
@@ -425,6 +439,7 @@ pub(super) mod tests {
                 origin: Origin::default(),
                 handed: None,
                 activity: Activity::default(),
+                usage: Usage::default(),
                 rested: false,
                 file,
             }),
@@ -650,7 +665,7 @@ pub(super) mod tests {
         let held_back = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         held_back.journal.record(&appended(0, "held back"));
 
-        store.delete(held_back.thread.id, &held_back.journal).unwrap();
+        store.delete(held_back.thread.id, &held_back.journal, &mut Usage::default()).unwrap();
         tokio::time::sleep(Duration::from_secs(10)).await;
 
         assert!(!directory.thread_file(1).exists(), "the text held back was written after the deletion");

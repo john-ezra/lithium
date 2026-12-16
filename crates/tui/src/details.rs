@@ -7,6 +7,7 @@
 //! does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
+use crate::amounts::{dollars, tokens};
 use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
@@ -16,7 +17,7 @@ use crate::list::{ThreadStanding, standing_word};
 use crate::pull_request::{PullRequestId, line_counts};
 use crate::todos;
 use crate::viewer::FileId;
-use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, Thread, ThreadState, Todo};
+use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, ModelUsage, Thread, ThreadState, Todo};
 use lithium_client::machine::ThreadAt;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -93,6 +94,11 @@ const MODEL_ROWS: usize = 2;
 const PULL_REQUESTS_MOST: usize = 3;
 
 const COMMANDS_MOST: usize = 4;
+
+const MODELS_MOST: usize = 4;
+
+/// The list of prices that comes with the daemon has none for the model.
+const UNPRICED: &str = "no price";
 
 /// The mark and the gap after it.
 const MARK_COLUMNS: usize = 2;
@@ -306,6 +312,7 @@ impl Pen<'_> {
                 Some(thread) => self.limits(&thread.limits, said.now),
                 None => self.accounts_limits(&said.accounts, said.now),
             },
+            thread.and_then(|thread| self.usage(thread)),
             thread.and_then(|thread| self.pull_requests(thread)),
             thread.zip(said.skills).and_then(|(thread, skills)| self.skills(&thread.folder, skills)),
         ];
@@ -390,6 +397,30 @@ impl Pen<'_> {
             }
         };
         Some(Section::whole(head, true))
+    }
+
+    /// Each model has a row of its own only where there are more than one.
+    fn usage(&self, thread: &Thread) -> Option<Section> {
+        let muted = self.theme.muted;
+        let usage = &thread.usage;
+        let cost = usage.iter().filter_map(|used| used.cost).reduce(|held, more| held + more);
+        let total: u64 = usage.iter().map(|used| used.tokens.total()).sum();
+        let priced = if cost.is_some() { "API estimate" } else { UNPRICED };
+        let mut head = vec![
+            self.heading("Usage", cost.map(|cost| dollars(cost).fg(muted))),
+            self.muted(&format!("{} tokens · {priced}", tokens(total))),
+        ];
+        // Antigravity does not say what the subagents it runs by itself use.
+        if thread.agent == "antigravity" && thread.tasks.iter().any(|task| task.is_native()) {
+            head.push(self.muted("subagents not included"));
+        }
+        let entry = |used: &ModelUsage| {
+            let cost = used.cost.map_or(UNPRICED.to_owned(), dollars);
+            let right = format!("{} · {cost}", tokens(used.tokens.total()));
+            vec![self.spread(one_line(self.app, &used.model).fg(muted), Some(right.fg(muted)))]
+        };
+        let entries = if usage.len() > 1 { usage.iter().map(entry).collect() } else { Vec::new() };
+        (!usage.is_empty()).then(|| Section::listed(head, entries, MODELS_MOST))
     }
 
     fn accounts_limits(&self, accounts: &[Account], now: u64) -> Option<Section> {

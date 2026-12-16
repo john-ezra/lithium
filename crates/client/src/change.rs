@@ -68,6 +68,7 @@ impl ThreadChange {
             | ThreadEvent::SettingsChanged { .. }
             | ThreadEvent::LimitsChanged { .. }
             | ThreadEvent::ContextChanged { .. }
+            | ThreadEvent::UsageChanged { .. }
             | ThreadEvent::GoalChanged { .. }
             | ThreadEvent::Starting { .. }
             | ThreadEvent::Commands { .. }

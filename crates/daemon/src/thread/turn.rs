@@ -6,6 +6,7 @@ use super::{INTERRUPT_FIRST, INTERRUPTED, Record};
 use crate::agent::{self, FromUser, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
 use crate::subagents::Natives;
+use crate::usage::Count;
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
     ItemState, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage, since_cleared,
@@ -509,6 +510,14 @@ impl TurnRecord {
         let mut state = self.0.peek();
         if state.log.thread().context != Some(context) {
             state.log.show(Shown::Context(context));
+        }
+    }
+
+    /// Those of no tokens say nothing, and are not kept.
+    pub(crate) fn used(&self, mut counts: Vec<Count>) {
+        counts.retain(|count| count.tokens.total() > 0);
+        if !counts.is_empty() {
+            self.0.peek().log.used(counts);
         }
     }
 
