@@ -1,5 +1,6 @@
 use crate::machines::personal_skills;
 use lithium_protocol::configuration::AgentFolder;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -23,16 +24,17 @@ pub(super) fn check_create(path: &Path, home: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn create(path: &Path, home: &Path) -> io::Result<()> {
+pub(super) fn create(path: &Path, home: &Path) -> io::Result<bool> {
     check_create(path, home)?;
     fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
     for name in ["skills", "docs"] {
         fs::DirBuilder::new().mode(0o700).recursive(true).create(path.join(name))?;
     }
-    if !GLOBAL_FILES.iter().any(|name| path.join(name).symlink_metadata().is_ok()) {
-        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path.join("AGENTS.md"))?;
+    if GLOBAL_FILES.iter().any(|name| path.join(name).symlink_metadata().is_ok()) {
+        return Ok(false);
     }
-    Ok(())
+    fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path.join("AGENTS.md"))?;
+    Ok(true)
 }
 
 pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
@@ -118,6 +120,20 @@ impl NativePaths {
             return PathBuf::from(text.to_lowercase().nfd().collect::<String>());
         }
         path.to_owned()
+    }
+
+    pub fn aliases<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> BTreeMap<PathBuf, PathBuf> {
+        let mut aliases = BTreeMap::new();
+        if self.insensitive {
+            let mut seen = BTreeMap::new();
+            for path in paths {
+                let first = *seen.entry(self.key(path)).or_insert(path);
+                if first != path {
+                    aliases.insert(path.to_owned(), first.to_owned());
+                }
+            }
+        }
+        aliases
     }
 
     // Follow dangling aliases but stop at the entry being changed, even if it is a working link.

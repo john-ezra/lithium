@@ -422,6 +422,9 @@ impl Machines {
             (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
+            if let Err(e) = self.configuration.forget_peer(key) {
+                eprintln!("lithiumd: could not forget library choices: {e}");
+            }
             self.cut_links(key);
             self.end_links(key);
         }

@@ -110,7 +110,7 @@ impl Settings {
         }
         // In addition to version equality, require the same directories and links even on a retry after restart.
         let mut digest = Sha256::new();
-        digest.update(lithium_protocol::encode(self));
+        digest.update(lithium_protocol::encode(&(&self.source, &self.peers, &self.native_skills)));
         digest.update(replacement::revision(&root, false)?);
         if Path::new(&library.path).exists() {
             digest.update(replacement::revision(Path::new(&library.path), false)?);
@@ -163,6 +163,11 @@ impl Settings {
                 if from == target {
                     registrations.push((usage.clone(), ImportChange::Reuse));
                     continue;
+                }
+                if !self.includes_skill(&name) {
+                    return Err(io::Error::other(format!(
+                        "{name} is excluded on this machine. Include it in Peer updates or leave the native paths alone."
+                    )));
                 }
                 if entry.starts_with(&skills) || skills.starts_with(&entry) {
                     return Err(io::Error::other("A native location overlaps the library."));
@@ -337,8 +342,8 @@ impl Review {
         home: &Path,
         notices: &mut Vec<String>,
     ) -> io::Result<()> {
-        if matches!(self.plan.choice.library, Some(ImportLibrary::CreateAt(_))) {
-            source::create(&self.library, home)?;
+        if let Some(choice) = &self.plan.choice.library {
+            settings.select_library(self.library.clone(), home, matches!(choice, ImportLibrary::CreateAt(_)))?;
         }
         let target = Path::new(&self.plan.destination);
         if !self.plan.reuse {
@@ -360,7 +365,6 @@ impl Review {
                 return Err(e);
             }
         }
-        settings.source = Some(self.library.clone());
         let name = &self.name;
         for (path, replacement) in &self.replacements {
             if !self.package.identical(&Package::read(target)?) {

@@ -187,7 +187,8 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
-    agent-configuration.json  the library, instructions, skills and native links managed here
+    agent-configuration.json  the library, instructions, peer choices and native links managed here
+    library-peers/       private revision records and copies of synchronized skills and documents
     accounts.json        enabled providers and launch presets on this machine
     defaults.json        the permission mode new threads start in
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -255,11 +256,29 @@ Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `
 
 The comparison includes supporting files, hidden files, links and execute permissions. It skips Git history. A link to a skill folder identifies that folder. An unreadable file or a link inside a skill that leads outside it blocks import of that copy.
 
-Choose a source version and the installations that should follow library edits. A path shared by two harnesses changes for both. Leave a path clear to keep using its current copy. If no library is connected, choose the default location, a new folder or an existing library. Setup adds the same missing files and folders as **Create a library**. Import never installs a global link. **Review import** shows where the package will go, which originals will move, and which native links will change, including additions under an existing **All skills** selection. Open **Package contents** for the file list. Esc backs out without changing files or registrations.
+Choose a source version and the installations that should follow library edits. A path shared by two harnesses changes for both. Leave a path clear to keep using its current copy. If no library is connected, choose the default location, a new folder or an existing library. Setup adds the same missing files and folders as **Create a library**. Import never installs a global link. If **Peer updates** excludes a skill on this machine, you can copy it into the local library with all native paths left alone. Include it in the machine selection before adding any links. **Review import** shows where the package will go, which originals will move, and which native links will change, including additions under an existing **All skills** selection. Open **Package contents** for the file list. Esc backs out without changing files or registrations.
 
 **Apply import** copies and checks the complete package or reuses a matching library entry. A different entry at the destination blocks the import. If a file or link changed during review, refresh and review again. At each selected native path, Lithium swaps the original for a link without a gap in access. For an existing symbolic link, the original target folder stays in place. New links at standard, unshared paths join **Selected skills** unless the harness already uses **All skills**. Existing registrations and links at shared or custom paths stay manual. Deselecting a skill leaves those links in place.
 
 The review shows each original’s location in a hidden `.lithium-originals/` folder outside the harness search path. A saved relative link works again when returned to its original location. If an import stops, open **Import personal skills** again, select the same folder and review the remaining installations. Use an existing folder if the import already created it. Completed links keep working. An unfinished copy may remain under `skills/.lithium-import-*` and is ignored.
+
+### Peer updates
+
+On each participating machine, use the default library or choose another folder. Only the selected global file, supporting documents in `docs/` and included skill packages travel. Private settings and other files in Lithium’s home stay on this machine. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for this machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
+
+A controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
+
+Participating machines announce their choices and available skill names to the group. They exchange missing versions directly over encrypted connections. Any participant holding a version can pass it on to another participant that selected it. The original editor can be offline. Each side uses its chosen filename for the same global instructions. Clear the instruction selection to leave that document out.
+
+Changing folders or choosing different instructions stops peer updates until you review the new setup. After moving the library on the same filesystem, select the new location and approve sharing again to continue its history. If the folder is replaced, transfers pause. Stop peer updates and review the new folder before starting again. Copies and moves to another filesystem start a separate history. You may need to resolve differences with other machines.
+
+Share only what belongs in the selected instructions, `docs/` and included skill directories. Each document or skill package can hold up to 16 MiB and 4,096 entries. Scripts retain execute permission. Packages include hidden files and relative links within the package. Hidden items in `docs/` stay local. Git history, external link targets and unrelated top-level files stay local. A private Git directory or an external link inside an installed skill can prevent replacing it.
+
+While peer updates are on, Lithium checks local file metadata every three seconds. Changes trigger an exchange. **Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
+
+When this volume treats two names as the same path, Lithium shows both names as a conflict and keeps the working files in place. This includes a skill renamed from `Review` to `review` on a case-insensitive volume, or a package containing both `run` and `Run`. A rename never authorizes removal on another machine.
+
+**Stop peer updates** keeps the library connected locally. Each managed harness then uses its own selection alone. A harness set to All skills can link previously excluded local skills. **Disconnect** stops managing the folder. Both actions leave your working files and links in place.
 
 ## Skills loaded
 

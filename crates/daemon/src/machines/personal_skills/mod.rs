@@ -61,6 +61,11 @@ impl Profiles {
     }
 }
 
+pub(super) fn provider_synced(name: &str) -> bool {
+    name.eq_ignore_ascii_case("synced")
+        || name.split(':').next().is_some_and(|prefix| prefix.eq_ignore_ascii_case("anthropic-skills"))
+}
+
 pub(super) fn plugin(root: &Path) -> io::Result<bool> {
     Ok(present(&root.join(".claude-plugin"))? || present(&root.join(".codex-plugin"))?)
 }
@@ -147,10 +152,7 @@ impl Scan<'_> {
             if name.starts_with('.') || !filters.iter().all(|filter| filter.allows(&name)) {
                 continue;
             }
-            if provider == "claude"
-                && (name.eq_ignore_ascii_case("synced")
-                    || name.split(':').next().is_some_and(|n| n.eq_ignore_ascii_case("anthropic-skills")))
-            {
+            if provider == "claude" && provider_synced(&name) {
                 continue;
             }
             let path = entry.path();

@@ -9,6 +9,7 @@ pub enum Configure {
     CreateAt(String),
     Use(String),
     Instructions(Option<String>),
+    Peers { folder: String, instructions: Option<String>, plan: Option<PeerPlan> },
     Disconnect,
 }
 
@@ -16,6 +17,8 @@ pub enum Configure {
 pub struct Configuration {
     pub default_folder: String,
     pub source: Option<AgentFolder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Box<PeerUpdates>>,
     pub notices: Vec<String>,
     pub native_skills: std::collections::BTreeMap<Harness, SkillPlan>,
     pub skill_preview: Option<Box<SkillPlan>>,
@@ -212,4 +215,27 @@ pub enum SkillChange {
     Conflict(NativeConflict),
     Remove,
     Blocked(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPlan {
+    pub skills: SkillSelection,
+    pub receive_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerUpdates {
+    pub status: String,
+    pub plan: Option<PeerPlan>,
+    pub worker: bool,
+    pub issues: Vec<String>,
+    pub machines: Vec<LibraryMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryMember {
+    pub name: String,
+    pub status: String,
+    pub plan: Option<PeerPlan>,
+    pub available: Vec<String>,
 }

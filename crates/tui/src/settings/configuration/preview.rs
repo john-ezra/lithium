@@ -2,7 +2,8 @@ use super::{Action, AgentSettings, Answer, Context, Line, Response, Ticket, choi
 use crate::accounts::provider_name;
 use crate::fit::{cut_end, folder_as_shown, one_line, pre_wrapped, shown_reason};
 use lithium_client::data::{
-    Configuration, Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, PersonalSkill, PersonalSkills,
+    Configuration, Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, PeerUpdates, PersonalSkill,
+    PersonalSkills,
 };
 use lithium_client::response::machines::MachinesResponse;
 use opentui::prelude::App;
@@ -165,14 +166,16 @@ impl Preview {
         if let Ok(inventory) = result {
             if let Some(draft) = &self.draft {
                 let skill = &inventory.skills[draft.skill];
-                if let Some(plan) = status.and_then(|s| s.import_preview.as_deref()) {
+                if let Some(status) = status
+                    && let Some(plan) = status.import_preview.as_deref()
+                {
                     if self.detail == Some(Page::Files) {
                         lines.push(Line::Heading("Package contents".into()));
                         for file in &plan.files {
                             say(lines, file);
                         }
                     } else {
-                        review(app, lines, plan, width);
+                        review(app, lines, plan, status.peers.as_deref(), width);
                     }
                 } else if self.detail == Some(Page::Compare) {
                     details(app, lines, skill, width);
@@ -371,7 +374,7 @@ impl Draft {
     }
 }
 
-fn review(app: &App, lines: &mut Vec<Line>, plan: &ImportPlan, width: usize) {
+fn review(app: &App, lines: &mut Vec<Line>, plan: &ImportPlan, peers: Option<&PeerUpdates>, width: usize) {
     let say = |lines: &mut Vec<Line>, text: &str| {
         lines.extend(pre_wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
     };
@@ -392,6 +395,19 @@ fn review(app: &App, lines: &mut Vec<Line>, plan: &ImportPlan, width: usize) {
     let local = |path: &str| folder_as_shown(path, home.as_deref());
     let action = if plan.reuse { "Reuse matching package" } else { "Copy complete package to" };
     say(lines, &format!("{action} {}", local(&plan.destination)));
+    if !plan.reuse
+        && let Some(peers) = peers
+        && let Some(selection) = &peers.plan
+    {
+        let sharing = if !selection.skills.includes(&plan.choice.name) {
+            "Excluded from Peer updates. This copy stays on this machine."
+        } else if peers.worker || selection.receive_only {
+            "Peer updates are receive-only. Local edits stay on this machine."
+        } else {
+            "Peer updates can share this skill with machines that include it."
+        };
+        say(lines, sharing);
+    }
     lines.push(choice(Action::Preview(Page::Back), "Back", "Adjust choices", false));
     lines.push(choice(
         Action::Preview(Page::Files),

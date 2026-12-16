@@ -1,4 +1,5 @@
 mod native;
+mod peers;
 mod preview;
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
 use crate::fit::{one_line, shown_reason, wrapped};
@@ -10,6 +11,7 @@ use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Peers(peers::Edit),
     Preview(preview::Page),
     Native(native::Page),
     Refresh,
@@ -30,6 +32,7 @@ pub(super) struct FolderInput {
 
 #[derive(Default)]
 pub struct AgentSettings {
+    pub(super) peer_plan: Option<lithium_client::data::PeerPlan>,
     pub(super) draft: Option<native::Draft>,
     pub(super) preview: Option<preview::Preview>,
     pending: Option<Ticket>,
@@ -46,6 +49,10 @@ impl AgentSettings {
         self.error = None;
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
+            Action::Peers(edit) => {
+                let Some(request) = self.edit_peers(edit) else { return };
+                request
+            }
             Action::Native(page) => {
                 let Some(action) = self.native(page) else { return };
                 Configure::NativeSkills(Box::new(action))
@@ -185,16 +192,29 @@ impl AgentSettings {
             lines.push(preview::start());
             return;
         };
+        if let (Some(peers), Some(draft)) = (&status.peers, &self.peer_plan) {
+            return peers::lines(app, lines, width, folder, peers, draft);
+        }
         lines.push(Line::Heading("Library on this machine".into()));
         lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
         lines.push(choice(Action::Refresh, "Refresh", "Check files", false));
         lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
+        if let Some(peers) = &status.peers {
+            lines.push(peers::start(peers));
+        }
         lines.push(choice(Action::Disconnect, "Disconnect", "Keep library files", false));
         lines.push(preview::start());
         if folder.unavailable {
             return;
         }
         lines.push(Line::Heading("Global file".into()));
+        if status.peers.as_ref().is_some_and(|p| p.plan.is_some()) {
+            lines.extend(
+                wrapped(app, "Changing the global file stops peer updates until you review sharing again.", width)
+                    .into_iter()
+                    .map(Line::Said),
+            );
+        }
         if folder.instructions.is_none() && !status.notices.is_empty() {
             lines.push(choice(Action::Clear, "Clear selection", "Use skills alone", false));
         }

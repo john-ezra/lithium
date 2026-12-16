@@ -1,5 +1,5 @@
 use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, replacement, source};
-use crate::machines::personal_skills::{Discovery, header};
+use crate::machines::personal_skills::{Discovery, header, provider_synced};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -91,6 +91,14 @@ impl Settings {
                 }
                 continue;
             }
+            if !owned && !self.includes_skill(name) {
+                let change = match index.entries.iter().find(|e| e.root == target) {
+                    Some(existing) => SkillChange::Existing(existing.path.display().to_string()),
+                    None => SkillChange::Blocked("Excluded on this machine in Peer updates.".into()),
+                };
+                changes.insert(name.clone(), change);
+                continue;
+            }
             let mut change = || -> io::Result<SkillChange> {
                 let package = extra.filter(|(key, _)| name == key).map_or(target.as_path(), |(_, path)| path);
                 let native = index.validate(package, name, &target, &link, &disabled)?;
@@ -173,9 +181,7 @@ impl Discovery {
         if native.contains(char::is_control) || name.contains(char::is_control) {
             return Err(io::Error::other("Use a printable skill name."));
         }
-        if self.harness == Harness::Claude
-            && (name.eq_ignore_ascii_case("synced") || name.eq_ignore_ascii_case("anthropic-skills"))
-        {
+        if self.harness == Harness::Claude && provider_synced(name) {
             return Err(io::Error::other("Reserved for provider-synchronized skills."));
         }
         if self.harness != Harness::Claude && (!described || native.chars().count() > 64) {

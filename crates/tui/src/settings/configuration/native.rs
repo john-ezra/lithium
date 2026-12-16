@@ -254,6 +254,17 @@ impl Draft {
         if let Some(SkillPlan { problem: Some(problem), .. }) = current {
             say(lines, problem);
         }
+        if status
+            .peers
+            .as_ref()
+            .and_then(|p| p.plan.as_ref())
+            .is_some_and(|p| matches!(p.skills, SkillSelection::Selected(_)))
+        {
+            say(
+                lines,
+                "New links are limited to the skills selected for this machine in Peer updates. Existing links stay in place.",
+            );
+        }
         let selected = status.source.as_ref().and_then(|f| f.instructions.as_deref());
         let label = if self.instructions {
             selected.unwrap_or("Choose a file first")

@@ -194,6 +194,7 @@ impl Configuration {
         let packages = folder
             .skills
             .iter()
+            .filter(|name| settings.includes_skill(name))
             .map(|name| {
                 let modified = skills.join(name).join("SKILL.md").symlink_metadata().and_then(|m| m.modified()).ok();
                 (name.clone(), modified)
