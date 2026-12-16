@@ -445,7 +445,8 @@ impl Settings {
         if self.configuration.input.is_some() {
             return self.configuration.typed(key, back);
         }
-        if (back || key.matches("escape"))
+        if self.asking.is_none()
+            && (back || key.matches("escape"))
             && let Some(action) = self
                 .configuration
                 .preview_back()
@@ -497,8 +498,10 @@ impl Settings {
                         None
                     }
                     Mark::Act(
-                        act
-                        @ (Act::Remove(_) | Act::MakeHome { .. } | Act::Manage(Manage::Install(_) | Manage::Reopen)),
+                        act @ (Act::Remove(_)
+                        | Act::Configure(ConfigAction::Delete(_))
+                        | Act::MakeHome { .. }
+                        | Act::Manage(Manage::Install(_) | Manage::Reopen)),
                     ) => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
@@ -560,6 +563,7 @@ impl Settings {
         let asked = asking.and_then(|act| match act {
             Act::Manage(action) => self.updates.question(app, action, inside),
             Act::Remove(project) => list.removal_asked(app, project, inside),
+            Act::Configure(ConfigAction::Delete(item)) => self.configuration.deletion_question(app, item, inside),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside, held.unreached),
             _ => None,
         });

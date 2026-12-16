@@ -50,6 +50,9 @@ impl Configuration {
         };
         let round = self.round(settings, machines, roster, Packet::default(), Some(unit));
         let Dispute { mut record, working, key: me, editor } = round.selected.ok_or_else(changed)?;
+        if !record.conflict(editor) {
+            return Err(changed());
+        }
         if !editor && reviewed.is_some() {
             return Err(io::Error::other("Choose a version on an editable machine."));
         }
@@ -85,9 +88,12 @@ impl Configuration {
             Resolve::Review(_) | Resolve::Prepare(_) => (files::differences(local, &copies), None),
             Resolve::Preview { choice, .. } | Resolve::Accept(Resolution { choice, .. }) => {
                 let merged;
+                let deletion = Package::default();
                 let package = match choice {
+                    Pick::Delete if copies.iter().any(|p| p.deleted()) => &deletion,
+                    Pick::Delete => return Err(changed()),
                     Pick::Local => local.ok_or_else(changed)?,
-                    Pick::Version(i) => copies.get(*i).copied().ok_or_else(changed)?,
+                    Pick::Version(i) => copies.get(*i).copied().filter(|p| !p.deleted()).ok_or_else(changed)?,
                     Pick::Merged => {
                         merged = files::read(&folder.join("merged"), name, name.starts_with(SKILL))?
                             .ok_or_else(|| io::Error::other("The merged copy is missing."))?;
@@ -102,11 +108,8 @@ impl Configuration {
                     if approved != &resolution {
                         return Err(changed());
                     }
-                    if local != Some(package) {
-                        package.install(root, name, working.as_ref())?;
-                    }
-                    record.resolve(me, package.clone());
-                    record.save(&self.file.with_file_name("library-peers").join(library))?;
+                    let archive = self.file.with_file_name("library-peers").join(library);
+                    record.publish(me, package.clone(), root, working.as_ref(), &archive)?;
                     return Ok(None);
                 }
                 (files::differences(local, &[package]), Some(resolution))
@@ -116,6 +119,7 @@ impl Configuration {
             key,
             name: name.clone(),
             editable: editor,
+            deletions: copies.iter().enumerate().filter_map(|(i, p)| p.deleted().then_some(i)).collect(),
             local: local.is_some(),
             versions: versions.iter().map(|v| author(roster, me, v.revision.author).to_owned()).collect(),
             workspace,
@@ -146,7 +150,8 @@ fn prepare(folder: &Path, name: &str, local: Option<&Package>, common: bool, ver
         for (i, package) in versions.iter().enumerate() {
             copy(&format!("version-{}", i + 1), package)?;
         }
-        copy("merged", local.unwrap_or(versions[0]))?;
+        let first = local.or_else(|| versions.iter().copied().find(|p| !p.deleted())).ok_or_else(changed)?;
+        copy("merged", first)?;
         renameat_with(CWD, &temp, CWD, folder, RenameFlags::NOREPLACE)?;
         Ok(())
     };

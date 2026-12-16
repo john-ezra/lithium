@@ -3,7 +3,7 @@
 
 use super::{
     PublicKey,
-    files::{Package, Working},
+    files::{Package, SKILL, Working},
     noise,
 };
 use crate::store;
@@ -14,6 +14,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DAY: u64 = 24 * 60 * 60;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct Recovery {
+    expires: u64,
+    package: Package,
+}
 
 type Clock = BTreeMap<String, u64>;
 
@@ -56,6 +69,9 @@ pub(super) struct Record {
     // candidate look undisputed before all advertised versions have arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     awaiting: Vec<Revision>,
+    // Copies stay private. Only the causal deletion travels and it never expires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery: Vec<Recovery>,
 }
 
 fn add(versions: &mut Vec<Version>, incoming: Version) {
@@ -81,7 +97,12 @@ impl Record {
             for entry in fs::read_dir(folder)? {
                 let path = entry?.path();
                 if path.extension().is_some_and(|ext| ext == "json") {
-                    let item: Self = serde_json::from_slice(&fs::read(path)?)?;
+                    let mut item: Self = serde_json::from_slice(&fs::read(path)?)?;
+                    let count = item.recovery.len();
+                    item.recovery.retain(|copy| copy.expires > now());
+                    if count != item.recovery.len() {
+                        item.save(folder)?;
+                    }
                     records.insert(item.name.clone(), item);
                 }
             }
@@ -93,6 +114,75 @@ impl Record {
         fs::create_dir_all(folder)?;
         let path = folder.join(format!("{}.json", ContentHash(Sha256::digest(self.name.as_bytes()).into())));
         store::replace(&path, &encode(self))
+    }
+
+    fn keep(&mut self, package: Package) {
+        if self.name.starts_with(SKILL) && !package.deleted() {
+            self.recovery.retain(|copy| copy.package != package);
+            self.recovery.insert(0, Recovery { expires: now() + 30 * DAY, package });
+        }
+    }
+
+    pub(super) fn recovery(&self) -> Vec<u64> {
+        self.recovery.iter().map(|copy| copy.expires.saturating_sub(now()).div_ceil(DAY)).collect()
+    }
+
+    pub(super) fn recover(&self, index: usize) -> Option<&Package> {
+        self.recovery.get(index).filter(|copy| copy.expires > now()).map(|copy| &copy.package)
+    }
+
+    pub(super) fn restore(&mut self, root: &Path, archive: &Path) -> io::Result<()> {
+        let version =
+            self.draft.as_ref().or(self.accepted.first()).ok_or_else(|| io::Error::other("No copy to restore."))?;
+        version.package.install(root, &self.name, None)?;
+        if self.draft.is_none() {
+            // Restoring a newer version that arrived during the absence is a
+            // local install. It must not be announced as another edit.
+            self.applied = self.matching(version.revision.digest);
+            self.save(archive)?;
+        }
+        Ok(())
+    }
+
+    // Save recoverable versions before moving any live files. If an interrupted
+    // command has not published the decision, a missing file still needs review.
+    pub(super) fn publish(
+        &mut self,
+        author: PublicKey,
+        package: Package,
+        root: &Path,
+        working: Option<&Working>,
+        archive: &Path,
+    ) -> io::Result<()> {
+        if package.deleted() && self.name.starts_with(SKILL) {
+            let versions: Vec<_> = self.versions(true).into_iter().map(|v| v.package.clone()).collect();
+            for copy in versions {
+                self.keep(copy);
+            }
+            if let Some(local) = working {
+                self.keep(local.package.clone());
+            }
+            self.save(archive)?;
+        }
+        if working.is_none_or(|w| w.package != package) {
+            package.install(root, &self.name, working)?;
+        }
+        // Confirming a missing file only deletes what disappeared. A newer
+        // version received but never installed remains a competing edit.
+        let mut revision = Revision { author, digest: package.digest(), clock: Clock::new() };
+        if package.deleted() && working.is_none() && !self.conflict(true) {
+            if let Some(previous) = self.previous() {
+                revision.join(previous);
+            }
+        } else {
+            // An explicit resolution descends from every reviewed branch.
+            for version in self.versions(true) {
+                revision.join(&version.revision);
+            }
+        }
+        *revision.clock.entry(self.actor.clone()).or_default() += 1;
+        self.draft = Some(Version { revision, package });
+        self.save(archive)
     }
 
     pub(super) fn versions(&self, editor: bool) -> Vec<&Version> {
@@ -115,19 +205,16 @@ impl Record {
         })
     }
 
-    // A decision follows every reviewed branch, including when the winner's bytes
-    // are unchanged. Peers can then retire all of them with the usual exchange.
-    pub(super) fn resolve(&mut self, author: PublicKey, package: Package) {
-        let mut revision = Revision { author, digest: package.digest(), clock: Clock::new() };
-        for version in self.versions(true) {
-            revision.join(&version.revision);
-        }
-        *revision.clock.entry(self.actor.clone()).or_default() += 1;
-        self.draft = Some(Version { revision, package });
+    fn previous(&self) -> Option<&Revision> {
+        self.draft.as_ref().map(|v| &v.revision).or(self.applied.as_ref())
     }
 
     pub(super) fn incomplete(&self) -> bool {
         !self.awaiting.is_empty()
+    }
+
+    pub(super) fn deleting(&self) -> bool {
+        self.draft.as_ref().is_some_and(|v| v.package.deleted())
     }
 
     pub(super) fn unpublished(&self) -> bool {
@@ -151,7 +238,7 @@ impl Record {
     // never become the parent of a local edit made without seeing it.
     pub(super) fn observe(&mut self, working: &Working, author: PublicKey) -> bool {
         let digest = working.package.digest();
-        let previous = self.draft.as_ref().map(|v| &v.revision).or(self.applied.as_ref());
+        let previous = self.previous();
         // A later local edit can supersede an unpublished draft, even if another
         // branch arrived while receive-only. Never choose between accepted branches.
         if previous.is_some_and(|v| v.digest == digest) || self.conflict(false) {
@@ -177,6 +264,17 @@ impl Record {
         let delivered = !incoming.is_empty();
         for version in incoming {
             if !self.accepted.iter().any(|held| held.revision.covers(&version.revision)) {
+                if version.package.deleted() && self.name.starts_with(SKILL) {
+                    let replaced: Vec<_> = self
+                        .accepted
+                        .iter()
+                        .filter(|old| version.revision.covers(&old.revision))
+                        .map(|old| old.package.clone())
+                        .collect();
+                    for copy in replaced {
+                        self.keep(copy);
+                    }
+                }
                 add(&mut self.accepted, version);
                 changed = true;
             }
@@ -215,14 +313,27 @@ impl Record {
         editor: bool,
     ) -> io::Result<bool> {
         let digest = working.map(|w| w.package.digest());
-        if digest.is_none() && self.has_local_history() {
-            return Err(io::Error::other("Missing locally. No deletion shared."));
-        }
         if self.incomplete() {
             return Err(io::Error::other("Waiting for the remaining versions."));
         }
         if self.conflict(editor) {
             return Ok(false);
+        }
+        if digest.is_none() {
+            // An absent file matches a confirmed deletion. Losing a file by
+            // any other means must never announce one or trigger a reinstall.
+            let deleted = Package::default().digest();
+            if self.deleting() {
+                return Ok(false);
+            }
+            if self.draft.is_none()
+                && let Some(base) = self.matching(deleted)
+            {
+                return self.applied(base, editor);
+            }
+            if self.draft.is_some() || self.applied.as_ref().is_some_and(|v| v.digest != deleted) {
+                return Err(io::Error::other("Missing locally. No deletion shared."));
+            }
         }
         if let Some(digest) = digest {
             if let Some(base) = self.matching(digest) {

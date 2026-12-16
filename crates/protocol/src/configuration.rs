@@ -6,6 +6,8 @@ pub enum Configure {
     Status,
     NativeSkills(Box<NativeSkills>),
     Resolve(Box<Resolve>),
+    Delete(ConflictKey),
+    Restore { key: ConflictKey, backup: Option<usize> },
     CreateAt(String),
     Use(String),
     Instructions(Option<String>),
@@ -187,7 +189,26 @@ pub struct PeerUpdates {
     pub issues: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<LibraryItem>,
     pub machines: Vec<LibraryMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryItem {
+    pub key: ConflictKey,
+    pub name: String,
+    pub state: LibraryItemState,
+    /// Days left for each private copy, newest first.
+    pub recovery: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryItemState {
+    Present,
+    Missing,
+    Deleted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +240,7 @@ pub enum ResolutionChoice {
     Local,
     Version(usize),
     Merged,
+    Delete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +257,8 @@ pub struct Conflict {
     pub editable: bool,
     pub local: bool,
     pub versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletions: Vec<usize>,
     pub workspace: Option<String>,
     pub common: bool,
     pub files: Vec<ConflictFile>,

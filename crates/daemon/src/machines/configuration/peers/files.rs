@@ -272,6 +272,12 @@ impl Package {
         self.0.keys().map(Path::new)
     }
 
+    // A document always has one entry, even when empty. A skill has at least
+    // its manifest. Only an explicitly confirmed deletion carries no files.
+    pub(super) fn deleted(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn blank(&self) -> bool {
         matches!(self.0.get(""),Some(Item::File{bytes,..}) if bytes.0.is_empty())
     }
@@ -341,7 +347,13 @@ impl Package {
         if previous.is_some_and(Working::protected) {
             return Err(io::Error::other("A private entry in this skill prevents replacing it."));
         }
-        let folder = parent(root, name, true)?;
+        if self.deleted() && previous.is_none() {
+            return match read(root, name, skill)? {
+                None => Ok(()),
+                Some(_) => Err(io::Error::other("Local files changed. Check the library and refresh.")),
+            };
+        }
+        let folder = parent(root, name, !self.deleted())?;
         let temporary = format!(".lithium-update-{:032x}", u128::from_le_bytes(noise::random_id()?));
         let staged = folder.join(&temporary);
         let destination = root.join(name);
@@ -356,7 +368,9 @@ impl Package {
             renameat_with(CWD, &staged, CWD, &destination, flags)?;
             Ok(())
         };
-        if let Err(error) = prepare() {
+        if self.deleted() {
+            renameat_with(CWD, &destination, CWD, &staged, RenameFlags::NOREPLACE)?;
+        } else if let Err(error) = prepare() {
             let _ = clean();
             return Err(error);
         }
@@ -365,7 +379,8 @@ impl Package {
             let relative = staged.strip_prefix(root).unwrap().to_str().ok_or_else(invalid)?;
             if !matches!(read(root,relative,skill), Ok(Some(old)) if !old.protected() && old.package == before.package)
             {
-                renameat_with(CWD, &staged, CWD, &destination, RenameFlags::EXCHANGE)?;
+                let flags = if self.deleted() { RenameFlags::NOREPLACE } else { RenameFlags::EXCHANGE };
+                renameat_with(CWD, &staged, CWD, &destination, flags)?;
                 return Err(io::Error::other("Local files changed. Check the library and refresh."));
             }
             clean()?;

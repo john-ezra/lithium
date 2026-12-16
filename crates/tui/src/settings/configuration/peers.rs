@@ -1,12 +1,15 @@
 use super::{Action, AgentSettings, Configure, Line, choice};
 use crate::fit::{one_line, wrapped};
-use lithium_client::data::{AgentFolder, PeerPlan, PeerUpdates, SkillSelection};
+use lithium_client::data::{
+    AgentFolder, LibraryItemState, PeerPlan, PeerUpdates, ResolutionChoice, Resolve, SkillSelection,
+};
 use opentui::prelude::App;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
     Open,
+    Manage,
     Mode,
     Access,
     Skill(usize),
@@ -42,6 +45,9 @@ fn names<'a>(folder: &'a AgentFolder, peers: &'a PeerUpdates, draft: &'a PeerPla
 
 impl AgentSettings {
     pub fn peer_back(&mut self) -> Option<Action> {
+        if std::mem::take(&mut self.managing_items) {
+            return Some(Action::Peers(Edit::Manage));
+        }
         self.peer_plan.take().map(|_| Action::Peers(Edit::Open))
     }
 
@@ -55,6 +61,7 @@ impl AgentSettings {
         }
         let draft = self.peer_plan.as_mut()?;
         match edit {
+            Edit::Manage => self.managing_items = !self.managing_items,
             Edit::Mode => {
                 draft.skills = match draft.skills {
                     SkillSelection::All => SkillSelection::Selected(BTreeSet::new()),
@@ -104,6 +111,40 @@ pub(super) fn lines(
             let name = if unit == "instructions" { folder.instructions.as_deref().unwrap_or(unit) } else { unit };
             lines.push(super::conflict::start(app, i, name));
         }
+    }
+    let editable = !peers.worker && peers.plan.as_ref().is_some_and(|p| !p.receive_only);
+    for (i, item) in peers.items.iter().enumerate() {
+        let name = one_line(app, &item.name);
+        match item.state {
+            LibraryItemState::Present => {}
+            LibraryItemState::Missing => {
+                lines.push(Line::Heading(format!("Missing here · {name}")));
+                lines.push(choice(Action::Restore(i, None), "Restore", "Only on this machine", false));
+                if editable {
+                    lines.push(choice(Action::Delete(Some(i)), "Confirm deletion", "Remove from group", false));
+                }
+            }
+            LibraryItemState::Deleted => {
+                lines.push(Line::Heading(format!("Deleted · {name}")));
+                for (index, days) in item.recovery.iter().enumerate() {
+                    let label = if item.recovery.len() == 1 {
+                        "Recover skill".into()
+                    } else {
+                        format!("Recover copy {}", index + 1)
+                    };
+                    let unit = if *days == 1 { "day" } else { "days" };
+                    lines.push(choice(
+                        Action::Restore(i, Some(index)),
+                        &label,
+                        &format!("Share again · {days} {unit} left"),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    if !peers.conflicts.is_empty() || peers.items.iter().any(|i| i.state != LibraryItemState::Present) {
+        lines.push(Line::Heading("Sharing".into()));
     }
     let shared = match &folder.instructions {
         Some(name) => format!("{name}, docs/ and included skills"),
@@ -174,6 +215,9 @@ pub(super) fn lines(
         }
     }
     lines.push(choice(Action::Refresh, "Refresh", "Check updates", false));
+    if peers.items.iter().any(|i| i.state == LibraryItemState::Present) {
+        lines.push(row(Edit::Manage, "Delete from group", "Choose a skill or document", false));
+    }
     if peers.plan.as_ref() != Some(draft) && !folder.unavailable {
         let label = if peers.plan.is_some() { "Apply changes" } else { "Start peer updates" };
         lines.push(row(Edit::Approve, label, "Approve for this machine", false));
@@ -185,4 +229,56 @@ pub(super) fn lines(
         }
     }
     lines.push(row(Edit::Cancel, "Back", "Agent configuration", false));
+}
+
+pub(super) fn present(app: &App, lines: &mut Vec<Line>, peers: &PeerUpdates) {
+    lines.push(Line::Heading("Delete from group".into()));
+    lines.push(row(Edit::Manage, "Back", "Peer updates", false));
+    lines.push(Line::Said("To withdraw just one link, deselect it in the harness settings.".into()));
+    for (i, item) in peers.items.iter().enumerate() {
+        if item.state == LibraryItemState::Present {
+            lines.push(choice(Action::Delete(Some(i)), &one_line(app, &item.name), "Review deletion", false));
+        }
+    }
+}
+
+impl AgentSettings {
+    pub(in crate::settings) fn deletion_question(
+        &self,
+        app: &App,
+        index: Option<usize>,
+        width: usize,
+    ) -> Option<Vec<String>> {
+        let status = self.status.as_ref()?;
+        let name = match index {
+            Some(i) => &status.peers.as_ref()?.items.get(i)?.name,
+            None => &status.conflict.as_ref()?.name,
+        };
+        let retention = if name.starts_with("skills/") {
+            "Keep a private recovery copy for 30 days."
+        } else {
+            "This document has no recovery period."
+        };
+        let text =
+            format!("Delete {} from the library on all participating machines? {retention}", one_line(app, name));
+        Some(wrapped(app, &text, width))
+    }
+
+    pub(super) fn removal(&mut self, action: Action) -> Option<Configure> {
+        let status = self.status.as_ref()?;
+        self.managing_items = false;
+        let key = |i: usize| Some(status.peers.as_ref()?.items.get(i)?.key.clone());
+        match action {
+            Action::Delete(Some(i)) => Some(Configure::Delete(key(i)?)),
+            Action::Delete(None) => {
+                let result = status.conflict.as_ref()?.preview.as_ref()?;
+                if result.choice != ResolutionChoice::Delete {
+                    return None;
+                }
+                Some(Configure::Resolve(Box::new(Resolve::Accept(result.clone()))))
+            }
+            Action::Restore(i, backup) => Some(Configure::Restore { key: key(i)?, backup }),
+            _ => None,
+        }
+    }
 }

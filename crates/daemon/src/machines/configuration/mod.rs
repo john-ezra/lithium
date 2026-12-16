@@ -132,6 +132,16 @@ impl Configuration {
         let mut created_document = false;
         let refresh = matches!(action, Configure::Status);
         match action {
+            Configure::Delete(key) => {
+                let notice = self.removal(&settings, machines, roster, key, peers::Removal::Delete)?;
+                notices.push(notice.into());
+                resolved = true;
+            }
+            Configure::Restore { key, backup } => {
+                let notice = self.removal(&settings, machines, roster, key, peers::Removal::Restore(backup))?;
+                notices.push(notice.into());
+                resolved = true;
+            }
             Configure::Resolve(request) => {
                 conflict = self.resolve(&settings, machines, roster, *request)?;
                 resolved = conflict.is_none();

@@ -274,6 +274,16 @@ When this volume treats two names as the same path, Lithium shows both names as 
 
 **Stop peer updates** keeps the library connected locally. Each managed harness then uses its own selection alone. A harness set to All skills can link previously excluded local skills. **Disconnect** stops managing the folder. Both actions leave your working files and links in place.
 
+### Removal and recovery
+
+To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path and confirm with Ctrl+Y. Any other key cancels. Links to a removed item can remain in place and work again after recovery.
+
+If you move or remove a shared item outside Lithium, **Restore** puts a copy back on this machine. **Confirm deletion** asks whether to remove it from the group. Unpublished edits to a missing item stay here until you restore it. A missing library folder pauses updates. Neither disconnecting nor losing access to the folder authorizes a deletion.
+
+An unchanged peer applies a confirmed deletion when it reconnects. If another editor changed the item independently, each machine keeps its current files. In conflict review, an empty numbered folder represents deletion. Choose a surviving copy or merge the files to keep the item. To delete it, choose **Keep deletion**, review the result and confirm with Ctrl+Y.
+
+Lithium keeps a private recovery copy of a removed skill for 30 days on each machine that had the package. On an editable machine, choose **Recover skill** under **Peer updates** to restore and share it again. When several copies are available, they appear newest first. The recovery period applies to skill packages only.
+
 ## Skills loaded
 
 The details column shows loaded skills by default. It lists each skill once across the thread, including earlier turns after compaction, even when tool calls are hidden in chat. Click a skill with a known path or select it with the arrow keys and press Enter to read its current `SKILL.md` beside the thread. Dimmed names have no known path.

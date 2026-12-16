@@ -314,3 +314,59 @@ async fn an_existing_empty_global_file_is_not_a_placeholder_for_an_incoming_docu
     assert_eq!(fs::read_to_string(sender.join("AGENTS.md")).unwrap(), "incoming");
     assert_eq!(second.configure(Configure::Status).await.peers.unwrap().status, "Conflict");
 }
+
+async fn library_item(machine: &Daemon, name: &str) -> lithium_protocol::configuration::LibraryItem {
+    let status = machine.configure(Configure::Status).await;
+    status.peers.unwrap().items.into_iter().find(|item| item.name == name).expect("reviewable library item")
+}
+
+#[tokio::test]
+async fn an_unchanged_peer_applies_only_confirmed_removals_and_can_recover_the_whole_skill() {
+    let (desk, laptop, _) = paired().await;
+    let name = "skills/review";
+    let left = desk.create_library().await.join(name);
+    let right = laptop.create_library().await.join(name);
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("SKILL.md"), "instructions").unwrap();
+    fs::write(left.join("run"), "script").unwrap();
+    desk.share(SkillSelection::All).await;
+    laptop.share(SkillSelection::All).await;
+    laptop.sync("Mac mini").await;
+    fs::remove_dir_all(&left).unwrap();
+    laptop.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(right.join("run")).unwrap(), "script");
+    let missing = library_item(&desk, name).await;
+    desk.configure(Configure::Delete(missing.key)).await;
+    laptop.sync("Mac mini").await;
+    assert!(!left.exists() && !right.exists());
+    let deleted = library_item(&laptop, name).await;
+    laptop.configure(Configure::Restore { key: deleted.key, backup: Some(0) }).await;
+    laptop.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(left.join("SKILL.md")).unwrap(), "instructions");
+    assert_eq!(fs::read_to_string(left.join("run")).unwrap(), "script");
+}
+
+#[tokio::test]
+async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resolution() {
+    use lithium_protocol::configuration::Resolve;
+    let (desk, laptop, _) = paired().await;
+    let name = "docs/guide.md";
+    let left = desk.create_library().await.join(name);
+    let right = laptop.create_library().await.join(name);
+    fs::write(&left, "base").unwrap();
+    desk.share(SkillSelection::All).await;
+    laptop.share(SkillSelection::All).await;
+    laptop.sync("Mac mini").await;
+    fs::remove_file(&left).unwrap();
+    fs::write(&right, "independent").unwrap();
+    // The edit arrives before the deletion is confirmed but was never installed.
+    laptop.sync("Mac mini").await;
+    let item = library_item(&desk, name).await;
+    desk.configure(Configure::Delete(item.key)).await;
+    laptop.sync("Mac mini").await;
+    assert!(!left.exists());
+    assert_eq!(fs::read_to_string(&right).unwrap(), "independent");
+    let review = desk.configure(Configure::Resolve(Box::new(Resolve::Review(name.into())))).await.conflict.unwrap();
+    assert_eq!(review.deletions.len(), 1);
+    assert!(review.files.iter().any(|f| f.values.iter().any(|v| v.contains("independent"))));
+}

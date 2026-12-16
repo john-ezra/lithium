@@ -5,8 +5,9 @@
 pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
 pub use lithium_protocol::configuration::{
     AgentFolder, Configuration, Configure, Conflict, ConflictFile, ConflictKey, Harness, InstructionChange,
-    InstructionPlan, NativeSkills, PeerPlan, PeerUpdates, PersonalSkill, PersonalSkills, Resolution, ResolutionChoice,
-    Resolve, SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
+    InstructionPlan, LibraryItem, LibraryItemState, NativeSkills, PeerPlan, PeerUpdates, PersonalSkill, PersonalSkills,
+    Resolution, ResolutionChoice, Resolve, SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan,
+    SkillSelection, SkillVersion,
 };
 pub use lithium_protocol::machines::{
     Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
