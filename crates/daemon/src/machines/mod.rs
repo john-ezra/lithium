@@ -7,6 +7,7 @@ mod files;
 mod kind;
 mod link;
 mod noise;
+mod personal_skills;
 mod presence;
 mod reachable;
 mod release;
@@ -188,6 +189,10 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::PersonalSkills => tokio::task::spawn_blocking(personal_skills::preview)
+                .await
+                .unwrap_or_else(|_| Err("Skill inspection interrupted".into()))
+                .map(|inventory| MachinesAnswer::PersonalSkills { inventory }),
             MachinesRequest::Configure { action } => self.configure(action).await,
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,

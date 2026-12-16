@@ -1,3 +1,4 @@
+mod preview;
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
 use crate::fit::{one_line, shown_reason, wrapped};
 use lithium_client::data::{Configuration, Configure};
@@ -14,6 +15,7 @@ pub enum Filter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Preview(preview::Page),
     Share(usize),
     Provider(&'static str),
     Filter(Filter),
@@ -37,6 +39,7 @@ pub(super) struct FolderInput {
 
 #[derive(Default)]
 pub struct AgentSettings {
+    pub(super) preview: Option<preview::Preview>,
     pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
     status: Option<Configuration>,
@@ -52,6 +55,7 @@ impl AgentSettings {
         self.error = None;
         let source = self.status.as_ref().and_then(|s| s.source.as_ref());
         let request = match action {
+            Action::Preview(page) => return self.show(page, cx),
             Action::Back => {
                 self.filter = None;
                 return;
@@ -145,6 +149,9 @@ impl AgentSettings {
     }
 
     pub(super) fn heard(&mut self, app: &App, ticket: Ticket, answer: &Answer) -> bool {
+        if self.preview.as_mut().is_some_and(|p| p.heard(ticket, answer)) {
+            return true;
+        }
         if self.pending != Some(ticket) {
             return false;
         }
@@ -174,12 +181,16 @@ impl AgentSettings {
             lines.extend(wrapped(app, &format!("{}▏", input.path), width).into_iter().map(Line::Said));
             return;
         }
+        if let Some(preview) = &self.preview {
+            return preview.lines(app, lines, width);
+        }
         if self.pending.is_some() {
             lines.push(Line::Said("Reading configuration…".into()));
         }
         let Some(status) = &self.status else {
             if self.pending.is_none() {
                 lines.push(choice(Action::Refresh, "Retry", "", false));
+                lines.push(preview::start());
             }
             return;
         };
@@ -190,6 +201,7 @@ impl AgentSettings {
             lines.push(Line::Heading("Library on this machine".into()));
             lines.push(choice(Action::Create, "Create a library", &one_line(app, &status.default_folder), false));
             lines.push(choice(Action::Use, "Use an existing folder", "Keep files where they are", false));
+            lines.push(preview::start());
             return;
         };
         if let Some(machine) = &status.received_from {
@@ -197,6 +209,7 @@ impl AgentSettings {
             lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
             lines.push(choice(Action::Refresh, "Refresh", "Check for changes", false));
             lines.push(Line::Said("Manage sharing on the source machine.".into()));
+            lines.push(preview::start());
             if let Some(doc) = &folder.instructions {
                 lines.push(Line::Said(format!("Instructions · {}", one_line(app, doc))));
             }
@@ -261,6 +274,7 @@ impl AgentSettings {
         lines.push(choice(Action::Refresh, "Refresh", "Check files", false));
         lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
         lines.push(choice(Action::Disconnect, "Disconnect", "Keep library files", false));
+        lines.push(preview::start());
         if folder.unavailable {
             return;
         }

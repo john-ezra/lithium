@@ -126,7 +126,7 @@ impl Section {
             ],
             Section::Updates => &["update channel", "stable", "dev", "version"],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
-            Section::Configuration => &["instructions", "skills", "AGENTS.md", "CLAUDE.md", "GEMINI.md"],
+            Section::Configuration => &["import", "instructions", "skills", "AGENTS.md", "CLAUDE.md", "GEMINI.md"],
             Section::Providers => &[
                 "enable",
                 "disable",
@@ -389,6 +389,7 @@ impl Settings {
         self.from_list = from_list;
         self.configuration.input = None;
         self.configuration.filter = None;
+        self.configuration.preview = None;
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
         self.said = None;
         self.window.to_first();
@@ -442,6 +443,18 @@ impl Settings {
         self.said = None;
         if self.configuration.input.is_some() {
             return self.configuration.typed(key, back);
+        }
+        if (back || key.matches("escape"))
+            && let Some(action) = self.configuration.preview_back()
+        {
+            self.cursor = Some(Act::Configure(action));
+            return None;
+        }
+        if self.configuration.reading_preview() {
+            if key.matches("up") || key.matches("down") {
+                self.window.scroll(if key.matches("up") { -1 } else { 1 });
+            }
+            return None;
         }
         if let Some(asking) = self.asking.take() {
             if key.matches("ctrl+y") && !asking.armed.get() {
@@ -497,7 +510,12 @@ impl Settings {
                         }
                         None
                     }
-                    Mark::Act(act) => Some(SettingsChoice::Act(act)),
+                    Mark::Act(act) => {
+                        if matches!(act, Act::Configure(ConfigAction::Preview(_))) {
+                            self.window.to_first();
+                        }
+                        Some(SettingsChoice::Act(act))
+                    }
                 };
             }
             () if key.matches("up") => -1,
@@ -608,7 +626,7 @@ impl Settings {
             },
         };
         self.title.set_text(cut_end(app, &title, inside));
-        let mark = self.mark();
+        let mark = self.mark().filter(|_| !self.marks.is_empty());
         let enter = match mark {
             Some(Mark::Act(act)) => Some(Hint::own("enter", act.does())),
             Some(Mark::Section(_)) => Some(Hint::own("enter", "open")),
