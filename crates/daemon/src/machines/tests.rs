@@ -228,6 +228,16 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
 }
 
 #[tokio::test]
+async fn a_link_into_lithiums_home_cannot_put_a_library_at_risk_on_uninstall() {
+    use lithium_protocol::configuration::Configure;
+    let daemon = Daemon::new();
+    let alias = daemon.directory.beside("documents");
+    std::os::unix::fs::symlink(&daemon.directory.0, &alias).unwrap();
+    let action = Configure::Use(alias.display().to_string());
+    assert!(matches!(daemon.ask(MachinesRequest::Configure { action }).await, MachinesAnswer::Refused { .. }));
+}
+
+#[tokio::test]
 async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     use lithium_protocol::configuration::Configure;
     let daemon = Daemon::new();
@@ -256,7 +266,8 @@ async fn a_provider_still_excludes_private_skills_after_being_turned_off_and_bac
         MachinesAnswer::Configuration { status } => status,
         other => panic!("{other:?}"),
     };
-    let folder = set(Configure::Create).await.source.unwrap();
+    let folder =
+        set(Configure::CreateAt(daemon.directory.beside("library").display().to_string())).await.source.unwrap();
     let skill = Path::new(&folder.path).join("skills/private");
     std::fs::create_dir(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "Private").unwrap();
@@ -277,7 +288,8 @@ async fn sharing_excludes_private_files_and_keeps_an_edited_copy() {
         MachinesAnswer::Configuration { status } => status,
         other => panic!("{other:?}"),
     };
-    let root = std::path::PathBuf::from(set(&caller, Configure::Create).await.source.unwrap().path);
+    let library = Configure::CreateAt(caller.directory.beside("library").display().to_string());
+    let root = std::path::PathBuf::from(set(&caller, library).await.source.unwrap().path);
     for name in ["one", "private"] {
         let folder = root.join("skills").join(name);
         fs::create_dir(&folder).unwrap();
@@ -302,4 +314,38 @@ async fn sharing_excludes_private_files_and_keeps_an_edited_copy() {
     fs::write(copy.join("AGENTS.md"), "local edit").unwrap();
     fs::write(root.join("AGENTS.md"), "source edit").unwrap();
     assert_eq!(fs::read_to_string(sync().await.join("AGENTS.md")).unwrap(), "local edit");
+}
+
+#[tokio::test]
+async fn changing_library_folders_keeps_a_peers_working_copy_until_sharing_resumes() {
+    use lithium_protocol::configuration::Configure;
+    let (target, caller, _) = paired().await;
+    let set = async |action| {
+        let reply = caller.ask(MachinesRequest::Configure { action }).await;
+        assert!(matches!(reply, MachinesAnswer::Configuration { .. }), "{reply:?}");
+    };
+    let (key, addresses) = caller.machines.settings_target("Mac mini").unwrap();
+    let received = async || {
+        caller.machines.clone().exchange(key, addresses.clone()).await;
+        let reply = target.ask(MachinesRequest::Configure { action: Configure::Status }).await;
+        let MachinesAnswer::Configuration { status } = reply else { panic!("{reply:?}") };
+        status.source.map(|folder| std::fs::read_to_string(Path::new(&folder.path).join("AGENTS.md")).unwrap())
+    };
+    let first = caller.directory.beside("original");
+    let next = caller.directory.beside("replacement");
+    set(Configure::CreateAt(first.display().to_string())).await;
+    std::fs::write(first.join("AGENTS.md"), "working").unwrap();
+    let provider = Configure::Provider { provider: "codex".into(), enabled: true };
+    let share = Configure::Share { machine: "Mac mini".into(), enabled: true };
+    set(provider.clone()).await;
+    set(share.clone()).await;
+    assert_eq!(received().await.as_deref(), Some("working"));
+    std::fs::rename(first, &next).unwrap();
+    std::fs::write(next.join("AGENTS.md"), "new").unwrap();
+    set(Configure::Use(next.display().to_string())).await;
+    assert_eq!(received().await.as_deref(), Some("working"));
+    set(provider).await;
+    assert_eq!(received().await.as_deref(), Some("working"));
+    set(share).await;
+    assert_eq!(received().await.as_deref(), Some("new"));
 }

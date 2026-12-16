@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) struct Configuration {
     file: PathBuf,
-    default: PathBuf,
+    home: Home,
     writing: Mutex<()>,
     progress: Mutex<BTreeMap<PublicKey, String>>,
     watching: tokio::sync::watch::Sender<bool>,
@@ -66,7 +66,7 @@ impl Configuration {
     pub(super) fn new(home: &Home) -> Self {
         Self {
             file: home.userdata().join("agent-configuration.json"),
-            default: home.path().join("agents"),
+            home: home.clone(),
             writing: Mutex::new(()),
             progress: Mutex::default(),
             watching: tokio::sync::watch::channel(false).0,
@@ -108,7 +108,9 @@ impl Configuration {
                 if enabled && (local.off || settings.enabled.is_empty()) {
                     return Err(io::Error::other("Turn on the machine and at least one provider first."));
                 }
-                settings.destinations.entry(entry.key).or_default().enabled = enabled;
+                let destination = settings.destinations.entry(entry.key).or_default();
+                destination.enabled = enabled;
+                destination.paused = false;
             }
             Configure::MachineSkill { machine, name, enabled } => {
                 let (entry, _) = roster.member(&machine).ok_or_else(|| io::Error::other(super::NOT_A_MEMBER))?;
@@ -119,13 +121,16 @@ impl Configuration {
                     excluded.insert(name);
                 }
             }
-            Configure::Create => {
-                source::create(&self.default)?;
-                settings.source = Some(self.default.clone());
+            // Previous interfaces cannot ask where the library should be created.
+            Configure::Create => return Err(io::Error::other("Update Lithium to choose a library folder.")),
+            Configure::CreateAt(input) => {
+                let path = source::resolve(&input, self.home.path())?;
+                source::create(&path)?;
+                settings.source = Some(path);
                 selecting = true;
             }
             Configure::Use(input) => {
-                settings.source = Some(source::resolve(&input)?);
+                settings.source = Some(source::resolve(&input, self.home.path())?);
                 selecting = true;
             }
             Configure::Instructions(name) => settings.instructions = name,
@@ -156,8 +161,9 @@ impl Configuration {
             let mut folder = match source::inspect(path) {
                 Ok(folder) => folder,
                 Err(e) if !selecting => {
-                    notices.push(format!("Cannot read the folder. {e}"));
+                    notices.push(format!("Cannot read the library. {e}"));
                     AgentFolder {
+                        unavailable: true,
                         path: path.display().to_string(),
                         instructions: None,
                         documents: vec![],
@@ -171,7 +177,9 @@ impl Configuration {
                     .iter()
                     .find_map(|name| folder.documents.iter().find(|doc| doc == name).cloned());
             }
-            if let Some(name) = &settings.instructions {
+            if !folder.unavailable
+                && let Some(name) = &settings.instructions
+            {
                 if folder.documents.contains(name) {
                     folder.instructions = Some(name.clone());
                 } else if before.instructions != settings.instructions {
@@ -185,7 +193,10 @@ impl Configuration {
         if before.source != settings.source {
             settings.enabled.clear();
             for destination in settings.destinations.values_mut() {
-                destination.enabled = false;
+                if destination.enabled {
+                    destination.enabled = false;
+                    destination.paused = true;
+                }
             }
         }
         let changed = before != settings;
@@ -206,7 +217,7 @@ impl Configuration {
         }
         let destinations = self.destinations(&settings, roster);
         let status = Status {
-            default_folder: self.default.display().to_string(),
+            default_folder: "~/Documents/Lithium".into(),
             source,
             providers: settings.providers(),
             notices,

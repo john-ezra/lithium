@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Configure {
     Status,
     Create,
+    CreateAt(String),
     Use(String),
     Instructions(Option<String>),
     Provider { provider: String, enabled: bool },
@@ -29,6 +30,8 @@ pub struct Configuration {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentFolder {
+    #[serde(default)]
+    pub unavailable: bool,
     pub path: String,
     pub instructions: Option<String>,
     pub documents: Vec<String>,

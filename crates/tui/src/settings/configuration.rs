@@ -30,13 +30,18 @@ pub enum Action {
     Disconnect,
 }
 
+pub(super) struct FolderInput {
+    pub(super) path: String,
+    creating: bool,
+}
+
 #[derive(Default)]
 pub struct AgentSettings {
     pub(super) filter: Option<Filter>,
     pending: Option<Ticket>,
     status: Option<Configuration>,
     error: Option<String>,
-    pub(super) input: Option<String>,
+    pub(super) input: Option<FolderInput>,
 }
 
 impl AgentSettings {
@@ -78,15 +83,21 @@ impl AgentSettings {
                 Configure::Skill { provider: provider.into(), name: name.clone(), enabled: excluded.contains(name) }
             }
             Action::Refresh => Configure::Status,
-            Action::Create => Configure::Create,
             Action::Disconnect => Configure::Disconnect,
-            Action::Use => {
-                self.input = Some(String::new());
+            Action::Create | Action::Use => {
+                let creating = action == Action::Create;
+                let path = if creating {
+                    let Some(status) = &self.status else { return };
+                    status.default_folder.clone()
+                } else {
+                    String::new()
+                };
+                self.input = Some(FolderInput { path, creating });
                 return;
             }
             Action::Submit => {
-                let Some(path) = self.input.take() else { return };
-                Configure::Use(path)
+                let Some(input) = self.input.take() else { return };
+                if input.creating { Configure::CreateAt(input.path) } else { Configure::Use(input.path) }
             }
             Action::Clear => Configure::Instructions(None),
             Action::Instructions(index) => {
@@ -115,7 +126,7 @@ impl AgentSettings {
     }
 
     pub(super) fn typed(&mut self, key: &KeyEvent, back: bool) -> Option<super::SettingsChoice> {
-        let typed = self.input.as_mut()?;
+        let typed = &mut self.input.as_mut()?.path;
         match key.code {
             _ if back || key.matches("escape") => self.input = None,
             KeyCode::Backspace => drop(typed.pop()),
@@ -148,9 +159,15 @@ impl AgentSettings {
 
     pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize) {
         if let Some(input) = &self.input {
-            lines.push(Line::Heading("Existing folder on this machine".into()));
+            let (heading, help) = if input.creating {
+                ("Create a library", "Creates AGENTS.md, skills/ and docs/ in a new or empty folder.")
+            } else {
+                ("Use an existing library", "Choose your library folder. Your files stay in place.")
+            };
+            lines.push(Line::Heading(heading.into()));
+            lines.extend(wrapped(app, help, width).into_iter().map(Line::Said));
             lines.push(Line::Said("Enter an absolute path or start with ~/".into()));
-            lines.extend(wrapped(app, &format!("{input}▏"), width).into_iter().map(Line::Said));
+            lines.extend(wrapped(app, &format!("{}▏", input.path), width).into_iter().map(Line::Said));
             return;
         }
         if let Some(error) = &self.error {
@@ -169,9 +186,9 @@ impl AgentSettings {
             lines.extend(wrapped(app, &one_line(app, notice), width).into_iter().map(Line::Said));
         }
         let Some(folder) = &status.source else {
-            lines.push(Line::Heading("Set up on this machine".into()));
-            lines.push(choice(Action::Create, "Create configuration", &one_line(app, &status.default_folder), false));
-            lines.push(choice(Action::Use, "Use existing folder", "Keep files where they are", false));
+            lines.push(Line::Heading("Library on this machine".into()));
+            lines.push(choice(Action::Create, "Create a library", &one_line(app, &status.default_folder), false));
+            lines.push(choice(Action::Use, "Use an existing folder", "Keep files where they are", false));
             return;
         };
         if let Some(machine) = &status.received_from {
@@ -238,17 +255,20 @@ impl AgentSettings {
             lines.push(choice(Action::Back, "Back", "Agent configuration", false));
             return;
         }
-        lines.push(Line::Heading("Source on this machine".into()));
+        lines.push(Line::Heading("Library on this machine".into()));
         lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
         lines.push(choice(Action::Refresh, "Refresh", "Check files", false));
         lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
-        lines.push(choice(Action::Disconnect, "Disconnect", "Keep source files", false));
+        lines.push(choice(Action::Disconnect, "Disconnect", "Keep library files", false));
+        if folder.unavailable {
+            return;
+        }
         lines.push(Line::Heading("Shared instructions".into()));
         if folder.instructions.is_none() && !status.notices.is_empty() {
             lines.push(choice(Action::Clear, "Clear instructions", "Use skills alone", false));
         }
         if folder.documents.is_empty() {
-            lines.push(Line::Said("Add AGENTS.md to the source folder and refresh.".into()));
+            lines.push(Line::Said("Add AGENTS.md to the library and refresh.".into()));
         }
         for (i, name) in folder.documents.iter().enumerate() {
             let chosen = folder.instructions.as_ref() == Some(name);

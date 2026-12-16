@@ -433,7 +433,10 @@ impl Settings {
 
     /// Only ctrl+y, which is never text, answers a question, and any other key leaves things as they are.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
-        if key.kind == KeyEventKind::Release || (self.asking.is_some() && key.kind == KeyEventKind::Repeat) {
+        if key.kind == KeyEventKind::Release
+            || key.kind == KeyEventKind::Repeat
+                && (self.asking.is_some() || self.page == Some(Section::Configuration) && key.matches("enter"))
+        {
             return None;
         }
         self.said = None;
@@ -619,7 +622,7 @@ impl Settings {
             (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
             (None, _) if self.configuration.input.is_some() => self.named.row(
                 app,
-                vec![Hint::own("enter", "use folder"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
+                vec![Hint::own("enter", "confirm"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
                 usize::from(width),
             ),
             (None, _) => self.named.row(app, hints.collect(), usize::from(width)),
@@ -864,8 +867,8 @@ impl Dialog for Settings {
     }
 
     fn paste(&mut self, _app: &App, text: &str) -> DialogOutcome {
-        if let Some(path) = &mut self.configuration.input {
-            path.extend(text.chars().filter(|c| !c.is_control()));
+        if let Some(input) = &mut self.configuration.input {
+            input.path.extend(text.chars().filter(|c| !c.is_control()));
         }
         DialogOutcome::Took
     }

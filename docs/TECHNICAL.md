@@ -175,11 +175,11 @@ If machines already had different keys before upgrading, reconnect with the key 
 
 The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Where that path is longer than a socket's may be, 103 bytes on macOS and 107 on Linux, they meet at `lithiumd.sock` in Lithium's home instead. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
 
-Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One daemon at a time may use a home. The files a person is most likely to look for:
+Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. One daemon at a time may use a home. The files a person is most likely to look for:
 
 ```
 ~/.lithium/
-  agents/                optional default folder for agent instructions, skills and supporting documents
+  agents/                earlier default agent folder, if you used it
   userdata/              the state directory, private to the user
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
@@ -223,7 +223,9 @@ A daemon run as a service takes these from the service, not from the shell, as [
 
 ## Agent configuration
 
-Open Settings (Alt+,) and choose Agent configuration on the machine where you edit your files. Create configuration adds `AGENTS.md`, `skills/` and `docs/` under `$LITHIUM_HOME/agents` (normally `~/.lithium/agents`). Existing files stay intact. Use existing folder takes an absolute path or a path beginning with `~/`. It reads the directory in place.
+Open Settings (Alt+,) and choose Agent configuration. **Create a library** suggests `~/Documents/Lithium`. Press Enter to confirm or Ctrl+U to type a different location. Pick a new or empty folder outside Lithium’s private home. Lithium creates `AGENTS.md`, `skills/` and `docs/` there. Escape cancels without creating anything.
+
+**Use an existing folder** reads your library in place. Both options accept an absolute path or one starting with `~/`. Choosing a folder alone leaves native harnesses and other machines untouched. Your files stay available after removing Lithium. If you used the earlier default under `$LITHIUM_HOME/agents`, it stays where it is. Move it outside that home and use Change folder before deleting any application data.
 
 Choose a top-level Markdown file for shared instructions. Lithium initially selects `GLOBAL-AGENTS.md` if present, then `AGENTS.md` if present. Select the same file again to clear it. Edit instructions opens the selected file in your editor. Each skill lives in `skills/<name>/SKILL.md`. Select a skill to edit it. Refresh lists changes to the folder. The list skips hidden entries and symbolic links.
 
@@ -231,7 +233,7 @@ To move the source, move the folder yourself and choose Change folder. Lithium k
 
 ### Use in Lithium sessions
 
-Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder turns sharing off until you enable it again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
+Turn on Claude, Codex or Antigravity separately. This applies to all accounts of that provider in Lithium. Changing the source folder pauses sharing. Other machines keep their last copy until you choose a provider and start sharing with each machine again. Under each enabled provider, choose which skills to include. New skills start included. Switching a provider off and on keeps its exclusions.
 
 At the next turn, Lithium supplies the selected instructions (UTF-8, up to 128 KiB) and a list of included skills with their descriptions and paths. Type `$` in the composer and choose a skill such as `$lithium:review`. The agent reads its `SKILL.md` and uses related files on demand, subject to its existing file permissions. Antigravity must support adding to the session prompt. Refresh in Settings to update the menu after editing files outside Lithium.
 

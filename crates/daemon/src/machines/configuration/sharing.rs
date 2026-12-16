@@ -14,6 +14,9 @@ use std::time::Duration;
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Destination {
     pub(super) enabled: bool,
+    // A folder change suspends delivery without withdrawing the last working copy.
+    #[serde(default)]
+    pub(super) paused: bool,
     pub(super) excluded: BTreeSet<String>,
 }
 
@@ -78,7 +81,9 @@ impl Configuration {
             .members()
             .map(|(entry, local)| {
                 let destination = settings.destinations.get(&entry.key).cloned().unwrap_or_default();
-                let status = if !destination.enabled {
+                let status = if destination.paused {
+                    "Paused · folder changed"
+                } else if !destination.enabled {
                     "Off"
                 } else if local.off {
                     "Machine switched off"
@@ -105,7 +110,11 @@ impl Configuration {
 
     fn offer(&self, peer: PublicKey, have: Have) -> io::Result<Option<Update>> {
         let settings = self.read()?;
-        let Some(destination) = settings.destinations.get(&peer).filter(|d| d.enabled && settings.sharing()) else {
+        let destination = settings.destinations.get(&peer);
+        if destination.is_some_and(|d| d.paused) {
+            return Ok(None);
+        }
+        let Some(destination) = destination.filter(|d| d.enabled && settings.sharing()) else {
             return Ok(
                 matches!(have, Have::Copy { .. } | Have::Missing).then_some(Update { previous: have, bundle: None })
             );

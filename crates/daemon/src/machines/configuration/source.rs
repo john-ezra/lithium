@@ -5,25 +5,18 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) fn create(path: &Path) -> io::Result<()> {
-    directory(path)?;
+    if path.try_exists()? && fs::read_dir(path)?.next().is_some() {
+        return Err(io::Error::other("Choose an empty folder or use the existing library."));
+    }
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
     for name in ["skills", "docs"] {
-        directory(&path.join(name))?;
+        fs::DirBuilder::new().mode(0o700).create(path.join(name))?;
     }
-    let instructions = path.join("AGENTS.md");
-    if !instructions.try_exists()? {
-        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(instructions)?;
-    }
+    fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path.join("AGENTS.md"))?;
     Ok(())
 }
 
-fn directory(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.symlink_metadata()?.is_dir() => Ok(()),
-        result => result,
-    }
-}
-
-pub(super) fn resolve(input: &str) -> io::Result<PathBuf> {
+pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     let mut path = PathBuf::from(input);
     if let Ok(relative) = path.strip_prefix("~") {
         path =
@@ -32,11 +25,32 @@ pub(super) fn resolve(input: &str) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other("Use an absolute path or start with ~/"));
     }
-    path.canonicalize()
+    // Resolve existing parents before creating anything. A link can lead back into disposable application data.
+    let mut ancestor = path.as_path();
+    while !ancestor.try_exists()? {
+        ancestor = ancestor.parent().ok_or_else(|| io::Error::other("Cannot find the parent folder."))?;
+    }
+    let suffix = path.strip_prefix(ancestor).unwrap();
+    if suffix.components().any(|part| part == std::path::Component::ParentDir) {
+        return Err(io::Error::other("Use a direct path for a new folder."));
+    }
+    let mut resolved = ancestor.canonicalize()?;
+    if ancestor != path {
+        resolved.push(suffix);
+    }
+    let home = home.canonicalize()?;
+    if resolved.starts_with(&home)
+        || home.starts_with(resolved.join("docs"))
+        || home.starts_with(resolved.join("skills"))
+    {
+        return Err(io::Error::other("Keep the library and Lithium’s private data separate."));
+    }
+    Ok(resolved)
 }
 
 pub(super) fn inspect(path: &Path) -> io::Result<AgentFolder> {
     let mut folder = AgentFolder {
+        unavailable: false,
         path: path.to_str().ok_or_else(|| io::Error::other("Use a UTF-8 path"))?.to_owned(),
         instructions: None,
         documents: Vec::new(),
