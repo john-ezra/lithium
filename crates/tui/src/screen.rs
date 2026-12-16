@@ -33,7 +33,7 @@ use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
-use crate::page::{Around, Asking, Keyed, Page, PageFacts, Part};
+use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
 use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
 use crate::picture;
 use crate::pull_request::{self, PullRequestId};
@@ -1915,12 +1915,12 @@ impl Screen {
             let switching = self.daemons.switching(self.on, &folder);
             let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
             if let Some(note) = ended.map(still_switching) {
-                self.page.notes.retain(|shown| *shown != note);
+                self.page.notes.retain(|shown| shown.said != note);
             }
             self.ask_branches_unknown();
         }
         if self.start_waits(app).as_deref() != Some(BRANCHES_LOADING) {
-            self.page.notes.retain(|note| note != BRANCHES_LOADING);
+            self.page.notes.retain(|note| note.said != BRANCHES_LOADING);
         }
         if let Some(id) = self.new_in.filter(|id| !self.list.read().projects.contains_key(id)) {
             self.project_gone(app, id);
@@ -2182,7 +2182,6 @@ impl Screen {
                 Some((at.machine, format!("{reason} · {name}")))
             }),
             down: self.daemons.down(self.on),
-            not_reopened: self.not_reopened(),
             not_listed: self.list.not_listed(app),
             detailed,
         }
@@ -2621,7 +2620,7 @@ impl Screen {
         let (were, shows) = (columns(self.columns), self.interface.toggle(column));
         self.frame(app);
         let said = (columns(self.columns) == were).then(|| column_said(column, shows));
-        self.page.notes.retain(|note| *note != column_said(column, !shows));
+        self.page.notes.retain(|note| note.said != column_said(column, !shows));
         match (self.stack().keys(), said) {
             (Layer::Column(Column::Threads), Some(said)) => self.list.say(said),
             (Layer::Column(Column::Threads), None) => self.list.unsay(),
@@ -4517,7 +4516,8 @@ impl Screen {
         self.show_draft(app, self.page.draft_of(self.on));
     }
 
-    fn note(&mut self, note: String) {
+    fn note(&mut self, note: impl Into<Note>) {
+        let note = note.into();
         if !self.page.notes.contains(&note) {
             self.page.notes.push(note);
         }
@@ -4536,8 +4536,9 @@ impl Screen {
                 let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
                 self.replace_shown(app, leave, id.machine, new);
                 self.empty_box(app);
-                self.page.notes =
-                    vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
+                self.page.notes = vec![
+                    format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.").into(),
+                ];
             }
             // As the page stops being the thread, its pane closes, so that nothing keyed on the number can reach what
             // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
@@ -4929,7 +4930,7 @@ impl DialogSurroundings for Screen {
     }
 
     fn down(&self) -> Option<&'static str> {
-        feature::down_word(&self.daemons, self.on)
+        feature::down_word(&self.daemons, self.on).map(|(word, _)| word)
     }
 
     fn now(&self) -> u64 {

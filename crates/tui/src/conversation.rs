@@ -573,6 +573,15 @@ impl Conversation {
         Some(request)
     }
 
+    /// Whether the user has begun an answer to what asks, which is held nowhere else until it is sent.
+    pub fn answering(&self) -> bool {
+        let begun = |asking: &OpenRequest| match &asking.answering {
+            RequestKind::Question(call) => call.begun() || !self.panel.own_line.value().is_empty(),
+            RequestKind::Request(_) => false,
+        };
+        self.reachable && self.asking.as_ref().is_some_and(begun)
+    }
+
     /// Whether a question asks with its answers in the message box's place, where they hold the keys.
     pub fn holds_keys(&self) -> bool {
         self.reachable && self.given.keys > 0 && self.questions_ask()

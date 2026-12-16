@@ -107,11 +107,11 @@ After installing, `lithium update` offers to restart a managed daemon. If you st
 
 #### Reopening after an update
 
-An open interface replaces itself with the installed one in two cases: an update confirmed in its Settings reaches this machine, or this machine's daemon comes back speaking a newer protocol, as after `lithium update` in another terminal. It waits until an open dialog or a question in the projects list is closed, so nothing half typed there is lost. **Reopen Lithium** in **Settings > Updates** does the same by hand where the installed version is another.
+An open interface replaces itself with the installed one in two cases: an update confirmed in its Settings reaches this machine, or this machine's daemon comes back speaking a newer protocol, as after `lithium update` in another terminal. It waits until an open dialog or a question in the projects list is closed, and until an answer you have begun to an agent's question is sent, so nothing half typed there is lost. **Reopen Lithium** in **Settings > Updates** does the same by hand where this machine's daemon runs another version than the interface.
 
 The new interface takes over the same process and terminal, on the same thread or new thread. It has every unsent message with its attachments and comments, an edit of a waiting message, each new thread not yet started, and the model chosen for a next message. A message the old interface sent and the daemon had not shown it took is sent again under the same ID, so the daemon takes it once. The page says the new version and names each machine whose update failed. Where the thread cannot be opened, as while its machine is still on the older version, the interface opens on a new thread and the message waits for the thread to open.
 
-All of this passes through one file, `userdata/left-<process id>.json`, which only you can read. The new interface removes it once it has read it. If the new program does not start, the file stays, and the error names the command that brings everything back: `lithium --resume <file>`. Quitting Lithium writes no such file and discards what was not sent. Answers chosen so far in a question with several parts, scroll positions and text typed in a dialog are not carried.
+All of this passes through one file, `userdata/left-<process id>.json`, which only you can read. The new interface removes it once it has read it. If the new program does not start, the file stays, and the error names the command that brings everything back: `lithium --resume <file>`. Quitting Lithium writes no such file and discards what was not sent. Scroll positions are not carried.
 
 ## Running
 

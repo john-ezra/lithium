@@ -105,6 +105,11 @@ impl Call {
         self.draft().map_or(0, |draft| draft.mark)
     }
 
+    /// Whether any answer is picked or written and yet to be sent.
+    pub fn begun(&self) -> bool {
+        self.drafts.iter().any(|draft| !draft.picked.is_empty() || !draft.words.is_empty())
+    }
+
     pub fn picked(&self) -> &[u32] {
         self.draft().map_or(&[], |draft| &draft.picked)
     }

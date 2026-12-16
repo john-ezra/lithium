@@ -7,7 +7,7 @@ use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, AnchoredPopup, Layer};
-use crate::feature::{Answer, Ask, Context, Feature, Model};
+use crate::feature::{Answer, Ask, Context, Feature, Model, Tone, down_word};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group};
@@ -192,7 +192,7 @@ pub struct List {
     asked: Window<usize>,
     home: Option<String>,
     machines: Machines,
-    down: HashMap<Machine, &'static str>,
+    down: HashMap<Machine, (&'static str, Tone)>,
     bindings: Rc<RefCell<Keys>>,
     turn: usize,
     /// The turning marks drawn, which a turn of the spinner changes without drawing the rows again.
@@ -2244,14 +2244,14 @@ impl List {
         self.menu.view.visible(false);
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
         let heading = if self.column && self.keyboard { theme.accent } else { theme.foreground };
-        let (link, asks, between) = (theme.error, theme.warning, theme.muted);
+        let (asks, between) = (theme.warning, theme.muted);
         let (list, family) = (self.copy.read(), self.family());
         let asking = self.asking_besides(None, &family);
-        let mut down: Vec<(Machine, &str)> = self.down.iter().map(|(machine, down)| (*machine, *down)).collect();
-        down.sort_unstable();
-        let down = down.into_iter().map(|(machine, down)| match self.machines.paired_name(machine) {
-            Some(name) => format!("{} {down}", one_line(app, &name)).fg(link),
-            None => down.to_owned().fg(link),
+        let mut down: Vec<_> = self.down.iter().collect();
+        down.sort_unstable_by_key(|(machine, _)| **machine);
+        let down = down.into_iter().map(|(machine, (down, tone))| match self.machines.paired_name(*machine) {
+            Some(name) => format!("{} {down}", one_line(app, &name)).fg(tone.color(&theme)),
+            None => (*down).to_owned().fg(tone.color(&theme)),
         });
         let asking = (asking > 0).then(|| format!("{asking} asking").fg(asks));
         let mut status: Vec<Span<'static>> = Vec::new();
@@ -3378,8 +3378,8 @@ impl Feature for List {
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let relisted: HashMap<Machine, Revision> =
             self.machines.all().into_iter().map(|machine| (machine, self.copy.relisted(machine))).collect();
-        let down = self.machines.all().into_iter().filter_map(|machine| Some((machine, cx.model().down(machine)?)));
-        let down: HashMap<Machine, &'static str> = down.collect();
+        let down = |machine| Some((machine, down_word(cx.daemons(), machine)?));
+        let down: HashMap<_, _> = self.machines.all().into_iter().filter_map(down).collect();
         let turned = self.down != down;
         self.down = down;
         let at = (self.copy.revision(), relisted, self.grouping.revision());

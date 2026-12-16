@@ -1605,6 +1605,14 @@ impl Daemons {
             .is_some_and(|daemon| daemon.down.as_ref().is_some_and(|down| down.outage == Outage::Untried))
     }
 
+    /// Of a daemon that speaks only to a newer app, where none is to take this one's place: what it had yet to show it
+    /// took is given back, as from a link lost for good.
+    pub fn give_up(&mut self, machine: Machine, reason: String) {
+        let disconnected = Disconnected { reason, outage: Outage::Refused };
+        let dropped = self.disconnected(machine, disconnected.clone());
+        self.told.push_back(Notice::Dropped { machine, disconnected, dropped });
+    }
+
     pub(crate) fn installing(&mut self, machine: Machine, asked: Ticket) {
         self.updating.insert(asked, machine);
     }

@@ -1,5 +1,6 @@
 //! Replacing this interface with the one an update installed, and taking up what the one before this left.
 use super::*;
+use crate::feature::Tone;
 use crate::reopen::{Found, Left, LeftDraft, Replace, Wanted};
 
 /// How far this interface is from being replaced.
@@ -7,22 +8,14 @@ use crate::reopen::{Found, Left, LeftDraft, Replace, Wanted};
 pub(super) enum Reopening {
     #[default]
     No,
-    /// It waits for a dialog, which may hold something typed, to be put away.
+    /// It waits for what is typed where nothing carries it: a dialog, a question of the list's, or an answer to an
+    /// agent's question.
     Due,
     /// The installed program is being found.
     Looking,
-    Refused(String),
 }
 
 impl Screen {
-    /// Why this interface, which its daemon no longer speaks to, is not being replaced.
-    pub(super) fn not_reopened(&self) -> Option<String> {
-        match &self.reopening {
-            Reopening::Refused(why) => Some(why.clone()),
-            _ => None,
-        }
-    }
-
     /// Asked by Settings once this machine is updated, and by the loss of a daemon that speaks only to a newer one.
     pub(super) fn reopen(&mut self) {
         if !matches!(self.reopening, Reopening::Looking) {
@@ -34,11 +27,16 @@ impl Screen {
         if !matches!(self.reopening, Reopening::Due) {
             return;
         }
-        let waits = match self.stack().dialog() {
+        let covered = match self.stack().dialog() {
             Some(DialogKind::Settings) => !self.dialogs.borrow().settings.shows_updates(),
             dialog => dialog.is_some(),
         };
-        if !waits && !self.list.asks_the_user() {
+        let answering = match &*self.page.shown {
+            PageContents::Thread(conversation) => conversation.borrow().answering(),
+            PageContents::New(_) => false,
+        };
+        let aside = || self.children_shown().any(|(_, conversation)| conversation.borrow().answering());
+        if !covered && !self.list.asks_the_user() && !answering && !aside() {
             self.reopening = Reopening::Looking;
             let _ = app.proxy().send(Wanted);
         }
@@ -55,12 +53,22 @@ impl Screen {
                 let _ = app.proxy().send(replace);
             }
             Err(why) => {
-                let said = format!("Lithium did not reopen: {}.", one_line(app, &why));
-                self.reopening = Reopening::Refused(why);
+                let why = one_line(app, &why);
+                self.reopening = Reopening::No;
+                let lost = self.daemons.down(Machine::HERE).is_some_and(|down| down.outage == Outage::Newer);
+                if lost {
+                    let reason = format!(
+                        "its daemon runs a newer Lithium, which could not take over here ({why}); copy anything \
+                         unsent, then quit and open lithium again"
+                    );
+                    self.daemons.give_up(Machine::HERE, reason);
+                    self.hear(app);
+                }
+                let said = format!("Lithium did not reopen: {why}.");
                 if self.stack().dialog() == Some(DialogKind::Settings) {
                     self.dialogs.borrow_mut().settings.tell(&said);
                     self.marks.over(app);
-                } else if self.daemons.up(Machine::HERE) {
+                } else if !lost || self.on != Machine::HERE {
                     self.note(said);
                 }
                 self.marks.page(app);
@@ -98,7 +106,7 @@ impl Screen {
             new.start(false);
         }
         if !version.is_empty() && version != env!("CARGO_PKG_VERSION") {
-            self.note(format!("Lithium is updated to {}.", env!("CARGO_PKG_VERSION")));
+            self.note(Note { said: format!("Lithium is updated to {}.", env!("CARGO_PKG_VERSION")), tone: Tone::News });
         }
         for note in notes {
             self.note(note);

@@ -1211,13 +1211,11 @@ impl MachinesPage {
         if let Some(disconnected) = disconnected {
             let said =
                 |action: &str| format!("{action} outgoing connection. {}", shown_reason(app, &disconnected.reason));
-            let said = match disconnected.outage {
-                Outage::Untried => "Trying to connect directly.".to_owned(),
-                Outage::Retrying => said("Retrying the"),
-                Outage::Refused => said("Could not open an"),
-                apart @ (Outage::Older | Outage::Newer) => {
-                    apart_said(&name, apart).map_or_else(|| said("Could not open an"), |apart| format!("{apart}."))
-                }
+            let said = match (apart_said(&name, disconnected.outage), disconnected.outage) {
+                (Some(apart), _) => format!("{apart}."),
+                (None, Outage::Untried) => "Trying to connect directly.".to_owned(),
+                (None, Outage::Retrying) => said("Retrying the"),
+                (None, _) => said("Could not open an"),
             };
             lines.said(&said, 0);
         }

@@ -22,17 +22,37 @@ use lithium_client::link::Outage;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
-use opentui::prelude::App;
+use opentui::prelude::{App, Color, Theme};
 use std::sync::Arc;
 
 /// What a view of what the machine's daemon has says of it while the link is down.
-pub fn down_word(daemons: &Daemons, machine: Machine) -> Option<&'static str> {
+pub fn down_word(daemons: &Daemons, machine: Machine) -> Option<(&'static str, Tone)> {
     Some(match daemons.down(machine)?.outage {
-        _ if daemons.updating(machine) => "updating",
-        Outage::Untried | Outage::Retrying => "reconnecting",
-        Outage::Older | Outage::Newer => "needs update",
-        Outage::Refused => "disconnected",
+        _ if daemons.updating(machine) => ("updating", Tone::News),
+        Outage::Newer if machine == Machine::HERE => ("reopening", Tone::News),
+        Outage::Older | Outage::Newer => ("needs update", Tone::Wanting),
+        Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Fault),
+        Outage::Refused => ("disconnected", Tone::Fault),
     })
+}
+
+/// How what is said is meant, which its color shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    News,
+    /// Something is the user's to do.
+    Wanting,
+    Fault,
+}
+
+impl Tone {
+    pub fn color(self, theme: &Theme) -> Color {
+        match self {
+            Self::News => theme.muted,
+            Self::Wanting => theme.warning,
+            Self::Fault => theme.error,
+        }
+    }
 }
 
 /// What parts this machine from one whose Lithium speaks another protocol, and what brings the two level.
@@ -200,6 +220,10 @@ impl<'a> Model<'a> {
         self.daemons.up(machine)
     }
 
+    pub fn down_tone(&self, machine: Machine) -> Option<Tone> {
+        down_word(self.daemons, machine).map(|(_, tone)| tone)
+    }
+
     pub fn updating(&self, machine: Machine) -> bool {
         self.daemons.updating(machine)
     }
@@ -210,7 +234,7 @@ impl<'a> Model<'a> {
 
     /// What a view says of that daemon while the link to it is down.
     pub fn down(&self, machine: Machine) -> Option<&'static str> {
-        down_word(self.daemons, machine)
+        down_word(self.daemons, machine).map(|(word, _)| word)
     }
 
     pub fn follows(&self, id: ThreadAt) -> bool {

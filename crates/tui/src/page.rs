@@ -6,9 +6,9 @@ use crate::chooser;
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
 use crate::conversation;
-use crate::feature::{self, Ask, Context, Lent, Model};
+use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find::{self, FindLine};
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::focus::PageLayer;
 use crate::frame::{self, Room};
 use crate::group::NO_PROJECT;
@@ -195,7 +195,7 @@ pub struct Page {
     pub find: FindLine,
     pub choice: WorktreeChoice,
     /// Said under the bar until cleared.
-    pub notes: Vec<String>,
+    pub notes: Vec<Note>,
     /// The keys the page names, which the keys view lists too.
     pub named: KeysLine,
     pub view: View,
@@ -262,8 +262,6 @@ pub struct PageFacts {
     pub child: Option<(Machine, String)>,
     /// The link to the page's daemon, while it is down.
     pub down: Option<Disconnected>,
-    /// Why the interface an update installed has not taken this one's place.
-    pub not_reopened: Option<String>,
     /// What the projects list says of each machine it could not list.
     pub not_listed: Vec<String>,
     /// Whether the details column says all the session row would.
@@ -320,6 +318,19 @@ impl PageFacts {
 
     fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
         Some(Hint { key: self.key(command)?.into(), does, command: Some(command) })
+    }
+}
+
+/// Said under the page's bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub said: String,
+    pub tone: Tone,
+}
+
+impl From<String> for Note {
+    fn from(said: String) -> Self {
+        Self { said, tone: Tone::Fault }
     }
 }
 
@@ -878,7 +889,7 @@ impl Page {
         let goal = self.goal_says(app, width.saturating_sub(margins));
         let goaled = !goal.is_empty();
         self.goal.set_text(goal);
-        self.lay_out(app, model, facts, about.as_deref(), Footing { notice, goal: goaled, cue: cued }, session);
+        self.lay_out(app, model, facts, &about, Footing { notice, goal: goaled, cue: cued }, session);
     }
 
     /// As T3 Code words a goal's state, with what the goal is after it.
@@ -1070,35 +1081,33 @@ impl Page {
         self.strip.show(app, left, right, room);
     }
 
-    fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Option<String> {
+    fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Vec<Note> {
         let link = match &facts.down {
-            Some(disconnected) => Some(down_said(app, model, facts, disconnected)),
-            None if !model.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
+            Some(disconnected) => {
+                let tone = model.down_tone(model.on()).unwrap_or(Tone::Fault);
+                Some(Note { said: down_said(app, model, facts, disconnected), tone })
+            }
+            None if !model.reachable() => {
+                Some("Catching up with the daemon; nothing is sent until then.".to_owned().into())
+            }
             None if model.needs_provider() => {
                 let key = facts.key(Command::Model).map(|key| format!(" ({key})")).unwrap_or_default();
-                Some(format!("Choose a provider{key} to start a conversation."))
+                Some(format!("Choose a provider{key} to start a conversation.").into())
             }
             None => None,
         };
-        let not_listed = facts.not_listed.iter().cloned();
-        let about: Vec<String> = link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect();
-        (!about.is_empty()).then(|| about.join("\n"))
+        let not_listed = facts.not_listed.iter().cloned().map(Note::from);
+        link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect()
     }
 
-    fn lay_out(
-        &self,
-        app: &App,
-        model: &Model,
-        facts: &PageFacts,
-        about: Option<&str>,
-        footing: Footing,
-        session: bool,
-    ) {
+    fn lay_out(&self, app: &App, model: &Model, facts: &PageFacts, about: &[Note], footing: Footing, session: bool) {
         let Footing { notice, goal, cue } = footing;
         let (width, height) = self.room.size();
         let (on, unsent) = (model.on(), model.unsent());
         let room = usize::from(width).saturating_sub(usize::from(LEFT + RIGHT));
-        let refusal = about.map(|about| (about, wrapped(app, about, room)));
+        let about: Vec<(String, Tone)> = (about.iter())
+            .flat_map(|note| wrapped(app, &note.said, room).into_iter().map(|line| (line, note.tone)))
+            .collect();
         let conversation = match &*self.shown {
             PageContents::Thread(conversation) => Some(conversation),
             PageContents::New(_) => None,
@@ -1116,7 +1125,7 @@ impl Page {
         let wants = WantedRows {
             session,
             request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow_mut().wants(app)),
-            refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
+            refusal: rows(about.len()),
             notice,
             goal,
             cue,
@@ -1133,8 +1142,7 @@ impl Page {
         self.session_room.set(has_room_for_session(given));
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
-        let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
-        self.refusal.set_text(refusal.unwrap_or_default().join("\n"));
+        self.refusal.set_text(about_shown(app, about, room, usize::from(given.refusal)));
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
         let unplaced = self.unplaced(unsent);
         let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;
@@ -1222,7 +1230,6 @@ impl Page {
         for plain in [&self.asks, &self.subagent_lead, &self.limits] {
             plain.fg(theme.foreground);
         }
-        self.refusal.fg(theme.error);
         self.others.fg(theme.warning);
         self.message_box.apply_theme(&theme, box_edge(&theme, lit));
         let lane = if self.lane.filled() { theme.surface } else { Color::TRANSPARENT };
@@ -1572,6 +1579,24 @@ fn primary_word(primary: PrimaryAction) -> String {
     }
 }
 
+/// Cut to its rows as one text is, the last holding the start of what is left out.
+fn about_shown(app: &App, mut lines: Vec<(String, Tone)>, room: usize, rows: usize) -> Vec<Span<'static>> {
+    if lines.len() > rows {
+        let rest = lines.split_off(rows.saturating_sub(1));
+        if let (Some((_, tone)), true) = (rest.first(), rows > 0) {
+            let said: Vec<&str> = rest.iter().map(|(line, _)| line.as_str()).collect();
+            lines.push((cut_end(app, &said.join(" "), room), *tone));
+        }
+    }
+    let theme = app.theme();
+    let count = lines.len();
+    let ended = |(at, (line, tone)): (usize, (String, Tone))| {
+        let end = if at + 1 < count { "\n" } else { "" };
+        format!("{line}{end}").fg(tone.color(&theme))
+    };
+    lines.into_iter().enumerate().map(ended).collect()
+}
+
 fn down_said(app: &App, model: &Model, facts: &PageFacts, Disconnected { reason, outage }: &Disconnected) -> String {
     let on = model.on();
     let name = one_line(app, &model.machine_name(on));
@@ -1585,16 +1610,12 @@ fn down_said(app: &App, model: &Model, facts: &PageFacts, Disconnected { reason,
         return format!("{apart}{key}. What you type stays in the box.");
     }
     let reason = shown_reason(app, reason);
-    match (outage, &facts.not_reopened) {
-        (Outage::Newer, None) => "Lithium was updated. Reopening…".to_owned(),
-        (Outage::Newer, Some(why)) => format!(
-            "Lithium was updated but could not reopen: {}. Copy anything unsent, then quit and open it again.",
-            shown_reason(app, why)
-        ),
-        (Outage::Untried | Outage::Retrying | Outage::Older, _) => format!(
+    match outage {
+        Outage::Newer => "Lithium was updated. Reopening…".to_owned(),
+        Outage::Untried | Outage::Retrying | Outage::Older => format!(
             "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in the box."
         ),
-        (Outage::Refused, _) => format!(
+        Outage::Refused => format!(
             "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
              stays in the box."
         ),

@@ -11,7 +11,7 @@ use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::menu::{self, Menu, MenuKeyOutcome, Then};
-use crate::page;
+use crate::page::{self, Note};
 use crate::panes::Companion;
 use crate::recall::{self, Direction};
 use crate::slash::{self, Does, Typed};
@@ -58,7 +58,7 @@ pub struct MessageBox {
     menu_rows: Cell<u16>,
     recalled: Option<(ThreadAt, recall::Position)>,
     /// Said once, wherever the thread's page shows next.
-    notes: HashMap<ThreadAt, Vec<String>>,
+    notes: HashMap<ThreadAt, Vec<Note>>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
     /// The library's commands, and what the menu wanted of them, as its entries were last worked out from them.
@@ -288,18 +288,18 @@ impl MessageBox {
     /// Said once, wherever the thread's page shows next.
     pub fn park_note(&mut self, id: ThreadAt, note: &str) {
         let notes = self.notes.entry(id).or_default();
-        if !notes.iter().any(|said| said == note) {
-            notes.push(note.to_owned());
+        if !notes.iter().any(|shown| shown.said == note) {
+            notes.push(note.to_owned().into());
         }
     }
 
-    pub fn park_notes(&mut self, id: ThreadAt, notes: Vec<String>) {
+    pub fn park_notes(&mut self, id: ThreadAt, notes: Vec<Note>) {
         if !notes.is_empty() {
             self.notes.entry(id).or_default().extend(notes);
         }
     }
 
-    pub fn take_notes(&mut self, id: ThreadAt) -> Vec<String> {
+    pub fn take_notes(&mut self, id: ThreadAt) -> Vec<Note> {
         self.notes.remove(&id).unwrap_or_default()
     }
 }
