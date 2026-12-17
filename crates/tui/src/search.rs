@@ -43,10 +43,9 @@ const KEYS_ASK: &str = "Search keys...";
 
 const ACTIONS_ONLY: char = '>';
 
-const KEYS: &[Hint] =
-    &[Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose"), Hint::own("ctrl+c", "quit")];
+const KEYS: &[Hint] = &[Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose")];
 
-const KEYS_VIEW_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
+const KEYS_VIEW_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
 const KEY_MOST: usize = 20;
 

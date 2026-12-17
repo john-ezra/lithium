@@ -100,8 +100,6 @@ const FOCUS_REPORTS: [&[u8]; 2] = [b"\x1b[I", b"\x1b[O"];
 
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
-const CLOSE_KEYS: [(&str, &str); 2] = [("ctrl+y close", "ctrl+y"), ("any other key keeps it", "escape")];
-
 pub struct TerminalPage {
     pub view: View,
     number: TerminalNumber,
@@ -275,17 +273,21 @@ impl TerminalPage {
 
     pub fn ask_to_close(&mut self, app: &App) {
         let Some(shown) = self.shown.as_mut().filter(|shown| shown.may_run()) else { return };
-        shown.closing = Some(Confirm::ask(app));
+        app.blur();
+        shown.closing = Some(Confirm::new("Keep", "End"));
     }
 
     /// `None` where nothing asks, and the key is the terminal's.
     pub fn answer(&mut self, key: &KeyEvent) -> Option<bool> {
         let shown = self.shown.as_mut()?;
-        let closes = shown.closing.as_ref()?.answer(key);
+        let closes = shown.closing.as_mut()?.key(key);
         if closes.is_some() {
             shown.closing = None;
         }
-        Some(closes == Some(true))
+        if closes == Some(0) {
+            self.focus();
+        }
+        Some(closes == Some(1))
     }
 
     /// Call only once the daemon on `on` has said that `thread` is the thread it holds. Follows the terminal it named
@@ -325,6 +327,9 @@ impl TerminalPage {
 
     /// Once the terminal runs, a paste goes to the emulator instead.
     pub fn paste(&mut self, text: &str) {
+        if self.shown.as_ref().is_some_and(|s| s.closing.is_some()) {
+            return;
+        }
         if let Some(TerminalSession { stage: Stage::Opening(held), .. }) = &mut self.shown {
             held.keep(Typing::Paste(text.to_owned()), text.chars().count());
         }
@@ -333,7 +338,9 @@ impl TerminalPage {
     pub fn takes(&self, typed: &TerminalInput) -> bool {
         let running = |shown: &TerminalSession| matches!(shown.stage, Stage::Running | Stage::Following);
         let own = typed.number == self.number;
-        own && self.shown.as_ref().is_some_and(|shown| shown.thread == typed.thread && running(shown))
+        own && self.shown.as_ref().is_some_and(|shown| {
+            shown.thread == typed.thread && running(shown) && (typed.reply || shown.closing.is_none())
+        })
     }
 
     pub fn resized(&mut self) -> Option<TerminalSize> {
@@ -432,6 +439,9 @@ impl TerminalPage {
 
     /// Focusing what has focus already tells the programs nothing.
     pub fn focus(&self) {
+        if self.shown.as_ref().is_some_and(|s| s.closing.is_some()) {
+            return;
+        }
         if let Some(emulator) = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref()) {
             emulator.focus();
         }
@@ -486,10 +496,11 @@ impl TerminalPage {
         let width = usize::from(self.room.width());
         // The 4 is the bar's margins and a gap.
         let plain = Some(named(true)).filter(|parts| columns(app, &said(parts)) + columns(app, &name) + 4 <= width);
-        let asked = CLOSE_KEYS.map(|(part, key)| (part.to_owned(), key.to_owned()));
-        let parts = match closing {
-            true => asked.iter().map(|(part, key)| (part.clone(), Some(key))).collect(),
-            false => plain.unwrap_or_else(|| named(false)),
+        let choice = shown.and_then(|shown| shown.closing.as_ref());
+        let hints = choice.map(Confirm::hints);
+        let parts = match &hints {
+            Some(hints) => hints.iter().map(|hint| (hint.to_string(), None)).collect(),
+            None => plain.unwrap_or_else(|| named(false)),
         };
         let said = said(&parts);
         let (mut keys, mut at) = (Vec::new(), 0);
@@ -505,7 +516,17 @@ impl TerminalPage {
         // The bar's margins.
         let status = cut_end(app, &said, width.saturating_sub(2));
         let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.and_then(|key| key_named(key))));
-        self.named.show(vec![Line::of(app, 0, pressed, columns(app, &status))]);
+        let line = if let (Some(choice), Some(hints)) = (choice, &hints) {
+            let choices = &parts[..choice.labels().len()];
+            choice.visible(
+                columns(app, &choices.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(" · ")) + 2
+                    <= width,
+            );
+            Line::naming(app, 0, &hints.iter().collect::<Vec<_>>(), columns(app, &status))
+        } else {
+            Line::of(app, 0, pressed, columns(app, &status))
+        };
+        self.named.show(vec![line]);
         // Keys are not lit on the warning's fill, where only one color reads.
         let (quiet, lit) = match asking || closing {
             true => (foreground, vec![Span::from(status.clone())]),
@@ -1087,14 +1108,13 @@ mod tests {
         let (app, sent) = opened(30);
 
         app.press("f5");
-        app.press("ctrl+y");
-        app.advance(crate::conversation::ARM_AFTER);
-        app.press("x");
+        app.paste("2\r");
+        app.press("enter");
         settled(&app);
         let kept = sent.borrow().clone();
         app.press("f5");
-        app.advance(crate::conversation::ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         settled(&app);
 
         assert_eq!(kept, []);
@@ -1156,8 +1176,8 @@ mod tests {
         app.press("ctrl+alt+o");
         app.press("ctrl+alt+o");
         app.press("alt+x");
-        app.advance(crate::conversation::ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         settled(&app);
         sent.borrow_mut().clear();
         app.type_text("x");
@@ -1183,11 +1203,10 @@ mod tests {
         app.press("enter");
         app.type_text("end terminal");
         app.press("enter");
-        app.press("ctrl+y");
-        app.advance(crate::conversation::ARM_AFTER);
+        app.press("right");
         let closed = || sent.borrow().iter().filter(|msg| matches!(msg, ClientMessage::CloseTerminal(_))).count();
         assert_eq!(closed(), 0);
-        app.press("ctrl+y");
+        app.press("enter");
         settled(&app);
         assert_eq!(closed(), 1);
     }

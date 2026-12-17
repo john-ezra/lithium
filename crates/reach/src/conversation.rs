@@ -304,9 +304,8 @@ fn converse_with_the_test_agent(
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
     terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
-    // Drawn only once the key that confirms acts.
-    terminal.wait_for("ctrl+y delete", WAIT)?;
-    terminal.type_keys(CONTROL_Y).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.wait_for("enter choose", WAIT)?;
+    terminal.type_keys(b"\x1b[C\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
     terminal.wait_for("Deleted “", WAIT)?;
     if std::fs::symlink_metadata(&kept).is_ok() {

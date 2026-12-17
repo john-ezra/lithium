@@ -169,8 +169,10 @@ pub fn naming(named: &[&Hint], margin: &str) -> (String, Vec<Range<usize>>) {
         if at > 0 {
             line.push_str(" · ");
         }
-        keys.push(line.len()..line.len() + hint.key.len());
-        line.push_str(&hint.to_string());
+        let text = hint.to_string();
+        let lit = if hint.click == Some("enter") { text.len() } else { hint.key.len() };
+        keys.push(line.len()..line.len() + lit);
+        line.push_str(&text);
     }
     line.push_str(margin);
     (line, keys)
@@ -228,7 +230,9 @@ fn fitting<'a>(app: &App, hints: &'a [Hint], room: usize) -> Vec<&'a Hint> {
 fn broken<'a>(app: &App, hints: &'a [Hint], room: usize, rows: usize) -> Vec<Vec<&'a Hint>> {
     let mut lines: Vec<Vec<&Hint>> = Vec::new();
     for hint in hints {
-        if let Some(last) = lines.last_mut() {
+        if let Some(last) = lines.last_mut()
+            && last.last().is_none_or(|before| before.click.is_some() == hint.click.is_some())
+        {
             last.push(hint);
             if columns(app, &cut(app, last, usize::MAX)) < room {
                 continue;

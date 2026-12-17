@@ -97,6 +97,8 @@ pub fn app_options() -> AppOptions {
     // Asked for before the interface starts, so that its first frame is drawn in them.
     options.palette_size = theme::COLORS;
     options.tab_focus = false;
+    // Quit goes through the key table and the unsent work check, including after a shell exits.
+    options.exit_on_ctrl_c = false;
     options
 }
 
@@ -361,6 +363,7 @@ pub fn build(
         move |_, typed: &TerminalInput| {
             let screen = screen.borrow_mut();
             if screen.reachable()
+                && (typed.reply || !screen.controls.active())
                 && screen.companions.terminals().get(&typed.number).is_some_and(|page| page.takes(typed))
             {
                 let _ = typed.send(&screen.daemons, screen.on);
@@ -840,8 +843,18 @@ impl Screen {
         }
         self.touch(app);
         self.refused.visible(false);
-        if (self.controls.active() || self.controls.drag.is_some()) && key.matches("ctrl+c") {
-            return false;
+        if self.controls.confirming() {
+            self.control_key(app, key);
+            return true;
+        }
+        if (self.controls.active() || self.controls.drag.is_some())
+            && self.pressed(key, |command| (command == Command::Quit).then_some(true))
+                == KeyResolution::Runs(Command::Quit)
+        {
+            if key.kind == KeyEventKind::Press {
+                self.request_quit(app);
+            }
+            return true;
         }
         if self.controls.drag.is_some() {
             if key.matches("escape") {
@@ -891,9 +904,7 @@ impl Screen {
         let back = shown_by.is_some_and(|shown_by| {
             self.pressed(key, |command| (command == shown_by).then_some(true)) == KeyResolution::Runs(shown_by)
         });
-        let took = self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around));
-        // The app's own keys, such as ctrl+c, still reach it.
-        took && !key.matches("ctrl+c")
+        self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around))
     }
 
     fn threads_key(&mut self, app: &App, key: &KeyEvent) -> bool {
@@ -909,7 +920,7 @@ impl Screen {
             self.run(app, command);
             return true;
         }
-        let took = self.list_key(app, key) && !key.matches("ctrl+c");
+        let took = self.list_key(app, key);
         if self.cover.acting() && self.stack().keys() == Layer::Column(Column::Threads) && !self.list.asks_the_user() {
             self.reveal(app);
         }
@@ -1225,7 +1236,9 @@ impl Screen {
 
     fn command_key(&mut self, app: &App, key: &KeyEvent, commands: impl Fn(Command) -> bool) -> KeyResolution {
         let pressed = self.pressed(key, |command| commands(command).then(|| self.works(app, command)));
-        if let KeyResolution::Runs(command) = pressed {
+        if let KeyResolution::Runs(command) = pressed
+            && (command != Command::Quit || key.kind == KeyEventKind::Press)
+        {
             self.run(app, command);
         }
         pressed
@@ -1261,6 +1274,11 @@ impl Screen {
     fn works(&self, app: &App, command: Command) -> bool {
         let entry = keys::entry_of(command);
         // The terminal's keys are its shell's, even those run before the pane with the keys hears them.
+        if command == Command::Quit
+            && let Some(Companion::Terminal(number)) = self.stack().companion()
+        {
+            return !self.companions.terminals().get(&number).is_some_and(TerminalPage::may_run);
+        }
         if Ahead::Anywhere.holds(entry) && self.stack().in_terminal() && !entry.reach.holds(Reach::TERMINAL) {
             return false;
         }
@@ -1348,6 +1366,7 @@ impl Screen {
     fn shell_works(&self, app: &App, command: Command) -> bool {
         let in_terminal = self.stack().in_terminal();
         match command {
+            Command::Quit => !in_terminal,
             Command::Palette => self.stack().dialog() != Some(DialogKind::Search),
             Command::Keys => self.stack().dialog() != Some(DialogKind::Keys),
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
@@ -1399,6 +1418,7 @@ impl Screen {
     /// `had_keys` is the pane that had the keys when it was run, before the list gave them back.
     fn shell_run(&mut self, app: &App, command: Command, had_keys: Option<Companion>) {
         match command {
+            Command::Quit => self.request_quit(app),
             Command::Palette => self.show_search(app, DialogKind::Search),
             Command::Keys => self.show_search(app, DialogKind::Keys),
             Command::NextPane | Command::PreviousPane => {
@@ -2065,7 +2085,10 @@ impl Screen {
             let Some(screen) = this.upgrade() else { return };
             let mut screen = screen.borrow_mut();
             let of = side.map_or_else(|| screen.page.draft_of(screen.on), DraftOf::Thread);
-            if screen.paste(cx.app(), of, text) {
+            if screen.controls.active()
+                || side.and_then(|id| screen.companions.children().get(&id)).is_some_and(ChildPane::confirming)
+                || screen.paste(cx.app(), of, text)
+            {
                 cx.prevent_default();
                 cx.stop_propagation();
             }
@@ -4060,6 +4083,32 @@ impl Screen {
         self.visited = ended;
     }
 
+    fn answering(&self) -> bool {
+        self.page_conversation().is_some_and(|conversation| conversation.borrow().answering())
+            || self.children_shown().any(|(_, conversation)| conversation.borrow().answering())
+    }
+
+    fn request_quit(&mut self, app: &App) {
+        let editing = self
+            .stack()
+            .dialog()
+            .into_iter()
+            .chain(self.cover.under_search())
+            .any(|kind| self.dialogs.borrow().get(kind).has_input());
+        if self.daemons.has_input()
+            || self.explicit_draft
+            || self.list.parked().next().is_some()
+            || self.answering()
+            || self.companions.has_input()
+            || self.list.types()
+            || editing
+        {
+            self.confirm_quit(app);
+        } else {
+            app.quit();
+        }
+    }
+
     fn has_draft(&self) -> bool {
         self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty()
     }
@@ -4925,6 +4974,9 @@ impl Screen {
         }
         if page {
             self.draw_page(app);
+        }
+        if self.controls.confirming() {
+            app.blur();
         }
     }
 }
@@ -6118,6 +6170,28 @@ mod tests {
     }
 
     #[test]
+    fn quit_protects_a_draft_outside_the_current_thread_and_cannot_repeat_through() {
+        let (app, _) = listing(100, 28, threads());
+        app.type_text("Keep this thought");
+        app.press("alt+pagedown");
+        app.proxy().send(thread_given(notes(4))).unwrap();
+        settled(&app);
+        for key in ["ctrl+c", "ctrl+c", "enter"] {
+            app.press(key);
+        }
+        assert!(!app.is_quitting());
+        app.press("alt+-");
+        assert!(boxed(&settled(&app)).contains("Keep this thought"));
+        app.press("alt+k");
+        app.type_text(">quit");
+        app.press("enter");
+        assert!(!app.is_quitting());
+        app.press("down");
+        app.press("enter");
+        assert!(app.is_quitting());
+    }
+
+    #[test]
     fn a_threads_draft_outlasts_switching_to_it_from_a_thread_with_a_pane_open() {
         let (app, _) = listing(200, 30, threads());
         app.type_text("Half a thought");
@@ -6626,7 +6700,7 @@ mod tests {
             "the key that chose the new thread typed in its box:\n{new}"
         );
         assert_eq!(besides_leaving(&sent.borrow()), [start(Some("test"), "/srv/site")]);
-        assert!(app.is_quitting(), "ctrl+c in the list did not quit");
+        assert!(!app.is_quitting(), "quit lost the first message before the start was acknowledged");
     }
 
     #[test]
@@ -6851,8 +6925,8 @@ mod tests {
         let (app, sent) = listing(80, 24, threads());
         app.press("alt+l");
         app.press("d");
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         app.press("down");
         app.press("enter");
         app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
@@ -6878,8 +6952,8 @@ mod tests {
         settled(&app);
         app.press("d");
         let waiting = settled(&app);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         let sent_before = unnamed(&sent.borrow());
         let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
         app.proxy()
@@ -6895,8 +6969,8 @@ mod tests {
         settled(&app);
         app.press("d");
         let asked = settled(&app);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
 
         assert!(waiting.contains("Not deleted, as the daemon had yet to list its threads again."), "{waiting}");
         assert!(
@@ -7391,8 +7465,8 @@ mod tests {
         settled(&app);
         app.press("alt+l");
         app.press("d");
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         app.press("escape");
         let id = project_of(PROJECT);
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
@@ -7473,8 +7547,8 @@ mod tests {
         let retitled = sent.borrow().last().cloned();
         choose(&app, "No project");
         app.press("d");
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         let removed = sent.borrow().last().cloned();
         choose(&app, "Read the paper");
         app.press("enter");
@@ -8173,23 +8247,20 @@ mod tests {
         assert!(left(), "{:?}", sent.borrow());
     }
 
-    /// A side chat deleted is gone for good, so a key pressed as its question comes, or any but ctrl+y, deletes nothing.
     #[test]
-    fn a_side_chat_is_deleted_only_once_its_question_is_answered_with_ctrl_y() {
+    fn side_chat_deletion_defaults_to_keep() {
         let (app, sent) = side_chat_with_a_message();
         let deleted =
             || sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete(request::Delete { .. })));
 
         app.press("ctrl+alt+d");
         let asked = settled(&app);
-        app.press("ctrl+y");
-        app.advance(ARM_AFTER);
-        app.press("x");
+        app.press("enter");
         let kept = settled(&app);
         let unasked = deleted();
         app.press("ctrl+alt+d");
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         let closed = settled(&app);
 
         assert!(asked.contains("Delete this side chat?"), "{asked}");
@@ -8254,8 +8325,7 @@ mod tests {
         };
         app.press("ctrl+alt+d");
         let closed = back();
-        app.advance(ARM_AFTER);
-        for key in ["ctrl+y", "alt+o"] {
+        for key in ["right", "enter", "alt+o"] {
             app.press(key);
         }
         app.type_text("Meant for the side chat");

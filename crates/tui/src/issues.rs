@@ -503,7 +503,6 @@ impl Issues {
             Stage::Key => [
                 (reachable && !self.typed.is_empty()).then_some(Hint::own("enter", "connect")),
                 Some(Hint::own("esc", "back")),
-                Some(Hint::own("ctrl+c", "quit")),
             ]
             .into_iter()
             .flatten()
@@ -512,7 +511,6 @@ impl Issues {
                 Some(Hint::own("↑↓", "team")),
                 reachable.then_some(Hint::own("space", "bind")),
                 Some(Hint::own("esc", "done")),
-                Some(Hint::own("ctrl+c", "quit")),
             ]
             .into_iter()
             .flatten()
@@ -532,7 +530,6 @@ impl Issues {
                     reachable.then_some(Hint::own("r", "refresh")),
                     (reachable && connected).then_some(Hint::own("x", "disconnect group")),
                     Some(Hint::own("esc", "back")),
-                    Some(Hint::own("ctrl+c", "quit")),
                 ]
                 .into_iter()
                 .flatten()

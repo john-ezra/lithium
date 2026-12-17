@@ -1471,6 +1471,14 @@ impl Daemons {
     }
 
     /// What the user typed that no daemon has taken.
+    pub fn has_input(&self) -> bool {
+        self.unsent.has_input()
+            || self.each.values().any(|daemon| {
+                daemon.submitted.values().any(|messages| !messages.is_empty())
+                    || daemon.side_chats.values().any(|(_, first)| first.is_some())
+            })
+    }
+
     pub fn unsent(&self) -> &Unsent {
         &self.unsent
     }

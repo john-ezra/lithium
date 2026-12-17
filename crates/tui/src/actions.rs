@@ -1,6 +1,7 @@
 //! What the daemon sends is from outside, so each path and each reason is made one line before it shows.
 
 use crate::click::{Clicks, PointerAction, RowClick};
+use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature, Model};
@@ -46,6 +47,7 @@ struct Form {
 }
 
 struct Pending {
+    choice: Confirm,
     action: GitAction,
     branch: String,
     includes_commit: bool,
@@ -289,7 +291,16 @@ impl Actions {
             && let Some(branch) = &status.branch
         {
             let includes_commit = action.commits() && status.has_changes();
-            self.stage = Stage::Confirm(Pending { action, branch: branch.clone(), includes_commit });
+            let mut pending = Pending {
+                choice: Confirm::new("Cancel", "Use default branch"),
+                action,
+                branch: branch.clone(),
+                includes_commit,
+            };
+            if feature_branch_unavailable(&pending, Some(status)).is_none() {
+                pending.choice = pending.choice.also("Create feature branch");
+            }
+            self.stage = Stage::Confirm(pending);
             return None;
         }
         self.run(GitAct::Run { action, message: None, feature_branch: false, files: None })
@@ -301,18 +312,20 @@ impl Actions {
     }
 
     fn confirm_key(&mut self, key: &KeyEvent, reachable: bool) -> Option<ActionsRequest> {
-        let Stage::Confirm(pending) = &self.stage else { return None };
-        let (action, unavailable) = (pending.action, feature_branch_unavailable(pending, self.status()));
-        if key.matches("escape") {
+        let Stage::Confirm(pending) = &mut self.stage else { return None };
+        let answer = pending.choice.key(key)?;
+        if answer == 0 {
             self.stage = Stage::Menu;
             return None;
         }
-        let feature_branch = match () {
-            () if key.matches("enter") => false,
-            () if key.matches("f") && unavailable.is_none() => true,
-            () => return None,
-        };
-        if !self.acts(reachable) {
+        let Stage::Confirm(pending) = &self.stage else { return None };
+        let action = pending.action;
+        let feature_branch = answer == 2;
+        let status = self.status()?;
+        if !self.acts(reachable)
+            || status.branch.as_ref() != Some(&pending.branch)
+            || feature_branch && feature_branch_unavailable(pending, Some(status)).is_some()
+        {
             return None;
         }
         self.stage = Stage::Menu;
@@ -401,7 +414,10 @@ impl Actions {
         self.title.set_text(cut_end(app, &format!("{heading} · {}", one_line(app, title)), room));
         self.status.set_text(state);
         self.rows.clear();
-        self.keys.set_text(self.named.row(app, self.key_names(reachable), usize::from(width)));
+        self.keys.set_text(match &self.stage {
+            Stage::Confirm(pending) => pending.choice.draw(app, &self.named, usize::from(width), usize::from(height)),
+            _ => self.named.row(app, self.key_names(reachable), usize::from(width)),
+        });
         let room = usize::from(height)
             .saturating_sub(1 + self.named.rows() + if self.message_box.is_visible() { 5 } else { 0 });
         let mut lines = self.place_lines(app, folder, inside);
@@ -414,6 +430,11 @@ impl Actions {
         });
         if let Some(said) = said {
             lines.extend([Line::blank(), said]);
+        }
+        if let Stage::Confirm(pending) = &self.stage
+            && lines.len() > room
+        {
+            pending.choice.visible(false);
         }
         for line in lines.into_iter().take(room) {
             self.rows.add(&line.show(app, &self.window));
@@ -505,13 +526,7 @@ impl Actions {
         {
             lines.push(Line::text(format!(" {line}"), theme.muted));
         }
-        lines.push(Line::blank());
-        let item = |key, label| Line::item(app, key, label, "", theme.foreground, inside).pressing(key);
-        lines.push(item("enter", &continues));
-        if unavailable.is_none() {
-            lines.push(item("f", "Check out feature branch & continue"));
-        }
-        lines.push(item("esc", "Abort"));
+        lines.push(Line::text(cut_end(app, &format!(" {continues}"), inside), theme.foreground));
         lines
     }
 
@@ -543,7 +558,6 @@ impl Actions {
                     (idle && enabled(1)).then_some(Hint::own("p", "push")),
                     (idle && enabled(2)).then_some(Hint::own("r", "create pr")),
                     Some(Hint::own("esc", "back")),
-                    Some(Hint::own("ctrl+c", "quit")),
                 ]
                 .into_iter()
                 .flatten()
@@ -556,23 +570,12 @@ impl Actions {
                 self.on_files().then_some(Hint::own("space", "include")),
                 self.on_files().then_some(Hint::own("a", "all")),
                 Some(Hint::own("esc", "cancel")),
-                Some(Hint::own("ctrl+c", "quit")),
                 (!self.on_files()).then_some(Hint::own("shift+enter", "new line")),
             ]
             .into_iter()
             .flatten()
             .collect(),
-            Stage::Confirm(pending) => {
-                let feature = feature_branch_unavailable(pending, self.status()).is_none();
-                [
-                    idle.then_some(Hint::own("enter", "continue")),
-                    (idle && feature).then_some(Hint::own("f", "feature branch")),
-                    Some(Hint::own("esc", "abort")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect()
-            }
+            Stage::Confirm(pending) => pending.choice.hints(),
         }
     }
 }
@@ -835,6 +838,16 @@ impl Line {
 }
 
 impl Dialog for Actions {
+    fn shown_again(&mut self, _: &App) {
+        if let Stage::Confirm(pending) = &mut self.stage {
+            pending.choice.reset();
+        }
+    }
+
+    fn has_input(&self) -> bool {
+        matches!(self.stage, Stage::Commit(_)) && !self.message.text().is_empty()
+    }
+
     fn view(&self) -> &View {
         &self.view
     }
@@ -1038,7 +1051,7 @@ mod tests {
 
     #[test]
     fn the_default_branch_is_pushed_only_once_the_user_says_so() {
-        for (key, feature_branch) in [("enter", false), ("f", true)] {
+        for (key, feature_branch) in [("right", false), ("end", true)] {
             let (app, sent) = on_default_branch(100);
             app.press("enter");
             settled(&app);
@@ -1048,6 +1061,7 @@ mod tests {
                 last(&sent)
             );
             app.press(key);
+            app.press("enter");
             settled(&app);
             let act = GitAct::Run { action: GitAction::CommitPush, message: None, feature_branch, files: None };
             assert!(

@@ -1,8 +1,9 @@
 use crate::click::{Clicks, PointerAction, RowClick};
+use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature};
-use crate::fit::{columns, cut_end, one_line, shown_reason};
+use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
@@ -48,7 +49,12 @@ enum AccountPrompt {
     Rename(String),
     Arguments(String),
     /// The account's name, and its provider's.
-    Remove(String, String),
+    Remove {
+        id: String,
+        name: String,
+        provider: String,
+        choice: Confirm,
+    },
 }
 
 /// `kind` is the id of the provider's first account.
@@ -209,7 +215,15 @@ impl Accounts {
             Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Rename(id), &account.name),
             Row::Account(_) if key.matches("d") && !account.is_first() => {
                 let provider = provider_name(&account.provider).to_owned();
-                self.ask(AccountPrompt::Remove(account.name.clone(), provider), "");
+                self.ask(
+                    AccountPrompt::Remove {
+                        id,
+                        name: account.name.clone(),
+                        provider,
+                        choice: Confirm::new("Keep", "Remove"),
+                    },
+                    "",
+                );
             }
             Row::Arguments(_) if key.matches("enter") => {
                 self.ask(AccountPrompt::Arguments(id), account.arguments.as_deref().unwrap_or_default());
@@ -220,13 +234,13 @@ impl Accounts {
         None
     }
 
-    /// A removal is confirmed by ctrl+y alone, which is never text.
     fn typed(&mut self, key: &KeyEvent) -> Option<AccountsChoice> {
         let (asking, typed) = self.asking.as_mut()?;
-        if let AccountPrompt::Remove(..) = asking {
-            let account = self.account_on_cursor()?.id;
+        if let AccountPrompt::Remove { id, choice, .. } = asking {
+            let answer = choice.key(key)?;
+            let account = id.clone();
             self.asking = None;
-            return key.matches("ctrl+y").then_some(AccountsChoice::Change(AccountChange::Remove { account }));
+            return (answer == 1).then_some(AccountsChoice::Change(AccountChange::Remove { account }));
         }
         match key.code {
             KeyCode::Escape => self.asking = None,
@@ -239,7 +253,7 @@ impl Accounts {
                     AccountPrompt::NewName(provider) => AccountChange::Add { provider, name: typed },
                     AccountPrompt::Rename(account) => AccountChange::Rename { account, name: typed },
                     AccountPrompt::Arguments(account) => AccountChange::SetArguments { account, arguments: typed },
-                    AccountPrompt::Remove(..) => unreachable!("a removal is confirmed before"),
+                    AccountPrompt::Remove { .. } => unreachable!("a removal is confirmed before"),
                 };
                 return Some(AccountsChoice::Change(change));
             }
@@ -264,16 +278,8 @@ impl Accounts {
 
     fn keys_now(&self) -> Vec<Hint> {
         let mut keys = match &self.asking {
-            Some((AccountPrompt::Remove(..), _)) => {
-                return vec![Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
-            }
             Some(_) => {
-                return vec![
-                    Hint::own("enter", "save"),
-                    Hint::own("esc", "cancel"),
-                    Hint::own("ctrl+u", "clear"),
-                    Hint::own("ctrl+c", "quit"),
-                ];
+                return vec![Hint::own("enter", "save"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
             }
             None => Vec::new(),
         };
@@ -290,7 +296,7 @@ impl Accounts {
             }
             Some(Row::Arguments(_)) => keys.push(Hint::own("enter", "edit")),
         }
-        keys.extend([Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
+        keys.extend([Hint::own("esc", "back"), Hint::own("↑↓", "move")]);
         keys
     }
 
@@ -302,7 +308,7 @@ impl Accounts {
             AccountPrompt::NewName(provider) => format!("Name of the new {} preset: ", provider_name(provider)),
             AccountPrompt::Rename(id) => format!("New name for {}: ", name(id)),
             AccountPrompt::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
-            AccountPrompt::Remove(account, provider) => {
+            AccountPrompt::Remove { name: account, provider, .. } => {
                 return Some(format!(
                     "Remove the {provider} preset {account}? Its threads will be unavailable after restart."
                 ));
@@ -323,9 +329,16 @@ impl Accounts {
             self.machine.as_ref().map_or_else(|| "Launch options".to_owned(), |on| format!("Launch options on {on}")),
         );
         let asked = self.asked(app);
-        self.prompt.visible(asked.is_some()).set_text(cut_end(app, asked.as_deref().unwrap_or_default(), inside));
-        let named = match self.asking {
-            Some((AccountPrompt::Remove(..), _)) => self.named.asked(app, &self.keys_now(), usize::from(width)),
+        let prompt = match (&self.asking, &asked) {
+            (Some((AccountPrompt::Remove { .. }, _)), Some(text)) => wrapped(app, text, inside),
+            (_, Some(text)) => vec![cut_end(app, text, inside)],
+            _ => Vec::new(),
+        };
+        self.prompt.visible(!prompt.is_empty()).set_text(prompt.join("\n"));
+        let named = match &self.asking {
+            Some((AccountPrompt::Remove { choice, .. }, _)) => {
+                choice.draw(app, &self.named, usize::from(width), usize::from(height).saturating_sub(1 + prompt.len()))
+            }
             _ => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
@@ -356,7 +369,7 @@ impl Accounts {
             let none = Text::new(app, cut_end(app, "No presets yet.", inside)).fg(theme.muted);
             lines.push((None, View::new(app).row().padding_x(1).child(&none)));
         }
-        let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(asked.is_some()));
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + prompt.len());
         let at = lines.iter().position(|(row, _)| row.is_some() && *row == self.cursor).unwrap_or(0);
         let shown = self.window.show(lines.len(), room, self.cursor.clone().map(|cursor| (cursor, at..at + 1)));
         for (row, line) in &lines[shown] {
@@ -405,6 +418,16 @@ impl Accounts {
 }
 
 impl Dialog for Accounts {
+    fn shown_again(&mut self, _: &App) {
+        if let Some((AccountPrompt::Remove { choice, .. }, _)) = &mut self.asking {
+            choice.reset();
+        }
+    }
+
+    fn has_input(&self) -> bool {
+        self.asking.as_ref().is_some_and(|(_, text)| !text.is_empty())
+    }
+
     fn view(&self) -> &View {
         &self.view
     }
@@ -448,7 +471,7 @@ impl Dialog for Accounts {
 
     fn paste(&mut self, app: &App, text: &str) -> DialogOutcome {
         if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, AccountPrompt::Remove(..))
+            && !matches!(asking, AccountPrompt::Remove { .. })
         {
             typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
             Accounts::draw(self, app);

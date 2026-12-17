@@ -153,6 +153,10 @@ impl Cover {
         self.searched_from = Some((dialog, focused));
     }
 
+    pub fn under_search(&self) -> Option<DialogKind> {
+        self.searched_from.as_ref()?.0
+    }
+
     pub fn take_searched_from(&mut self) -> Option<(Option<DialogKind>, Option<AnyWidget>)> {
         self.searched_from.take()
     }

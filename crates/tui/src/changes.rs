@@ -164,6 +164,10 @@ impl Changes {
         self.writing.is_shown()
     }
 
+    pub fn has_input(&self) -> bool {
+        !self.comment.text().is_empty()
+    }
+
     /// The comment being written, if any, is discarded.
     pub fn stop_writing(&mut self) {
         self.writing.visible(false);
@@ -310,7 +314,6 @@ impl Changes {
             let rest = [
                 reachable.then_some(Hint::own("r", "read again")),
                 threads.clone(),
-                Some(Hint::own("ctrl+c", "quit")),
                 terminal.clone().filter(|_| reachable),
                 panes.clone(),
             ];

@@ -31,12 +31,7 @@ impl Screen {
             Some(DialogKind::Settings) => !self.dialogs.borrow().settings.shows_updates(),
             dialog => dialog.is_some(),
         };
-        let answering = match &*self.page.shown {
-            PageContents::Thread(conversation) => conversation.borrow().answering(),
-            PageContents::New(_) => false,
-        };
-        let aside = || self.children_shown().any(|(_, conversation)| conversation.borrow().answering());
-        if !covered && !self.list.asks_the_user() && !answering && !aside() {
+        if !covered && !self.list.asks_the_user() && !self.answering() && !self.controls.confirming() {
             self.reopening = Reopening::Looking;
             let _ = app.proxy().send(Wanted);
         }

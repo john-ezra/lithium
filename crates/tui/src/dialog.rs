@@ -3,7 +3,6 @@
 //! around them is the layer's. A popup has no keys of its own: what it belongs to keeps the keyboard.
 
 use crate::click::{Click, Clicks};
-use crate::conversation::ARM_AFTER;
 use crate::frame::Room;
 use crate::picture;
 use crate::theme;
@@ -11,7 +10,6 @@ use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::layout::Length;
 use opentui::prelude::*;
 use std::cell::Cell;
-use std::rc::{Rc, Weak};
 
 pub const VIEW: u16 = 80;
 pub const QUESTION: u16 = 60;
@@ -170,16 +168,4 @@ pub fn apply_theme(app: &App, title: &Text, aside: Option<&Text>, keys: &Text) {
     for quiet in aside.into_iter().chain([keys]) {
         quiet.fg(theme.muted);
     }
-}
-
-/// True once [`ARM_AFTER`] has passed, for a question whose answer acts only after it has shown that long.
-pub fn armed_after(app: &App) -> Rc<Cell<bool>> {
-    let armed = Rc::new(Cell::new(false));
-    let weak: Weak<Cell<bool>> = Rc::downgrade(&armed);
-    app.set_timeout(ARM_AFTER, move |_| {
-        if let Some(armed) = weak.upgrade() {
-            armed.set(true);
-        }
-    });
-    armed
 }

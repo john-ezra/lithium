@@ -317,7 +317,7 @@ impl PageFacts {
     }
 
     fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
-        Some(Hint { key: self.key(command)?.into(), does, command: Some(command) })
+        Some(Hint { key: self.key(command)?.into(), does, command: Some(command), click: None })
     }
 }
 
@@ -800,14 +800,12 @@ impl Page {
             naming.then(|| Hint::own("tab", "message")),
             (worktree && !naming).then(|| Hint::own("tab", "branch")),
         ];
-        let quit = Hint::own("ctrl+c", "quit");
         // The page names no command's key here: the keys view lists every command's, and the cue its own.
         let hints = [
             (sends && !editing).then(|| Hint::own("enter", if resumes { "resume" } else { "send" })),
             (reachable && editing).then(|| Hint::own("ctrl+x", "remove")),
             away.then(|| Hint::own("ctrl+end", "latest")),
             self.unattaches(unsent, on).then(|| Hint::own("backspace", "unattach")),
-            Some(quit.clone()),
             (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
@@ -822,12 +820,12 @@ impl Page {
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = self.find.is_open() && matches!(*self.shown, PageContents::Thread(_));
         let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
-            (Some(cue), _) => (cue.iter().cloned().chain([quit]).collect(), cue),
+            (Some(cue), _) => (cue.clone(), cue),
             (None, true) => {
                 let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll"));
                 let cue =
                     vec![Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")];
-                (cue.iter().cloned().chain(scroll).chain([quit]).collect(), cue)
+                (cue.iter().cloned().chain(scroll).collect(), cue)
             }
             (None, false) => {
                 let cue: Vec<Hint> = cue.into_iter().flatten().filter(untaken).collect();

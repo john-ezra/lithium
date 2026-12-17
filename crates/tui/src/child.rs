@@ -58,7 +58,6 @@ pub struct ChildPane {
 
 /// T3 Code's words for it.
 const DELETE: &str = "Delete this side chat? This permanently clears its conversation history.";
-const DELETE_KEYS: [Hint; 2] = [Hint::own("ctrl+y", "delete"), Hint::own("any other key", "keeps it")];
 
 /// The most lines a side chat's message box grows to, as the page's does.
 const WRITING_LINES: u16 = 6;
@@ -107,16 +106,24 @@ impl ChildPane {
     }
 
     pub fn ask_to_delete(&mut self, app: &App) {
-        self.deleting = Some(Confirm::ask(app));
+        app.blur();
+        self.deleting = Some(Confirm::new("Keep", "Delete"));
     }
 
     /// `None` where nothing asks, and the key is the pane's.
     pub fn answer(&mut self, key: &KeyEvent) -> Option<bool> {
-        let deletes = self.deleting.as_ref()?.answer(key);
+        let deletes = self.deleting.as_mut()?.key(key);
         if deletes.is_some() {
             self.deleting = None;
         }
-        Some(deletes == Some(true))
+        if deletes == Some(0) {
+            self.writing.focus();
+        }
+        Some(deletes == Some(1))
+    }
+
+    pub fn confirming(&self) -> bool {
+        self.deleting.is_some()
     }
 
     pub fn is_side_chat(&self) -> bool {
@@ -178,10 +185,12 @@ impl ChildPane {
         self.title.fg(words).set_text(cut_end(app, title, room));
         self.status.fg(words).set_text(status);
         self.said.fg(theme.muted);
-        let hints = if self.deleting.is_some() { DELETE_KEYS.to_vec() } else { hints };
         self.asking.visible(self.deleting.is_some()).bg(theme.warning);
         self.question.fg(theme::painted(&theme).background);
-        self.keys.fg(theme.muted).set_text(self.named.row(app, hints, usize::from(width)));
+        self.keys.fg(theme.muted).set_text(match &self.deleting {
+            Some(choice) => choice.draw(app, &self.named, usize::from(width), usize::from(height.saturating_sub(2))),
+            None => self.named.row(app, hints, usize::from(width)),
+        });
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.keys.height(keys);
         let tray = Tray::rows_wanted(draft);
@@ -241,7 +250,7 @@ impl CompanionPane for ChildPane {
     }
 
     fn focus(&self, _app: &App) {
-        if self.side_chat {
+        if self.side_chat && self.deleting.is_none() {
             self.writing.focus();
         }
     }
@@ -293,7 +302,7 @@ impl CompanionPane for ChildPane {
         };
         let draft = self.draft(model);
         let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
-            Some(choosing) => choosing.into_iter().chain([Hint::own("ctrl+c", "quit")]).collect(),
+            Some(choosing) => choosing,
             None => {
                 let named = |command, word| drawing.hint(command, word);
                 let key = |command| drawing.key(command);
@@ -321,7 +330,6 @@ impl CompanionPane for ChildPane {
                     scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
                     steps.then(|| key(Command::Steps)).flatten(),
                     key(Command::Threads),
-                    Some(Hint::own("ctrl+c", "quit")),
                     key(Command::NextPane),
                 ];
                 hints.into_iter().flatten().collect()

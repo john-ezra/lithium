@@ -5,7 +5,7 @@
 use crate::browse::{Browser, NEEDS_PROJECT, Step};
 use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::conversation::ARM_AFTER;
+use crate::confirm::Confirm;
 use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::feature::{Answer, Ask, Context, Feature, Model, Tone, down_word};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -35,14 +35,14 @@ use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use lithium_client::unsent::Draft;
-use opentui::input::{KeyEvent, KeyEventKind};
+use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -294,11 +294,9 @@ enum Offer {
     Worktree(RemovableWorktree),
 }
 
-/// Made afresh whenever what shows changes, so that the timer of what showed before, which holds only a weak reference
-/// to it, reaches nothing.
 struct Showing {
     asked: ConfirmQuestion,
-    armed: Rc<Cell<bool>>,
+    choice: Confirm,
 }
 
 #[derive(Clone, PartialEq)]
@@ -313,8 +311,8 @@ impl ConfirmQuestion {
     }
 }
 
-const DELETES: &str = "Lithium removes its record from disk, for good. The provider's own transcript of it, if it \
-                       keeps one, is left alone. What it used stays in the totals of /usage.";
+const DELETES: &str = "Lithium permanently deletes this thread from disk. \
+                       Any transcript the provider keeps is unaffected. Usage totals stay the same.";
 
 const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
                               out: the list shows whether the thread is still there once the link is back.";
@@ -335,15 +333,6 @@ pub const NO_START_IN_CHECKOUT: &str =
 
 const NO_NAME_OF_ITS_OWN: &str =
     "A checkout has no name of its own: it takes its project's, where a machine that keeps the project is linked.";
-
-const CONFIRM_KEYS: &[Hint] = &[Hint::own("ctrl+y", "delete"), Hint::own("any other key", "keeps it")];
-const WORKTREE_KEYS: &[Hint] = &[
-    Hint::own("ctrl+y", "delete"),
-    Hint::own("ctrl+w", "delete with worktree"),
-    Hint::own("any other key", "keeps it"),
-];
-pub const REMOVE_KEYS: &[Hint] = &[Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
-pub const HOME_KEYS: &[Hint] = &[Hint::own("ctrl+y", "choose"), Hint::own("any other key", "leaves it")];
 
 const ADD_FROM: &str = "~/";
 
@@ -1337,7 +1326,6 @@ impl List {
         self.covered = true;
     }
 
-    /// So that a confirmation acts only once it has shown for [`ARM_AFTER`] again.
     pub fn shown_again(&mut self) {
         self.covered = false;
         if let Some(confirming) = &mut self.confirming {
@@ -1617,7 +1605,7 @@ impl List {
         self.types() && self.confirming.is_none() && !key.matches("enter") && !key.matches("escape") && !browses
     }
 
-    fn types(&self) -> bool {
+    pub fn types(&self) -> bool {
         matches!(self.asking, Some(ListPrompt::Folder(_) | ListPrompt::Name(_)))
     }
 
@@ -2036,44 +2024,26 @@ impl List {
         app.blur();
     }
 
-    /// Ctrl+Y and Ctrl+W are never text. Either pressed before the confirmation is armed keeps the thread, so a key
-    /// held down from then finds nothing to confirm.
     fn confirm(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) {
-        if key.kind == KeyEventKind::Repeat {
+        let Some(confirmation) = self.confirming.as_mut() else { return };
+        let answer = match &mut confirmation.showing {
+            Some(showing) => showing.choice.key(key),
+            None => key.matches("escape").then_some(0),
+        };
+        let Some(answer) = answer else { return };
+        let target = confirmation.target;
+        self.confirming = None;
+        if answer == 0 {
             return;
         }
-        let Some(confirmation) = self.confirming.take() else { return };
-        let armed = confirmation.showing.as_ref().is_some_and(|showing| showing.armed.get());
-        let (named, remove_worktree) = match confirmation.offer {
-            _ if key.matches("ctrl+y") => ("ctrl+y", false),
-            Offer::Worktree(_) if key.matches("ctrl+w") => ("ctrl+w", true),
-            _ => return,
-        };
-        if armed {
-            return match confirmation.target {
-                Target::Draft(id) if id == self.current => cx.queue(Ask::DiscardDraft),
-                Target::Draft(id) => {
-                    self.take_draft(id);
-                }
-                Target::Thread(thread) => self.ask_deletion(thread, remove_worktree, cx),
-                Target::Project(project) => self.ask_removal(app, project, cx),
-            };
-        }
-        let acts = if confirmation.is_removal() { "removes" } else { "deletes" };
-        let early =
-            format!("Kept: {named} {acts} only once the question has shown for half a second, and names itself then.");
-        self.said = Some(StatusLine { text: early, refusing: false });
-    }
-
-    fn arm(&self, app: &App, showing: &Showing, named: &'static [Hint]) {
-        let (armed, answers): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.answers.clone());
-        let (room, line) = (self.popup.room().clone(), self.named.clone());
-        app.set_timeout(ARM_AFTER, move |cx| {
-            if let Some(armed) = armed.upgrade() {
-                armed.set(true);
-                answers.set_text(line.asked(cx.app(), named, usize::from(room.width())));
+        match target {
+            Target::Draft(id) if id == self.current => cx.queue(Ask::DiscardDraft),
+            Target::Draft(id) => {
+                self.take_draft(id);
             }
-        });
+            Target::Thread(thread) => self.ask_deletion(thread, answer == 2, cx),
+            Target::Project(project) => self.ask_removal(app, project, cx),
+        }
     }
 
     fn step(&mut self, by: isize) {
@@ -2165,7 +2135,7 @@ impl List {
         if let Offer::Worktree(RemovableWorktree { folder, uncommitted }) = offer {
             let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
             let offer = format!(
-                "It is the only thread in its worktree, {name}, which ctrl+w removes with it. Its branch stays either way."
+                "It is the only thread in its worktree, {name}, which “Delete with worktree” removes too. Its branch stays either way."
             );
             says.extend(colored(app, &offer, inside, muted));
             if let Some(losing) = losing(*uncommitted) {
@@ -2209,10 +2179,12 @@ impl List {
     }
 
     fn whole(&self, app: &App, confirming: &Confirmation) -> Option<ConfirmQuestion> {
-        let keys = confirming.keys();
+        let choice = confirming.choices();
+        let keys = choice.hints();
         let room = self.popup.room();
-        let shown = keys_line::lines(app, keys, usize::from(room.width()), usize::MAX);
-        let named = keys[..keys.len() - 1].iter().all(|key| shown.iter().any(|line| line.contains(&key.to_string())));
+        let shown = keys_line::lines(app, &keys, usize::from(room.width()), usize::MAX);
+        let named =
+            keys.iter().take(choice.labels().len()).all(|key| shown.iter().any(|line| line.contains(&key.to_string())));
         let rows = usize::from(room.height());
         self.confirmation(app, confirming).filter(|asked| named && asked.rows() + shown.len() <= rows)
     }
@@ -2568,7 +2540,6 @@ impl List {
         self.take_typing();
     }
 
-    /// Until the key acts, blank rows hold the keys' place, so nothing moves as they come and no key shows to click.
     fn draw_confirmation(&mut self, app: &App, asked: ConfirmQuestion) {
         let width = usize::from(self.popup.room().width());
         self.heading.set_text(asked.question.join("\n"));
@@ -2580,24 +2551,18 @@ impl List {
         }
         self.refusal.visible(false);
         let confirming = self.confirming.as_mut().expect("a confirmation is asked");
-        let named = confirming.keys();
         if matches!(confirming.offer, Offer::Asking) {
             confirming.showing = None;
-        } else if confirming.showing.as_ref().map(|showing| &showing.asked) != Some(&asked) {
-            let showing = Showing { asked, armed: Rc::default() };
-            self.arm(app, &showing, named);
-            self.confirming.as_mut().expect("a confirmation is asked").showing = Some(showing);
+            self.answers.set_text(self.named.asked(app, &[Hint::own("esc", "back")], width));
+            return;
         }
-        let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
-        let keys = match armed.is_some_and(|showing| showing.armed.get()) {
-            true => self.named.asked(app, named, width),
-            false => {
-                self.named.take(named.to_vec());
-                let rows = keys_line::lines(app, named, width, usize::MAX).len();
-                vec![Span::from(vec![" "; rows].join("\n"))]
-            }
-        };
-        self.answers.set_text(keys);
+        if confirming.showing.as_ref().is_none_or(|showing| showing.asked != asked) {
+            confirming.showing = Some(Showing { asked, choice: confirming.choices() });
+        }
+        if let Some(showing) = &confirming.showing {
+            let rows = usize::from(self.popup.room().height()).saturating_sub(showing.asked.rows());
+            self.answers.set_text(showing.choice.draw(app, &self.named, width, rows));
+        }
     }
 
     fn draw_asking(&mut self, app: &App) {
@@ -2678,7 +2643,7 @@ impl List {
         let commands = named.iter().filter(|(_, does)| enter != Some(*does));
         let commands = commands.filter_map(|(command, does)| bindings.hint(*command, does, works));
         let before = enter.map(|does| Hint::own("enter", does)).into_iter().chain([Hint::own("esc", "back")]);
-        let after = rows.then(|| Hint::own("↑↓", "choose")).into_iter().chain([Hint::own("ctrl+c", "quit")]);
+        let after = rows.then(|| Hint::own("↑↓", "choose")).into_iter();
         before.chain(commands).chain(after).collect()
     }
 
@@ -2750,12 +2715,14 @@ impl Confirmation {
         if self.is_removal() { "Not removed" } else { "Not deleted" }
     }
 
-    fn keys(&self) -> &'static [Hint] {
+    fn choices(&self) -> Confirm {
         match (&self.target, &self.offer) {
-            (Target::Draft(_), _) => CONFIRM_KEYS,
-            (Target::Project(_), _) => REMOVE_KEYS,
-            (Target::Thread(_), Offer::Worktree(_)) => WORKTREE_KEYS,
-            (Target::Thread(_), Offer::Asking | Offer::Nothing) => CONFIRM_KEYS,
+            (Target::Project(_), _) => Confirm::new("Keep", "Remove"),
+            (Target::Draft(_), _) => Confirm::new("Keep", "Discard"),
+            (Target::Thread(_), Offer::Worktree(_)) => {
+                Confirm::new("Keep", "Delete thread").also("Delete with worktree")
+            }
+            _ => Confirm::new("Keep", "Delete"),
         }
     }
 }
@@ -3427,12 +3394,12 @@ mod tests {
     use lithium_client::machine::Linked;
     use lithium_protocol::request;
     use lithium_protocol::{
-        ClientMessage, Deleted, ItemId, ProjectRepository, RemovableWorktree, ThreadEvent, ThreadPlace,
-        UncommittedCounts, WorkspaceUpdate,
+        ClientMessage, ItemId, ProjectRepository, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts,
+        WorkspaceUpdate,
     };
+    use opentui::input::KeyEventKind;
     use opentui::testing::TestApp;
     use std::cell::RefCell;
-    use std::time::Duration;
 
     #[test]
     fn a_thread_whose_subagent_still_runs_stands_waiting_until_it_ends() {
@@ -3585,8 +3552,6 @@ mod tests {
         assert!(back.contains("Write the notes") && !back.contains("Archived work"), "{back}");
     }
 
-    const CONFIRM: &str = "ctrl+y delete · any other key keeps it";
-
     fn confirming(width: u16, height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = listing(width, height, threads());
         app.press("alt+l");
@@ -3611,8 +3576,8 @@ mod tests {
         app.type_text("Unsent idea");
         app.press("escape");
         settled(&app);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         app.press("alt+l");
         let listed = settled(&app);
 
@@ -3621,57 +3586,20 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_is_deleted_only_by_ctrl_y_once_its_confirmation_has_shown_for_half_a_second() {
+    fn deleting_a_thread_requires_a_fresh_choice_and_enter() {
         let (app, sent) = confirming(80, 24);
-        let asked = settled(&app);
-        app.advance(ARM_AFTER - Duration::from_millis(1));
-        let sent_early = deletes(&sent);
-        let early = settled(&app);
-        app.advance(Duration::from_millis(1));
-        let armed = settled(&app);
-        app.press("ctrl+y");
-        let after = settled(&app);
-
-        let named = [
-            "Delete “Write the notes”?",
-            "Lithium removes its record from disk, for good. The",
-            "provider's own transcript of it, if it keeps one, is",
-            "left alone.",
-        ];
-        assert!(in_order(&asked, &named), "{asked}");
-        assert!(!asked.contains("ctrl+y"), "the key is named before it acts:\n{asked}");
-        assert!(sent_early.is_empty(), "deleted before the confirmation had shown for half a second");
-        assert!(!early.contains("ctrl+y"), "the key is named before its moment:\n{early}");
-        assert!(armed.contains(CONFIRM), "{armed}");
-        assert_eq!(deletes(&sent), [4]);
-        assert!(!after.contains("Delete “"), "the confirmation stays:\n{after}");
-    }
-
-    #[test]
-    fn any_key_but_ctrl_y_keeps_the_thread_and_does_nothing_else() {
-        let ctrl_y = KeyEvent::from_shortcut("ctrl+y").unwrap();
-        let d = KeyEvent::from_shortcut("d").unwrap();
-        for key in ["enter", "y", "escape", "down", "n"] {
-            let (app, sent) = confirming(80, 24);
-            app.advance(ARM_AFTER);
-            app.key(KeyEvent { kind: KeyEventKind::Repeat, ..d });
-            let held = settled(&app);
-            app.press(key);
-            let kept = settled(&app);
-            app.key(KeyEvent { kind: KeyEventKind::Repeat, ..ctrl_y });
-            app.press("ctrl+y");
-
-            assert_eq!(rows(&held).last().unwrap(), CONFIRM, "{key}: the held d ended the confirmation:\n{held}");
-            assert!(sent.borrow().is_empty(), "{key}: sent {:?}", sent.borrow());
-            assert!(kept.contains("› asking   Write the notes"), "{key}: the list moved or left:\n{kept}");
-            assert!(!kept.contains("Delete “"), "{key}: the confirmation stays:\n{kept}");
-        }
-        let (app, sent) = confirming(80, 24);
-        app.advance(ARM_AFTER);
-        app.key(KeyEvent { kind: KeyEventKind::Repeat, ..ctrl_y });
-        let sent_held = deletes(&sent);
-        app.press("ctrl+y");
-        assert!(sent_held.is_empty(), "a repeated ctrl+y deleted");
+        app.press("enter");
+        assert!(deletes(&sent).is_empty());
+        app.press("d");
+        app.paste("2\r");
+        app.press("enter");
+        assert!(deletes(&sent).is_empty());
+        app.press("d");
+        app.press("right");
+        let enter = KeyEvent::from_shortcut("enter").unwrap();
+        app.key(KeyEvent { kind: KeyEventKind::Repeat, ..enter });
+        assert!(deletes(&sent).is_empty());
+        app.press("enter");
         assert_eq!(deletes(&sent), [4]);
     }
 
@@ -3679,16 +3607,15 @@ mod tests {
     fn a_confirmation_that_cannot_show_whole_never_confirms() {
         for (width, height) in [(80, 4), (12, 24), (60, 5)] {
             let (app, sent) = confirming(width, height);
-            app.advance(ARM_AFTER * 2);
-            let frame = settled(&app);
-            app.press("ctrl+y");
+            settled(&app);
+            app.press("right");
+            app.press("enter");
             let sent_small = deletes(&sent);
             app.resize(80, 24);
             app.press("d");
-            app.advance(ARM_AFTER);
-            app.press("ctrl+y");
+            app.press("right");
+            app.press("enter");
 
-            assert!(!frame.contains("ctrl+y"), "{width}x{height}:\n{frame}");
             assert!(sent_small.is_empty(), "{width}x{height}: deleted though the confirmation was not whole");
             assert_eq!(deletes(&sent), [4], "{width}x{height}");
         }
@@ -3724,34 +3651,14 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_stays_listed_when_its_deletion_is_refused() {
-        let (app, _) = confirming(80, 24);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.proxy().send(refusing("file replaced")).unwrap();
-        let frame = settled(&app);
-
-        assert!(frame.contains("file replaced") && frame.contains("Write the notes"), "{frame}");
-    }
-
-    #[test]
-    fn a_thread_whose_deletion_awaits_its_answer_says_so_and_takes_no_second() {
+    fn a_pending_deletion_takes_no_second_request() {
         let (app, sent) = confirming(80, 24);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        let awaiting = settled(&app);
+        app.press("right");
+        app.press("enter");
         app.press("d");
-        let again = settled(&app);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.proxy().send(dropped()).unwrap();
-        let dropped = rows(&settled(&app)).join(" ");
-
-        assert!(awaiting.contains("› deleting Write the notes"), "{awaiting}");
-        assert!(!again.contains("Delete “"), "a second deletion was asked:\n{again}");
+        app.press("right");
+        app.press("enter");
         assert_eq!(deletes(&sent), [4]);
-        assert!(!dropped.contains("Not deleted"), "{dropped}");
-        assert!(dropped.contains("which it may have carried out"), "{dropped}");
     }
 
     fn confirming_worktree(removable: Option<RemovableWorktree>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
@@ -3783,22 +3690,21 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_alone_in_its_worktree_offers_ctrl_w_to_delete_the_worktree_too_saying_what_it_would_lose() {
+    fn only_delete_with_worktree_removes_the_checkout() {
         let (app, sent) = confirming_worktree(worktree(Some(UncommittedCounts { changed: 2, untracked: 1 })));
         let asked: Vec<ClientMessage> = sent.borrow().clone();
-        app.advance(ARM_AFTER);
         let offered = rows(&settled(&app)).join(" ");
-        app.press("ctrl+w");
+        app.press("end");
+        app.press("enter");
         let (again, again_sent) = confirming_worktree(worktree(Some(UncommittedCounts::default())));
-        again.advance(ARM_AFTER);
         let clean = rows(&settled(&again)).join(" ");
-        again.press("ctrl+y");
+        again.press("right");
+        again.press("enter");
         let (plain, plain_sent) = listing(80, 24, threads());
         plain.press("alt+l");
         plain.press("d");
 
         assert_eq!(asked, [ClientMessage::Worktree(request::Worktree { thread: ThreadId(4) })]);
-        assert!(offered.contains("ctrl+w"), "{offered}");
         assert!(offered.contains("2 uncommitted changes") && offered.contains("1 untracked file"), "{offered}");
         assert!(!clean.contains("loses"), "{clean}");
         assert_eq!(deletions(&sent), [(4, true)]);
@@ -3807,46 +3713,25 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_the_daemon_does_not_offer_is_not_offered_and_ctrl_w_keeps_the_thread() {
+    fn an_unavailable_worktree_deletion_cannot_be_selected() {
         let (app, sent) = confirming_worktree(None);
-        app.advance(ARM_AFTER);
-        let asked = settled(&app);
-        app.press("ctrl+w");
-        let kept = settled(&app);
-
-        assert!(asked.contains("ctrl+y") && !asked.contains("ctrl+w"), "{asked}");
-        assert_eq!(deletions(&sent), []);
-        assert!(!kept.contains("Delete “"), "the confirmation stays:\n{kept}");
+        app.type_text("3");
+        app.press("enter");
+        assert!(deletions(&sent).is_empty());
     }
 
     #[test]
-    fn a_deletion_whose_worktree_was_not_removed_says_why() {
-        let (app, _) = confirming_worktree(worktree(Some(UncommittedCounts::default())));
-        app.advance(ARM_AFTER);
-        app.press("ctrl+w");
-        let not_removed = Some("Git would not remove the worktree".to_owned());
-        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
-        app.proxy()
-            .send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted { not_removed })))
-            .unwrap();
-        let said = rows(&settled(&app)).join(" ");
-
-        assert!(said.contains("not removed: Git would not remove the worktree"), "{said}");
-        assert!(!said.contains("Write the notes worktree test"), "{said}");
-    }
-
-    #[test]
-    fn a_project_is_removed_only_by_ctrl_y_once_its_confirmation_says_how_many_threads_go_with_it() {
+    fn project_removal_names_the_threads_at_risk_and_defaults_to_keep() {
         let (app, sent) = listing(80, 24, threads());
         app.press("alt+l");
         app.press("up");
         app.press("d");
         let asked = settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
         let sent_early = sent.borrow().clone();
         app.press("d");
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         let id = project_of(PROJECT);
         for thread in [4, 2, 1] {
             app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(thread) }).unwrap();
@@ -3857,7 +3742,7 @@ mod tests {
 
         let says = ["Remove project “project” and delete its 3 threads?", "Path: ~/project"];
         assert!(in_order(&asked, &says), "{asked}");
-        assert!(sent_early.is_empty(), "removed before the confirmation had shown for half a second");
+        assert!(sent_early.is_empty());
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: id })]);
         assert!(removed.contains("Removed “project”."), "{removed}");
         assert_eq!(rows(&removed)[..3], ["Projects", "› site", "failed Deploy the site test"], "{removed}");

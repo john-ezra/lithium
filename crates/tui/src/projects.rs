@@ -24,8 +24,7 @@ fn choosable(project: &PickableProject) -> bool {
     project.key != GroupKey::NoProject
 }
 
-const KEYS: &[Hint] =
-    &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
+const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProjectChoice {

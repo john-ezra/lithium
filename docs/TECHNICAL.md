@@ -93,7 +93,7 @@ Open **Settings > Updates** to see the running versions and change the channel f
 
 **Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
 
-Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Confirm with Ctrl+Y. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
+Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Select **Install** and press Enter. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
 
 A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. A foreground daemon needs the command line.
 
@@ -313,11 +313,11 @@ When this volume treats two names as the same path, Lithium shows both names as 
 
 ### Removal and recovery
 
-To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path and confirm with Ctrl+Y. Any other key cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
+To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path, select **Delete** and press Enter. Esc cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
 
 If you move or remove a shared item outside Lithium, **Restore** puts a copy back in the selected library. **Confirm deletion** asks whether to remove it from the group. Unpublished edits to a missing item stay in that library until you restore it. A missing library folder pauses updates. Neither disconnecting nor losing access to the folder authorizes a deletion.
 
-An unchanged peer applies a confirmed deletion when it reconnects. If another editor changed the item independently, each machine keeps its current files. In conflict review, an empty numbered folder represents deletion. Choose a surviving copy or merge the files to keep the item. To delete it, choose **Keep deletion**, review the result and confirm with Ctrl+Y.
+An unchanged peer applies a confirmed deletion when it reconnects. If another editor changed the item independently, each machine keeps its current files. In conflict review, an empty numbered folder represents deletion. Choose a surviving copy or merge the files to keep the item. To delete it, choose **Keep deletion**, review the result, select **Delete** and press Enter.
 
 Lithium keeps a private recovery copy of a removed skill for 30 days on each machine that had the package. On an editable machine, choose **Recover skill** under **Peer updates** to restore and share it again. When several copies are available, they appear newest first. The recovery period applies to skill packages only.
 
@@ -384,7 +384,7 @@ Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits. In the m
 
 Opening a side chat from Alt+K or Ctrl+Alt+A leaves the draft and its attachments in the parent. Search also lets you rename the current thread, view usage or work on a goal while keeping the draft. The typed forms `/rename My title` and `/usage` still work. Compact, Goal and Handoff leave files and references in the tray.
 
-Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft or Ctrl+Y when prompted to discard it and return to the previous conversation if available.
+Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft, or select **Discard** and press Enter to discard it and return to the previous conversation if available.
 
 In the model picker, press F on a model to add it to favorites or remove it.
 
@@ -392,7 +392,11 @@ In a started thread the picker offers the models of every enabled provider on it
 
 Alt and Ctrl+Alt can run different commands. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
 
-Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and it answers what is asked: Ctrl+Y says yes, Ctrl+N no, Ctrl+S yes for the session, and Ctrl+W yes with the worktree or the files as well. Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
+Confirmations start on the safe choice. Use the arrows to select an action and Enter to apply it. Esc backs out. You can also click a choice to select it and click it again to act. For **Edit from here**, choose the message and press Enter first. **Rewind chat** keeps your files. **Revert files too** also undoes local edits in a worktree.
+
+Ctrl+C quits Lithium outside a live terminal. If quitting would discard work, even in another thread or a side chat, **Keep working** is selected first. Choose **Discard and quit** to leave. The shell keeps Ctrl+C in a live terminal.
+
+Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
 For Claude, Ctrl+S applies all the changes shown for this session. Those can include rules for whole tools, access to directories or a change of permission mode. An ordinary follow-up keeps the session grant. Choosing a stricter mode again applies it on your next message. Ctrl+Y allows only the current call. An explicit ask rule or a request without an available session grant leaves Ctrl+S off.
 
@@ -403,6 +407,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Command | Name | Default key | Where |
 | --- | --- | --- | --- |
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
+| Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page and the list |
 | Stop thread | `thread.stop` | Ctrl+Alt+X | The page |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |

@@ -5,6 +5,7 @@ use configuration::{Action as ConfigAction, AgentSettings};
 use crate::accounts::provider_name;
 use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
 use crate::click::{Clicks, PointerAction, RowClick};
+use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
@@ -13,7 +14,7 @@ use crate::frame::{LANE, Room};
 use crate::home::Moves;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::list::{HOME_KEYS, List, REMOVE_DROPPED, REMOVE_KEYS};
+use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
 use crate::theme;
 use crate::visibility::Visibility;
@@ -30,9 +31,7 @@ use lithium_client::response::project::ProjectResponse;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use updates::{Manage, Updates};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,10 +330,9 @@ enum Line {
     Choice { mark: Mark, name: String, said: String, chosen: bool },
 }
 
-/// A question that only ctrl+y answers.
 struct Asking {
     act: Act,
-    armed: Rc<Cell<bool>>,
+    choice: Confirm,
 }
 
 pub struct Settings {
@@ -456,8 +454,7 @@ impl Settings {
         self.said = Some(said.to_owned());
     }
 
-    /// Only ctrl+y, which is never text, answers a question, and any other key leaves things as they are.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
+    pub fn key(&mut self, _: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat
                 && (self.asking.is_some() || self.page == Some(Section::Configuration) && key.matches("enter"))
@@ -495,15 +492,10 @@ impl Settings {
             }
             return None;
         }
-        if let Some(asking) = self.asking.take() {
-            if key.matches("ctrl+y") && !asking.armed.get() {
-                self.tell(match asking.act {
-                    Act::Remove(_) => "Kept: ctrl+y removes only once the question has shown for half a second.",
-                    _ => "Left as it is: ctrl+y chooses only once the question has shown for half a second.",
-                });
-            }
-            let confirmed = key.matches("ctrl+y") && asking.armed.get();
-            return confirmed.then_some(SettingsChoice::Act(asking.act));
+        if let Some(asking) = &mut self.asking {
+            let answer = asking.choice.key(key)?;
+            let asking = self.asking.take()?;
+            return (answer == 1).then_some(SettingsChoice::Act(asking.act));
         }
         let at = self.marks.iter().position(|mark| Some(*mark) == self.mark());
         let by = match () {
@@ -542,7 +534,13 @@ impl Settings {
                                 if let Act::Manage(Manage::Install(only)) = act {
                                     self.updates.select(only);
                                 }
-                                self.asking = Some(Asking { act, armed: dialog::armed_after(app) });
+                                let label = match act {
+                                    Act::Manage(_) => "Install",
+                                    Act::MakeHome { .. } => "Make home",
+                                    Act::Configure(_) => "Delete",
+                                    _ => "Remove",
+                                };
+                                self.asking = Some(Asking { act, choice: Confirm::new("Cancel", label) });
                             }
                         }
                         None
@@ -680,21 +678,20 @@ impl Settings {
             None => None,
         };
         let escape = if self.page.is_some() { Hint::own("esc", "back") } else { Hint::own("esc", "close") };
-        let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
-        self.keys.set_text(match (asked, asking) {
-            (Some(_), Some(Act::Manage(_))) => self.named.asked(
+        let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move")]);
+        self.keys.set_text(match &self.asking {
+            Some(asking) => asking.choice.draw(
                 app,
-                &[Hint::own("ctrl+y", "confirm"), Hint::own("any other key", "cancel")],
+                &self.named,
                 usize::from(width),
+                usize::from(height).saturating_sub(1 + notice_rows),
             ),
-            (Some(_), Some(Act::MakeHome { .. })) => self.named.asked(app, HOME_KEYS, usize::from(width)),
-            (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
-            (None, _) if self.configuration.input.is_some() => self.named.row(
+            None if self.configuration.input.is_some() => self.named.row(
                 app,
                 vec![Hint::own("enter", "confirm"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
                 usize::from(width),
             ),
-            (None, _) => self.named.row(app, hints.collect(), usize::from(width)),
+            None => self.named.row(app, hints.collect(), usize::from(width)),
         });
         let drawn: Vec<ChooserLine> = lines
             .into_iter()
@@ -914,6 +911,10 @@ fn starts_on(app: &App, held: &SettingsValues, machine: Machine, defaults: &Defa
 }
 
 impl Dialog for Settings {
+    fn has_input(&self) -> bool {
+        self.configuration.input.is_some()
+    }
+
     fn view(&self) -> &View {
         &self.view
     }
@@ -929,6 +930,12 @@ impl Dialog for Settings {
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.view.visible(true);
         Dialog::draw(self, app, around);
+    }
+
+    fn shown_again(&mut self, _: &App) {
+        if let Some(asking) = &mut self.asking {
+            asking.choice.reset();
+        }
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
@@ -960,6 +967,9 @@ impl Dialog for Settings {
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
+        if self.asking.is_some() {
+            return None;
+        }
         let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
         self.put(mark);
         Some(PointerAction::enter())
@@ -1147,7 +1157,6 @@ impl Feature for Settings {
 
 #[cfg(test)]
 mod tests {
-    use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use lithium_client::machine::{Linked, Machine};
     use lithium_protocol::request::{self, CarriedProject};
@@ -1177,21 +1186,21 @@ mod tests {
     }
 
     #[test]
-    fn a_project_with_no_threads_is_removed_from_settings_only_by_ctrl_y_once_its_question_has_shown() {
+    fn project_removal_in_settings_defaults_to_cancel() {
         let (app, sent) = listing(100, 40, threads());
         let empty = project("/srv/empty");
         app.proxy().send(WorkspaceUpdate::ProjectListed { project: empty.clone() }).unwrap();
         settled(&app);
         in_settings(&app, &["Projects", "Remove project"]);
         let asked = settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
         let sent_early = sent.borrow().clone();
         app.press("enter");
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
 
         assert!(asked.contains("Remove project “empty”?"), "{asked}");
-        assert!(sent_early.is_empty(), "removed before the question had shown for half a second");
+        assert!(sent_early.is_empty());
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: empty.id })]);
     }
 
@@ -1242,8 +1251,8 @@ mod tests {
                 app.press("enter");
             }
             let asked = settled(&app);
-            app.advance(ARM_AFTER);
-            app.press("ctrl+y");
+            app.press("right");
+            app.press("enter");
             asked
         };
         let moves = || {

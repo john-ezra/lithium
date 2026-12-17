@@ -12,6 +12,7 @@ use std::time::SystemTime;
 pub enum Command {
     Palette,
     Keys,
+    Quit,
     Threads,
     ThreadsColumn,
     DetailsColumn,
@@ -278,6 +279,7 @@ const fn in_list(entry: CommandEntry) -> CommandEntry {
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
     unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
+    entry(Command::Quit, Owner::Shell, "app.quit", &["ctrl+c"], CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"]),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
     in_list(entry(Command::NewThread, Owner::List, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::NewLocal, Owner::MessageBox, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
@@ -508,7 +510,7 @@ impl Keys {
 
     pub fn hint(&self, command: Command, does: &'static str, works: impl Fn(Command) -> bool) -> Option<Hint> {
         let key = self.key_of(command, works)?;
-        Some(Hint { key: key.into(), does, command: Some(command) })
+        Some(Hint { key: key.into(), does, command: Some(command), click: None })
     }
 }
 
@@ -523,23 +525,32 @@ pub struct Hint {
     pub key: Cow<'static, str>,
     pub does: &'static str,
     pub command: Option<Command>,
+    pub click: Option<&'static str>,
 }
 
 impl Hint {
     pub const fn own(key: &'static str, does: &'static str) -> Self {
-        Self { key: Cow::Borrowed(key), does, command: None }
+        Self { key: Cow::Borrowed(key), does, command: None, click: None }
+    }
+
+    pub fn choice(selected: usize, index: usize, label: &'static str) -> Self {
+        let click = match index.cmp(&selected) {
+            std::cmp::Ordering::Equal => "enter",
+            std::cmp::Ordering::Less if index == 0 => "home",
+            std::cmp::Ordering::Greater if index == 2 => "end",
+            std::cmp::Ordering::Less => "left",
+            std::cmp::Ordering::Greater => "right",
+        };
+        Self { click: Some(click), ..Self::own(if selected == index { "›" } else { " " }, label) }
     }
 
     pub fn pressed(&self) -> Option<KeyEvent> {
-        key_named(&self.key)
+        key_named(self.click.unwrap_or(&self.key))
     }
 }
 
-const ANY_OTHER_KEY: &str = "any other key";
-
-/// "Any other key" presses escape, which is one of those keys.
 pub fn key_named(name: &str) -> Option<KeyEvent> {
-    let named = shortcut(if name == ANY_OTHER_KEY { "escape" } else { name })?;
+    let named = shortcut(name)?;
     Some(KeyEvent::new(named.code(), named.modifiers()))
 }
 

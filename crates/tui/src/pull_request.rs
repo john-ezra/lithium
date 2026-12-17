@@ -6,6 +6,7 @@
 use crate::actions::Line as Row;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts};
+use crate::confirm::Confirm;
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
@@ -207,9 +208,9 @@ pub enum PullRequestPaneRequest {
 
 enum PullRequestPrompt {
     /// Pinned to the head shown when it was asked, as T3 Code pins a merge to the head its reader was shown.
-    Merge { head: String, methods: Vec<MergeMethod>, at: usize },
+    Merge { head: String, methods: Vec<MergeMethod>, at: usize, choice: Option<Confirm> },
     /// As T3 Code asks again before closing.
-    Close,
+    Close(Confirm),
     /// On the review thread it names, or the pull request itself.
     Write(Option<String>),
 }
@@ -262,6 +263,11 @@ struct BuildInputs {
 }
 
 impl PullRequestPane {
+    pub fn has_input(&self) -> bool {
+        !self.drafts.is_empty()
+            || matches!(self.asking, Some(PullRequestPrompt::Write(_))) && !self.writing.text().is_empty()
+    }
+
     pub fn new(app: &App, id: PullRequestId, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
@@ -357,7 +363,7 @@ impl PullRequestPane {
                 // A confirmation asked of how it stood no longer stands once it stands otherwise.
                 let open = read.state == PullRequestState::Open;
                 if matches!(self.asking, Some(PullRequestPrompt::Merge { .. }) if !open || read.is_draft)
-                    || matches!(self.asking, Some(PullRequestPrompt::Close) if !open)
+                    || matches!(self.asking, Some(PullRequestPrompt::Close(_)) if !open)
                 {
                     self.asking = None;
                 }
@@ -509,9 +515,11 @@ impl PullRequestPane {
                     return (true, None);
                 };
                 let last = LAST_METHOD.get().and_then(|last| methods.iter().position(|method| *method == last));
-                self.asking = Some(PullRequestPrompt::Merge { head, methods, at: last.unwrap_or(0) });
+                self.asking = Some(PullRequestPrompt::Merge { head, methods, at: last.unwrap_or(0), choice: None });
             }
-            () if key.matches("x") && offered.close == Some(true) => self.asking = Some(PullRequestPrompt::Close),
+            () if key.matches("x") && offered.close == Some(true) => {
+                self.asking = Some(PullRequestPrompt::Close(Confirm::new("Keep open", "Close")))
+            }
             () if key.matches("x") && offered.close == Some(false) => return act(PullRequestAct::Open { open: true }),
             () if key.matches("d")
                 && let Some(ready) = offered.ready =>
@@ -551,17 +559,35 @@ impl PullRequestPane {
             return (true, None);
         }
         let act = match asking {
-            PullRequestPrompt::Merge { methods, at, .. } if key.matches("up") || key.matches("down") => {
+            PullRequestPrompt::Merge { methods, at, choice: None, .. } if key.matches("up") || key.matches("down") => {
                 let count = methods.len();
                 *at = if key.matches("down") { (*at + 1) % count } else { (*at + count - 1) % count };
                 LAST_METHOD.set(Some(methods[*at]));
                 return (true, None);
             }
-            PullRequestPrompt::Merge { head, methods, at } if key.matches("enter") && idle => {
-                LAST_METHOD.set(Some(methods[*at]));
-                PullRequestAct::Merge { method: methods[*at], head: head.clone() }
+            PullRequestPrompt::Merge { choice: choice @ None, .. } if key.matches("enter") && idle => {
+                *choice = Some(Confirm::new("Cancel", "Merge"));
+                return (true, None);
             }
-            PullRequestPrompt::Close if key.matches("enter") && idle => PullRequestAct::Open { open: false },
+            PullRequestPrompt::Merge { head, methods, at, choice: Some(choice) } if idle => match choice.key(key) {
+                Some(1) => {
+                    LAST_METHOD.set(Some(methods[*at]));
+                    PullRequestAct::Merge { method: methods[*at], head: head.clone() }
+                }
+                Some(_) => {
+                    self.asking = None;
+                    return (true, None);
+                }
+                None => return (true, None),
+            },
+            PullRequestPrompt::Close(choice) if idle => match choice.key(key) {
+                Some(1) => PullRequestAct::Open { open: false },
+                Some(_) => {
+                    self.asking = None;
+                    return (true, None);
+                }
+                None => return (true, None),
+            },
             PullRequestPrompt::Write(on) if key.matches("enter") => {
                 let body = self.writing.text();
                 if !idle || body.trim().is_empty() {
@@ -698,10 +724,11 @@ impl PullRequestPane {
 
     /// A review thread clicked is marked; a way of merging clicked is chosen, as Enter chooses it.
     pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
-        if let Some(PullRequestPrompt::Merge { at, .. }) = &mut self.asking
+        if let Some(PullRequestPrompt::Merge { at, choice, .. }) = &mut self.asking
             && let Some(chosen) = self.choices.pointed(row)
         {
             *at = chosen;
+            *choice = None;
             return Some(PointerAction::enter());
         }
         match self.face {
@@ -758,24 +785,32 @@ impl PullRequestPane {
             self.draw_body(app, theme, width, now, lines);
         }
         let keys = match (self.face, &self.asking) {
-            (_, Some(asking)) => {
-                let hints = match asking {
-                    PullRequestPrompt::Merge { methods, .. } => vec![
-                        Some(Hint::own("enter", "merge")),
-                        (methods.len() > 1).then(|| Hint::own("↑↓", "way")),
-                        Some(Hint::own("esc", "cancel")),
-                    ],
-                    PullRequestPrompt::Close => {
-                        vec![Some(Hint::own("enter", "close")), Some(Hint::own("esc", "cancel"))]
-                    }
-                    PullRequestPrompt::Write(on) => vec![
-                        Some(Hint::own("enter", if on.is_some() { "reply" } else { "comment" })),
-                        Some(Hint::own("shift+enter", "new line")),
-                        Some(Hint::own("esc", "cancel")),
-                    ],
-                };
+            (_, Some(PullRequestPrompt::Merge { choice: Some(choice), methods, .. })) => choice.draw(
+                app,
+                &self.named,
+                usize::from(width),
+                usize::from(self.room.height()).saturating_sub(3 + methods.len()),
+            ),
+            (_, Some(PullRequestPrompt::Close(choice))) => {
+                choice.draw(app, &self.named, usize::from(width), usize::from(self.room.height()).saturating_sub(3))
+            }
+            (_, Some(PullRequestPrompt::Merge { methods, .. })) => {
+                let hints = [
+                    Some(Hint::own("enter", "review")),
+                    (methods.len() > 1).then(|| Hint::own("↑↓", "method")),
+                    Some(Hint::own("esc", "cancel")),
+                ];
                 self.named.row(app, hints.into_iter().flatten().collect(), usize::from(width))
             }
+            (_, Some(PullRequestPrompt::Write(on))) => self.named.row(
+                app,
+                vec![
+                    Hint::own("enter", if on.is_some() { "reply" } else { "comment" }),
+                    Hint::own("shift+enter", "new line"),
+                    Hint::own("esc", "cancel"),
+                ],
+                usize::from(width),
+            ),
             (Face::Summary, None) => {
                 let offered = self.offered(watch);
                 let label = |yes: bool, said: &'static str, otherwise: &'static str| if yes { said } else { otherwise };
@@ -794,7 +829,6 @@ impl PullRequestPane {
                     Some(Hint::own("r", "read again")),
                     self.scrolls().then(|| Hint::own("pgup pgdn", "scroll")),
                     threads,
-                    Some(Hint::own("ctrl+c", "quit")),
                     next,
                 ];
                 self.named.row(app, hints.into_iter().flatten().collect(), usize::from(width))
@@ -808,7 +842,6 @@ impl PullRequestPane {
                     own.scroll,
                     Some(Hint::own("r", "read again")),
                     threads.clone(),
-                    Some(Hint::own("ctrl+c", "quit")),
                     next.clone(),
                 ];
                 hints.into_iter().flatten().collect()
@@ -889,7 +922,7 @@ impl PullRequestPane {
                 }
                 rows
             }
-            Some(PullRequestPrompt::Close) => {
+            Some(PullRequestPrompt::Close(_)) => {
                 let question = format!("Close #{} without merging?", number.unwrap_or_default());
                 vec![Row::text(cut_end(app, &question, inside), theme.warning)]
             }
@@ -1347,6 +1380,7 @@ impl CompanionPane for PullRequestPane {
     /// Kept closed, it waits only on its act, whose answer shows once it opens again, and reads again then.
     fn released(&mut self, around: &mut companions::PaneSurroundings) {
         self.among = false;
+        self.asking.take_if(|asking| !matches!(asking, PullRequestPrompt::Write(_)));
         let reads =
             [self.asked.take(), self.changes_asked.take(), self.more.as_mut().and_then(|(_, asked)| asked.take())];
         for asked in reads.into_iter().flatten() {
@@ -1740,6 +1774,8 @@ mod tests {
         moved.head = Some("0123456789abcdef".to_owned());
         app.proxy().send(read(request, moved)).unwrap();
         let reread = settled(&app);
+        app.press("enter");
+        app.press("right");
         app.press("enter");
         settled(&app);
 

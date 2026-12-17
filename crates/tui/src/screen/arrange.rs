@@ -38,7 +38,12 @@ enum Mode {
         mark: usize,
     },
     Resize,
-    Confirm(Confirm, Companion, Companion),
+    Confirm(Confirm, Decision),
+}
+
+enum Decision {
+    Replace(Companion, Companion),
+    Quit(Option<AnyWidget>),
 }
 
 pub(super) struct Controls {
@@ -46,6 +51,7 @@ pub(super) struct Controls {
     mode: Mode,
     visible: Vec<Action>,
     area: Area,
+    choices_start: u16,
     pub(super) undo: Option<Panes>,
     pub(super) drag: Option<Divider>,
     click: Option<(Instant, (u16, u16))>,
@@ -55,7 +61,20 @@ impl Controls {
     pub(super) fn new(app: &App, clicks: &Clicks) -> Self {
         let popup = dialog::AnchoredPopup::new(app, clicks);
         app.root().add(&popup.view);
-        Self { popup, mode: Mode::Off, visible: Vec::new(), area: Area::default(), undo: None, drag: None, click: None }
+        Self {
+            popup,
+            mode: Mode::Off,
+            visible: Vec::new(),
+            area: Area::default(),
+            choices_start: 0,
+            undo: None,
+            drag: None,
+            click: None,
+        }
+    }
+
+    pub(super) fn confirming(&self) -> bool {
+        matches!(self.mode, Mode::Confirm(..))
     }
 
     pub(super) fn active(&self) -> bool {
@@ -78,6 +97,9 @@ impl Controls {
     fn draw(&mut self, app: &App, anchor: Area) {
         let theme = app.theme();
         let (width, height) = app.size();
+        let confirming = self.confirming();
+        let shade = if confirming { crate::theme::SCRIM_ALPHA } else { 0 };
+        self.popup.view.bg(theme.background.with_alpha(shade));
         let panel = &self.popup.panel;
         panel.clear().padding_y(0).bg(theme.surface);
         self.visible.clear();
@@ -86,9 +108,22 @@ impl Controls {
         match &mut self.mode {
             Mode::Off => return,
             Mode::Resize => lines.push("Resize   ← ↑ ↓ →   shift ×5   enter done   esc cancel".to_owned()),
-            Mode::Confirm(_, old, _) => {
-                lines.push(format!("End {} and discard its history?", name(Pane::Companion(*old))));
-                lines.push("ctrl+y end    esc cancel".to_owned());
+            Mode::Confirm(choice, decision) => {
+                let title = match decision {
+                    Decision::Replace(old, _) => {
+                        format!("End {} and discard its history?", name(Pane::Companion(*old)))
+                    }
+                    Decision::Quit(_) => "Discard all unsent work and quit?".to_owned(),
+                };
+                lines.extend(crate::fit::wrapped(app, &title, usize::from(width.saturating_sub(4))));
+                lines.push(String::new());
+                self.choices_start = lines.len() as u16;
+                selected = Some(choice.selected() + lines.len());
+                for (index, label) in choice.labels().iter().enumerate() {
+                    lines.push(format!("{} {label}", if choice.selected() == index { "›" } else { " " }));
+                }
+                lines.push(String::new());
+                lines.push("↑↓ move · enter choose · esc back".to_owned());
             }
             Mode::List { title, rows, filter, mark } => {
                 lines.push(if filter.is_empty() {
@@ -115,15 +150,25 @@ impl Controls {
         let w =
             width.min(lines.iter().map(|l| crate::fit::columns(app, l) + 4).max().unwrap_or(0).clamp(32, 70) as u16);
         let h = height.min(lines.len() as u16);
-        let x = anchor.x.min(width.saturating_sub(w));
-        let y = anchor.y.min(height.saturating_sub(h));
+        if let Mode::Confirm(choice, _) = &self.mode {
+            choice.visible(
+                h >= self.choices_start + choice.labels().len() as u16
+                    && choice.labels().iter().all(|label| crate::fit::columns(app, label) + 4 <= usize::from(w)),
+            );
+        }
+        let (x, y) = if confirming {
+            ((width - w) / 2, (height - h) / 3)
+        } else {
+            (anchor.x.min(width - w), anchor.y.min(height - h))
+        };
         self.area = Area { x, y, width: w, height: h };
         for (index, line) in lines.iter().take(usize::from(h)).enumerate() {
             let highlighted = selected == Some(index);
             let (bg, fg) = if highlighted {
                 (theme.highlight_bg, theme.highlight_fg)
             } else {
-                (theme.surface, if index == 0 { theme.muted } else { theme.foreground })
+                let muted = if confirming { index + 1 == lines.len() } else { index == 0 };
+                (theme.surface, if muted { theme.muted } else { theme.foreground })
             };
             let line = cut_end(app, &format!("  {line}"), usize::from(w));
             panel.add(&Text::new(app, line).height(1).width(w).bg(bg).fg(fg).wrap(WrapMode::None));
@@ -295,7 +340,7 @@ impl Screen {
                 );
             }
             End(old, new) => {
-                self.controls.mode = Mode::Confirm(Confirm::ask(app), old, new);
+                self.controls.mode = Mode::Confirm(Confirm::new("Cancel", "End terminal"), Decision::Replace(old, new));
                 return self.draw_controls(app);
             }
             Replace(old, new) | Keep(old, new) => return self.replace_view(app, old, new, false),
@@ -336,7 +381,44 @@ impl Screen {
         self.reveal(app);
     }
 
+    pub(super) fn confirm_quit(&mut self, app: &App) {
+        if self.controls.drag.is_some() {
+            self.cancel_drag(app);
+        }
+        self.controls.mode =
+            Mode::Confirm(Confirm::new("Keep working", "Discard and quit"), Decision::Quit(app.focused()));
+        self.draw_controls(app);
+    }
+
     pub(super) fn control_key(&mut self, app: &App, key: &KeyEvent) {
+        if let Mode::Confirm(choice, decision) = &mut self.controls.mode {
+            let Some(answer) = choice.key(key) else {
+                self.draw_controls(app);
+                return;
+            };
+            match decision {
+                Decision::Quit(_) if answer != 0 => app.quit(),
+                Decision::Quit(focused) => {
+                    let focused = focused.take();
+                    self.controls.dismiss();
+                    if let Some(focused) = focused {
+                        app.focus(&focused);
+                    } else if !self.stack().covered() {
+                        self.give_keys(app);
+                    }
+                }
+                Decision::Replace(old, new) => {
+                    let (old, new) = (*old, *new);
+                    self.controls.dismiss();
+                    self.give_keys(app);
+                    if answer != 0 {
+                        self.replace_view(app, old, new, true);
+                    }
+                }
+            }
+            return;
+        }
+
         if key.matches("escape")
             || self.pressed(key, |cmd| (cmd == Command::PaneMenu).then_some(true))
                 == KeyResolution::Runs(Command::PaneMenu)
@@ -373,16 +455,7 @@ impl Screen {
                     self.marks.page(app);
                 }
             }
-            Mode::Confirm(confirm, old, new) => {
-                let Some(yes) = confirm.answer(key) else { return };
-                let (old, new) = (*old, *new);
-                self.controls.dismiss();
-                self.give_keys(app);
-                if yes {
-                    self.replace_view(app, old, new, true);
-                }
-                return;
-            }
+            Mode::Confirm(..) => unreachable!(),
             Mode::List { rows, filter, mark, .. } => {
                 let query = filter.to_lowercase();
                 let mut found = rows.iter().filter(|(s, _)| s.to_lowercase().contains(&query));
@@ -423,12 +496,29 @@ impl Screen {
 
     pub(super) fn control_mouse(&mut self, app: &App, event: &MouseEvent) -> bool {
         if self.controls.active() {
-            if event.kind == MouseEventKind::Up(MouseButton::Left) {
-                let area = self.controls.area;
+            let area = self.controls.area;
+            let inside = (area.x..area.x + area.width).contains(&event.x);
+            if let Mode::Confirm(choice, _) = &self.controls.mode {
+                let row = event.y.checked_sub(area.y + self.controls.choices_start).map(usize::from);
+                let clicked = row.filter(|i| inside && *i < choice.labels().len());
+                let key = match clicked {
+                    Some(i) if i == choice.selected() => "enter",
+                    Some(0) => "home",
+                    Some(_) => "end",
+                    None => "escape",
+                };
+                let key = keys::key_named(key).unwrap();
+                let press = (MouseButton::Left, Some(Click::Key(key)), (event.x, event.y));
+                match event.kind {
+                    MouseEventKind::Down(MouseButton::Left) => self.pressed = Some(press),
+                    MouseEventKind::Up(MouseButton::Left) if self.pressed.take() == Some(press) => {
+                        self.control_key(app, &key)
+                    }
+                    _ => {}
+                }
+            } else if event.kind == MouseEventKind::Up(MouseButton::Left) {
                 let row = event.y.checked_sub(area.y + 1).map(usize::from);
-                if (area.x..area.x + area.width).contains(&event.x)
-                    && let Some(action) = row.and_then(|i| self.controls.visible.get(i)).copied()
-                {
+                if inside && let Some(action) = row.and_then(|i| self.controls.visible.get(i)).copied() {
                     self.pane_action(app, action);
                 } else {
                     self.controls.dismiss();

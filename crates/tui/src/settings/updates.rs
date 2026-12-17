@@ -483,7 +483,6 @@ impl Updates {
 
 #[cfg(test)]
 mod tests {
-    use crate::conversation::ARM_AFTER;
     use crate::testing::{in_settings, machine_requests, mark, screen_of_height, settled};
     use lithium_client::link::MachinesReply;
     use lithium_protocol::machines::{
@@ -525,8 +524,8 @@ mod tests {
         mark(&app, "Update all");
         app.press("enter");
         release(Some("Other".into()), ReleaseAction::Check, offer(2));
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         let installs: Vec<_> = machine_requests()
             .into_iter()
             .filter_map(|(_, request)| match request {

@@ -577,7 +577,6 @@ impl FilePane {
                 Some(Hint::own("enter", "next")),
                 Some(Hint::own("shift+enter", "previous")),
                 read.then(|| Hint::own("↑↓", "scroll")),
-                Some(Hint::own("ctrl+c", "quit")),
             ],
             None => vec![
                 Some(Hint::own("esc", "close")),
@@ -587,7 +586,6 @@ impl FilePane {
                 edits.then(|| Hint::own("e", "editor")),
                 Some(Hint::own("r", "read again")),
                 threads,
-                Some(Hint::own("ctrl+c", "quit")),
                 next,
             ],
         };

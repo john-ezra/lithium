@@ -115,6 +115,10 @@ pub trait Dialog: Feature {
     /// Where the keys view says the keys are while this has them, and the dialog's own.
     fn keys(&self) -> (&'static str, Vec<Hint>);
 
+    fn has_input(&self) -> bool {
+        false
+    }
+
     /// The command whose key shows the dialog, which puts it away when pressed again.
     fn opened_by(&self) -> Option<Command> {
         None

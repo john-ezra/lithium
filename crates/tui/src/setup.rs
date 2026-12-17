@@ -184,6 +184,10 @@ impl SetupPage {
 }
 
 impl Dialog for SetupPage {
+    fn has_input(&self) -> bool {
+        self.actions() != self.actions
+    }
+
     fn view(&self) -> &View {
         &self.view
     }

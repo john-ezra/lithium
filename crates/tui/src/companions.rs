@@ -442,6 +442,11 @@ impl Companions {
         }
     }
 
+    pub fn has_input(&self) -> bool {
+        self.changes.has_input()
+            || self.pull_requests.values().chain(self.pull_requests_closed.values()).any(PullRequestPane::has_input)
+    }
+
     pub fn children(&self) -> &HashMap<ThreadAt, ChildPane> {
         &self.children
     }

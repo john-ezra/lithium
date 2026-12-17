@@ -142,8 +142,7 @@ enum Line {
     Choice(Choice),
 }
 
-const KEYS: &[Hint] =
-    &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
+const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
 pub(crate) fn favorite_hint(starred: bool) -> Hint {
     Hint::own("f", if starred { "unfavorite" } else { "favorite" })
@@ -597,7 +596,7 @@ impl Chooser {
         };
         self.title.set_text(cut_end(app, &title, inside));
         let mut keys = if matches!(self.shows, ChooserList::Effort) && self.cursor.is_none() {
-            vec![Hint::own("esc", "back"), Hint::own("ctrl+c", "quit")]
+            vec![Hint::own("esc", "back")]
         } else {
             KEYS.to_vec()
         };

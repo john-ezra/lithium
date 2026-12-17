@@ -30,8 +30,7 @@ enum Choice {
     Value(String, OptionValue),
 }
 
-const KEYS: &[Hint] =
-    &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
+const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
 pub struct WriterPage {
     pub view: View,

@@ -1,33 +1,24 @@
-//! The keys that rewind act, and are named, only once the question has shown, its message chosen and unchanged, for
-//! [`ARM_AFTER`], and only while the keys line has room to name them.
+//! Choose a message first, then choose what to do with the files.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::conversation::ARM_AFTER;
+use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Context, Feature, Model};
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
-use crate::keys_line::{self, KeysLine};
+use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::data::{Action, ItemId, Thread, ThreadId};
 use lithium_client::machine::ThreadAt;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use opentui::style::Span;
-use std::cell::Cell;
-use std::rc::{Rc, Weak};
-
 /// T3 Code's question, but for the files a message attached, which do not return with its prompt here.
 const TITLE: &str = "Edit from here?";
 const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
                     also undoes your own edits.";
-
-/// The one that reverts the files last, so that it gives way first.
-const KEEP: Hint = Hint::own("ctrl+y", "revert and keep changes");
-const REVERT: Hint = Hint::own("ctrl+w", "revert files too");
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RewindChoice {
@@ -47,9 +38,8 @@ pub struct Rewind {
     cursor: usize,
     window: Window<usize>,
     worktree: bool,
-    /// A new one for each showing: of another message, or at another size.
-    armed: Rc<Cell<bool>>,
-    showing: Option<(ItemId, (u16, u16))>,
+    confirming: Option<Confirm>,
+    showing: Option<ItemId>,
     room: Room,
 }
 
@@ -62,7 +52,6 @@ impl Rewind {
         let view = dialog::content(app, &title, None, &View::new(app).column().child(&said).child(&rows), &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
-        let armed = Rc::default();
         let messages = Vec::new();
         Self {
             view,
@@ -76,7 +65,7 @@ impl Rewind {
             cursor: 0,
             window,
             worktree: false,
-            armed,
+            confirming: None,
             showing: None,
             room: room.clone(),
         }
@@ -96,28 +85,39 @@ impl Rewind {
         self.draw(app);
     }
 
-    /// A key held down, where the terminal says so, is pressed once.
+    fn choices(&self) -> Confirm {
+        let choices = Confirm::new("Cancel", "Rewind chat");
+        if self.worktree { choices.also("Revert files too") } else { choices }
+    }
+
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<RewindChoice> {
-        let last = self.messages.len().saturating_sub(1);
-        let moved = match () {
-            () if key.matches("escape") || back => return Some(RewindChoice::Back),
-            () if key.matches("up") => self.cursor.saturating_sub(1),
-            () if key.matches("down") => (self.cursor + 1).min(last),
-            () if key.kind == KeyEventKind::Repeat => return None,
-            () if key.matches("ctrl+y") || key.matches("ctrl+w") => {
-                let files = key.matches("ctrl+w");
-                if !keys_line::plain(&self.keys_line(app)).contains(&(if files { REVERT } else { KEEP }).to_string()) {
-                    return None;
-                }
-                let (thread, (message, prompt)) = (self.thread?, self.messages.get(self.cursor)?.clone());
-                return Some(RewindChoice::Rewind { thread, message, files, prompt });
-            }
-            () => return None,
-        };
-        if moved != self.cursor {
-            self.cursor = moved;
-            self.draw(app);
+        if key.kind != KeyEventKind::Press {
+            return None;
         }
+        if back {
+            return Some(RewindChoice::Back);
+        }
+        if let Some(choices) = &mut self.confirming {
+            let answer = choices.key(key)?;
+            self.confirming = None;
+            if answer == 0 {
+                return None;
+            }
+            let (message, prompt) = self.messages.get(self.cursor)?.clone();
+            if self.showing != Some(message) {
+                return None;
+            }
+            return Some(RewindChoice::Rewind { thread: self.thread?, message, files: answer == 2, prompt });
+        }
+        let last = self.messages.len().saturating_sub(1);
+        match () {
+            () if key.matches("escape") => return Some(RewindChoice::Back),
+            () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
+            () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
+            () if key.matches("enter") && self.showing.is_some() => self.confirming = Some(self.choices()),
+            _ => return None,
+        }
+        self.draw(app);
         None
     }
 
@@ -130,21 +130,27 @@ impl Rewind {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let said = wrapped(app, SAID, inside);
-        // The keys take the rows they would once they act, so that the messages do not move when they do.
-        let keys = keys_line::lines(app, &self.keys_named(true), usize::from(width), usize::MAX).len();
-        let room = usize::from(height).saturating_sub(2 + keys + said.len());
-        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
-        let message = self.messages.get(self.cursor).filter(|_| shown.contains(&self.cursor));
-        let showing = message.map(|(message, _)| (*message, (width, height)));
-        if showing != self.showing {
-            self.showing = showing;
-            match showing {
-                Some(_) => self.arm(app),
-                None => self.armed = Rc::default(),
-            }
-        }
+        let height = usize::from(height).saturating_sub(2 + said.len());
+        let width = usize::from(width);
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
-        self.keys.set_text(self.keys_line(app));
+        let keys = match &self.confirming {
+            Some(choice) => choice.draw(app, &self.named, width, height.saturating_sub(1)),
+            None => self.named.asked(
+                app,
+                &[Hint::own("↑↓", "message"), Hint::own("enter", "review"), Hint::own("esc", "cancel")],
+                width,
+            ),
+        };
+        self.keys.set_text(keys);
+        let room = height.saturating_sub(self.named.rows());
+        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
+        self.showing =
+            self.messages.get(self.cursor).filter(|_| shown.contains(&self.cursor)).map(|(message, _)| *message);
+        if self.showing.is_none()
+            && let Some(choices) = &mut self.confirming
+        {
+            choices.reset();
+        }
         self.rows.clear();
         for (at, (_, text)) in self.messages.iter().enumerate().skip(shown.start).take(shown.len()) {
             let chosen = at == self.cursor;
@@ -157,29 +163,6 @@ impl Rewind {
             view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
             self.rows.add(&view);
         }
-    }
-
-    fn keys_named(&self, acting: bool) -> Vec<Hint> {
-        let rewinding = [Some(KEEP), self.worktree.then_some(REVERT)];
-        let rewinding = rewinding.into_iter().flatten().filter(|_| acting);
-        let after = [Hint::own("esc", "cancel"), Hint::own("ctrl+c", "quit")];
-        [Hint::own("↑↓", "message")].into_iter().chain(rewinding).chain(after).collect()
-    }
-
-    fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
-        self.named.asked(app, &self.keys_named(self.armed.get()), usize::from(self.room.width()))
-    }
-
-    fn arm(&mut self, app: &App) {
-        self.armed = Rc::default();
-        let (armed, keys, named) = (Rc::downgrade(&self.armed), self.keys.clone(), self.keys_named(true));
-        let (room, line) = (self.room.clone(), self.named.clone());
-        app.set_timeout(ARM_AFTER, move |cx| {
-            if let Some(armed) = Weak::upgrade(&armed) {
-                armed.set(true);
-                keys.set_text(line.asked(cx.app(), &named, usize::from(room.width())));
-            }
-        });
     }
 }
 
@@ -208,12 +191,11 @@ impl Dialog for Rewind {
 
     fn hide(&mut self) {
         self.view.visible(false);
-        (self.armed, self.showing) = (Rc::default(), None);
+        (self.confirming, self.showing) = (None, None);
     }
 
-    /// So that its keys act only once it has shown for [`ARM_AFTER`] again.
     fn shown_again(&mut self, _: &App) {
-        (self.armed, self.showing) = (Rc::default(), None);
+        (self.confirming, self.showing) = (None, None);
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
@@ -228,9 +210,9 @@ impl Dialog for Rewind {
         DialogOutcome::Took
     }
 
-    /// A click only marks; the keys rewind once it has shown so for [`ARM_AFTER`].
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.cursor = self.window.pointed(row)?;
+        self.confirming = None;
         Some(PointerAction::Marked)
     }
 
@@ -285,22 +267,21 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_y_rewinds_to_before_the_newest_message_and_gives_its_text_back_to_the_box() {
+    fn rewinding_returns_the_selected_prompt_and_keeps_files_by_default() {
         let (app, sent) = showing(100, 24, two_turns());
         app.press("alt+e");
         settled(&app);
-        app.press("ctrl+y");
-        let early =
-            sent.borrow().iter().any(|message| matches!(message, ClientMessage::Rewind(request::Rewind { .. })));
-        app.advance(ARM_AFTER);
-        settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
+        app.press("enter");
+        assert!(!sent.borrow().iter().any(|message| matches!(message, ClientMessage::Rewind(_))));
+        app.press("enter");
+        app.press("right");
+        app.press("enter");
         settled(&app);
         app.proxy().send(event(ThreadEvent::Rewound { message: ItemId(2) })).unwrap();
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Rewind(_)), Ok(()))).unwrap();
         let rewound = settled(&app);
 
-        assert!(!early, "ctrl+y rewound before the question had shown for long enough");
         let rewinds: Vec<_> = sent
             .borrow()
             .iter()
@@ -319,9 +300,10 @@ mod tests {
     fn a_rewind_the_link_dropped_before_it_was_answered_gives_its_text_back() {
         let (app, sent) = showing(100, 24, two_turns());
         app.press("alt+e");
-        app.advance(ARM_AFTER);
         settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
+        app.press("right");
+        app.press("enter");
         settled(&app);
         app.proxy().send(dropped()).unwrap();
         settled(&app);
@@ -341,9 +323,10 @@ mod tests {
     fn a_thread_left_while_its_rewind_waits_is_let_go_once_the_rewind_is_refused() {
         let (app, sent) = showing(100, 24, two_turns());
         app.press("alt+e");
-        app.advance(ARM_AFTER);
         settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
+        app.press("right");
+        app.press("enter");
         settled(&app);
         app.press("alt+n");
         settled(&app);

@@ -1,4 +1,5 @@
 use crate::click::{Clicks, PointerAction, RowClick};
+use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature};
@@ -21,12 +22,10 @@ use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::schedule::ScheduleResponse;
 use lithium_client::schedules::ScheduledTasks;
-use opentui::input::{KeyEvent, KeyEventKind};
+use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 pub enum SchedulesChoice {
     Act(ScheduleAct),
@@ -76,7 +75,7 @@ struct FieldRow {
 
 struct Confirming {
     task: ScheduleId,
-    armed: Rc<Cell<bool>>,
+    choice: Confirm,
 }
 
 pub struct Schedules {
@@ -125,7 +124,6 @@ const KEYS: &[Hint] = &[
     Hint::own("d", "delete"),
     Hint::own("esc", "back"),
     Hint::own("↑↓", "choose"),
-    Hint::own("ctrl+c", "quit"),
 ];
 const PAUSED_KEYS: &[Hint] = &[
     Hint::own("n", "new task"),
@@ -134,10 +132,9 @@ const PAUSED_KEYS: &[Hint] = &[
     Hint::own("d", "delete"),
     Hint::own("esc", "back"),
     Hint::own("↑↓", "choose"),
-    Hint::own("ctrl+c", "quit"),
 ];
-const EMPTY_KEYS: &[Hint] = &[Hint::own("n", "new task"), Hint::own("esc", "back"), Hint::own("ctrl+c", "quit")];
-const CONFIRM_KEYS: &[Hint] = &[Hint::own("ctrl+y", "delete"), Hint::own("any other key", "keeps it")];
+const EMPTY_KEYS: &[Hint] = &[Hint::own("n", "new task"), Hint::own("esc", "back")];
+
 const TEXT_KEYS: &[Hint] = &[Hint::own("enter", "save"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
 const CHOICE_KEYS: &[Hint] =
     &[Hint::own("enter", "save"), Hint::own("←→", "change"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
@@ -301,12 +298,10 @@ impl Schedules {
         if self.adding.is_some() {
             return self.form_key(app, key, projects, now, reachable);
         }
-        if let Some(confirming) = self.confirming.take() {
-            if key.kind == KeyEventKind::Repeat || !key.matches("ctrl+y") {
-                return None;
-            }
-            if !confirming.armed.get() {
-                self.said = Some("Kept: ctrl+y deletes only once the question has shown for half a second.".to_owned());
+        if let Some(confirming) = &mut self.confirming {
+            let answer = confirming.choice.key(key)?;
+            let confirming = self.confirming.take()?;
+            if answer == 0 {
                 return None;
             }
             return self.act(ScheduleAct::Delete { task: confirming.task }, "Not deleted", reachable);
@@ -336,7 +331,7 @@ impl Schedules {
             }
             () if key.matches("d") => {
                 let task = chosen?;
-                self.confirming = Some(Confirming { task: task.id, armed: dialog::armed_after(app) });
+                self.confirming = Some(Confirming { task: task.id, choice: Confirm::new("Keep", "Delete") });
             }
             () => {}
         }
@@ -561,15 +556,19 @@ impl Schedules {
                 Field::Days => DAY_KEYS,
                 _ => TEXT_KEYS,
             },
-            (None, Some(_)) => CONFIRM_KEYS,
+            (None, Some(_)) => &[],
             (None, None) if self.tasks().is_empty() => EMPTY_KEYS,
             (None, None) if self.tasks().get(self.cursor).is_some_and(|task| !task.enabled) => PAUSED_KEYS,
             (None, None) => KEYS,
         };
-        let question = self.adding.is_none() && self.confirming.is_some();
-        let named = match question {
-            true => self.named.asked(app, keys, usize::from(width)),
-            false => self.named.row(app, keys.to_vec(), usize::from(width)),
+        let named = match &self.confirming {
+            Some(confirming) => confirming.choice.draw(
+                app,
+                &self.named,
+                usize::from(width),
+                usize::from(height).saturating_sub(1 + notice_lines.len()),
+            ),
+            None => self.named.row(app, keys.to_vec(), usize::from(width)),
         };
         self.keys.set_text(named);
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + notice_lines.len());
@@ -754,6 +753,10 @@ fn next_label(task: &ScheduledTask, now: u64) -> String {
 }
 
 impl Dialog for Schedules {
+    fn has_input(&self) -> bool {
+        self.adding.is_some() && (!self.prompt.value().is_empty() || !self.name.value().is_empty())
+    }
+
     fn view(&self) -> &View {
         &self.view
     }
@@ -787,10 +790,9 @@ impl Dialog for Schedules {
         self.form.visible(false);
     }
 
-    /// So that a deletion is confirmed only once the view has shown for [`crate::conversation::ARM_AFTER`] again.
-    fn shown_again(&mut self, app: &App) {
+    fn shown_again(&mut self, _: &App) {
         if let Some(confirming) = &mut self.confirming {
-            confirming.armed = dialog::armed_after(app);
+            confirming.choice.reset();
         }
     }
 

@@ -70,6 +70,14 @@ pub struct ThreadEdit {
 }
 
 impl ThreadEdit {
+    fn initial_text(&self) -> String {
+        match &self.target {
+            Some(Target::Title(_, title)) => title.clone(),
+            Some(Target::Goal(_, Some(goal))) => goal.objective.replace(['\r', '\n'], " "),
+            _ => String::new(),
+        }
+    }
+
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, command: Command) -> Self {
         let title = Text::new(app, "");
         let mark = Text::new(app, "").shrink(0.0);
@@ -173,6 +181,10 @@ impl ThreadEdit {
 impl Feature for ThreadEdit {}
 
 impl Dialog for ThreadEdit {
+    fn has_input(&self) -> bool {
+        self.input.value() != self.initial_text()
+    }
+
     fn view(&self) -> &View {
         &self.view
     }
@@ -192,11 +204,7 @@ impl Dialog for ThreadEdit {
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.target = Target::read(self.command, &around.model());
-        let text = match &self.target {
-            Some(Target::Title(_, title)) => title.clone(),
-            Some(Target::Goal(_, Some(goal))) => goal.objective.replace(['\r', '\n'], " "),
-            _ => String::new(),
-        };
+        let text = self.initial_text();
         let page = around.model().page();
         let retry =
             (self.command == Command::Goal).then(|| refused_goal(around.daemons().refused_action(page))).flatten();

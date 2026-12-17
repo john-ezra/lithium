@@ -184,7 +184,6 @@ const KEYS: &[Hint] = &[
     Hint::own("esc", "back"),
     Hint::own("x", "stop"),
     Hint::own("↑↓", "choose"),
-    Hint::own("ctrl+c", "quit"),
 ];
 
 impl Agents {

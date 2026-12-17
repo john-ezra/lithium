@@ -4,6 +4,7 @@
 //! since here every member holds the one group.
 
 use crate::click::{Clicks, PointerAction, RowClick};
+use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, apart_said};
@@ -197,6 +198,7 @@ pub struct MachinesPage {
     pairing: Option<Asked>,
     refused: Option<(Choosing, String)>,
     asking: Option<(MachinesPrompt, String)>,
+    choice: Confirm,
     code: Option<Code>,
     /// One request goes at a time.
     waiting: Option<(Ticket, Asked)>,
@@ -211,7 +213,7 @@ pub struct MachinesPage {
     told: (Revision, Revision),
 }
 
-const MOVE_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
+const MOVE_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
 const PAGE_KEYS: &[Hint] = &[Hint::own("p", "pair by code"), Hint::own("a", "make a code"), Hint::own("r", "refresh")];
 
@@ -249,6 +251,7 @@ impl MachinesPage {
             pairing: None,
             refused: None,
             asking: None,
+            choice: Confirm::new("Cancel", "Remove"),
             code: None,
             waiting: None,
             listed_since_asked: false,
@@ -515,12 +518,17 @@ impl MachinesPage {
                 }
                 Some(Row::Code(id)) => {
                     let name = self.unused().find(|code| code.id == id).map(|code| code.name.clone());
-                    self.asking = name.map(|name| (MachinesPrompt::Revoke(id, name), String::new()));
+                    if let Some(name) = name {
+                        self.confirm(MachinesPrompt::Revoke(id, name), "Revoke");
+                    }
                 }
                 Some(Row::Startup) => match self.startup {
                     Some(Startup::Known { enabled, uses_linger }) => {
                         if (enabled && self.shown_member().is_some()) || (!enabled && uses_linger) {
-                            self.asking = Some((MachinesPrompt::Startup(!enabled), String::new()));
+                            self.confirm(
+                                MachinesPrompt::Startup(!enabled),
+                                if enabled { "Disable startup" } else { "Enable startup" },
+                            );
                         } else {
                             return Some(MachinesPageChoice::Startup(!enabled));
                         }
@@ -599,7 +607,7 @@ impl MachinesPage {
             Choosing::Kind(machine, MachineKind::Controller)
                 if machine.is_some() || self.group.as_ref().is_some_and(|group| !group.members.is_empty()) =>
             {
-                self.asking = Some((MachinesPrompt::Controller(machine), String::new()));
+                self.confirm(MachinesPrompt::Controller(machine), "Make controller");
                 None
             }
             Choosing::Kind(machine, kind) => Some(self.ask(Asked::SetKind { machine, kind })),
@@ -621,21 +629,24 @@ impl MachinesPage {
             Switch::Remove => Asked::Forget(name),
         };
         if is_on(member, switch) {
-            self.asking = Some((MachinesPrompt::TurnOff(switch, request), String::new()));
+            self.confirm(
+                MachinesPrompt::TurnOff(switch, request),
+                if matches!(switch, Switch::Remove) { "Remove" } else { "Switch off" },
+            );
             return None;
         }
         Some(self.ask(request))
     }
 
-    /// Only ctrl+y, which is never text, confirms a question; any other key drops it, but a repeat of the held key that
-    /// asked it.
+    fn confirm(&mut self, prompt: MachinesPrompt, label: &'static str) {
+        self.choice = Confirm::new("Cancel", label);
+        self.asking = Some((prompt, String::new()));
+    }
+
     fn typed(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let (asking, typed) = self.asking.as_mut()?;
         if asking.confirms() {
-            if key.kind == KeyEventKind::Repeat {
-                return None;
-            }
-            if !key.matches("ctrl+y") {
+            if self.choice.key(key)? == 0 {
                 self.asking = None;
                 return None;
             }
@@ -756,34 +767,13 @@ impl MachinesPage {
     }
 
     fn keys_now(&self) -> Vec<Hint> {
-        match &self.asking {
-            Some((MachinesPrompt::TurnOff(switch, _), _)) => {
-                let turns = match switch {
-                    Switch::Remove => "remove",
-                    Switch::On | Switch::Kind => "switch off",
-                };
-                return vec![Hint::own("ctrl+y", turns), Hint::own("any other key", "keeps it")];
-            }
-            Some((MachinesPrompt::Startup(on), _)) => {
-                let action = if *on { "enable startup" } else { "disable startup" };
-                return vec![Hint::own("ctrl+y", action), Hint::own("any other key", "cancel")];
-            }
-            Some((MachinesPrompt::Controller(_), _)) => {
-                return vec![Hint::own("ctrl+y", "make it a controller"), Hint::own("any other key", "keeps it")];
-            }
-            Some((MachinesPrompt::Revoke(..), _)) => {
-                return vec![Hint::own("ctrl+y", "revoke"), Hint::own("any other key", "keeps it")];
-            }
-            Some((asking, _)) => {
-                let enter = match asking {
-                    MachinesPrompt::Name(..) => "pair",
-                    MachinesPrompt::Allowed => "make the code",
-                    _ => "next",
-                };
-                let keys = [Hint::own("enter", enter), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
-                return keys.into_iter().chain([Hint::own("ctrl+c", "quit")]).collect();
-            }
-            None => {}
+        if let Some((asking, _)) = &self.asking {
+            let enter = match asking {
+                MachinesPrompt::Name(..) => "pair",
+                MachinesPrompt::Allowed => "make the code",
+                _ => "next",
+            };
+            return vec![Hint::own("enter", enter), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
         }
         let mut keys = Vec::new();
         if let Some(on) = &self.choosing {
@@ -907,7 +897,12 @@ impl MachinesPage {
             self.notice.fg(if refusing { theme.error } else { theme.muted });
         }
         let named = match confirming {
-            true => self.named.asked(app, &self.keys_now(), usize::from(width)),
+            true => self.choice.draw(
+                app,
+                &self.named,
+                usize::from(width),
+                usize::from(height).saturating_sub(1 + asked.len() + noticed.len()),
+            ),
             false => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
@@ -1551,6 +1546,14 @@ impl Feature for MachinesPage {
 }
 
 impl Dialog for MachinesPage {
+    fn shown_again(&mut self, _: &App) {
+        self.choice.reset();
+    }
+
+    fn has_input(&self) -> bool {
+        self.asking.as_ref().is_some_and(|(_, text)| !text.is_empty())
+    }
+
     fn view(&self) -> &View {
         &self.view
     }

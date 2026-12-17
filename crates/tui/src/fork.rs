@@ -134,8 +134,7 @@ impl Fork {
     }
 
     fn keys_named() -> Vec<Hint> {
-        [Hint::own("↑↓", "reply"), Hint::own("enter", "fork"), Hint::own("esc", "cancel"), Hint::own("ctrl+c", "quit")]
-            .into()
+        [Hint::own("↑↓", "reply"), Hint::own("enter", "fork"), Hint::own("esc", "cancel")].into()
     }
 
     fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
