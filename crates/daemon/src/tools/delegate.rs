@@ -227,7 +227,7 @@ async fn read(caller: &Caller, id: u32, reading: Reading) -> Result<Value, Failu
     let child = match &task.machine {
         None => caller.daemon.thread(task.child).and_then(|child| child.snapshot()),
         Some(machine) if matches!(reading, Reading::Status) && task.ended.is_none() => {
-            let reading = remote::read(&caller.daemon.machines, machine, task.child);
+            let reading = remote::read(&caller.daemon.machines, machine, task.child, task.member.as_ref());
             let answer = tokio::time::timeout(Duration::from_secs(5), reading).await;
             // A final result delivered during the read takes precedence over the snapshot or a lost link.
             task = parent.tasks().get(id).ok_or_else(gone)?;

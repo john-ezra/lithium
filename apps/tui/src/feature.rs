@@ -228,10 +228,6 @@ impl<'a> Model<'a> {
         self.daemons.updating(machine)
     }
 
-    pub fn untried(&self, machine: Machine) -> bool {
-        self.daemons.untried(machine)
-    }
-
     /// What a view says of that daemon while the link to it is down.
     pub fn down(&self, machine: Machine) -> Option<&'static str> {
         down_word(self.daemons, machine).map(|(word, _)| word)
@@ -367,6 +363,10 @@ impl<'a> Model<'a> {
     /// Where the folder on the page's machine stands in Git, as its daemon last said.
     pub fn head(&self, folder: &str) -> Option<GitStanding> {
         self.daemons.head(self.on, folder)
+    }
+
+    pub fn checkout_head(&self, at: &FolderAt) -> Option<GitStanding> {
+        self.daemons.head(at.machine, &at.folder)
     }
 
     /// The branches of the folder on the page's machine.

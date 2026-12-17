@@ -9,9 +9,9 @@ use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, OrganizeAction, Project, ProjectId,
-    ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, MemberId, ModelList, OrganizeAction, Project,
+    ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task,
+    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::io;
 use std::sync::Arc;
@@ -55,6 +55,7 @@ impl FarThread {
 }
 
 pub(crate) struct RemoteDaemon {
+    member: MemberId,
     lines: Lines<ReadHalf<DuplexStream>>,
     writer: Writer<WriteHalf<DuplexStream>>,
     asked: u64,
@@ -99,12 +100,14 @@ fn controller(machine: &str) -> String {
 async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
     let unlinked = |none: NoLink| ReachFailure { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
+    let member = channel.member_id();
     let (here, far) = tokio::io::duplex(BETWEEN);
     let (reader, writer) = tokio::io::split(here);
     // Ends once the connection is dropped, or the link fails, which ends the connection.
     tokio::spawn(async move { carry(channel, reader, writer).await });
     let (reader, writer) = tokio::io::split(far);
     let mut far = RemoteDaemon {
+        member,
         lines: Lines::new(reader),
         writer: Writer::new(writer),
         asked: 0,
@@ -120,6 +123,17 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
 }
 
 impl RemoteDaemon {
+    // Thread numbers are local. Reusing a machine's name must never retarget a saved task.
+    fn check_owner(&self, owner: Option<&MemberId>) -> Result<(), ReachFailure> {
+        if owner.is_some_and(|expected| *expected != self.member) {
+            return Err(ReachFailure {
+                reason: "The original machine for this task is no longer paired under that name.".into(),
+                lasting: true,
+            });
+        }
+        Ok(())
+    }
+
     /// The id its reply carries.
     pub(crate) async fn send(&mut self, message: impl Into<ClientMessage>) -> io::Result<RequestId> {
         let message = message.into();
@@ -233,14 +247,21 @@ async fn opened(
     mut far: RemoteDaemon,
     machine: &str,
     thread: ThreadId,
+    owner: Option<&MemberId>,
 ) -> Result<Option<(RemoteDaemon, FarThread)>, ReachFailure> {
+    far.check_owner(owner)?;
     let dropped = |_| ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
     Ok(far.open(thread).await.map_err(dropped)?.map(|thread| (far, thread)))
 }
 
-pub(crate) async fn read(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<Snapshot, Refusal> {
+pub(crate) async fn read(
+    machines: &Arc<Machines>,
+    machine: &str,
+    thread: ThreadId,
+    owner: Option<&MemberId>,
+) -> Result<Snapshot, Refusal> {
     let far = reach(machines, machine).await.map_err(ReachFailure::refusal)?;
-    match opened(far, machine, thread).await {
+    match opened(far, machine, thread, owner).await {
         Ok(Some((_, far))) => Ok(far.thread),
         Ok(None) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0))),
         Err(unreached) => Err(unreached.refusal()),
@@ -310,7 +331,7 @@ pub(crate) async fn delegate(
     let message = message.map_err(|error| unsent(error.to_string()))?;
     let first = Some(prompt.clone());
     let starting = request::Start { agent: Some(agent.clone()), folder, worktree: None, first, send_id: start };
-    let started = far.subscribe(starting).await.map_err(dropped)?;
+    let started = far.subscribe(request::StartTask(starting)).await.map_err(dropped)?;
     let mut child = started.map_err(|failure| {
         let reason = failure.message;
         Refusal::new("invalid_request", format!("{machine} did not start the task's thread: {reason}"))
@@ -358,6 +379,7 @@ pub(crate) async fn delegate(
         id: task,
         child: id,
         machine: Some(machine.clone()),
+        member: Some(far.member.clone()),
         title,
         agent,
         selection,
@@ -451,7 +473,7 @@ pub(crate) async fn follow(
         let following = match live.take() {
             Some(live) => Ok(Some(live)),
             None => match connect(&machines, &machine).await {
-                Ok(far) => opened(far, &machine, held.child).await,
+                Ok(far) => opened(far, &machine, held.child, held.member.as_ref()).await,
                 Err(unreached) => Err(unreached),
             },
         };
@@ -529,10 +551,10 @@ async fn watch(mut far: RemoteDaemon, mut thread: FarThread, parent: &Thread, ta
 pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, reason: Option<String>) {
     parent.tasks().dispose(task.id);
     let (Some(machine), None) = (task.machine.clone(), &task.ended) else { return };
-    let (id, child) = (task.id, task.child);
+    let (id, child, owner) = (task.id, task.child, task.member.clone());
     tokio::spawn(async move {
         let cancelled = reason.map_or_else(|| "Cancelled.".to_owned(), |reason| format!("Cancelled: {reason}"));
-        let text = match stop(&machines, &machine, child).await {
+        let text = match stop(&machines, &machine, child, owner.as_ref()).await {
             Ok(()) => cancelled,
             Err(why) => format!("{cancelled} It could not be stopped on {machine} and may still run there: {why}"),
         };
@@ -540,8 +562,14 @@ pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, 
     });
 }
 
-async fn stop(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<(), String> {
+async fn stop(
+    machines: &Arc<Machines>,
+    machine: &str,
+    thread: ThreadId,
+    owner: Option<&MemberId>,
+) -> Result<(), String> {
     let mut far = connect(machines, machine).await.map_err(|unreached| unreached.reason)?;
+    far.check_owner(owner).map_err(|unreached| unreached.reason)?;
     // Replied to once the far daemon has carried the stop out, whether or not it still has the thread.
     far.call(request::Stop { thread }, None).await.map(|_| ()).map_err(|error| error.to_string())
 }
@@ -554,7 +582,7 @@ pub(crate) async fn tell_to_stop(daemon: &Daemon, machine: &str) -> (u32, u32) {
         for task in parent.tasks().unended().into_iter().filter(|task| task.machine.as_deref() == Some(machine)) {
             let (machines, machine, parent) = (daemon.machines.clone(), machine.to_owned(), parent.clone());
             telling.spawn(async move {
-                let stopping = stop(&machines, &machine, task.child);
+                let stopping = stop(&machines, &machine, task.child, task.member.as_ref());
                 let told = tokio::time::timeout(TOLD_WITHIN, stopping).await.is_ok_and(|took| took.is_ok());
                 let (status, text) = switched_off(&machine, told);
                 parent.tasks().end(task.id, status, inline(text));

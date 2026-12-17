@@ -30,6 +30,11 @@ pub struct Start {
     pub send_id: SendId,
 }
 
+/// A linked agent may delegate work to a worker even though that machine cannot host a new user conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StartTask(pub Start);
+
 /// The thread's stream: the thread as it stands, then each of its events, and the thread whole again under the next
 /// number wherever the connection fell too far behind its events to be sent them. It ends as deleted once the thread
 /// is. Refused where the daemon has no such thread.
@@ -438,11 +443,22 @@ pub struct Browse {
     pub from: Option<String>,
 }
 
-/// `title` is trimmed and must not be empty. Refused for a checkout, which has no name of its own.
+/// The target is a known checkout, named by the local daemon's member name and the owner's project ID.
+/// None names this machine. Choosing a checkout as preferred changes where new threads start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenameProject {
+pub struct EditProject {
+    pub machine: Option<String>,
     pub project: ProjectId,
-    pub title: String,
+    pub change: ProjectChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectChange {
+    Rename(String),
+    Defaults(Defaults),
+    Actions(Vec<ProjectAction>),
+    Prefer,
 }
 
 /// Deletes its threads newest first, each as [`Delete`] without removing worktrees, then the project; nothing on disk
@@ -470,44 +486,6 @@ pub struct ProjectFromThread {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Linear {
     pub ask: LinearAsk,
-}
-
-/// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Refused for a checkout.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetProjectDefaults {
-    pub project: ProjectId,
-    pub defaults: Defaults,
-}
-
-/// In place of the project's actions. Refused for a checkout.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetProjectActions {
-    pub project: ProjectId,
-    pub actions: Vec<ProjectAction>,
-}
-
-/// The folder is kept as a project, which makes its machine the project's home. With `carried`, the record takes that
-/// name, those defaults, and those actions in place of its own, as a home moved from another machine brings them;
-/// without, it has what it held. Refused on a worker, which keeps no projects.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MakeProjectHome {
-    pub project: ProjectId,
-    pub carried: Option<CarriedProject>,
-}
-
-/// What a project's home keeps of it besides its folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CarriedProject {
-    pub title: String,
-    pub defaults: Defaults,
-    pub actions: Vec<ProjectAction>,
-}
-
-/// The folder is kept as a checkout of a project another machine keeps, until [`MakeProjectHome`] names it. What it
-/// held as a project stays with the daemon, unshown and unused.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MakeProjectCheckout {
-    pub project: ProjectId,
 }
 
 /// Applies in projects whose own defaults name no mode. Told on the workspace's stream with

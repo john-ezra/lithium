@@ -13,6 +13,13 @@ use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
+    pub fn preferences(&self, machine: Option<String>, action: crate::data::PreferenceAction) -> Ticket {
+        self.ask_group(MachinesRequest::Preferences { machine, action })
+    }
+
+    pub fn hub(&self, action: crate::data::HubAction) -> Ticket {
+        self.ask_group(MachinesRequest::Hub { action })
+    }
     pub fn personal_skills(&self, machine: Option<String>) -> Ticket {
         self.ask_group(MachinesRequest::PersonalSkills { machine })
     }
@@ -107,6 +114,13 @@ impl Daemons {
 
 /// As the commands of [`Daemons`] above.
 impl Link {
+    pub async fn preferences(&mut self, machine: Option<String>, action: crate::data::PreferenceAction) -> Response {
+        self.ask_group(MachinesRequest::Preferences { machine, action }).await
+    }
+
+    pub async fn hub(&mut self, action: crate::data::HubAction) -> Response {
+        self.ask_group(MachinesRequest::Hub { action }).await
+    }
     /// Earlier daemons do not report their startup mode.
     pub async fn running_as_service(&mut self) -> io::Result<bool> {
         match self.ask_group(MachinesRequest::Startup { machine: None, enabled: None }).await {

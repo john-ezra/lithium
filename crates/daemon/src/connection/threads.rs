@@ -1,8 +1,10 @@
 use super::streams::Source;
 use crate::daemon::{Daemon, no_such_thread};
+use crate::machines::Machines;
 use crate::thread::{Changes, ForkAt, Thread};
 use lithium_protocol::{
-    Ended, Failure, NewWorktree, Replier, SendId, Streamed, Streamer, Thread as Snapshot, ThreadId, ThreadUpdate,
+    Ended, Failure, NewWorktree, Replier, SendId, Streamed, Streamer, Thread as Snapshot, ThreadEvent, ThreadId,
+    ThreadUpdate,
 };
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
@@ -42,29 +44,46 @@ pub(super) struct Starting {
 
 /// What a thread's stream says: the thread as it stands, then each of its events, numbered by the thread's count.
 pub(super) struct ThreadFeed {
+    linked: Option<Arc<Machines>>,
     thread: Arc<Thread>,
     first: Option<Snapshot>,
     events: Changes,
 }
 
 impl ThreadFeed {
-    pub(super) fn of(thread: Arc<Thread>) -> Result<Self, Failure> {
+    pub(super) fn of(thread: Arc<Thread>, linked: Option<Arc<Machines>>) -> Result<Self, Failure> {
         let (snapshot, events) = thread.subscribe().ok_or_else(|| Failure::not_found(no_such_thread(thread.id())))?;
-        Ok(Self { thread, first: Some(snapshot), events })
+        Ok(Self { thread, linked, first: Some(snapshot), events })
+    }
+
+    fn snapshot(&self, mut thread: Snapshot) -> Streamed<(u64, ThreadUpdate), ()> {
+        if let Some(machines) = &self.linked {
+            for task in &mut thread.tasks {
+                machines.linked_task(task);
+            }
+        }
+        Streamed::Item((self.events.count(), ThreadUpdate::Snapshot { thread: Box::new(thread) }))
     }
 }
 
 impl Source<(u64, ThreadUpdate), ()> for ThreadFeed {
     async fn next(&mut self) -> Streamed<(u64, ThreadUpdate), ()> {
         if let Some(thread) = self.first.take() {
-            return Streamed::Item((self.events.count(), ThreadUpdate::Snapshot { thread: Box::new(thread) }));
+            return self.snapshot(thread);
         }
         match self.events.numbered().await {
-            Ok((number, event)) => Streamed::Item((number, ThreadUpdate::Event { event })),
+            Ok((number, mut event)) => {
+                if let Some(machines) = &self.linked
+                    && let ThreadEvent::TaskStarted { task } = &mut event
+                {
+                    machines.linked_task(task);
+                }
+                Streamed::Item((number, ThreadUpdate::Event { event }))
+            }
             Err(RecvError::Lagged(_)) => match self.thread.subscribe() {
                 Some((thread, events)) => {
                     self.events = events;
-                    Streamed::Item((self.events.count(), ThreadUpdate::Snapshot { thread: Box::new(thread) }))
+                    self.snapshot(thread)
                 }
                 None => Streamed::End(Ended::Deleted),
             },

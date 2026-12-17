@@ -1,46 +1,11 @@
-//! How much of the agent's work a conversation shows, as T3 Code's "Tool calls in chat". The choice is the interface's
-//! own, kept as one word in `tool-calls` in Lithium's state directory on the machine the interface runs on.
+//! The local file is the standalone choice and the startup value until the daemon lists group preferences.
 
 use lithium_client::files::write_whole;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "tool-calls";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Visibility {
-    #[default]
-    ShowAll,
-    /// Leaves out each tool call once it has completed.
-    HideSuccessful,
-    /// Leaves out every tool call.
-    HideAll,
-    /// Shows only each turn's answer, and what asks the user or tells of a failure.
-    Zen,
-}
-
-impl Visibility {
-    pub const ALL: [Visibility; 4] =
-        [Visibility::ShowAll, Visibility::HideSuccessful, Visibility::HideAll, Visibility::Zen];
-
-    /// The word the choice is kept by on disk.
-    fn word(self) -> &'static str {
-        match self {
-            Visibility::ShowAll => "show-all",
-            Visibility::HideSuccessful => "hide-successful",
-            Visibility::HideAll => "hide-all",
-            Visibility::Zen => "zen",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Visibility::ShowAll => "Show all",
-            Visibility::HideSuccessful => "Hide successful",
-            Visibility::HideAll => "Hide all",
-            Visibility::Zen => "Zen",
-        }
-    }
-}
+pub use lithium_client::data::ToolCalls as Visibility;
 
 pub struct StoredVisibility {
     chosen: Visibility,

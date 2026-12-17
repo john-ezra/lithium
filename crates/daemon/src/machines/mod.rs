@@ -1,20 +1,28 @@
 //! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
 //! by it alone, and is set on a member only by asking it.
 
+mod catalogue;
 mod configuration;
 mod exchange;
 mod files;
+mod hub;
 mod kind;
 mod link;
+mod migration;
 mod noise;
+mod pairing;
 mod personal_skills;
+mod preferences;
 mod presence;
+mod projects;
 mod reachable;
 mod release;
 mod roster;
+mod succession;
 mod tailnet;
 #[cfg(test)]
 mod tests;
+mod upgrade;
 
 pub(crate) use files::Own;
 pub(crate) use kind::{NoAgentWork, agent_work};
@@ -25,8 +33,8 @@ use crate::tailscale;
 use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, MachinesRequest, Member,
-    PAIRING, PairingCode, REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GROUP, HANDSHAKE_FRAME, LINK, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
+    PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use lithium_protocol::{Favorites, MachinesListed};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
@@ -54,12 +62,15 @@ const PAIRED_WITHIN: Duration = Duration::from_secs(10);
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct Machines {
+    child_owners: Mutex<Option<roster::ChildOwners>>,
+    catalogue: catalogue::Catalogue,
     configuration: Arc<configuration::Configuration>,
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
     // Keep the launch link before an upgrade moves it away from the running binary.
     launcher: Result<PathBuf, String>,
     updates: release::Updates,
+    project_view: std::sync::OnceLock<(std::sync::Weak<crate::projects::Projects>, crate::Git)>,
     list: ListSender,
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
@@ -78,6 +89,8 @@ pub(crate) struct Machines {
     changed: watch::Sender<()>,
     reachable: reachable::ReachableSetting,
     exchanges: Exchanges,
+    migrations: migration::Migrations,
+    lifecycle: tokio::sync::Mutex<()>,
     dialed: link::Failures,
     answered: link::Failures,
     pairing_checks: tailnet::PairingChecks,
@@ -134,11 +147,14 @@ struct Code {
 impl Machines {
     pub(crate) fn new(store: &crate::store::Store, list: ListSender, endpoint: &str) -> Self {
         let machines = Self {
+            child_owners: Mutex::default(),
+            catalogue: catalogue::Catalogue::open(store.machines()),
             configuration: Arc::new(configuration::Configuration::new(store.home())),
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
             launcher: crate::service::launcher(),
             updates: release::Updates::default(),
+            project_view: std::sync::OnceLock::new(),
             list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
@@ -152,6 +168,8 @@ impl Machines {
             changed: watch::channel(()).0,
             reachable: reachable::ReachableSetting::load(store.machines()),
             exchanges: Exchanges::default(),
+            migrations: migration::Migrations::default(),
+            lifecycle: tokio::sync::Mutex::new(()),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
             pairing_checks: tailnet::PairingChecks::default(),
@@ -189,6 +207,8 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::Preferences { machine, action } => self.preferences(machine, action).await,
+            MachinesRequest::Hub { action } => self.hub(action).await,
             MachinesRequest::PersonalSkills { machine: None } => {
                 personal_skills::preview().await.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
             }
@@ -204,11 +224,11 @@ impl Machines {
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
-            MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
+            MachinesRequest::Pair { name, address, code } => self.pair_code(name, address, &code, false).await,
             MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
                 MachinesAnswer::Machines { members, dialed_at, codes }
             }),
-            MachinesRequest::Forget { name } => self.forget(&name),
+            MachinesRequest::Forget { name } => self.forget(&name).await,
             MachinesRequest::Link { name } => {
                 return self
                     .link(&name)
@@ -217,6 +237,7 @@ impl Machines {
             }
             MachinesRequest::Tailnet => self.tailnet().await,
             MachinesRequest::Refresh => {
+                self.refresh_repositories(None);
                 self.exchange_with_all(true);
                 self.tailnet().await
             }
@@ -336,46 +357,68 @@ impl Machines {
         Ok(agent_work(self.reachability().0.kind, there))
     }
 
-    async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
+    async fn pair_code(
+        &self,
+        name: String,
+        address: SocketAddr,
+        code: &PairingCode,
+        replace: bool,
+    ) -> Result<MachinesAnswer, String> {
         named(&name)?;
         if address.port() == 0 {
             return Err("an address needs a port other than 0".to_owned());
         }
-        if self.roster()?.member(&name).is_some() {
+        if !replace && self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
         let own = self.key()?;
-        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &pre_shared_key(code)))
+        tokio::time::timeout(PAIRED_WITHIN, self.call(address, &own, &pre_shared_key(code), name, replace))
             .await
             .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
-        self.change(|roster| {
-            roster.join(target, MemberName::Typed(name), Some(address)).map_err(|_| {
-                "the other machine keeps this one, and this machine came to have another machine by that name as it \
-                 paired"
-                    .to_owned()
-            })
-        })?;
         Ok(MachinesAnswer::Done)
     }
 
     pub(crate) fn list(&self) -> Result<MachinesListed, String> {
+        let seen = lock(&self.seen);
         let roster = self.roster()?;
-        let members = lock(&self.seen).snapshot(&roster).members(&roster);
+        let members = seen.snapshot(&roster).members(&roster);
+        drop(seen);
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
         let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.dialed_at());
         let local_name = here.map(|kept| kept.entry.name.clone()).filter(|name| !name.is_empty());
-        Ok(MachinesListed { local_name, members, dialed_at, codes: self.unused() })
+        let preferences = own.and_then(|key| roster.preference_profile(key, key)).map(Box::new);
+        Ok(MachinesListed {
+            member_names: roster.member_names(own),
+            hub: roster.hub_name(own),
+            is_hub: own.is_some() && roster.hub() == own,
+            can_create_group: roster.hub().is_none() && members.is_empty(),
+            presets: roster
+                .authority
+                .as_ref()
+                .map(|a| a.preferences.presets.keys().cloned().collect())
+                .unwrap_or_default(),
+            local_name,
+            members,
+            dialed_at,
+            codes: self.unused(),
+            preferences,
+        })
     }
 
-    fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
-        let (key, told_at) = self.change(|roster| {
-            let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
-            let (key, told_at) = (entry.key, if local.off { Vec::new() } else { entry.dialed_at() });
-            roster.remove(key)?;
-            Ok((key, told_at))
-        })?;
-        self.tell_removed(key, told_at);
+    async fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
+        let roster = self.roster()?;
+        let key = roster.member(name).ok_or(NOT_A_MEMBER)?.0.key;
+        if roster.hub().is_none() {
+            self.change(|roster| {
+                if roster.hub().is_some() {
+                    return Err("The group changed. Retry removal.".into());
+                }
+                roster.remove(key)
+            })?;
+        } else {
+            self.administer(hub::Change::Remove { key }).await?;
+        }
         Ok(MachinesAnswer::Done)
     }
 
@@ -414,21 +457,38 @@ impl Machines {
             let value = change(&mut roster)?;
             roster.mark_removals()?;
             self.say_own(&mut roster)?;
+            if let Some(hub) = roster.hub()
+                && before.hub() == Some(hub)
+                && !roster.holds_exactly(&before.shared())
+                && files::read_key(&self.directory).map_err(said)?.is_some_and(|key| key.public() == hub)
+            {
+                let authority = roster.authority.as_mut().expect("the hub has an authority");
+                authority.revision = authority.revision.checked_add(1).ok_or("Group revision exhausted.")?;
+            }
             let changed = roster != before;
             if changed {
                 roster.check_stamps()?;
                 files::write_group(&self.directory, &roster).map_err(said)?;
+                if before.authority.as_ref().map(|a| &a.projects) != roster.authority.as_ref().map(|a| &a.projects) {
+                    self.apply_projects(&roster);
+                }
             }
+            // This also runs at startup. A stream never reopens the roster for a thread update.
+            *lock(&self.child_owners) = roster.child_owners();
             if roster.favorites != before.favorites {
                 self.list.send(ListChange::Favorites(roster.favorites.clone()));
             }
-            let revised = !roster.holds_exactly(&before.shared());
+            let revised =
+                roster.local_preferences != before.local_preferences || !roster.holds_exactly(&before.shared());
             let present = if revised { self.exchanges.revise() } else { self.exchanges.present() };
             let members = roster.member_keys();
-            let gone: Vec<PublicKey> = before.member_keys().into_iter().filter(|key| !members.contains(key)).collect();
+            let replaced = before.group_id().is_some() && before.group_id() != roster.group_id();
+            let gone: Vec<PublicKey> =
+                before.member_keys().into_iter().filter(|key| replaced || !members.contains(key)).collect();
             (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
+            self.catalogue.forget(&self.directory, key);
             if let Err(e) = self.configuration.forget_peer(key) {
                 eprintln!("lithiumd: could not forget library choices: {e}");
             }
@@ -526,8 +586,9 @@ impl Machines {
         read_handshake(&mut handshake, &third)?;
         let caller = remote(&handshake)?;
         let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
-        let answer = if self.grant(&psk, caller) { GRANTED } else { REFUSED };
-        noise::write_transport(&mut stream, &mut transport, &[answer]).await?;
+        let Some(name) = self.consume_code(&psk) else { return Ok(()) };
+        let peer = pairing::Partner { key: caller, naming: MemberName::Found(name), at: None, device: None };
+        self.introduce(&mut stream, &mut transport, peer, false, false).await.map_err(io::Error::other)?;
         stream.shutdown().await
     }
 
@@ -548,52 +609,46 @@ impl Machines {
         Ok(None)
     }
 
-    fn grant(&self, psk: &[u8; 32], caller: PublicKey) -> bool {
-        let code = {
-            let mut codes = lock(&self.codes);
-            codes.iter().position(|code| &code.psk == psk).map(|at| codes.remove(at))
-        };
-        let Some(Code { name, expires, .. }) = code else { return false };
-        // The code may have run out while the handshake that opened with it went on.
-        if expires <= SystemTime::now() {
-            return false;
-        }
-        // The code is used whatever comes of the change, which tells the clients so.
-        let kept = self.change(|roster| roster.join(caller, MemberName::Found(name), None).map_err(str::to_owned));
-        kept.map(|_| true).unwrap_or_else(|error| {
-            eprintln!("lithiumd: cannot keep the pairing another machine made: {error}");
-            false
-        })
+    fn consume_code(&self, psk: &[u8; 32]) -> Option<String> {
+        let mut codes = lock(&self.codes);
+        let at = codes.iter().position(|code| &code.psk == psk)?;
+        let code = codes.remove(at);
+        self.changed.send_replace(());
+        (code.expires > SystemTime::now()).then_some(code.name)
     }
-}
 
-async fn call(address: SocketAddr, own: &PrivateKey, psk: &[u8; 32]) -> Result<PublicKey, String> {
-    let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
-    let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
-    let mut handshake = noise::handshake(PAIRING, own, psk, true).map_err(failed)?;
-    stream.write_all(&[PAIRING]).await.map_err(failed)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-    let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
-        Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-            return Err(format!(
-                "the daemon at {address} took no pairing with that code: a code is good once, for five minutes"
-            ));
+    async fn call(
+        &self,
+        address: SocketAddr,
+        own: &PrivateKey,
+        psk: &[u8; 32],
+        name: String,
+        replace: bool,
+    ) -> Result<(), String> {
+        let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
+        let mut stream =
+            TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
+        let mut handshake = noise::handshake(PAIRING, own, psk, true).map_err(failed)?;
+        stream.write_all(&[PAIRING]).await.map_err(failed)?;
+        write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
+        let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
+            Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
+                return Err(format!(
+                    "the daemon at {address} took no pairing with that code: a code is good once, for five minutes"
+                ));
+            }
+            second => second.map_err(failed)?,
+        };
+        read_handshake(&mut handshake, &second).map_err(failed)?;
+        let target = remote(&handshake).map_err(failed)?;
+        if target == own.public() {
+            return Err(format!("the daemon at {address} is this machine's own"));
         }
-        second => second.map_err(failed)?,
-    };
-    read_handshake(&mut handshake, &second).map_err(failed)?;
-    let target = remote(&handshake).map_err(failed)?;
-    if target == own.public() {
-        return Err(format!("the daemon at {address} is this machine's own"));
-    }
-    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-    let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
-    match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
-        [GRANTED] => Ok(target),
-        [REFUSED] => Err(format!(
-            "the daemon at {address} refused the pairing: it could not keep this machine as a member of its group"
-        )),
-        _ => Err(failed(io::Error::new(io::ErrorKind::InvalidData, "its answer is not a pairing's"))),
+        write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
+        let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
+        let peer = pairing::Partner { key: target, naming: MemberName::Typed(name), at: Some(address), device: None };
+        self.introduce(&mut stream, &mut transport, peer, true, replace).await?;
+        Ok(())
     }
 }
 

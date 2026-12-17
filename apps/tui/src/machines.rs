@@ -2,7 +2,9 @@
 //! machines page.
 
 use crate::fit::printable_line;
-use lithium_client::data::{Availability, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
+use lithium_client::data::{
+    Availability, HubAction, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+};
 use lithium_client::link::Link;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
@@ -21,6 +23,16 @@ Join a group:
   --tailscale <device> [<name>] [--port <port>]
 
 Append --kind <kind> when pairing to set this machine's role first.
+
+Manage the group:
+  --hub                        Show the current hub
+  --create-group               Create a group with this machine as hub
+  --migrate [review]           Review an upgrade here, or apply the review
+  --migrate-via <hub>          Connect for migration without listening
+  --move-hub <name>            Transfer authority, or resume the move
+  --recover-hub --confirm      Replace a lost group from this machine
+  --join-replacement <name> <link>
+                               Leave the old group and join its replacement
 
 Manage machines:
   --list                       Show machines, connections and unused codes
@@ -89,6 +101,7 @@ pub fn answered(response: Response) -> Result<MachinesResponse, String> {
 /// What `lithium pair` asks, each as its arguments name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairCommand {
+    Hub(HubAction),
     Allow(String),
     Pair {
         name: String,
@@ -124,6 +137,7 @@ impl PairCommand {
 
     async fn ask(self, link: &mut Link) -> Response {
         match self {
+            Self::Hub(action) => link.hub(action).await,
             Self::Allow(name) => link.make_pairing_code(name).await,
             Self::Pair { name, address, code } => link.pair_machine(name, address, code).await,
             Self::List => link.list_machines().await,
@@ -237,6 +251,17 @@ pub fn command(args: &[&str]) -> Result<(PairCommand, Option<MachineKind>), Stri
 
 fn parse(args: &[&str]) -> Result<PairCommand, String> {
     match *args {
+        ["--hub"] => Ok(PairCommand::Hub(HubAction::Status)),
+        ["--create-group"] => Ok(PairCommand::Hub(HubAction::Create)),
+        ["--migrate"] => Ok(PairCommand::Hub(HubAction::Migrate { confirm: None })),
+        ["--migrate", review] => Ok(PairCommand::Hub(HubAction::Migrate { confirm: Some(review.into()) })),
+        ["--migrate-via", name] => Ok(PairCommand::Hub(HubAction::MigrateVia { name: name.into() })),
+        ["--move-hub", name] => Ok(PairCommand::Hub(HubAction::Move { name: name.into() })),
+        ["--recover-hub", "--confirm"] => Ok(PairCommand::Hub(HubAction::Recover)),
+        ["--join-replacement", name, link] => {
+            let (address, code) = read_pairing_link(link)?;
+            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), address, code }))
+        }
         ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
         ["--list"] => Ok(PairCommand::List),
         ["--forget", removed] => Ok(PairCommand::Forget(removed.to_owned())),
@@ -268,7 +293,7 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
         }
         [] => Err("choose a pairing action".to_owned()),
-        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on")] => {
+        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on" | "--migrate-via")] => {
             Err(format!("{action} requires a name. Try 'lithium pair {action} <name>'."))
         }
         ["--revoke"] => Err("--revoke requires a code number from 'lithium pair --list'".to_owned()),
@@ -373,6 +398,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
     }
     let answer = answered(command.clone().ask(&mut link).await)?;
     match (command, answer) {
+        (PairCommand::Hub(_), MachinesResponse::Hub(summary)) => Ok(summary),
         (PairCommand::Allow(name), MachinesResponse::Code { id, code, seconds, listening }) => {
             let (minutes, name) = (seconds / 60, printable_line(&name));
             let mut said =

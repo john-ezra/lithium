@@ -117,15 +117,19 @@ When an agent asks a question or needs approval, keep typing. Press `Tab` to rev
 
 ## Connect your machines
 
-Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Environments**. For the installer example above, choose these [roles](docs/TECHNICAL.md#what-a-machine-is-for) as you pair.
+If you paired machines before Lithium had a hub, [upgrade them together](docs/TECHNICAL.md#upgrading-a-group-without-a-hub).
 
-1. **Desktop.** Open this machine's details and set **Kind** to **Both**. It hosts the project, runs Codex, and can send work to the Mac. Check **Listening at** before continuing. Setup uses Tailscale by default where installed. Without it, [set a listening address](docs/TECHNICAL.md#how-a-machine-can-be-reached) on machines that accept connections, including the Mac.
+For a new group, choose a machine that usually stays on as the **hub**. It shares the list of machines, projects and thread titles. If it goes offline, you can still open threads and delegate work on reachable machines.
+
+Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Environments**. For the installer example above, choose these [roles](docs/TECHNICAL.md#what-a-machine-is-for).
+
+1. **Desktop.** Open this machine's details and set **Kind** to **Both** so it can run Codex and send work to the Mac. Check **Listening at**. Setup uses Tailscale by default where installed. Without it, [set a listening address](docs/TECHNICAL.md#how-a-machine-can-be-reached) on the desktop and Mac. Choose **Create a group** on the desktop to make it the hub.
 2. **Mac mini.** Choose **Join a group** and select the desktop under the same Tailscale account or [pair by code](docs/TECHNICAL.md#pairing-machines). Choose **Worker** to take delegated work. If no prompt appears, set **Kind** in the machine's details. Check that the Mac is listening too.
 3. **Laptop.** Join through the desktop and choose **Controller** to work from here while the other machines run the agents.
 
 Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first. Then, from the desktop, press `Alt+L`, then `A`, choose the Mac, and select its clone of the same repository. Lithium adds it as a [checkout](docs/TECHNICAL.md#where-a-project-lives).
 
-On the laptop, press `Alt+L` and open the desktop's project.
+On the laptop, press `Alt+L` and open the project. Its threads stay on the machines that run them. If you have checkouts on several machines set to **Both**, you can [choose where to start a new thread](docs/TECHNICAL.md#where-a-project-lives).
 
 ## More you can do
 
@@ -138,7 +142,7 @@ On the laptop, press `Alt+L` and open the desktop's project.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.
 - Connect [Linear](docs/TECHNICAL.md#linear) once for the group to manage issues and projects.
 - Schedule agents to run recurring tasks.
-- Share favorite models across machines.
+- Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.
 - [Update Lithium](docs/TECHNICAL.md#upgrading) and choose which reachable machines start Lithium at login, from any member of the group.
 
 See the [technical manual](docs/TECHNICAL.md) for configuration, command-line options, and building Lithium from source.

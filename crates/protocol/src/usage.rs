@@ -79,6 +79,18 @@ impl AddAssign for Cost {
 pub struct UsageReport {
     pub used: Vec<PeriodUsage>,
     pub threads: Vec<PeriodThreads>,
+    /// Only in the local daemon's reply. Never included in the two lists above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached: Vec<CachedUsage>,
+}
+
+/// Last confirmed by the owner, in milliseconds since the epoch. No confirmation means no figures yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedUsage {
+    pub machine: String,
+    pub confirmed: Option<u64>,
+    pub used: Vec<PeriodUsage>,
+    pub threads: Vec<PeriodThreads>,
 }
 
 /// How many threads of one provider were last used in one of the periods asked for. Each thread is counted once, so

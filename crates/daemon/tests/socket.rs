@@ -1099,6 +1099,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         place: Default::default(),
         titling: false,
         pull_request: None,
+        issue_keys: Vec::new(),
         tasks_running: 0,
         commands_running: 0,
         activity: Box::new(lithium_protocol::activity::ThreadActivity {

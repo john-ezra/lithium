@@ -934,8 +934,8 @@ impl Conversation {
         };
         let mut runs_on =
             format!("{} · {}", one_line(app, crate::accounts::provider_name(&task.agent)), one_line(app, &on));
-        if let Some(machine) = &task.machine {
-            runs_on = format!("{runs_on} · on {}", one_line(app, machine));
+        if let Some(machine) = self.children.remote_name(task) {
+            runs_on = format!("{runs_on} · on {}", one_line(app, &machine));
         }
         let ran = task.ran_for(self.now_ms()).map(|ran| format!(" · {}", elapsed(ran))).unwrap_or_default();
         card.standing.set_text(format!("{kind} · {state}{ran}"));
@@ -4393,6 +4393,7 @@ mod tests {
             id: 1,
             child: lithium_protocol::ThreadId(7),
             machine: None,
+            member: None,
             title: "Review the diff".to_owned(),
             agent: "test".to_owned(),
             selection: None,
@@ -4443,6 +4444,7 @@ mod tests {
             id,
             child: lithium_protocol::ThreadId(child),
             machine: None,
+            member: None,
             title: title.to_owned(),
             agent: "test".to_owned(),
             selection: None,
@@ -5120,6 +5122,7 @@ mod tests {
             id: 1,
             child: ThreadId(7),
             machine: None,
+            member: None,
             title: "Review the diff".to_owned(),
             agent: "test".to_owned(),
             selection: None,

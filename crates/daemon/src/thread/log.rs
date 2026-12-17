@@ -239,6 +239,7 @@ impl Log {
             || thread.place != summary.place
             || thread.titling != summary.titling
             || thread.pull_request_badge() != summary.pull_request
+            || matches!(event, ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. })
             || thread.tasks_running() != summary.tasks_running
             || thread.commands_running() != summary.commands_running
             || activity_changed()
@@ -271,6 +272,7 @@ impl Log {
         let used = Used { at: crate::projects::now(), provider: provider.to_owned(), counts };
         if self.journal.used(&used) {
             self.usage.add(used);
+            self.list.usage_changed();
             self.show(Shown::Usage(self.usage.by_model()));
         }
     }

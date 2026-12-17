@@ -27,7 +27,7 @@ use lithium_protocol::{
     ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
 };
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -95,7 +95,7 @@ struct Daemon {
     /// Each thread the app needs followed, by what is held of it and the current connection's stream of it.
     threads: HashMap<ThreadId, Followed>,
     /// The current connection's stream of the workspace.
-    workspace: Option<RequestId>,
+    workspace: Cell<Option<RequestId>>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
     schedules: Option<RequestId>,
     /// By the stream of each side chat that has yet to send its thread, its parent and the message it is sent first,
@@ -620,9 +620,32 @@ impl Daemons {
             revision: Revision::default(),
         };
         for machine in daemons.machines.all() {
-            daemons.follow_workspace(machine);
+            daemons.register(machine);
         }
         daemons
+    }
+
+    fn register(&mut self, machine: Machine) {
+        self.each.entry(machine).or_default();
+        if self.transport.get_mut().carries(machine) {
+            self.follow_workspace(machine);
+        }
+    }
+
+    /// A member known from the group whose workspace has never been requested.
+    pub fn dormant(&self, machine: Machine) -> bool {
+        machine != Machine::HERE
+            && self.each.contains_key(&machine)
+            && self.up(machine)
+            && !self.transport.borrow().carries(machine)
+    }
+
+    /// Request live workspace data without sending any other command.
+    pub fn connect(&self, machine: Machine) {
+        if self.dormant(machine) {
+            self.transport.borrow_mut().link(machine, &self.machines.name(machine));
+            self.follow_workspace(machine);
+        }
     }
 
     /// Whether the message was handed to the link, which it is not while the link is down.
@@ -632,6 +655,7 @@ impl Daemons {
 
     /// The id its reply or every answer to it carries, once handed to the link.
     fn sent(&self, machine: Machine, message: ClientMessage) -> Option<RequestId> {
+        self.connect(machine);
         let id = next_request();
         self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
     }
@@ -956,7 +980,8 @@ impl Daemons {
             followed.stream = None;
             followed.copy.is_some()
         });
-        (daemon.workspace, daemon.schedules) = (None, None);
+        daemon.workspace.set(None);
+        daemon.schedules = None;
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
         daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
         let mut unsent: Vec<(ThreadId, Vec<SubmittedMessage>)> = match ends {
@@ -1190,16 +1215,15 @@ impl Daemons {
         self.list.read().projects.get(&at).cloned()
     }
 
-    /// Whether any machine has a project besides the one it keeps threads without a project in. A checkout is none.
+    /// Include alternate checkouts even if the preferred machine is no longer in view.
     pub fn any_project(&self) -> bool {
-        let list = self.list.read();
-        let projects = list.projects.iter().filter(|(_, project)| !project.checkout);
-        projects.into_iter().any(|(at, project)| self.grouping.key_of(*at, &project.folder) != GroupKey::NoProject)
+        self.list.read().projects.iter().any(|(at, project)| {
+            self.machines.hosts_projects(at.machine)
+                && self.grouping.key_of(*at, &project.folder) != GroupKey::NoProject
+        })
     }
 
-    /// Where the new thread on `machine` could run instead: each machine that keeps the same repository as a project,
-    /// or, out of any project, each machine up that keeps threads without one; each with its folder there, `machine`'s
-    /// own among them if eligible, this machine first and the rest by name.
+    /// Eligible machines for a draft, with their own checkout, local first and then by name.
     pub fn run_on(&self, machine: Machine) -> Vec<FolderAt> {
         let folder = self.unsent.new_thread().folder.clone();
         if folder.is_empty() || self.unsent.new_thread().handoff.is_some() {
@@ -1214,24 +1238,25 @@ impl Daemons {
         };
         machines.retain(|other| other.machine != machine);
         machines.push(FolderAt { machine, folder });
-        machines.retain(|other| self.machines.hosts_projects(other.machine));
+        machines.retain(|other| {
+            self.machines.hosts_projects(other.machine) && (self.up(other.machine) || self.untried(other.machine))
+        });
         let name = |machine: Machine| self.machines.name(machine).to_lowercase();
         machines.sort_by_key(|at| (at.machine != Machine::HERE, name(at.machine)));
         machines
     }
 
-    /// The folder of each machine's project in the group of the one in `folder` on `machine`, the first of each by
-    /// where it is. A checkout is no project.
+    /// One folder per machine, preferring the project's chosen checkout where there are several.
     fn group_folders(&self, machine: Machine, folder: &str) -> Vec<FolderAt> {
         let list = self.list.read();
         let found = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
         let Some((&at, _)) = found else { return Vec::new() };
         let key = self.grouping.key_of(at, folder);
         let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
-            .filter(|(at, project)| !project.checkout && self.grouping.key_of(**at, &project.folder) == key)
+            .filter(|(at, project)| self.grouping.key_of(**at, &project.folder) == key)
             .map(|(at, project)| (*at, project))
             .collect();
-        members.sort_unstable_by_key(|(at, _)| *at);
+        members.sort_unstable_by_key(|(at, project)| (project.checkout, *at));
         let mut folders: Vec<FolderAt> = Vec::new();
         for (at, project) in members {
             if folders.iter().all(|listed| listed.machine != at.machine) {
@@ -1299,7 +1324,11 @@ impl Daemons {
     /// The new thread moves to `folder` on `machine`, keeping what was chosen of the agents its daemon runs.
     pub fn move_new(&mut self, machine: Machine, folder: String) {
         let offered = self.offered(machine);
-        let runs = |agent: &String| offered.as_ref().is_some_and(|offered| offered.agent_names.contains(agent));
+        // A cached folder says nothing about installed providers. Never discard a chosen model
+        // because the destination's first listing is still in flight.
+        let known = self.list.read().listed.contains(&machine);
+        let runs =
+            |agent: &String| !known || offered.as_ref().is_some_and(|offered| offered.agent_names.contains(agent));
         self.unsent.change_new(|new| new.moved(folder, runs));
     }
 

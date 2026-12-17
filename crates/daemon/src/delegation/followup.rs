@@ -69,6 +69,7 @@ fn task_of(
         id,
         child: thread.id(),
         machine: None,
+        member: None,
         title: from.title,
         agent,
         selection,

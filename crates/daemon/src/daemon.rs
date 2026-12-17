@@ -253,6 +253,7 @@ impl Daemon {
         let agents = Arc::new(agents);
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
+        machines.attach_projects(&projects, &git);
         let remembered = Remembered::open(&store, list.clone());
         let schedules = Schedules::open(store.schedules().to_owned())?;
         let syncing = Arc::default();
@@ -1124,13 +1125,20 @@ impl Daemon {
         self.not_loaded.clone()
     }
 
-    /// `starts` as [`lithium_protocol::request::Usage`] gives them.
-    pub(crate) async fn usage(self: &Arc<Self>, starts: Vec<u64>) -> Result<UsageReport, String> {
-        let (threads, store) = (self.threads(), self.store.clone());
+    /// `starts` as [`lithium_protocol::request::Usage`] gives them, or each hour for the catalogue.
+    pub(crate) async fn usage(self: &Arc<Self>, starts: Option<Vec<u64>>) -> Result<UsageReport, String> {
+        let daemon = self.clone();
         let adding = tokio::task::spawn_blocking(move || {
-            let mut reporting = Reporting::new(starts);
-            threads.iter().for_each(|thread| thread.add_usage(&mut reporting));
-            store.add_deleted_usage(&mut reporting).map(|()| reporting.report())
+            loop {
+                // Count a thread on exactly one side of a deletion, without holding a thread lock across a disk read.
+                let before = daemon.store.removals();
+                let mut reporting = starts.clone().map_or_else(Reporting::hourly, Reporting::new);
+                daemon.threads().iter().for_each(|thread| thread.add_usage(&mut reporting));
+                daemon.store.add_deleted_usage(&mut reporting)?;
+                if before == daemon.store.removals() {
+                    break Ok::<_, std::io::Error>(reporting.report());
+                }
+            }
         });
         let added = adding.await.unwrap_or_else(|error| Err(error.into()));
         added.map_err(|error| format!("cannot read what deleted threads used: {error}"))

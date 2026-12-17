@@ -125,6 +125,54 @@ async fn an_edited_merge_cannot_be_published_with_approval_of_an_earlier_draft()
 }
 
 #[tokio::test]
+async fn a_member_can_receive_a_selected_skill_that_the_hub_cannot_take() {
+    let (hub, source, address) = paired().await;
+    let reader = Daemon::new();
+    assert_eq!(reader.pair("hub", address, &hub.allow("reader").await).await, MachinesAnswer::Done);
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(source.machines.keep_listening(
+        vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
+        tokio::sync::mpsc::unbounded_channel().0,
+    ));
+    source.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Both }).await;
+    let hub_root = hub.create_library().await;
+    let origin = source.create_library().await;
+    let copy = reader.create_library().await;
+    for name in ["private", "review"] {
+        let skill = origin.join("skills").join(name);
+        fs::create_dir(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), name).unwrap();
+    }
+    source.share(SkillSelection::All).await;
+    source.sync("Mac mini").await;
+    reader.sync("hub").await;
+    let status = reader.configure(Configure::Status).await.peers.unwrap();
+    assert!(status.machines.iter().any(|m| m.available.iter().any(|name| name == "review")));
+    assert!(!copy.join("skills/review").exists());
+    reader.share(SkillSelection::Selected(["review".into()].into())).await;
+    let mut updates = reader.machines.follow();
+    running.spawn(reader.machines.keep_exchanging());
+    let skill = copy.join("skills/review/SKILL.md");
+    let mut receive = async |expected: &str| {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while fs::read_to_string(&skill).as_deref().ok() != Some(expected) {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    };
+    receive("review").await;
+    hub.share(SkillSelection::Selected(Default::default())).await;
+    fs::write(origin.join("skills/review/SKILL.md"), "revised").unwrap();
+    source.sync("Mac mini").await;
+    receive("revised").await;
+    running.shutdown().await;
+    assert!(!copy.join("skills/private").exists());
+    assert!(!hub_root.join("skills/review").exists());
+}
+
+#[tokio::test]
 async fn a_worker_forwards_accepted_versions_only_within_the_returning_members_selection() {
     let (worker, editor, address) = paired().await;
     let serving = tokio::spawn(worker.machines.keep_listening(

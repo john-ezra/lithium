@@ -20,7 +20,7 @@ pub(super) const ALLOWED: &str = "allowed.json";
 
 const VERSION: u32 = 1;
 // An earlier daemon would silently drop removal evidence on its next write.
-const GROUP_VERSION: u32 = 2;
+const GROUP_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -44,7 +44,7 @@ struct GroupFile {
 }
 
 /// `None` if it is not there; an error if it is of another format or version.
-fn read<T: DeserializeOwned>(directory: &Path, name: &str, format: &str) -> io::Result<Option<T>> {
+pub(super) fn read<T: DeserializeOwned>(directory: &Path, name: &str, format: &str) -> io::Result<Option<T>> {
     let Some((version, text)) = read_text(directory, name, format)? else { return Ok(None) };
     if version != VERSION {
         return Err(unreadable(
@@ -89,14 +89,18 @@ pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
     let Some((version, text)) = read_text(directory, GROUP, "lithium-group")? else {
         return read_before(directory);
     };
-    if !matches!(version, VERSION | GROUP_VERSION) {
+    if !matches!(version, VERSION | 2 | GROUP_VERSION) {
         return Err(unreadable(GROUP, format!("has unsupported group version {version}")));
     }
     decode::<GroupFile>(&text).map(|file| file.roster).map_err(|error| unreadable(GROUP, format!("is {error}")))
 }
 
 pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
-    let file = GroupFile { format: "lithium-group".to_owned(), version: GROUP_VERSION, roster: roster.clone() };
+    let file = GroupFile {
+        format: "lithium-group".to_owned(),
+        version: if roster.authority.is_some() { GROUP_VERSION } else { 2 },
+        roster: roster.clone(),
+    };
     crate::store::replace(&directory.join(GROUP), &encode(&file))
 }
 
@@ -206,7 +210,7 @@ fn read_before(directory: &Path) -> io::Result<Roster> {
     Ok(roster)
 }
 
-fn hex(bytes: &[u8; 32]) -> String {
+pub(super) fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

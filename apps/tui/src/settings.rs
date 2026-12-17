@@ -11,7 +11,7 @@ use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{LANE, Room};
-use crate::home::Moves;
+use crate::home::Preferences;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
@@ -23,6 +23,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     Account, AccountChange, Availability, DefaultModel, Defaults, Member, Project, RuntimeMode, Writer,
 };
+use lithium_client::data::{Preference, PreferenceAction, Profile};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
@@ -107,6 +108,8 @@ impl Section {
         match self {
             Section::General => &[
                 "theme",
+                "presets",
+                "shared preferences",
                 "colors",
                 "appearance",
                 "omarchy",
@@ -203,11 +206,15 @@ pub enum Act {
     Theme(theme::ThemeChoice),
     Notify(notify::Mode),
     Visibility(Visibility),
+    EditGroup(bool),
+    FollowPreset(Option<usize>),
+    ResetPreference(Preference),
     LoadedSkills(bool),
     Manage(Manage),
     Configure(ConfigAction),
     Readable(bool),
     EveryProject(bool),
+    Connect(Machine),
     Provider(Machine, usize),
     RefreshProviders(Machine),
     Accounts,
@@ -216,8 +223,7 @@ pub enum Act {
     AgentsStartFast(bool),
     Project(ProjectAt),
     Setup(ProjectAt),
-    /// Shows where the home of the project could be: the project itself, or, of checkouts whose project no machine is
-    /// seen to keep, the first of them.
+    /// Choose the preferred checkout for new threads.
     Home(ProjectAt),
     /// Chosen only once its question is answered.
     Remove(ProjectAt),
@@ -230,11 +236,35 @@ pub enum Act {
 }
 
 impl Act {
+    fn preference(self, group_defaults: bool, presets: &[String]) -> Option<PreferenceAction> {
+        let (key, value) = match self {
+            Act::FollowPreset(index) => {
+                let name = match index {
+                    Some(i) => Some(presets.get(i)?.clone()),
+                    None => None,
+                };
+                return Some(PreferenceAction::Follow { name });
+            }
+            Act::Visibility(value) => (Preference::ToolCalls, Some(value.word())),
+            Act::LoadedSkills(show) => (Preference::LoadedSkills, Some(if show { "show" } else { "hide" })),
+            Act::Readable(lane) => (Preference::ThreadWidth, Some(if lane { "readable" } else { "full" })),
+            Act::EveryProject(all) => (Preference::Projects, Some(if all { "all" } else { "active" })),
+            Act::ResetPreference(key) => (key, None),
+            _ => return None,
+        };
+        Some(match (group_defaults, value) {
+            (true, Some(value)) => PreferenceAction::Group { key, value: value.into() },
+            _ => PreferenceAction::Local { key, value: value.map(str::to_owned) },
+        })
+    }
+
     fn does(self) -> &'static str {
         match self {
             Act::Theme(_)
             | Act::Notify(_)
             | Act::Visibility(_)
+            | Act::EditGroup(_)
+            | Act::FollowPreset(_)
             | Act::Configure(_)
             | Act::Manage(_)
             | Act::LoadedSkills(_)
@@ -242,6 +272,8 @@ impl Act {
             | Act::EveryProject(_)
             | Act::Mode(_)
             | Act::AgentsStartFast(_) => "choose",
+            Act::ResetPreference(_) => "reset",
+            Act::Connect(_) => "connect",
             Act::Provider(..) => "toggle",
             Act::RefreshProviders(_) => "refresh",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
@@ -267,6 +299,8 @@ pub struct SettingsValues {
     pub themes: Vec<theme::ThemeChoice>,
     pub notify: notify::Mode,
     pub visibility: Visibility,
+    pub preferences: Option<Box<Profile>>,
+    pub presets: Vec<String>,
     pub loaded_skills: bool,
     pub readable: bool,
     pub every_project: bool,
@@ -275,8 +309,6 @@ pub struct SettingsValues {
     pub mode: RuntimeMode,
     pub agents_start_fast: bool,
     pub projects: Vec<ProjectHeld>,
-    /// Some machine of the group is not reachable, or has not listed its projects, so one may keep a project unseen.
-    pub unreached: bool,
 }
 
 fn availability(member: &Member) -> Result<Availability, &'static str> {
@@ -293,17 +325,19 @@ pub struct ProviderHost {
     pub machine: Machine,
     pub name: String,
     pub controller: bool,
+    pub dormant: bool,
+    pub up: bool,
     pub accounts: Option<Vec<Account>>,
 }
 
-/// A project as its settings show it: once, by its home, with its checkouts beside it.
+/// The preferred checkout or an available alternative, with the others beside it.
 pub struct ProjectHeld {
     /// As the list names it.
     pub name: String,
-    /// `None` for checkouts with no project to be seen, which have nothing to set.
+    /// None if no checkout can run new conversations.
     pub home: Option<(ProjectAt, Project)>,
     pub checkouts: Vec<CheckoutHeld>,
-    /// Where its home could be, the machine that is its home among them. Empty where there is nothing to choose.
+    /// An empty list means there is no choice to make.
     pub homes: Vec<HomeOffered>,
 }
 
@@ -314,13 +348,13 @@ impl ProjectHeld {
     }
 }
 
-/// A machine that is sat at and holds the project's repository, which its home could be.
+/// A checkout that can be preferred.
 pub struct HomeOffered {
     pub at: ProjectAt,
     pub machine: String,
     /// Its folder, and the project it keeps of its own there.
     pub said: String,
-    /// It is the home of the project the settings are of.
+    /// Selected as the preferred checkout.
     pub is_home: bool,
     /// Why it cannot be chosen now.
     pub refused: Option<String>,
@@ -344,6 +378,11 @@ enum Line {
     Choice { mark: Mark, name: String, said: String, chosen: bool },
 }
 
+enum PendingProject {
+    Defaults(ProjectAt),
+    Removal(Asking),
+}
+
 struct Asking {
     act: Act,
     choice: Confirm,
@@ -361,7 +400,7 @@ pub struct Settings {
     page: Option<Section>,
     at: Section,
     cursor: Option<Act>,
-    /// The project whose home is being chosen, by what [`Act::Home`] names it, in place of the projects' rows.
+    /// The project whose preferred checkout is being chosen.
     homing: Option<ProjectAt>,
     asking: Option<Asking>,
     /// What the notice says while no question is asked, until the next key.
@@ -376,8 +415,11 @@ pub struct Settings {
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
     provider_requests: Vec<(Ticket, Act)>,
+    pending_project: Option<(PendingProject, Machine)>,
+    group_defaults: bool,
+    preference_request: Option<Ticket>,
     refreshed: HashMap<Machine, Result<(), String>>,
-    moves: Moves,
+    preferences: Preferences,
 }
 
 impl Settings {
@@ -412,14 +454,18 @@ impl Settings {
             from_list: false,
             removals: Vec::new(),
             provider_requests: Vec::new(),
+            pending_project: None,
+            group_defaults: false,
+            preference_request: None,
             refreshed: Default::default(),
-            moves: Moves::default(),
+            preferences: Preferences::default(),
         }
     }
 
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
         self.refreshed.clear();
+        self.pending_project = None;
         self.configuration = AgentSettings::default();
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
         self.said = None;
@@ -428,6 +474,7 @@ impl Settings {
 
     pub fn enter(&mut self, section: Section) -> Option<SettingsChoice> {
         self.at = section;
+        self.group_defaults = false;
         if let Some(apart) = section.apart() {
             return Some(SettingsChoice::Show(apart));
         }
@@ -476,6 +523,7 @@ impl Settings {
             return None;
         }
         self.said = None;
+        self.pending_project = None;
         if self.configuration.input.is_some() {
             return self.configuration.typed(key, back);
         }
@@ -550,7 +598,7 @@ impl Settings {
                                 }
                                 let label = match act {
                                     Act::Manage(_) => "Install",
-                                    Act::MakeHome { .. } => "Make home",
+                                    Act::MakeHome { .. } => "Prefer",
                                     Act::Configure(_) => "Delete",
                                     _ => "Remove",
                                 };
@@ -609,9 +657,9 @@ impl Settings {
         let asking = self.asking.as_ref().map(|asking| asking.act);
         let asked = asking.and_then(|act| match act {
             Act::Manage(action) => self.updates.question(app, action, inside),
-            Act::Remove(project) => list.removal_asked(app, project, inside),
+            Act::Remove(project) if list.has_listed(project.machine) => list.removal_asked(app, project, inside),
             Act::Configure(ConfigAction::Delete(item)) => self.configuration.deletion_question(app, item, inside),
-            Act::MakeHome { of, to } => list.home_asked(app, of, to, inside, held.unreached),
+            Act::MakeHome { of, to } => list.home_asked(app, of, to, inside),
             _ => None,
         });
         // A blank row sets the question apart from the rows above it.
@@ -656,7 +704,7 @@ impl Settings {
                 _ => None,
             })
             .collect();
-        // A home that moved names its project's row otherwise than before, which the cursor stays on.
+        // A preference change must keep the cursor on the same project.
         if let Some(Mark::Act(Act::Home(was))) = self.mark().filter(|mark| !self.marks.contains(mark)) {
             let of_it = held.projects.iter().find(|project| project.homes.iter().any(|offered| offered.at == was));
             if let Some(now) = of_it.and_then(ProjectHeld::chosen_by) {
@@ -677,7 +725,7 @@ impl Settings {
             self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
         let title = match self.page {
             None => "Settings".to_owned(),
-            Some(_) if homing.is_some() => format!("Home of {}", homing.map_or("", |held| &held.name)),
+            Some(_) if homing.is_some() => format!("Preferred machine for {}", homing.map_or("", |held| &held.name)),
             Some(Section::Configuration) => self.configuration.title(app),
             Some(section) => match &held.machine {
                 Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
@@ -759,34 +807,102 @@ impl Settings {
                 lines.extend(
                     modes.map(|mode| choice(Act::Notify(mode), mode.label(), String::new(), held.notify == mode)),
                 );
-                lines.push(Line::Heading("Tool calls in chat".to_owned()));
+                let profile = held.preferences.as_deref();
+                if let Some(profile) = profile {
+                    lines.push(Line::Heading("Shared preferences".into()));
+                    let preset = profile.preset.as_ref().map(|(name, _)| format!("Follows {}", one_line(app, name)));
+                    lines.push(choice(
+                        Act::EditGroup(false),
+                        "This machine",
+                        preset.unwrap_or_else(|| "Overrides".into()),
+                        !self.group_defaults,
+                    ));
+                    lines.push(choice(
+                        Act::EditGroup(true),
+                        "Group defaults",
+                        "Applies wherever inherited".into(),
+                        self.group_defaults,
+                    ));
+                    if !self.group_defaults && !held.presets.is_empty() {
+                        lines.push(Line::Heading("Preset for this machine".into()));
+                        lines.push(Line::Said("Follow preset changes and keep this machine's overrides.".into()));
+                        lines.push(choice(
+                            Act::FollowPreset(None),
+                            "No preset",
+                            "Use group defaults".into(),
+                            profile.preset.is_none(),
+                        ));
+                        lines.extend(held.presets.iter().enumerate().map(|(index, name)| {
+                            let chosen = profile.preset.as_ref().is_some_and(|(current, _)| current == name);
+                            choice(Act::FollowPreset(Some(index)), &one_line(app, name), String::new(), chosen)
+                        }));
+                    }
+                    lines.push(Line::Said("Manage presets with lithium preferences --help".into()));
+                }
+                let defaults = profile.filter(|_| self.group_defaults).map(|p| p.group).unwrap_or_default();
+                let heading = |lines: &mut Vec<Line>, title: &str, key| {
+                    let Some(profile) = profile.filter(|_| !self.group_defaults) else {
+                        lines.push(Line::Heading(title.into()));
+                        return;
+                    };
+                    lines.push(Line::Heading(format!("{title} · {}", one_line(app, &profile.source(key)))));
+                    if profile.overrides.get(key).is_some() {
+                        lines.push(choice(
+                            Act::ResetPreference(key),
+                            "Use inherited value",
+                            "Remove override".into(),
+                            false,
+                        ));
+                    }
+                };
+                heading(&mut lines, "Tool calls in chat", Preference::ToolCalls);
                 lines.push(Line::Said("Hide the commands, edits, and searches agents run.".to_owned()));
                 lines.push(Line::Said("Approvals, questions, and errors always show.".to_owned()));
                 lines.extend(Visibility::ALL.into_iter().map(|shown| {
-                    let said = match shown {
-                        Visibility::ShowAll => "The default",
-                        Visibility::HideSuccessful => "Keeps failures",
-                        Visibility::HideAll => "",
-                        Visibility::Zen => "Shows only final answers",
+                    let (name, said) = match shown {
+                        Visibility::ShowAll => ("Show all", "The default"),
+                        Visibility::HideSuccessful => ("Hide successful", "Keeps failures"),
+                        Visibility::HideAll => ("Hide all", ""),
+                        Visibility::Zen => ("Zen", "Shows only final answers"),
                     };
-                    choice(Act::Visibility(shown), shown.label(), said.to_owned(), held.visibility == shown)
+                    choice(
+                        Act::Visibility(shown),
+                        name,
+                        said.to_owned(),
+                        defaults.tool_calls.unwrap_or(held.visibility) == shown,
+                    )
                 }));
-                lines.push(Line::Heading("Skills in thread details".to_owned()));
+                heading(&mut lines, "Skills in thread details", Preference::LoadedSkills);
                 lines.push(Line::Said("Lists skills the agent opened through tool calls.".to_owned()));
                 let skills = [(true, "Show loaded skills", "The default"), (false, "Hide loaded skills", "")];
                 lines.extend(skills.map(|(show, name, said)| {
-                    choice(Act::LoadedSkills(show), name, said.to_owned(), held.loaded_skills == show)
+                    choice(
+                        Act::LoadedSkills(show),
+                        name,
+                        said.to_owned(),
+                        defaults.loaded_skills.unwrap_or(held.loaded_skills) == show,
+                    )
                 }));
-                lines.push(Line::Heading("Thread width".to_owned()));
+                heading(&mut lines, "Thread width", Preference::ThreadWidth);
                 let lane = format!("{LANE} columns. The default");
                 let widths = [(true, "Readable line length", lane), (false, "Full width", "The whole pane".to_owned())];
                 lines.extend(widths.map(|(readable, name, said)| {
-                    choice(Act::Readable(readable), name, said, held.readable == readable)
+                    choice(
+                        Act::Readable(readable),
+                        name,
+                        said,
+                        defaults.readable_line_length.unwrap_or(held.readable) == readable,
+                    )
                 }));
-                lines.push(Line::Heading("Projects in the list".to_owned()));
+                heading(&mut lines, "Projects in the list", Preference::Projects);
                 let listings = [(false, "With active threads", "The default"), (true, "Every project", "")];
                 lines.extend(listings.map(|(every, name, said)| {
-                    choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
+                    choice(
+                        Act::EveryProject(every),
+                        name,
+                        said.to_owned(),
+                        defaults.every_project.unwrap_or(held.every_project) == every,
+                    )
                 }));
             }
             Some(Section::Configuration) => {
@@ -808,7 +924,11 @@ impl Settings {
                         continue;
                     }
                     let Some(accounts) = &host.accounts else {
-                        lines.push(Line::Said("Machine unavailable".to_owned()));
+                        lines.push(if host.dormant {
+                            choice(Act::Connect(host.machine), "Load providers", String::new(), false)
+                        } else {
+                            Line::Said(if host.up { "Connecting…" } else { "Machine unavailable" }.to_owned())
+                        });
                         continue;
                     };
                     for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
@@ -863,8 +983,8 @@ impl Settings {
                 let Some((of, project)) = chosen.and_then(|project| Some((project.chosen_by()?, project))) else {
                     return lines;
                 };
-                lines.push(Line::Said("The home keeps the project's name, defaults, and actions.".to_owned()));
-                lines.push(Line::Said("Its new threads start there, and every other folder is a checkout.".to_owned()));
+                lines.push(Line::Said("New threads start here when this machine is available.".to_owned()));
+                lines.push(Line::Said("Other checkouts keep their own files, branches and threads.".to_owned()));
                 lines.push(Line::Said(String::new()));
                 lines.extend(project.homes.iter().map(|offered| {
                     let act = Act::MakeHome { of, to: offered.at };
@@ -889,17 +1009,20 @@ impl Settings {
                         let on: Vec<&str> =
                             homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
                         let said = match on[..] {
-                            [] => "No machine keeps it".to_owned(),
+                            [] => "Choose a checkout".to_owned(),
                             _ => on.join(", "),
                         };
-                        lines.push(choice(Act::Home(of), "Home", said, false));
-                    }
-                    if let Some((at, _)) = home {
-                        let removes = "Deletes its entry and its threads, not its files".to_owned();
-                        lines.push(choice(Act::Remove(*at), "Remove project", removes, false));
+                        lines.push(choice(Act::Home(of), "Preferred machine", said, false));
                     }
                     lines.extend(checkouts.iter().map(|CheckoutHeld { at, machine, folder }| {
-                        choice(Act::Remove(*at), &format!("Checkout on {machine}"), folder.clone(), false)
+                        let label = if home.as_ref().is_none_or(|(first, _)| first != at) {
+                            format!("Checkout on {machine}")
+                        } else if at.machine == Machine::HERE {
+                            "Remove project here".to_owned()
+                        } else {
+                            format!("Remove checkout on {machine}")
+                        };
+                        choice(Act::Remove(*at), &label, folder.clone(), false)
                     }));
                 }
             }
@@ -959,7 +1082,32 @@ impl Dialog for Settings {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match Settings::key(self, app, key, back) {
+        let choice = Settings::key(self, app, key, back);
+        if let Some(Act::Remove(project)) = self.asking.as_ref().map(|asking| asking.act)
+            && !around.list().has_listed(project.machine)
+            && let Some(asking) = self.asking.take()
+        {
+            around.daemons().connect(project.machine);
+            self.pending_project = Some((PendingProject::Removal(asking), project.machine));
+            self.tell("Checking with the machine…");
+            return DialogOutcome::Took;
+        }
+        if let Some(SettingsChoice::Act(act)) = &choice
+            && let Some(group) = around.daemons().machines_listed().filter(|group| group.preferences.is_some())
+            && let Some(action) = act.preference(self.group_defaults, &group.presets)
+        {
+            if self.preference_request.is_none() {
+                let ticket = around.daemons().preferences(None, action);
+                around.hear(ticket);
+                self.preference_request = Some(ticket);
+            }
+            return DialogOutcome::Took;
+        }
+        match choice {
+            Some(SettingsChoice::Act(Act::EditGroup(group))) => {
+                self.group_defaults = group;
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(act @ (Act::Provider(machine, _) | Act::RefreshProviders(machine)))) => {
                 if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
                     self.provider_action(machine, act, around);
@@ -1001,6 +1149,11 @@ impl Dialog for Settings {
 }
 
 impl Settings {
+    pub fn wait_for_defaults(&mut self, project: ProjectAt, machine: Machine) {
+        self.pending_project = Some((PendingProject::Defaults(project), machine));
+        self.tell("Connecting…");
+    }
+
     fn provider_pending(&self, act: Act) -> bool {
         self.provider_requests.iter().any(|(_, pending)| *pending == act)
     }
@@ -1039,16 +1192,13 @@ impl Settings {
         }
     }
 
-    /// The question answered, the choice is made of the list as it now stands, and the projects show again.
     fn make_home(&mut self, of: ProjectAt, to: ProjectAt, around: &mut dyn DialogSurroundings) {
-        let Some(plan) = around.list().home_plan(of, to) else { return };
-        (self.homing, self.cursor) = (None, Some(Act::Home(of)));
-        let machines = around.daemons().machines();
-        if let Some(down) = plan.machines().find(|machine| !around.up(*machine)) {
-            return self.tell(&format!("Not chosen: {} is not reachable.", machines.name(down)));
+        if !around.list().can_prefer(of, to) {
+            return self.tell("This checkout is no longer available.");
         }
-        if let Some(said) = self.moves.begin(plan, &|machine| machines.name(machine), around) {
-            self.tell(&said);
+        (self.homing, self.cursor) = (None, Some(Act::Home(of)));
+        if let Err(why) = self.preferences.choose(to, around) {
+            self.tell(why);
         }
     }
 }
@@ -1079,17 +1229,39 @@ impl Feature for Settings {
             self.updates.follow_group(cx);
         } else if self.page == Some(Section::Configuration) {
             self.configuration.follow_group(cx);
+            cx.daemons().connect(self.configuration.machine());
         }
-        let on = cx.model().on();
-        let writer = cx.model().offered(on).and_then(|offered| Some(offered.writer?.writer.agent));
-        let list = cx.daemons().thread_list().read();
-        let defaults = list.projects.iter().filter_map(|(at, project)| {
-            let agent = project.defaults.model.as_ref()?.agent.clone();
-            Some((at.machine, agent))
-        });
-        let named: Vec<(Machine, String)> = writer.map(|agent| (on, agent)).into_iter().chain(defaults).collect();
-        for (machine, agent) in named {
-            cx.daemons().ask_models(machine, agent);
+        if let Some((pending, machine)) = self.pending_project.take() {
+            let listed = cx.daemons().thread_list().read().listed.contains(&machine);
+            if !listed && cx.model().up(machine) && cx.daemons().machines().has(machine) {
+                self.pending_project = Some((pending, machine));
+            } else {
+                self.said = None;
+                // Defaults may use another checkout's providers. A removal must stay on its owner.
+                match pending {
+                    PendingProject::Defaults(project) => cx.queue(Ask::ChooseDefaults(project)),
+                    PendingProject::Removal(mut asking) if listed => {
+                        asking.choice.reset();
+                        self.asking = Some(asking);
+                    }
+                    PendingProject::Removal(_) => self.tell("Machine unavailable. Nothing was removed."),
+                }
+            }
+        }
+        if self.page == Some(Section::Providers) {
+            let on = cx.model().on();
+            if let Some(writer) = cx.model().offered(on).and_then(|offered| offered.writer) {
+                cx.daemons().ask_models(on, writer.writer.agent);
+            }
+        } else if self.page == Some(Section::Projects) {
+            let list = cx.daemons().thread_list().read();
+            for (at, project) in &list.projects {
+                if list.listed.contains(&at.machine)
+                    && let Some(model) = &project.defaults.model
+                {
+                    cx.daemons().ask_models(at.machine, model.agent.clone());
+                }
+            }
         }
         false
     }
@@ -1119,6 +1291,17 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if self.preference_request == Some(ticket) {
+            self.preference_request = None;
+            match answer {
+                Answer::Response(Response::Machines(
+                    lithium_client::response::machines::MachinesResponse::Preferences(_),
+                )) => {}
+                Answer::Response(Response::Refused(why)) => self.tell(&shown_reason(app, &why)),
+                _ => self.tell("Connection lost. Check the preference when the machine reconnects."),
+            }
+            return;
+        }
         if let Some(at) = self.provider_requests.iter().position(|(asked, _)| *asked == ticket) {
             let (_, act) = self.provider_requests.remove(at);
             if let Act::RefreshProviders(_) = act {
@@ -1153,9 +1336,7 @@ impl Feature for Settings {
             return;
         }
         let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {
-            let machines = cx.daemons().machines();
-            let ended = self.moves.heard(app, ticket, answer, &|machine| machines.name(machine), cx);
-            if let Some(said) = ended.flatten() {
+            if let Some(said) = self.preferences.heard(app, ticket, answer) {
                 cx.queue(Ask::Say(SaidIn::Settings, said));
             }
             return;
@@ -1179,7 +1360,7 @@ impl Feature for Settings {
 mod tests {
     use crate::testing::*;
     use lithium_client::machine::{Linked, Machine};
-    use lithium_protocol::request::{self, CarriedProject};
+    use lithium_protocol::request::{self, ProjectChange};
     use lithium_protocol::{
         ClientMessage, Defaults, Project, ProjectAction, ProjectRepository, RuntimeMode, ThreadState, WorkspaceUpdate,
     };
@@ -1224,11 +1405,54 @@ mod tests {
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: empty.id })]);
     }
 
-    /// A home moved with less than the project's whole record would look right and start its threads otherwise than
-    /// its user set. And the folder moved from stops being the project only once the machine chosen has answered that
-    /// it keeps the record, so that a choice that fails there changes nothing.
+    /// Confirming a cached checkout could delete threads its owner created since the catalogue update.
     #[test]
-    fn a_home_chosen_takes_the_projects_whole_record_and_only_then_is_the_folder_left_made_a_checkout() {
+    fn removing_a_cached_checkout_needs_confirmation_against_the_owners_current_threads() {
+        use lithium_protocol::{CachedListing, GroupUpdate};
+
+        let (app, machines, sent) = among(100, 34, thread_page(earlier()), &["mini"], |_| Machine::HERE);
+        let machine = machines.named("mini").unwrap();
+        let remote = project("/work/atlas");
+        let listing = CachedListing {
+            machine: "mini".into(),
+            confirmed: 1,
+            projects: vec![remote.clone()],
+            repositories: Vec::new(),
+            scratch: None,
+            threads: Vec::new(),
+        };
+        app.proxy().send(GroupUpdate::Catalogue { listings: vec![listing] }).unwrap();
+        settled(&app);
+        let removals = || {
+            sent.borrow()
+                .iter()
+                .filter_map(|(on, message)| match message {
+                    ClientMessage::RemoveProject(asked) => Some((*on, asked.project)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        in_settings(&app, &["Projects", "Remove checkout on mini"]);
+        app.press("right");
+        app.press("enter");
+        assert!(removals().is_empty());
+
+        let latest = WholeList {
+            projects: vec![remote.clone()],
+            threads: vec![summary(2, &remote.folder, "New work", ThreadState::Idle)],
+            ..Default::default()
+        };
+        app.proxy().send(FromMachine { machine, said: latest }).unwrap();
+        settled(&app);
+        app.press("right");
+        app.press("enter");
+        assert_eq!(removals(), [(machine, remote.id)]);
+    }
+
+    /// A stale client must never replace new project settings while it changes a preference.
+    #[test]
+    fn choosing_a_preferred_checkout_sends_only_the_target_to_the_local_daemon() {
         let (app, machines, sent) =
             among_linked(100, 34, thread_page(earlier()), vec![Linked::both("mini")], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
@@ -1265,39 +1489,24 @@ mod tests {
             let projects = vec![ProjectRepository { project: project_of(folder), repository }];
             app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
         }
-        let choose_mini = || {
-            for name in ["Home", "mini"] {
-                mark(&app, name);
-                app.press("enter");
-            }
-            let asked = settled(&app);
-            app.press("right");
-            app.press("enter");
-            asked
-        };
-        let moves = || {
-            let moves = |(_, sent): &&(Machine, ClientMessage)| {
-                matches!(sent, ClientMessage::MakeProjectHome(_) | ClientMessage::MakeProjectCheckout(_))
-            };
-            sent.borrow().iter().filter(moves).cloned().collect::<Vec<_>>()
-        };
-
-        in_settings(&app, &["Projects"]);
-        let asked = choose_mini();
-        app.proxy().send(FromMachine { machine: mini, said: refusing("the disk is full") }).unwrap();
-        let refused = (settled(&app), moves());
-        choose_mini();
-        let home = replying(|asked| matches!(asked, ClientMessage::MakeProjectHome(_)), Ok(()));
-        app.proxy().send(FromMachine { machine: mini, said: home }).unwrap();
+        in_settings(&app, &["Projects", "Preferred machine", "mini"]);
+        app.press("right");
+        app.press("enter");
         settled(&app);
 
-        let carried = CarriedProject { title: "Atlas".to_owned(), defaults, actions: vec![setup] };
-        let made = request::MakeProjectHome { project: project_of(there), carried: Some(carried) };
-        let made = (mini, ClientMessage::MakeProjectHome(made));
-        assert!(asked.contains("Make mini the home of “Atlas”?") && asked.contains("atlas of its own"), "{asked}");
-        assert!(refused.0.contains("nothing was changed"), "{}", refused.0);
-        assert_eq!(refused.1, std::slice::from_ref(&made));
-        let left = request::MakeProjectCheckout { project: project_of(here) };
-        assert_eq!(moves(), [made.clone(), made, (Machine::HERE, ClientMessage::MakeProjectCheckout(left))]);
+        let expected = request::EditProject {
+            machine: Some("mini".to_owned()),
+            project: project_of(there),
+            change: ProjectChange::Prefer,
+        };
+        let edits: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter_map(|(machine, message)| match message {
+                ClientMessage::EditProject(edit) => Some((*machine, edit.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edits, [(Machine::HERE, expected)]);
     }
 }

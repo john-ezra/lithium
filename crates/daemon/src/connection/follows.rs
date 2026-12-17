@@ -56,14 +56,15 @@ impl Source<TerminalEvent, ()> for Option<Feed> {
 /// What the workspace's stream says: the workspace as it stands, then each of its changes, numbered by the workspace's
 /// count. A connection that falls behind is sent it whole again.
 pub(super) struct WorkspaceFeed {
+    linked: bool,
     daemon: Arc<Daemon>,
     /// `None` until the workspace is next read whole.
     changes: Option<ListChanges>,
 }
 
 impl WorkspaceFeed {
-    pub(super) fn of(daemon: Arc<Daemon>) -> Self {
-        Self { daemon, changes: None }
+    pub(super) fn of(daemon: Arc<Daemon>, linked: bool) -> Self {
+        Self { daemon, linked, changes: None }
     }
 }
 
@@ -71,7 +72,12 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
     async fn next(&mut self) -> Streamed<(u64, WorkspaceUpdate), ()> {
         loop {
             let Some(changes) = &mut self.changes else {
-                let (at, workspace, changes) = whole(&self.daemon).await;
+                let (at, mut workspace, changes) = whole(&self.daemon).await;
+                if self.linked {
+                    for thread in &mut workspace.threads {
+                        self.daemon.machines.linked_summary(thread);
+                    }
+                }
                 self.changes = Some(changes);
                 // After `whole`, so its Git check for scratch never waits behind reading every folder's head.
                 self.daemon.read_heads();
@@ -80,7 +86,14 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
                 return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
             };
             match changes.numbered().await {
-                Ok((number, change)) => return Streamed::Item((number, update(&self.daemon, change))),
+                Ok((number, mut change)) => {
+                    if self.linked
+                        && let ListChange::Listed(thread) = &mut change
+                    {
+                        self.daemon.machines.linked_summary(thread);
+                    }
+                    return Streamed::Item((number, update(&self.daemon, change)));
+                }
                 Err(RecvError::Lagged(_)) => self.changes = None,
                 Err(RecvError::Closed) => return Streamed::End(Ended::Failed(stopping())),
             }
@@ -144,6 +157,7 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
 pub(super) struct GroupFeed {
     daemon: Arc<Daemon>,
     machines: watch::Receiver<()>,
+    catalogue: watch::Receiver<()>,
     reachability: watch::Receiver<Standing>,
 }
 
@@ -153,7 +167,8 @@ impl GroupFeed {
         let mut reachability = daemon.machines.follow_reachability();
         machines.mark_changed();
         reachability.mark_changed();
-        Self { daemon, machines, reachability }
+        let catalogue = daemon.machines.follow_catalogue();
+        Self { daemon, machines, catalogue, reachability }
     }
 }
 
@@ -164,12 +179,24 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                 biased;
                 changed = self.machines.changed() => changed.map(|()| true),
                 changed = self.reachability.changed() => changed.map(|()| false),
+                changed = self.catalogue.changed() => {
+                    if changed.is_err() { return Streamed::End(Ended::Failed(stopping())) }
+                    if let Ok(listings) = self.daemon.machines.cached_listings()
+                        && !listings.is_empty() {
+                        return Streamed::Item(GroupUpdate::Catalogue { listings });
+                    }
+                    continue;
+                }
             };
             match machines {
                 Err(_) => return Streamed::End(Ended::Failed(stopping())),
                 // A roster that cannot be read is not sent; the next change sends it.
                 Ok(true) => match self.daemon.machines.list() {
-                    Ok(list) => return Streamed::Item(GroupUpdate::Machines(list)),
+                    Ok(list) => {
+                        // The catalogue is addressed by the names in this roster, and projects can change with it.
+                        self.catalogue.mark_changed();
+                        return Streamed::Item(GroupUpdate::Machines(list));
+                    }
                     Err(_) => continue,
                 },
                 Ok(false) => {

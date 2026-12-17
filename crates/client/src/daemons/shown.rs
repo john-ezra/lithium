@@ -82,6 +82,9 @@ impl Daemons {
     /// left, but for one held open by a message or a rewind it has yet to show it took or by what was typed for it,
     /// since only the thread's own events settle those or say it has gone.
     fn follow_shown(&mut self) {
+        if let Page::New(machine) = self.shown.page {
+            self.connect(machine);
+        }
         let page = self.shown.page.thread();
         let under = page.map(|page| self.delegated(page)).unwrap_or_default();
         let wanted = |id: &ThreadAt| {

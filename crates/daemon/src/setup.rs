@@ -311,7 +311,13 @@ mod tests {
             run_on_worktree_create: true,
             agent_waits: true,
         };
-        runtime.block_on(daemon.projects().set_actions(first.project(), vec![action])).unwrap();
+        runtime
+            .block_on(
+                daemon
+                    .projects()
+                    .edit_local(first.project(), lithium_protocol::request::ProjectChange::Actions(vec![action])),
+            )
+            .unwrap();
         (daemon, folder)
     }
 

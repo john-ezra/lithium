@@ -2,9 +2,9 @@ mod client;
 
 use client::{Client, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
-    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, Defaults, GitAct, ItemId, LinearAsk,
-    MergeMethod, OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId,
-    SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer, request,
+    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MergeMethod,
+    OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId, SendId,
+    TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
@@ -16,6 +16,7 @@ fn kind(asked: &ClientMessage) -> usize {
     use ClientMessage as M;
     match asked {
         M::Start(_) => 0,
+        M::StartTask(_) => 64,
         M::Open(_) => 1,
         M::Fork(_) => 2,
         M::SideChat(_) => 3,
@@ -51,42 +52,38 @@ fn kind(asked: &ClientMessage) -> usize {
         M::ResizeTerminal(_) => 33,
         M::AddProject(_) => 34,
         M::Browse(_) => 35,
-        M::RenameProject(_) => 36,
+        M::EditProject(_) => 36,
         M::RemoveProject(_) => 37,
         M::NoProject(_) => 38,
         M::ProjectFromThread(_) => 39,
         M::Linear(_) => 40,
-        M::SetProjectDefaults(_) => 41,
-        M::SetProjectActions(_) => 42,
-        M::SetDefaultMode(_) => 43,
-        M::Seen(_) => 44,
-        M::MarkUnread(_) => 45,
-        M::Organize(_) => 46,
-        M::ChangeAccount(_) => 47,
-        M::SetWriter(_) => 48,
-        M::RegenerateTitle(_) => 49,
-        M::Schedules(_) => 50,
-        M::Schedule(_) => 51,
-        M::Repositories(_) => 52,
-        M::Switch(_) => 53,
-        M::GitStatus(_) => 54,
-        M::GitAct(_) => 55,
-        M::OpenTerminal(_) => 56,
-        M::FollowTerminal(_) => 57,
-        M::Workspace(_) => 58,
-        M::Group(_) => 59,
-        M::MakeProjectHome(_) => 60,
-        M::MakeProjectCheckout(_) => 61,
-        M::Picture(_) => 62,
-        M::Handoff(_) => 63,
-        M::MergeFavorites(_) => 64,
-        M::RefreshProviders(_) => 65,
-        M::Usage(_) => 66,
-        M::LetAgentsStartFast(_) => 67,
+        M::SetDefaultMode(_) => 41,
+        M::Seen(_) => 42,
+        M::MarkUnread(_) => 43,
+        M::Organize(_) => 44,
+        M::ChangeAccount(_) => 45,
+        M::SetWriter(_) => 46,
+        M::RegenerateTitle(_) => 47,
+        M::Schedules(_) => 48,
+        M::Schedule(_) => 49,
+        M::Repositories(_) => 50,
+        M::Switch(_) => 51,
+        M::GitStatus(_) => 52,
+        M::GitAct(_) => 53,
+        M::OpenTerminal(_) => 54,
+        M::FollowTerminal(_) => 55,
+        M::Workspace(_) => 56,
+        M::Group(_) => 57,
+        M::Picture(_) => 58,
+        M::Handoff(_) => 59,
+        M::MergeFavorites(_) => 60,
+        M::RefreshProviders(_) => 61,
+        M::Usage(_) => 62,
+        M::LetAgentsStartFast(_) => 63,
     }
 }
 
-const KINDS: usize = 68;
+const KINDS: usize = 65;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -104,6 +101,14 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             first: None,
             send_id: send_id(),
         }
+        .into(),
+        request::StartTask(request::Start {
+            agent: Some("test".to_owned()),
+            folder: folder(),
+            worktree: None,
+            first: None,
+            send_id: send_id(),
+        })
         .into(),
         request::Open { thread }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),
@@ -168,15 +173,12 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::ResizeTerminal { thread, number, size }.into(),
         request::AddProject { folder: folder() }.into(),
         request::Browse { path: folder(), from: None }.into(),
-        request::RenameProject { project, title: "Renamed".to_owned() }.into(),
+        request::EditProject { machine: None, project, change: request::ProjectChange::Rename("Renamed".to_owned()) }
+            .into(),
         request::RemoveProject { project }.into(),
         request::NoProject {}.into(),
         request::ProjectFromThread { thread }.into(),
         request::Linear { ask: LinearAsk::Disconnect }.into(),
-        request::SetProjectDefaults { project, defaults: Defaults::default() }.into(),
-        request::SetProjectActions { project, actions: Vec::new() }.into(),
-        request::MakeProjectHome { project, carried: None }.into(),
-        request::MakeProjectCheckout { project }.into(),
         request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }.into(),
         request::LetAgentsStartFast { allowed: true }.into(),
         request::Seen { thread, turn: item }.into(),

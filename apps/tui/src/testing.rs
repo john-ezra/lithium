@@ -458,11 +458,7 @@ pub(crate) fn refusing(reason: impl Into<String>) -> Replying {
                 | Asked::Delete(_)
                 | Asked::AddProject(_)
                 | Asked::NoProject(_)
-                | Asked::RenameProject(_)
-                | Asked::SetProjectDefaults(_)
-                | Asked::SetProjectActions(_)
-                | Asked::MakeProjectHome(_)
-                | Asked::MakeProjectCheckout(_)
+                | Asked::EditProject(_)
                 | Asked::RemoveProject(_)
                 | Asked::Organize(_)
                 | Asked::ProjectFromThread(_)
@@ -984,6 +980,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         unseen,
         titling,
         pull_request: None,
+        issue_keys: Vec::new(),
         tasks_running: 0,
         commands_running: 0,
         activity: Default::default(),

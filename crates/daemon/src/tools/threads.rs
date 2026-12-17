@@ -238,7 +238,8 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let (mut said, result) = match &machine {
             Some(machine) => {
                 let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
-                let thread = delegation::remote::read(&caller.daemon.machines, machine, id).await.map_err(refused)?;
+                let thread =
+                    delegation::remote::read(&caller.daemon.machines, machine, id, None).await.map_err(refused)?;
                 read_page(&thread, &page)?
             }
             None => {

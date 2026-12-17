@@ -89,6 +89,7 @@ pub(crate) async fn delegate(
             id,
             child,
             machine: None,
+            member: None,
             title,
             agent,
             selection,

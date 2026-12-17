@@ -16,14 +16,14 @@ const QUIET: Reading = Reading { told: false, held: true };
 impl Daemons {
     /// Of a connection just up: its workspace's stream, and on this machine's own, the group's. Nothing where the link
     /// is down.
-    pub(super) fn follow_workspace(&mut self, machine: Machine) {
+    pub(super) fn follow_workspace(&self, machine: Machine) {
         let followed = self.subscribing(machine, request::Workspace {}, QUIET, move |daemons, _, said| {
             if let Streamed::Item(update) = said {
                 daemons.workspace_changed(machine, update);
             }
             None
         });
-        self.daemon(machine).workspace = followed.ok().map(|ticket| RequestId(ticket.request));
+        self.each[&machine].workspace.set(followed.ok().map(|ticket| RequestId(ticket.request)));
         // Another machine's daemon's group is that machine's own, which this one has no say in.
         if machine == Machine::HERE {
             let _ = self.subscribing(machine, request::Group {}, QUIET, |daemons, _, said| {
@@ -139,9 +139,21 @@ impl Daemons {
     fn group_changed(&mut self, update: GroupUpdate) {
         match update {
             GroupUpdate::Machines(list) => {
+                self.machines.member_names(&list.member_names);
                 self.update_links(&list.members);
                 self.group_told.0.bump();
                 self.machines_listed = Some(list);
+            }
+            GroupUpdate::Catalogue { listings } => {
+                self.list.change(|list| {
+                    for listing in listings {
+                        let Some(machine) = self.machines.named(&listing.machine) else { continue };
+                        if list.remember(machine, &listing) {
+                            self.grouping.remember(machine, &listing.repositories);
+                            self.offers.change(machine, |offered| offered.scratch = listing.scratch);
+                        }
+                    }
+                });
             }
             GroupUpdate::Reachability { needs_kind, kind, by, listening } => {
                 self.machines.here_is(kind);
@@ -173,7 +185,10 @@ impl Daemons {
                 && self.down(*machine).is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused))
         });
         let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
-        for (machine, name) in came.into_iter().chain(refused) {
+        for (machine, _) in came {
+            self.register(machine);
+        }
+        for (machine, name) in refused {
             self.transport.get_mut().link(machine, &name);
         }
         self.told.extend(gone.iter().map(|gone| Notice::Went(gone.machine)));

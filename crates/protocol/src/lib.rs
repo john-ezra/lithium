@@ -37,6 +37,7 @@ mod log;
 pub mod machines;
 pub mod matching;
 mod model_id;
+pub mod preferences;
 mod pull_request;
 mod reply;
 pub mod request;
@@ -84,7 +85,7 @@ pub use terminal::{
     Bytes, Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalEvent, TerminalHint,
     TerminalId, TerminalNumber, TerminalSize,
 };
-pub use usage::{Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
+pub use usage::{CachedUsage, Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -93,7 +94,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 116;
+pub const PROTOCOL_VERSION: u32 = 117;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,11 +223,7 @@ requests! {
         AddProject => ProjectId,
         NoProject => ProjectId,
         ProjectFromThread => (),
-        RenameProject => (),
-        SetProjectDefaults => (),
-        SetProjectActions => (),
-        MakeProjectHome => (),
-        MakeProjectCheckout => (),
+        EditProject => (),
         RemoveProject => (),
         SetDefaultMode => (),
         LetAgentsStartFast => (),
@@ -263,6 +260,7 @@ requests! {
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {
         Start => (ThreadUpdate, ()),
+        StartTask => (ThreadUpdate, ()),
         Open => (ThreadUpdate, ()),
         Handoff => (ThreadUpdate, ()),
         Fork => (ThreadUpdate, ()),
@@ -494,9 +492,27 @@ impl Sourced for WorkspaceUpdate {
     }
 }
 
+/// An opaque identifier for routing a delegated task within one group.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MemberId(pub String);
+
 /// The group as this daemon knows it. Only other machines are in `members`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinesListed {
+    /// Only on the local group stream. `None` names this daemon.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_names: BTreeMap<MemberId, Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<Box<preferences::Profile>>,
+    #[serde(default)]
+    pub hub: String,
+    #[serde(default)]
+    pub is_hub: bool,
+    #[serde(default)]
+    pub can_create_group: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<String>,
     /// This machine's name from the shared roster, when it has learned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_name: Option<String>,
@@ -507,6 +523,17 @@ pub struct MachinesListed {
     pub codes: Vec<machines::UnusedCode>,
 }
 
+/// A member's last confirmed list. It carries no live activity details or authority to act on a thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedListing {
+    pub machine: String,
+    pub confirmed: u64,
+    pub projects: Vec<Project>,
+    pub repositories: Vec<ProjectRepository>,
+    pub scratch: Option<String>,
+    pub threads: Vec<ThreadSummary>,
+}
+
 /// An item of the group's stream: each replaces what the client was told of the same before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -515,6 +542,9 @@ pub enum GroupUpdate {
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
     Machines(MachinesListed),
+    Catalogue {
+        listings: Vec<CachedListing>,
+    },
     /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
     /// as [`machines::MachinesAnswer::Reachability`] gives it.
     Reachability {
@@ -563,7 +593,7 @@ pub struct UncommittedCounts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
-    /// At first the last name in its folder's path, which is all a checkout's ever is.
+    /// The project's shared name, or the local name before registration.
     pub title: String,
     /// Absolute, on the daemon's machine, with every link resolved.
     pub folder: String,
@@ -579,11 +609,8 @@ pub struct Project {
     /// In the order the user put them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ProjectAction>,
-    /// The folder is a checkout: a place the work of a project runs, whose one record another machine keeps. Every
-    /// folder of a worker is one, and on any other machine each that [`request::MakeProjectCheckout`] made so. It
-    /// carries nothing of that project, so it has no defaults and no actions, and its daemon refuses to set them or
-    /// its title. It is listed among the projects so that whatever looks for a machine's folder of a repository, or
-    /// for the threads in it, finds it there.
+    /// True for a nonpreferred folder or a machine that cannot start new conversations. A machine
+    /// set to Both can also run a new thread here when the user chooses this checkout explicitly.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkout: bool,
 }
@@ -686,6 +713,8 @@ pub struct ThreadSummary {
     /// As [`Thread::pull_request_badge`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestBadge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issue_keys: Vec<String>,
     /// As [`Thread::tasks_running`] gives it.
     #[serde(default)]
     pub tasks_running: u32,
@@ -731,8 +760,11 @@ pub enum NotLoadedReason {
 /// That machine's daemon keeps it as an ordinary thread of its own, with no parent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteChild {
-    /// The name the parent's daemon paired with it under, as [`Task::machine`] names it.
+    /// Display name, as [`Task::machine`] names it.
     pub machine: String,
+    /// The owning machine. Its display name may name another machine on the receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<MemberId>,
     /// Numbered by that machine's daemon.
     pub thread: ThreadId,
 }
@@ -1185,9 +1217,12 @@ pub struct Task {
     pub id: u32,
     /// A thread of this daemon's, or of the daemon of `machine`.
     pub child: ThreadId,
-    /// The name this daemon's machine paired with it under; `None` for a child of this daemon's.
+    /// The local name, or the group name on a live link. `None` for a child of this daemon's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// As [`RemoteChild::member`]. Absent for local tasks and tasks recorded before hub support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<MemberId>,
     pub title: String,
     pub agent: String,
     /// `None` for an agent that runs on its own defaults.
@@ -2797,12 +2832,20 @@ impl Thread {
             place: self.place,
             titling: self.titling,
             pull_request: self.pull_request_badge(),
+            issue_keys: self.issues.iter().map(|issue| issue.display_key.clone()).collect(),
             tasks_running: self.tasks_running(),
             commands_running: self.commands_running(),
             activity: Box::new(self.activity()),
             remote_children: self
-                .remote_children()
-                .map(|(machine, thread)| RemoteChild { machine: machine.to_owned(), thread })
+                .tasks
+                .iter()
+                .filter_map(|task| {
+                    Some(RemoteChild {
+                        machine: task.machine.clone()?,
+                        member: task.member.clone(),
+                        thread: task.child,
+                    })
+                })
                 .collect(),
             active: None,
             allowed: self.listed_allows(),

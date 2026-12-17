@@ -123,16 +123,16 @@ pub struct Figures<'a> {
 
 impl<'a> Figures<'a> {
     /// `reports` answer [`Calendar::starts`].
-    pub fn of(calendar: &'a Calendar, reports: &'a [UsageReport], past: Past) -> Self {
+    pub fn of(calendar: &'a Calendar, reports: impl Clone + IntoIterator<Item = &'a UsageReport>, past: Past) -> Self {
         let (starts, bars) = (calendar.starts(), calendar.bars(past));
         let bar = |period: usize| {
             let start = starts.get(period)?;
             bars.partition_point(|bar| milliseconds(bar) <= *start).checked_sub(1)
         };
-        let used = reports.iter().flat_map(|report| &report.used);
+        let used = reports.clone().into_iter().flat_map(|report| &report.used);
         let used = used.filter_map(|used| Some((bar(used.period)?, used))).collect();
         let mut threads = BTreeMap::new();
-        for last_used in reports.iter().flat_map(|report| &report.threads) {
+        for last_used in reports.into_iter().flat_map(|report| &report.threads) {
             if bar(last_used.period).is_some() {
                 *threads.entry(last_used.provider.as_str()).or_default() += last_used.threads;
             }
@@ -191,7 +191,7 @@ mod tests {
             let tokens = Tokens { output, ..Tokens::NONE };
             PeriodUsage { period, provider: "codex".to_owned(), model: "gpt-6.2-sol".to_owned(), tokens, cost: None }
         });
-        let reports = [UsageReport { used: used.to_vec(), threads: Vec::new() }];
+        let reports = [UsageReport { used: used.to_vec(), ..UsageReport::default() }];
         let held = Past::ALL.map(|past| {
             let figures = Figures::of(&calendar, &reports, past);
             (figures.bars.len(), figures.all().unwrap().tokens.total())

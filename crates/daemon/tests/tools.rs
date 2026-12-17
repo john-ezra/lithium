@@ -757,7 +757,28 @@ async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refu
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
-    let (_claude, mut there, project) = reaching(&path, &far).await;
+    let hub = SocketPath::new();
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    client::start_daemon_listening(&hub, agents(&hub, Duration::from_millis(5)).0, loopback);
+    client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
+    let _claude = start_daemon(&path);
+    for (member, name) in [(&far, "Mac mini"), (&path, "Framework")] {
+        let (code, address) = code_from(&hub, name).await;
+        let pair = MachinesRequest::Pair { name: "Hub".to_owned(), address, code };
+        assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
+    }
+    until("worker knows the controller", async || {
+        let MachinesAnswer::Machines { members, .. } = Client::ask_machines(&far.0, &MachinesRequest::List).await
+        else {
+            return None;
+        };
+        members.iter().any(|m| m.name == "Framework").then_some(())
+    })
+    .await;
+    drop(hub);
+    let mut there = Client::join(&far.0).await;
+    let added = there.call(request::AddProject { folder: temp_folder() }).await.unwrap();
+    let project = Client::project(&far.0, added).await;
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
@@ -780,7 +801,8 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     assert_eq!(first, Some((ItemKind::UserMessage, "Say hello.")));
     let here = Client::join(&path.0).await.list().await;
     assert!(here.iter().all(|listed| listed.id == thread.id), "a thread of the task is kept here");
-    let named = RemoteChild { machine: "Mac mini".to_owned(), thread: child.id };
+    let owner = task.member.clone().expect("reconnecting a task needs its original owner");
+    let named = RemoteChild { machine: "Mac mini".to_owned(), member: Some(owner), thread: child.id };
     assert_eq!(here[0].remote_children, [named]);
 }
 
@@ -1705,7 +1727,14 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
         members.iter().any(|member| member.can_be_dialed()).then_some(())
     })
     .await;
-    let thread = Client::join_on(&home.0, "worker").await.start("claude", &clone(&worker)).await;
+    let task = request::StartTask(request::Start {
+        agent: Some("claude".into()),
+        folder: clone(&worker),
+        worktree: None,
+        first: None,
+        send_id: SendId::new().unwrap(),
+    });
+    let thread = Client::join_on(&home.0, "worker").await.opened(task).await.unwrap();
     let mut there = Client::join(&worker.0).await;
     let thread = there.open(thread.id).await;
     assert_eq!(thread.project, first);

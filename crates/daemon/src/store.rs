@@ -49,8 +49,8 @@ struct Inner {
     defaults: PathBuf,
     writer: PathBuf,
     schedules: PathBuf,
-    /// What deleted threads used, held while it is added to.
-    used: Mutex<PathBuf>,
+    /// File of deleted threads' totals and count of removals during this run.
+    used: Mutex<(PathBuf, u64)>,
     content: Content,
     next_thread: AtomicU64,
     last_thread: (PathBuf, Mutex<u64>),
@@ -354,7 +354,7 @@ impl Store {
             defaults,
             writer,
             schedules,
-            used: Mutex::new(used),
+            used: Mutex::new((used, 0)),
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -675,16 +675,21 @@ impl Store {
             eprintln!("lithiumd: cannot sync a thread's removal to disk: {error}");
         }
         self.0.content.forget(id);
-        let used = self.0.used.lock().expect("the totals are consistent");
-        if let Err(error) = usage::keep(&used, std::mem::take(usage)) {
-            eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.display());
+        let mut used = self.0.used.lock().expect("the totals are consistent");
+        used.1 += 1;
+        if let Err(error) = usage::keep(&used.0, std::mem::take(usage)) {
+            eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.0.display());
         }
         Ok(())
     }
 
     /// Blocks on the disk.
     pub(crate) fn add_deleted_usage(&self, reporting: &mut Reporting) -> io::Result<()> {
-        reporting.add_deleted(&self.0.used.lock().expect("the totals are consistent"))
+        reporting.add_deleted(&self.0.used.lock().expect("the totals are consistent").0)
+    }
+
+    pub(crate) fn removals(&self) -> u64 {
+        self.0.used.lock().expect("the totals are consistent").1
     }
 
     fn write_last_thread(&self) -> io::Result<()> {

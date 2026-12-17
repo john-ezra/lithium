@@ -432,6 +432,7 @@ async fn start(
         id,
         child,
         machine: None,
+        member: None,
         title,
         agent,
         selection,

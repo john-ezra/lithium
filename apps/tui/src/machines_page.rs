@@ -17,7 +17,9 @@ use crate::machines::{
 };
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
-use lithium_client::data::{Availability, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
+use lithium_client::data::{
+    Availability, HubAction, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
@@ -45,6 +47,8 @@ pub enum Asked {
     Allow(String),
     Pair { name: String, address: SocketAddr, code: PairingCode },
     PairTailnet(String),
+    CreateGroup,
+    TransferHub(String),
     Forget(String),
     Switch { name: String, on: bool },
     SetReachability(ReachableBy),
@@ -60,6 +64,8 @@ impl Asked {
             Asked::Allow(name) => daemons.make_pairing_code(name),
             Asked::Pair { name, address, code } => daemons.pair_machine(name, address, code),
             Asked::PairTailnet(device) => daemons.pair_tailnet_device(device, None, None),
+            Asked::CreateGroup => daemons.hub(HubAction::Create),
+            Asked::TransferHub(name) => daemons.hub(HubAction::Move { name }),
             Asked::Forget(name) => daemons.forget_machine(name),
             Asked::Switch { name, on } => daemons.switch_machine(name, on),
             Asked::SetReachability(by) => daemons.set_reachability(by),
@@ -90,6 +96,8 @@ enum Destination {
 /// By what it shows, so the cursor stays on it however the lists change around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
+    CreateGroup,
+    TransferHub,
     Open(Destination),
     Kind,
     Reachable,
@@ -130,9 +138,6 @@ enum Switch {
     Remove,
 }
 
-const MEMBER_ROWS: [Row; 4] =
-    [Row::Switch(Switch::On), Row::Switch(Switch::Kind), Row::Startup, Row::Switch(Switch::Remove)];
-
 const REACHES: [ReachableBy; 2] = [ReachableBy::Code, ReachableBy::Tailscale];
 
 const KINDS: [MachineKind; 3] = [MachineKind::Controller, MachineKind::Worker, MachineKind::Both];
@@ -145,6 +150,8 @@ enum MachinesPrompt {
     Code(SocketAddr),
     Name(SocketAddr, PairingCode),
     Allowed,
+    CreateGroup,
+    TransferHub(String),
     TurnOff(Switch, Asked),
     /// Of this machine, or of a member by its name.
     Controller(Option<String>),
@@ -155,7 +162,15 @@ enum MachinesPrompt {
 impl MachinesPrompt {
     /// Whether it is a question to confirm, where the others take what is typed.
     fn confirms(&self) -> bool {
-        matches!(self, Self::TurnOff(..) | Self::Controller(_) | Self::Startup(_) | Self::Revoke(..))
+        matches!(
+            self,
+            Self::CreateGroup
+                | Self::TransferHub(_)
+                | Self::TurnOff(..)
+                | Self::Controller(_)
+                | Self::Startup(_)
+                | Self::Revoke(..)
+        )
     }
 }
 
@@ -278,6 +293,18 @@ impl MachinesPage {
     fn listed(&mut self, group: MachinesListed) {
         self.code.take_if(|made| !group.codes.iter().any(|code| code.id == made.id));
         let listed = |name: &str| group.members.iter().find(|member| member.name == name);
+        let changed = match &self.asking {
+            Some((MachinesPrompt::CreateGroup, _)) => !group.can_create_group,
+            Some((MachinesPrompt::TransferHub(name), _)) => {
+                !listed(name).is_some_and(|member| can_transfer(&group, member))
+                    || self.group.as_ref().is_some_and(|before| before.member_names != group.member_names)
+            }
+            _ => false,
+        };
+        if changed {
+            self.asking = None;
+            self.said = Some(("The group changed. Review it before trying again.".into(), true));
+        }
         if let (Some((MachinesPrompt::TurnOff(..) | MachinesPrompt::Startup(_), _)), Some(Destination::Member(name))) =
             (&self.asking, &self.opened)
         {
@@ -409,6 +436,8 @@ impl MachinesPage {
         }
         let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", shown_reason(app, reason)), true);
         let doing = match &asked {
+            Asked::CreateGroup => "create a group",
+            Asked::TransferHub(_) => "transfer the hub",
             Asked::Allow(_) => "make a code",
             Asked::Pair { .. } | Asked::PairTailnet(_) => "add it to the group",
             Asked::Switch { on: true, .. } => "switch it on",
@@ -419,6 +448,13 @@ impl MachinesPage {
         let changed = !matches!(asked, Asked::Allow(_));
         self.said = match (asked, answer) {
             (_, Err(reason)) => Some(failed(doing, &reason)),
+            (Asked::CreateGroup | Asked::TransferHub(_), Ok(MachinesResponse::Hub(summary))) => {
+                self.settling = !self.listed_since_asked;
+                if matches!(self.opened, Some(Destination::Member(_))) {
+                    self.back();
+                }
+                Some((one_line(app, &summary), false))
+            }
             (Asked::Allow(_), Ok(MachinesResponse::Code { id, code, .. })) => {
                 self.code = Some(Code { id, code });
                 self.opened = Some(Destination::Here);
@@ -509,6 +545,20 @@ impl MachinesPage {
                 self.asking = Some((prompt, String::new()));
             }
             () if key.matches("enter") => match self.cursor.clone() {
+                Some(Row::CreateGroup) if !self.lost && self.group.as_ref()?.can_create_group => {
+                    if self.reachable.as_ref()?.listening.is_empty() {
+                        self.opened = Some(Destination::Here);
+                        self.cursor = Some(Row::Reachable);
+                        let reason = "A hub must accept connections. Choose how this machine can be reached, then go back to create the group.";
+                        self.said = Some((reason.into(), false));
+                    } else {
+                        self.confirm(MachinesPrompt::CreateGroup, "Create group");
+                    }
+                }
+                Some(Row::TransferHub) => {
+                    let name = self.transfer_target()?.name.clone();
+                    self.confirm(MachinesPrompt::TransferHub(name), "Transfer hub");
+                }
                 Some(Row::Kind) if let Some(reachable) = &self.reachable => {
                     (self.choosing, self.refused) = (Some(Choosing::Kind(None, reachable.kind)), None);
                 }
@@ -651,6 +701,8 @@ impl MachinesPage {
                 return None;
             }
             let confirmed = match self.asking.take()?.0 {
+                MachinesPrompt::CreateGroup => Asked::CreateGroup,
+                MachinesPrompt::TransferHub(name) => Asked::TransferHub(name),
                 MachinesPrompt::Startup(on) => return Some(MachinesPageChoice::Startup(on)),
                 MachinesPrompt::TurnOff(_, off) => off,
                 MachinesPrompt::Controller(machine) => Asked::SetKind { machine, kind: MachineKind::Controller },
@@ -683,7 +735,9 @@ impl MachinesPage {
                     MachinesPrompt::Allowed => {
                         return self.pair(Asked::Allow(typed.to_owned()));
                     }
-                    MachinesPrompt::TurnOff(..)
+                    MachinesPrompt::CreateGroup
+                    | MachinesPrompt::TransferHub(_)
+                    | MachinesPrompt::TurnOff(..)
                     | MachinesPrompt::Controller(_)
                     | MachinesPrompt::Startup(_)
                     | MachinesPrompt::Revoke(..) => {
@@ -742,18 +796,38 @@ impl MachinesPage {
         self.member(name)
     }
 
+    fn transfer_target(&self) -> Option<&Member> {
+        let member = self.shown_member()?;
+        (!self.lost && can_transfer(self.group.as_ref()?, member)).then_some(member)
+    }
+
+    fn member_rows(&self) -> Vec<Row> {
+        let mut rows = vec![Row::Switch(Switch::On), Row::Switch(Switch::Kind), Row::Startup];
+        if self.transfer_target().is_some() {
+            rows.push(Row::TransferHub);
+        }
+        rows.push(Row::Switch(Switch::Remove));
+        rows
+    }
+
     fn rows_in_order(&self) -> Vec<Row> {
         let Some(group) = &self.group else { return Vec::new() };
         match &self.opened {
             None => {
                 let members = group.members.iter().map(|member| Destination::Member(member.name.clone()));
-                [Destination::Here].into_iter().chain(members).chain([Destination::Add]).map(Row::Open).collect()
+                [Destination::Here]
+                    .into_iter()
+                    .chain(members)
+                    .chain([Destination::Add])
+                    .map(Row::Open)
+                    .chain((group.can_create_group && !self.lost).then_some(Row::CreateGroup))
+                    .collect()
             }
             Some(Destination::Here) => {
                 let codes = self.unused().map(|code| Row::Code(code.id));
                 [Row::Kind, Row::Reachable, Row::Startup].into_iter().chain(codes).collect()
             }
-            Some(Destination::Member(_)) => MEMBER_ROWS.to_vec(),
+            Some(Destination::Member(_)) => self.member_rows(),
             Some(Destination::Add) => {
                 let Some(available) = &self.tailnet else { return Vec::new() };
                 let devices = available
@@ -785,6 +859,8 @@ impl MachinesPage {
         }
         if !self.busy() && self.group.is_some() {
             let action = match &self.cursor {
+                Some(Row::CreateGroup) => Some("create group"),
+                Some(Row::TransferHub) => Some("transfer hub"),
                 Some(Row::Switch(Switch::Remove)) => Some("remove"),
                 Some(Row::Switch(Switch::Kind)) => {
                     self.shown_member().is_some_and(Member::can_be_dialed).then_some("choose")
@@ -821,6 +897,16 @@ impl MachinesPage {
             MachinesPrompt::Code(address) => format!("Pairing code from {address}: "),
             MachinesPrompt::Name(address, _) => format!("Name to know {address} by: "),
             MachinesPrompt::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
+            MachinesPrompt::CreateGroup => {
+                let question = "Create a group with this machine as its hub? It will manage membership, shared settings and projects.";
+                return Some(question.into());
+            }
+            MachinesPrompt::TransferHub(name) => {
+                let name = one_line(app, name);
+                return Some(format!(
+                    "Transfer the hub to {name}? Changes to membership, shared settings and projects pause until {name} takes over. Threads stay on their current machines."
+                ));
+            }
             MachinesPrompt::Startup(on) => {
                 let name =
                     self.shown_member().map_or_else(|| "this machine".into(), |member| one_line(app, &member.name));
@@ -911,7 +997,9 @@ impl MachinesPage {
             (None, _, _) => lines.said("Asking the daemon which machines are in this machine's group.", 0),
             (_, Some(on), _) => self.choice_lines(&mut lines, on),
             (Some(group), None, Some(Destination::Here)) => self.local_lines(&mut lines, group),
-            (Some(group), None, Some(Destination::Add)) => self.device_lines(&mut lines, group.members.is_empty()),
+            (Some(group), None, Some(Destination::Add)) => {
+                self.device_lines(&mut lines, group.members.is_empty() && !group.is_hub)
+            }
             (Some(group), None, _) => match self.shown_member() {
                 Some(member) => self.view_lines(&mut lines, member, &down),
                 None => self.list_lines(&mut lines, group),
@@ -937,12 +1025,16 @@ impl MachinesPage {
     }
 
     fn list_lines(&self, lines: &mut Lines, group: &MachinesListed) {
+        if !group.hub.is_empty() {
+            lines.text(&format!("Hub · {}", one_line(lines.app, &group.hub)));
+        }
         let app = lines.app;
-        let local_kind = self.reachable.as_ref().map(|here| match (here.needs_kind, group.members.is_empty()) {
-            (true, true) => "Local only",
-            (true, false) => "Choose a kind",
-            (false, _) => kind_title(here.kind),
-        });
+        let local_kind =
+            self.reachable.as_ref().map(|here| match (here.needs_kind, group.members.is_empty() && !group.is_hub) {
+                (true, true) => "Local only",
+                (true, false) => "Choose a kind",
+                (false, _) => kind_title(here.kind),
+            });
         let kinds = group.members.iter().map(|member| kind_title(member.kind));
         let widest = kinds.chain(local_kind).map(str::len).max().unwrap_or_default();
         let room = lines.inside.saturating_sub(4);
@@ -979,10 +1071,14 @@ impl MachinesPage {
             );
         }
         lines.text("");
-        let action = if group.members.is_empty() { "Join a group" } else { "+ Add machine" };
+        let action = if group.members.is_empty() && !group.is_hub { "Join a group" } else { "+ Add machine" };
         let row = Row::Open(Destination::Add);
         lines.add(Some(self.cursor.as_ref() == Some(&row)), &[(action.to_owned(), None)], None);
         lines.on(Mark::Row(row));
+        if group.can_create_group && !self.lost {
+            lines.add(Some(self.cursor == Some(Row::CreateGroup)), &[("Create a group".into(), None)], None);
+            lines.on(Mark::Row(Row::CreateGroup));
+        }
     }
 
     fn local_lines(&self, lines: &mut Lines, group: &MachinesListed) {
@@ -1007,7 +1103,7 @@ impl MachinesPage {
         match &self.reachable {
             Some(Reachability { needs_kind: true, .. }) => {
                 let mut parts = vec![(label, None)];
-                if members.is_empty() {
+                if members.is_empty() && !group.is_hub {
                     parts.extend([("Local only".to_owned(), None), ("Choose when pairing".to_owned(), muted)]);
                 } else {
                     parts.push(("Choose a kind".to_owned(), None));
@@ -1224,9 +1320,15 @@ impl MachinesPage {
             lines.said(&unreached, 0);
         }
         lines.text("");
-        for row in MEMBER_ROWS {
+        for row in self.member_rows() {
             let Row::Switch(switch) = row else {
-                self.startup_line(lines, 24);
+                if row == Row::TransferHub {
+                    let parts = [(pad(app, "Transfer hub", 24), None), (format!("to {name}"), muted)];
+                    lines.add(Some(self.cursor == Some(Row::TransferHub)), &parts, None);
+                    lines.on(Mark::Row(Row::TransferHub));
+                } else {
+                    self.startup_line(lines, 24);
+                }
                 continue;
             };
             let (title, value, means) = match switch {
@@ -1385,6 +1487,10 @@ impl Lines<'_> {
             self.add(None, &[(format!("{}{piece}", " ".repeat(indent)), Some(color))], None);
         }
     }
+}
+
+fn can_transfer(group: &MachinesListed, member: &Member) -> bool {
+    group.is_hub && !member.off && member.can_be_dialed()
 }
 
 fn initial_row(group: &MachinesListed) -> Row {

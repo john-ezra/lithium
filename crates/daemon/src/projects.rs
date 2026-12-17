@@ -1,16 +1,14 @@
-//! A folder listed as a checkout keeps its original project record on disk. Restoring its home or
-//! switching back to Both restores the name, defaults and actions.
-
-//! What a later daemon adds to a project's record, this version passes over, and a member this one lacks it reads as
-//! not said.
+//! Folders and IDs stay where the files are. Once the group has registered a folder, the shared
+//! settings overlay its local record. Detaching from the group restores that record unchanged.
 
 use crate::git::Git;
 use crate::machines::Standing;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, ListSender};
-use lithium_protocol::request::CarriedProject;
+use lithium_protocol::request::ProjectChange;
 use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +22,7 @@ pub(crate) struct Projects {
     path: PathBuf,
     held: Mutex<ProjectsFile>,
     list: ListSender,
-    /// This machine's kind, as it stands: only Both hosts projects.
+    /// Only Both can start new conversations.
     standing: watch::Receiver<Standing>,
 }
 
@@ -36,6 +34,52 @@ struct ProjectsFile {
     next: u64,
     /// In increasing order of id.
     projects: Vec<Project>,
+    /// Already persisted in the roster. Only the entries for this machine are needed here.
+    #[serde(skip)]
+    shared: BTreeMap<ProjectId, SharedProject>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProjectSettings {
+    title: String,
+    defaults: Defaults,
+    actions: Vec<ProjectAction>,
+}
+
+impl ProjectSettings {
+    pub(crate) fn from_project(project: &Project) -> Self {
+        Self { title: project.title.clone(), defaults: project.defaults.clone(), actions: project.actions.clone() }
+    }
+
+    pub(crate) fn apply_to(&self, project: &mut Project) {
+        project.title.clone_from(&self.title);
+        project.defaults.clone_from(&self.defaults);
+        project.actions.clone_from(&self.actions);
+    }
+
+    pub(crate) fn edit(&mut self, change: ProjectChange) -> Result<(), String> {
+        match change {
+            ProjectChange::Rename(title) => {
+                if title.trim().is_empty() {
+                    return Err("a project's name cannot be empty".to_owned());
+                }
+                self.title = title.trim().to_owned();
+            }
+            ProjectChange::Defaults(defaults) => self.defaults = defaults,
+            ProjectChange::Actions(actions) => {
+                kept_as_actions(&actions)?;
+                self.actions = actions;
+            }
+            ProjectChange::Prefer => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SharedProject {
+    pub(crate) settings: ProjectSettings,
+    pub(crate) preferred: bool,
 }
 
 impl Projects {
@@ -68,46 +112,48 @@ impl Projects {
         !self.standing.borrow().kind.is_both()
     }
 
-    /// Whether the folder is a checkout: any on a machine that cannot host projects, and else one the user made so.
-    fn is_checkout(&self, kept: &Project) -> bool {
-        kept.checkout || self.cannot_host()
+    fn listed_as(&self, held: &ProjectsFile, kept: &Project) -> Project {
+        let mut project = kept.clone();
+        if let Some(shared) = held.shared.get(&kept.id) {
+            shared.settings.apply_to(&mut project);
+            project.checkout = !shared.preferred || self.cannot_host();
+        } else {
+            return self.local_project(kept);
+        }
+        project
     }
 
-    /// As it is listed and acted on: a checkout shows nothing of the record its folder is kept with.
-    fn listed_as(&self, kept: &Project) -> Project {
-        if !self.is_checkout(kept) {
-            return kept.clone();
+    fn local_project(&self, kept: &Project) -> Project {
+        let mut project = kept.clone();
+        if self.cannot_host() || kept.checkout {
+            project.title = title_of(&kept.folder);
+            project.defaults = Defaults::default();
+            project.actions.clear();
+            project.checkout = true;
         }
-        Project {
-            id: kept.id,
-            title: title_of(&kept.folder),
-            folder: kept.folder.clone(),
-            added: kept.added,
-            active: kept.active,
-            defaults: Defaults::default(),
-            actions: Vec::new(),
-            checkout: true,
-        }
+        project
     }
 
-    /// Where the project is in `held`, or why nothing of it can be set: `what` names what was to be.
-    fn settable(&self, held: &ProjectsFile, id: ProjectId, what: &str) -> Result<usize, String> {
-        let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
-        if self.is_checkout(&held.projects[at]) {
-            return Err(format!(
-                "{} is a checkout on this machine, which keeps nothing of its project: {what} is set on the \
-                 project's home, the machine that keeps the project",
-                held.projects[at].folder
-            ));
+    /// The owner reports only its own fields, never a copy of last week's group settings.
+    pub(crate) fn local_listing(&self) -> Vec<Project> {
+        self.lock().projects.iter().map(|kept| self.local_project(kept)).collect()
+    }
+
+    pub(crate) fn apply(&self, shared: BTreeMap<ProjectId, SharedProject>) {
+        let mut held = self.lock();
+        let previous = std::mem::replace(&mut held.shared, shared);
+        for project in &held.projects {
+            if previous.get(&project.id) != held.shared.get(&project.id) {
+                self.list.send(ListChange::Project(self.listed_as(&held, project)));
+            }
         }
-        Ok(at)
     }
 
     /// Each folder listed anew, when the machine gains or loses the ability to host projects.
     pub(crate) fn relist(&self) {
         let held = self.lock();
         for kept in &held.projects {
-            self.list.send(ListChange::Project(self.listed_as(kept)));
+            self.list.send(ListChange::Project(self.listed_as(&held, kept)));
         }
     }
 
@@ -115,7 +161,7 @@ impl Projects {
     /// after them.
     pub(crate) fn listed<T>(&self, then: impl FnOnce() -> T) -> (Vec<Project>, T) {
         let held = self.lock();
-        let projects = held.projects.iter().map(|kept| self.listed_as(kept)).collect();
+        let projects = held.projects.iter().map(|kept| self.listed_as(&held, kept)).collect();
         (projects, then())
     }
 
@@ -125,7 +171,7 @@ impl Projects {
 
     pub(crate) fn get(&self, id: ProjectId) -> Option<Project> {
         let held = self.lock();
-        held.projects.iter().find(|project| project.id == id).map(|kept| self.listed_as(kept))
+        held.projects.iter().find(|project| project.id == id).map(|kept| self.listed_as(&held, kept))
     }
 
     /// Each of `folders` must be absolute, with its links resolved. The file keeps a new project before it is told of,
@@ -160,7 +206,7 @@ impl Projects {
                 made.push(project.clone());
                 project
             });
-            found.push(self.listed_as(&project));
+            found.push(self.listed_as(&held, &project));
         }
         if made.is_empty() {
             return Ok((found, self.list.count()));
@@ -173,7 +219,8 @@ impl Projects {
             held.projects.truncate(before.1);
             return Err(error);
         }
-        let listed = made.iter().map(|project| self.list.send(ListChange::Project(self.listed_as(project)))).max();
+        let listed =
+            made.iter().map(|project| self.list.send(ListChange::Project(self.listed_as(&held, project)))).max();
         Ok((found, listed.expect("a project was made")))
     }
 
@@ -190,105 +237,24 @@ impl Projects {
         .await
     }
 
-    /// The list's number of the change.
-    pub(crate) async fn rename(self: &Arc<Self>, id: ProjectId, title: String) -> Result<u64, String> {
-        self.off("renaming the project", move |projects| {
-            let title = title.trim();
-            if title.is_empty() {
-                return Err("a project's name cannot be empty".to_owned());
-            }
+    pub(crate) async fn edit_local(self: &Arc<Self>, id: ProjectId, change: ProjectChange) -> Result<u64, String> {
+        self.off("saving the project", move |projects| {
+            projects.standing.borrow().require_host()?;
             let mut held = projects.lock();
-            let at = projects.settable(&held, id, "a project's name")?;
-            let was = std::mem::replace(&mut held.projects[at].title, title.to_owned());
+            if held.shared.contains_key(&id) {
+                return Err("The project has joined a group. Try again.".into());
+            }
+            let at = held.projects.iter().position(|p| p.id == id).ok_or_else(|| no_such_project(id))?;
+            let original = held.projects[at].clone();
+            let mut settings = ProjectSettings::from_project(&original);
+            settings.edit(change)?;
+            settings.apply_to(&mut held.projects[at]);
+            held.projects[at].checkout = false;
             if let Err(error) = projects.write(&held) {
-                held.projects[at].title = was;
-                return Err(format!("the daemon cannot keep the new name: {error}"));
+                held.projects[at] = original;
+                return Err(format!("the daemon cannot save the project: {error}"));
             }
             Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
-        })
-        .await
-    }
-
-    pub(crate) async fn set_defaults(self: &Arc<Self>, id: ProjectId, defaults: Defaults) -> Result<u64, String> {
-        self.off("setting the project's defaults", move |projects| {
-            let mut held = projects.lock();
-            let at = projects.settable(&held, id, "what a project's new threads start on")?;
-            let was = std::mem::replace(&mut held.projects[at].defaults, defaults);
-            if let Err(error) = projects.write(&held) {
-                held.projects[at].defaults = was;
-                return Err(format!("the daemon cannot keep the project's defaults: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
-        })
-        .await
-    }
-
-    pub(crate) async fn set_actions(
-        self: &Arc<Self>,
-        id: ProjectId,
-        actions: Vec<ProjectAction>,
-    ) -> Result<u64, String> {
-        self.off("setting the project's actions", move |projects| {
-            kept_as_actions(&actions)?;
-            let mut held = projects.lock();
-            let at = projects.settable(&held, id, "a project's actions")?;
-            let was = std::mem::replace(&mut held.projects[at].actions, actions);
-            if let Err(error) = projects.write(&held) {
-                held.projects[at].actions = was;
-                return Err(format!("the daemon cannot keep the project's actions: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
-        })
-        .await
-    }
-
-    /// Refuse before taking settings that the machine would not show.
-    pub(crate) async fn make_home(
-        self: &Arc<Self>,
-        id: ProjectId,
-        carried: Option<CarriedProject>,
-    ) -> Result<u64, String> {
-        self.off("keeping the project", move |projects| {
-            if let Some(carried) = &carried {
-                if carried.title.trim().is_empty() {
-                    return Err("a project's name cannot be empty".to_owned());
-                }
-                kept_as_actions(&carried.actions)?;
-            }
-            let mut held = projects.lock();
-            let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
-            if projects.cannot_host() {
-                return Err(format!(
-                    "only a machine set to Both can host projects, so {} stays a checkout",
-                    held.projects[at].folder
-                ));
-            }
-            let was = held.projects[at].clone();
-            let kept = &mut held.projects[at];
-            kept.checkout = false;
-            if let Some(CarriedProject { title, defaults, actions }) = carried {
-                (kept.title, kept.defaults, kept.actions) = (title.trim().to_owned(), defaults, actions);
-            }
-            if let Err(error) = projects.write(&held) {
-                held.projects[at] = was;
-                return Err(format!("the daemon cannot keep the project: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
-        })
-        .await
-    }
-
-    /// The folder is a checkout from here on, with its record kept as it is.
-    pub(crate) async fn make_checkout(self: &Arc<Self>, id: ProjectId) -> Result<u64, String> {
-        self.off("keeping the checkout", move |projects| {
-            let mut held = projects.lock();
-            let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
-            let was = std::mem::replace(&mut held.projects[at].checkout, true);
-            if let Err(error) = projects.write(&held) {
-                held.projects[at].checkout = was;
-                return Err(format!("the daemon cannot keep the folder as a checkout: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(projects.listed_as(&held.projects[at]))))
         })
         .await
     }
@@ -315,7 +281,7 @@ impl Projects {
         let kept = &mut held.projects[at];
         kept.active = Some(now().max(kept.active.unwrap_or(0)));
         let _ = self.write(&held);
-        Some(self.list.send(ListChange::Project(self.listed_as(&held.projects[at]))))
+        Some(self.list.send(ListChange::Project(self.listed_as(&held, &held.projects[at]))))
     }
 
     pub(crate) async fn remove(self: &Arc<Self>, id: ProjectId) -> Result<u64, String> {

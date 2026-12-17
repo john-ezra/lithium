@@ -61,18 +61,31 @@ struct Counted {
     /// Of the changes made so far.
     count: u64,
     sender: broadcast::Sender<ListChange>,
+    /// Separate from the workspace subscribers. Publishing to the hub never triggers provider limit queries.
+    /// Counts changes to usage so a summary edit alone can reuse the last rollup.
+    catalogue: watch::Sender<u64>,
 }
 
 impl ListSender {
     /// A follower further behind than `backlog` changes misses them.
     pub(crate) fn new(backlog: usize) -> Self {
-        Self(Arc::new(Mutex::new(Counted { count: 0, sender: broadcast::channel(backlog).0 })))
+        Self(Arc::new(Mutex::new(Counted {
+            count: 0,
+            sender: broadcast::channel(backlog).0,
+            catalogue: watch::channel(0).0,
+        })))
     }
 
     /// The change's number. No one following is not a failure.
     pub(crate) fn send(&self, change: ListChange) -> u64 {
         let mut counted = self.0.lock().expect("the workspace's count is consistent");
         counted.count += 1;
+        if matches!(
+            change,
+            ListChange::Listed(_) | ListChange::Unlisted(_) | ListChange::Project(_) | ListChange::ProjectGone(_)
+        ) {
+            counted.catalogue.send_modify(|usage| *usage += u64::from(matches!(change, ListChange::Unlisted(_))));
+        }
         let _ = counted.sender.send(change);
         counted.count
     }
@@ -80,6 +93,14 @@ impl ListSender {
     /// Of the changes made so far.
     pub(crate) fn count(&self) -> u64 {
         self.0.lock().expect("the workspace's count is consistent").count
+    }
+
+    pub(crate) fn catalogue_updates(&self) -> watch::Receiver<u64> {
+        self.0.lock().expect("the workspace's count is consistent").catalogue.subscribe()
+    }
+
+    fn usage_changed(&self) {
+        self.0.lock().expect("the workspace's count is consistent").catalogue.send_modify(|usage| *usage += 1);
     }
 
     /// The changes from now on.

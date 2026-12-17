@@ -136,6 +136,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         id: 1,
         child: ThreadId(9),
         machine: None,
+        member: None,
         title: text.clone(),
         agent: text.clone(),
         selection: selections.last().cloned(),
@@ -421,7 +422,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         cost,
     });
     let threads = vec![PeriodThreads { period: 1, provider: text.clone(), threads: 2 }];
-    reply_round_trip(UsageReport { used: used.to_vec(), threads });
+    reply_round_trip(UsageReport { used: used.to_vec(), threads, cached: Vec::new() });
     let marks = vec![MarkedSpan { start: 0, end: u32::MAX }];
     let threads = [HintField::Branch, HintField::Project]
         .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });
@@ -786,24 +787,20 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::AddProject(request::AddProject { folder: "~/work".to_owned() }));
     round_trip(&ClientMessage::NoProject(request::NoProject {}));
     round_trip(&ClientMessage::ProjectFromThread(request::ProjectFromThread { thread: ThreadId(1) }));
-    round_trip(&ClientMessage::RenameProject(request::RenameProject { project: project.id, title: text.clone() }));
     round_trip(&ClientMessage::RemoveProject(request::RemoveProject { project: project.id }));
-    round_trip(&ClientMessage::SetProjectDefaults(request::SetProjectDefaults { project: project.id, defaults: own }));
-    round_trip(&ClientMessage::SetProjectDefaults(request::SetProjectDefaults {
-        project: project.id,
-        defaults: Defaults::default(),
-    }));
-    round_trip(&ClientMessage::SetProjectActions(request::SetProjectActions {
-        project: project.id,
-        actions: vec![setup.clone()],
-    }));
-    let carried = request::CarriedProject { title: text.clone(), defaults: Defaults::default(), actions: vec![setup] };
-    round_trip(&ClientMessage::MakeProjectHome(request::MakeProjectHome {
-        project: project.id,
-        carried: Some(carried),
-    }));
-    round_trip(&ClientMessage::MakeProjectHome(request::MakeProjectHome { project: project.id, carried: None }));
-    round_trip(&ClientMessage::MakeProjectCheckout(request::MakeProjectCheckout { project: project.id }));
+    for change in [
+        request::ProjectChange::Rename(text.clone()),
+        request::ProjectChange::Defaults(own),
+        request::ProjectChange::Defaults(Defaults::default()),
+        request::ProjectChange::Actions(vec![setup]),
+        request::ProjectChange::Prefer,
+    ] {
+        round_trip(&ClientMessage::EditProject(request::EditProject {
+            machine: Some("desk".to_owned()),
+            project: project.id,
+            change,
+        }));
+    }
     round_trip(&ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits }));
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::FullAccess, agent: None });

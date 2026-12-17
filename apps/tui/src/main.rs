@@ -50,6 +50,7 @@ mod opener;
 mod page;
 mod panes;
 mod picture;
+mod preferences;
 mod program_status;
 mod projects;
 mod pull_request;
@@ -90,7 +91,7 @@ mod writer;
 use interface::Interface;
 use lithium_client::data::{MachineKind, Project, ThreadId};
 use lithium_client::inbox::Inbox;
-use lithium_client::link::{Link, Links, Transport};
+use lithium_client::link::{Link, Links};
 use lithium_client::local::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
 use lithium_client::machine::{Machine, Machines};
 use notify::Notifications;
@@ -116,6 +117,7 @@ Open a new thread in your last project. Press Alt+L to choose or add a project.
 
 Commands:
   pair            Manage linked machines
+  preferences     Manage group defaults, presets and local overrides
   thread          Send a message or read a thread
   update          Upgrade Lithium
 
@@ -143,6 +145,11 @@ fn main() -> ExitCode {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match &args[..] {
         ["pair", rest @ ..] => invoke("lithium pair", machines::HELP, rest, machines::command, pair),
+        ["preferences", rest @ ..] => {
+            invoke("lithium preferences", preferences::HELP, rest, preferences::command, |command| {
+                machine_command(preferences::run(command, &local_socket_path()))
+            })
+        }
         ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
         ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
         _ => invoke("lithium", HELP, &args, Request::from_args, open),
@@ -187,11 +194,15 @@ fn open((on, request): (Option<String>, Request)) -> ExitCode {
 }
 
 fn pair(command: (machines::PairCommand, Option<MachineKind>)) -> ExitCode {
+    machine_command(machines::run(command, &local_socket_path()))
+}
+
+fn machine_command(future: impl Future<Output = Result<String, String>>) -> ExitCode {
     let done = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())
-        .and_then(|runtime| runtime.block_on(machines::run(command, &local_socket_path())));
+        .and_then(|runtime| runtime.block_on(future));
     match done {
         Ok(said) => {
             println!("{said}");
@@ -322,7 +333,11 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         // A machine asked for by name is the one to start on, whatever was used last.
         Request::Home { agent } if on.is_some() => {
             let (projects, _) = runtime.block_on(link.list())?;
-            let first = list::projects_in_order(projects.iter().filter(|p| !p.checkout)).first().copied();
+            let first = if machines.hosts_projects(named) {
+                list::projects_in_order(projects.iter()).first().copied()
+            } else {
+                None
+            };
             (named, new_in(agent, first.map(|project| project.folder.clone())))
         }
         Request::Home { agent } => {
@@ -419,10 +434,8 @@ fn new_in(agent: Option<String>, folder: Option<String>) -> StartPage {
     }
 }
 
-/// The project last used is settled here where it is this machine's and
-/// its daemon still has it, so that the first frame is drawn in the project; the screen finds any other home as the
-/// group's machines list. Starting `lithium` picks no machine, so where no thread starts on this one unasked, having
-/// used it last settles nothing.
+/// Show a local preferred checkout immediately. Other projects need the group listing to
+/// resolve the preference, including the last project if it was used on an alternate machine.
 fn home_page(
     agent: Option<String>,
     interface: &Interface,
@@ -431,7 +444,7 @@ fn home_page(
 ) -> io::Result<StartPage> {
     let last = interface.last_project().filter(|last| last.machine.is_none() && !avoided);
     let Some(folder) = last.map(|last| last.folder.clone()) else { return Ok(new_in(agent, None)) };
-    let held = list()?.iter().any(|project| project.folder == folder);
+    let held = list()?.iter().any(|project| project.folder == folder && !project.checkout);
     Ok(new_in(agent, held.then_some(folder)))
 }
 
@@ -451,7 +464,7 @@ struct Linked {
 
 fn show(
     app: &App,
-    Linked { runtime, links: mut made }: Linked,
+    Linked { runtime, links: made }: Linked,
     machines: Machines,
     on: Machine,
     path: PathBuf,
@@ -460,12 +473,8 @@ fn show(
 ) {
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
     let mut links = Links::new(runtime, path, Arc::new(inbox.clone()));
-    for machine in machines.all() {
-        match made.iter().position(|(linked, _)| *linked == machine) {
-            Some(at) => links.carry(machine, made.swap_remove(at).1),
-            // In the background, so that a machine slow to answer holds up nothing.
-            None => links.link(machine, &machines.name(machine)),
-        }
+    for (machine, link) in made {
+        links.carry(machine, link);
     }
     let terminal = Box::new(notify::TerminalNotifier);
     let notifications = match &state {

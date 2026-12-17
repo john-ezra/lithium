@@ -2,7 +2,7 @@
 
 The [README](../README.md) says what Lithium is, how to install it, and the basics of using it. This page is the reference behind it: every command-line form, file, setting, and key, how the service and pairing work, and how to build, check, and release Lithium.
 
-Lithium is two programs. A daemon on each machine, `lithiumd`, owns that machine's agents, state, worktrees, and terminals. The interface, `lithium`, is a client of it.
+Lithium is two programs. A daemon on each machine, `lithiumd`, owns that machine's agents, state, worktrees and terminals. The interface, `lithium`, connects to the local daemon. That daemon is your entry point to [the group](#pairing-machines). It opens direct links to other machines as you need them.
 
 The daemon supports these agents. [Choose which providers to enable](#choosing-providers) on each machine.
 
@@ -91,7 +91,9 @@ Each line of the mise settings in the README's steps answers to something:
 
 ### Upgrading
 
-Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage any reachable member. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
+If your machines were paired before Lithium had a hub, [upgrade the group together](#upgrading-a-group-without-a-hub).
+
+Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
 **Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
 
@@ -106,6 +108,16 @@ Run `lithium update` to fetch a newer build on the selected channel through the 
 Keep linked machines on compatible builds. A change to the protocol interrupts connections until the other machines are updated too: an interface speaks only to a daemon of its own protocol. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
 After installing, `lithium update` offers to restart a managed daemon. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+
+#### Upgrading a group without a hub
+
+1. [Update](#upgrading) the daemon and interface on every machine you want to keep together. An upgrade alone leaves the group unchanged. Choose one machine that [accepts connections](#how-a-machine-can-be-reached) as the hub. Check that `lithium pair --list` shows the same group everywhere. Keep each member online and switched on for the migration.
+2. On any controller that can only make outgoing connections, run `lithium pair --migrate-via <name>`. Use the controller's name for the chosen hub. This gives you five minutes to review and apply the migration without enabling a listener on the controller. Repeat the command if the connection expires.
+3. On the chosen hub, run `lithium pair --migrate`. Review every member's settings. The hub's [display preferences](#shared-preferences) become the group defaults. Differences on other machines become local overrides.
+4. Check the preferred machine for each project. Its previous home becomes preferred. If several machines kept the same repository as a project, the preview shows which home supplies the name, defaults and actions. Lithium uses the hub if it was a home, otherwise the first home listed. Each machine keeps its previous settings in `projects.json`.
+5. Run the `lithium pair --migrate <review>` command printed at the end to apply the review. If the settings change or the migration stops partway through, repeat the review on the same hub.
+
+Machine keys, local permissions, folders and thread histories stay in place. Lithium reads versions 1 and 2 of `group.json`. Groups with a hub use version 3, which older daemons cannot read.
 
 #### Reopening after an update
 
@@ -133,6 +145,7 @@ lithium --resume <file>
 lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
 lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 lithium pair ...
+lithium preferences ...
 lithium update [--yes]
 lithiumd [--login]
 lithiumd (--help | --version)
@@ -183,7 +196,7 @@ Agents can inspect both directions of an issue link with `list_issue_relations`.
 
 Use `list_linear_project_statuses` before setting a team project’s `statusId`. Agents can read, create and update Linear projects with `read_linear_project`, `create_linear_project` and `update_linear_project`. The matching initiative tools (`list_linear_initiatives`, `read_linear_initiative`, `create_linear_initiative` and `update_linear_initiative`) work across the connected workspace. For either record, `description` is the summary and `content` is the Markdown overview. Use `set_linear_project_initiative` to add or remove a single membership. These tools use the group’s Linear connection directly and need no Linear CLI.
 
-Each paired machine stores the key privately and calls Linear directly, even while another machine is offline. New members receive it over the encrypted group connection. Press `x` in Issues to disconnect the group and clear its teams. Offline members catch up when they reconnect. Removing a machine cannot revoke a copy it already has. Revoke the key in Linear if that machine should lose access.
+Each paired machine stores the key privately and calls Linear directly, even while the hub is offline. The key and team changes reach members through the hub over encrypted group connections. Press `x` in Issues to disconnect the group and clear its teams. Offline members catch up when they reconnect. Removing a machine cannot revoke a copy it already has. Revoke the key in Linear if that machine should lose access.
 
 If machines already had different keys before upgrading, reconnect with the key you want the group to use and choose teams again.
 
@@ -201,7 +214,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
     terminals/<id>/<n>   the history of each of a thread's terminals, by its number
-    projects.json        the projects, each with its defaults for new threads and its setup command
+    projects.json        local project folders and their settings before registration with the group
     schedules.json       the scheduled tasks
     agent-configuration.json  the library, instructions, peer choices and native links managed here
     library-peers/       private revision records and copies of synchronized skills and documents
@@ -210,9 +223,10 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     defaults.json        the permission mode new threads start in, and whether agents may start others in fast mode
     usage.json           what deleted threads used, as hourly totals by model
     linear.json          the group's Linear key, team selections and changes, including a disconnect
-    machines/            this machine's key, its group, and shared model favorites
+    machines/            this machine's key, group membership, shared preferences, projects, favorites and catalogue
     keybindings.json     your own keys, if you set any
-    interface.json       the update channel, which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, the last open thread visited per project, and the project last used
+    tool-calls           how much of the agent's work to show in chat
+    interface.json       the update channel, display choices, pane layouts, last open thread per project and project last used
     left-<id>.json       what an interface replaced by an update had yet to send, until the next one reads it
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
@@ -225,7 +239,7 @@ Shells with OSC 133 integration can tell Lithium when a foreground command start
 
 When the terminal running Lithium advertises OSC 7501 support, it receives Lithium's overall status and the kind of input needed. Commands, titles, machine names and message text stay out of that report.
 
-Deleting a thread removes its file. All that stays is what it used, added to [hourly totals](#tokens-and-cost) that do not say which thread it was. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
+Deleting a thread removes its file. Its entry leaves the [group catalogue](#what-pairing-keeps) as machines reconnect. What it used stays in [hourly totals](#tokens-and-cost) that do not identify the thread. A worktree the daemon made for the thread stays unless you ask for it to go too.
 
 Each program's log is its standard error. Neither writes conversation content there, nor anything typed into a thread's terminal.
 
@@ -240,6 +254,32 @@ Each program's log is its standard error. Neither writes conversation content th
 | `VISUAL`, `EDITOR` | The editor a file named in a thread opens in, the first of them that is set, else `vi`. The interface gives it `+<line>` and the file's path, as `less` does, and hands it the terminal until it ends. |
 
 A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says. The interface takes `VISUAL` and `EDITOR` from the shell it runs in.
+
+### Shared preferences
+
+In a group, open **Settings > General** and choose **Group defaults** or **This machine**. A machine override takes precedence over a named preset, and a preset takes precedence over the group default. **This machine** shows where each value comes from. Under **Preset for this machine**, choose a preset to follow its changes, or **No preset** to use the group defaults. Either choice keeps your local overrides. Choose **Use inherited value** to remove an override.
+
+| Setting | Key | Values |
+| --- | --- | --- |
+| Tool calls in chat | `tool-calls` | `show-all`, `hide-successful`, `hide-all`, `zen` |
+| Skills in thread details | `loaded-skills` | `show`, `hide` |
+| Thread width | `thread-width` | `readable`, `full` |
+| Projects in the list | `projects` | `active`, `all` |
+
+```
+lithium preferences [show [<machine>]]
+lithium preferences group <key> <value>
+lithium preferences preset <name> <key> <value|inherit>
+lithium preferences follow <name> [<machine>]
+lithium preferences detach [<machine>]
+lithium preferences remove <name>
+lithium preferences override <key> <value>
+lithium preferences reset <key>
+```
+
+For example, `lithium preferences preset small thread-width full` creates or edits a preset called `small`. Run `lithium preferences follow small laptop` to apply it to the laptop, including later edits. Use `inherit` as a preset value to restore the group default. Detach every machine using a preset before removing it.
+
+Omit the machine name to act here. `show` compares the requested settings with what the machine last confirmed. You can view saved settings, set an override or reset it while the hub is offline. Other changes need the hub. Without a group, use **Settings > General** for local choices.
 
 ## Agent configuration
 
@@ -289,17 +329,17 @@ The review shows each original’s location in a hidden `.lithium-originals/` fo
 
 ### Peer updates
 
-On each participating machine, use the default library or choose another folder. Only the selected global file, supporting documents in `docs/` and included skill packages travel. Private settings and other files in Lithium’s home stay on their original machine. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for the selected machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
+On each participating machine, use the default library or choose another folder. Only the selected global file, supporting documents in `docs/` and included skill packages travel as library updates. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no library files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for the selected machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
 
 A controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
 
-Participating machines announce their choices and available skill names to the group. They exchange missing versions directly over encrypted connections. Any participant holding a version can pass it on to another participant that selected it. The original editor can be offline. Each side uses its chosen filename for the same global instructions. Clear the instruction selection to leave that document out.
+You can use local files and keep editing on eligible machines while the hub is offline. Sharing resumes on contact with the hub. Participants send the hub their selections, available skill names and version information, even if it has no library. Members can see each other’s skill names, selections and status before choosing what to receive. If the hub also selected an item, it can pass the item on after the editor goes offline. Otherwise only machines that selected it exchange it directly, over encrypted links. Each machine uses its chosen filename for the same global instructions. Clear the instruction selection to leave that document out.
 
 Changing folders or choosing different instructions stops peer updates until you review the new setup. After moving the library on the same filesystem, select the new location and approve sharing again to continue its history. If the folder is replaced, transfers pause. Stop peer updates and review the new folder before starting again. Copies and moves to another filesystem start a separate history. You may need to resolve differences with other machines.
 
 Share only what belongs in the selected instructions, `docs/` and included skill directories. Each document or skill package can hold up to 16 MiB and 4,096 entries. Scripts retain execute permission. Packages include hidden files and relative links within the package. Hidden items in `docs/` stay local. Git history, external link targets and unrelated top-level files stay local. A private Git directory or an external link inside an installed skill can prevent replacing it.
 
-While peer updates are on, Lithium checks local file metadata every three seconds. Changes trigger an exchange. **Refresh** checks local files and starts another exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
+While peer updates are on, Lithium checks local file metadata every three seconds. **Refresh** checks local files and requests an exchange. The last check shows which machines are current, pending, offline or in conflict. Each supporting document changes independently. Different edits to the same skill, even to different files, leave both working copies in place. Lithium keeps the complete versions privately and identifies their authors. Other items continue to update. Missing files stay pending and never request deletion on other machines.
 
 Select a conflict under **Peer updates**. Open a changed file to compare its presence, size, execute permission and first differing line, or the content hash for binary files. **Decide later** leaves the local version in use, including after a restart. On an editable machine, choose **Keep local** (or **Keep** followed by the remote machine’s name) or a numbered version to review the entire skill or document.
 
@@ -307,7 +347,7 @@ For a full comparison, choose **Prepare merge**. The private folder holds number
 
 On an editable machine set to Both, **Ask an agent** opens a draft in the comparison folder on the selected machine. Choose your provider, check the permissions and edit the request before sending. This is a normal thread under **No project**. The agent works with copies and has the permissions you give that thread. Return to **Peer updates**, open the conflict and choose **Review merge** to check the proposal in `merged/`. You can edit it again or leave the conflict open.
 
-Choose **Accept resolution** to publish a version. Deletion requires separate confirmation. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Participating machines can receive the decision later through another peer.
+Choose **Accept resolution** to publish a version. Deletion requires separate confirmation. If a version, the local files or the reviewed proposal changes, review again. Backing out preserves the working files and the draft. Earlier drafts remain under `userdata/library-merges/` if the inputs change. Resolutions travel the same way as other edits.
 
 When this volume treats two names as the same path, Lithium shows both names as a conflict and keeps the working files in place. This includes a skill renamed from `Review` to `review` on a case-insensitive volume, or a package containing both `run` and `Run`. A rename never authorizes removal on another machine.
 
@@ -327,7 +367,7 @@ Lithium keeps a private recovery copy of a removed skill for 30 days on each mac
 
 The details column shows loaded skills by default. It lists each skill once across the thread, including earlier turns after compaction, even when tool calls are hidden in chat. Click a skill with a known path or select it with the arrow keys and press Enter to read its current `SKILL.md` beside the thread. Dimmed names have no known path.
 
-In Settings (Alt+,), open General and choose Hide loaded skills or Show loaded skills. The choice applies to all threads on this interface. Upgrades keep saved settings, including the previous default of Hide.
+In **Settings > General**, choose **Hide loaded skills** or **Show loaded skills**. This [preference](#shared-preferences) applies to all threads on the interface. Upgrades keep saved settings, including the previous default of Hide.
 
 The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
 
@@ -335,7 +375,9 @@ The list appears after a successful skill call or a recognizable read of a `SKIL
 
 A thread's details show its estimated API cost, with a line per model when it uses more than one. The estimate is independent of what a subscription charges. **Context** shows how many tokens currently occupy the model's context window.
 
-Press Alt+K and search for **Usage** to see token totals and estimated cost across all your threads. You can also type `/usage` in the message box. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. A machine that can't be reached is named at the top and left out of the figures. Limits covers the machine of the page you are on.
+Press Alt+K and search for **Usage** to see token totals and estimated cost across all your threads. You can also type `/usage` in the message box. Press Tab to move between **Cost**, **Tokens** and **Limits**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. Limits shows live provider limits for the thread's machine.
+
+Each member sends hourly figures to the hub. Cost and Tokens include the last confirmed figures for an offline member and show when it reported. A fresh report replaces that machine's earlier figures, so work counts once. The view names machines for which it has no figures. Work since the last report appears when the machine catches up.
 
 ![The Cost view of /usage over 30 days, with made-up figures](USAGE.png)
 
@@ -368,7 +410,7 @@ Alt+T hides or shows all of the thread's terminals. Hide terminal in the pane me
 
 ## Keys
 
-Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches thread titles on linked machines from the list already on hand. Message search stays on the current machine.
+Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches the [catalogue](#what-pairing-keeps) of thread titles even when a machine is offline. Opening a thread requires a connection to its owner. Message search stays on the current machine.
 
 Use Alt+PageUp and Alt+PageDown to cycle through open threads in the project, or add Ctrl to cycle through listed projects. Alt+- and Alt+= move back and forward through visits. The embedded terminal keeps those two history keys for the shell. The Navigation section of F1 shows all six bindings. In Alt+K, type `>cycle` and move the selection to see where each action goes. If the list changes the destination while search is open, choose again.
 
@@ -547,9 +589,20 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-Pair once with a machine that accepts connections to join its group. All members share the same list. Any member can add or remove machines, manage updates and startup at login, or change the kind of another reachable member. These requests use the encrypted group connection and respect local switches.
+You can work on one machine without a group. To create a group, choose a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group** in **Settings > Environments** there. You can also run `lithium pair --create-group`. It becomes the **hub**, regardless of [kind](#what-a-machine-is-for). If you pair two machines that have no group yet, the one accepting the connection becomes the hub. For machines paired on an older version, [review the migration](#upgrading-a-group-without-a-hub) instead.
+
+The hub publishes membership, [preferences](#shared-preferences) and [projects](#where-a-project-lives). Check the current hub in **Settings > Environments** or with `lithium pair --hub`. A new machine can join through any listening member that can reach the hub. The hub must confirm each addition or removal.
+
+If the hub goes offline, members keep their last confirmed group. You can start Lithium, open threads on reachable machines and delegate work directly between them. Any member can still manage updates, release channels, startup at login and kind on a directly reachable machine when both have each other switched on. No machine takes over automatically.
 
 ```
+lithium pair --hub
+lithium pair --create-group
+lithium pair --migrate [<review>]
+lithium pair --migrate-via <name>
+lithium pair --move-hub <name>
+lithium pair --recover-hub --confirm
+lithium pair --join-replacement <name> <pairing-link>
 lithium pair --allow <name> [--kind <kind>]
 lithium pair <name> <ip:port> <code> [--kind <kind>]
 lithium pair <name> <pairing link> [--kind <kind>]
@@ -563,7 +616,7 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a reachable member, or choose **Pair by code**. Once paired, this page lists each member with its kind and availability in the group. The first row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
+Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a reachable member, or choose **Pair by code**. Once paired, this page lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.
@@ -571,41 +624,44 @@ Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose
 
 Open another member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
 
-The other members can learn about a new machine at different times. When the list changes, a host tells connected callers to fetch the updated list. This works even if the host cannot dial the caller. If a member has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
+Members receive changes from the hub over an encrypted connection. A machine can follow the hub even if it accepts no incoming connections. Press **r** to refresh the list and retry failed connections.
 
 On a fresh machine, choose the kind of **this machine** as you pair. For example, run `lithium pair --tailscale desktop --kind controller` on a laptop. Without `--kind`, the interface or terminal asks once. In a script, pass the kind on the first pairing. The choice takes effect before pairing and stays even if pairing fails. Any member that listens can issue a pairing code.
 
 To pair by code, start on any machine that accepts connections. There, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
 
 - `--list` shows each member, its kind, addresses, availability, known connections and local switch.
-- `--forget <name>` removes a member from the group, for every member. It comes back only by pairing again.
-- `--switch-off <name>` keeps a member in the group but has this machine hold no link to it. Tasks delegated there from this machine are told to stop. The switch is this machine's alone: the member can still link to this machine, until it switches this one off in turn.
+- `--forget <name>` removes a member for the whole group. Move the hub first if you want to remove it. Offline machines can still trust a removed member until they catch up. Pair again to add it back.
+- `--switch-off <name>` stops this machine from connecting to that member and asks tasks delegated there from here to stop. The member stays in the group and can still connect here. Use `--switch-on <name>` to reconnect.
+
+### Moving or replacing the hub
+
+**Planned move.** On the current hub, open **Settings > Environments**, choose a reachable member that accepts connections and select **Transfer hub**. You can also run `lithium pair --move-hub <name>`. Keep every member switched on at both hubs so cached listings and usage can transfer. Only the two hubs need to be online. Group changes pause during the transfer. The current hub signs the move and retires before the new hub takes over. If interrupted, repeat the command on the original hub. Members that were offline can verify the move with the new hub even if the previous one is gone.
+
+**Permanent loss.** On one surviving member that accepts connections, run `lithium pair --recover-hub --confirm`. This creates a replacement group from that machine's last confirmed settings. It cannot restore anything held only on the lost machine.
+
+Each other machine must explicitly join the replacement group, including the former hub if it returns. For each one, run `lithium pair --allow <returning-machine>` on the new hub. On the returning machine, run `lithium pair --join-replacement <name> <pairing-link>` with the new hub's name and the fresh link. Its local files and threads stay in place.
 
 ### What a machine is for
 
-Each machine has a kind that determines where work runs and projects live.
+Each machine's kind determines where work runs.
 
-- `both` sends and takes work, hosts projects and runs new conversations.
-- `controller` sends work to other machines. It hosts no projects and runs no new agent turns. You can read existing threads. When switching to Controller, active turns can finish and queued messages wait until the machine can run work again.
-- `worker`. The machine takes work and sends none. The agents of every other member may work on it from the moment it is one, and its own agents work on no other machine: they are offered none, and are refused one they name. A task it delegated before it became a worker is followed to its end. It keeps no projects. Its daemon lists every folder it keeps as a checkout: a place the work of a project runs, with no name, defaults, or setup command of its own, and a request to set one is refused. A project is shown once, by the machine that keeps it, with the worker's folder of the same repository named beside it under Settings > Projects, where the checkout can be removed. What a folder held as a project stays in the worker's `projects.json`, unshown, and is the project's again once the machine is set to `both`. No thread is started on a worker directly: an interface opens on another machine where one is linked, the Choose machine key leaves the worker out, a new thread asked for in a checkout starts on the machine that keeps its project, and one asked for in a checkout whose project no linked machine keeps is refused. A thread already there is opened and continued as any other, by `lithium --on <machine> --thread <id>` too. A thread delegated to it shows under the thread that delegated it.
+- `both` sends and takes work. You can start new threads in its checkouts.
+- `controller` sends work to other machines and runs no new agent turns. You can read existing threads. When switching to Controller, active turns can finish and queued messages wait until the machine can run work again.
+- `worker` takes delegated work and cannot send work to other machines. Its checkouts are available to agents. You can open existing threads there, including with `lithium --on <machine> --thread <id>`. A delegated thread appears under its parent. New tasks remember which machine accepted them, so reusing its name on another machine cannot redirect the task. Tasks from before the upgrade use the name they recorded. Start your own conversations on a machine set to Both.
 
 `lithium pair --kind` shows local and reported kinds. Use `lithium pair --kind controller`, `lithium pair --kind worker`, or `lithium pair --kind both` to change this machine. Add `--of <name>` to change a member. Changing roles keeps existing connections and pairing settings.
 
-A machine keeps its own kind, and tells it to the group as it tells where it listens.
+Each machine reports its kind and listening addresses to the group. Changing kind leaves the hub role alone.
 
 ### Where a project lives
 
-A project has one home: the machine that keeps its name, its defaults, and its setup command, and where its new threads start. Every other machine's folder of the same repository is a checkout, as a worker's folders are. Folders are of one repository where the remote of each names the same one.
+A project belongs to the group. Its name, defaults and actions, including the [setup command](#a-projects-setup-command), apply across its checkouts. Each checkout is a folder on one machine. Git and the local files determine what is in it. Lithium does not copy your files between checkouts.
 
-- **Adding a folder.** A folder added on one machine while another machine of the group keeps its repository as a project is added as a checkout of that project, and the interface says so. It is added as a project of its own where the other machine cannot be reached at that moment, or where the daemon does not make it a checkout, which the interface also says. A folder a machine already kept as a project stays one.
-- **Two projects of one repository.** Machines that each added the repository while apart each keep a project of it, and each shows, with the other's machine named beside it, until its home is chosen.
-- **Choosing the home.** Settings > Projects shows a Home row under a project where two or more machines set to `both` hold its repository, and under a checkout whose project no machine keeps. It lists only those machines. Choosing one asks first, and says what the choice does: the project's name, defaults, and setup command go to the machine chosen, where they replace that machine's own for the folder, and every other machine's folder becomes a checkout. Threads stay on the machine they ran on. The same row moves a home later, and choosing a project's own machine makes it the only home where another machine kept a second project.
-- **What a checkout keeps.** A folder made a checkout by choice keeps what it held as a project in its machine's `projects.json`, unshown and unused. Choosing it as the home of a checkout no machine keeps the project of makes it a project again with what it held.
-- **While a machine is away.** A home is chosen only while every machine the choice changes can be reached, and the interface names the one that cannot. A machine that is not linked at that moment is not changed: where it keeps the project too, both show once it is back, until the home is chosen again.
-- **A choice cut short.** The interface asks the machine chosen first, and the others only once it has answered. Where that machine refuses, nothing is changed. Where another then fails to answer, both keep the project, the interface says which machine still does, and choosing the home again finishes it.
-- **Changing kinds.** A machine that stops hosting projects keeps its folders as checkouts. Its saved settings return when it becomes `both` again.
-
-Every machine the choice changes must run a Lithium that knows the request. If its thread protocol is incompatible, the member's details show why the direct connection failed. Its folders and threads stay unavailable here until it is updated, even if another member sees it online.
+- **Add a checkout.** Press Alt+L, then A, and choose the machine and folder. Lithium groups clones by the primary Git remote. Folders without a matching remote stay separate. Add a local project while the hub is offline and you can use it immediately. It registers automatically when the hub returns.
+- **Choose a default.** In **Settings > Projects**, choose **Preferred machine** for new threads. It must be set to **Both**. Changing the preference or other shared project settings requires the hub. Existing threads stay on their original machines.
+- **Choose for one thread.** Press Alt+H in a new thread to see eligible checkouts and their branches. If the preferred machine is unavailable, Lithium offers other reachable checkouts. Choosing one leaves the preference unchanged.
+- **Remove a checkout.** In **Settings > Projects**, select the folder and review the confirmation from its machine. Removing the entry also deletes its threads from Lithium. Files on disk and provider sessions stay in place.
 
 ### How a machine can be reached
 
@@ -616,7 +672,7 @@ How another machine proves itself when it pairs with this one is a setting the d
 
 `lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. The daemon saves that choice. A fresh daemon listens only at addresses you give it. Initial setup for any kind enables Tailscale pairing by default where Tailscale is installed. A saved choice of `code` still requires a code.
 
-An older machine can belong to a group without ever choosing its kind or opening a listener. An upgrade alone leaves that machine local. In **Environments**, select this machine and choose its kind. Check **Can be reached by** and **Listening at**. If no address appears, choose a pairing method with `lithium pair --reachable-by code` or `lithium pair --reachable-by tailscale` and check Tailscale or the configured address. If a previous version cannot accept updates remotely, update it locally first.
+An upgrade alone leaves an older machine's listening settings unchanged. To enable incoming connections, select this machine in **Environments** and choose its kind. Check **Can be reached by** and **Listening at**. If no address appears, choose a pairing method with `lithium pair --reachable-by code` or `lithium pair --reachable-by tailscale` and check Tailscale or the configured address. If a previous version cannot accept updates remotely, update it locally first.
 
 `LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
 
@@ -644,13 +700,16 @@ A task already delegated runs to its end whatever kind is set afterwards.
 
 ### What pairing keeps
 
-Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as whether it is switched off. An agent link that Lithium 0.20.0 or earlier kept there is ignored. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine starts as a controller with listening disabled. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
+Each member keeps the following files under `userdata/machines/`, private to your account.
 
-Version 2 of `group.json` also records which members relayed a new pairing and a random ID for each removal. Members exchange these over encrypted group connections. A forgotten machine receives only its own removal notice. An offline member can still trust it until the next exchange. Refresh the machines page after reconnecting.
+- `key` holds this machine's private key. Pairing codes stay in the daemon's memory. The daemon logs neither keys nor codes.
+- `reachable.json` holds this machine's kind and pairing settings. A machine set to be reached by nobody in Lithium 0.19.2 or earlier starts as a controller with listening disabled.
+- `group.json` holds membership, public keys, addresses, kinds, the hub and signed moves, shared preferences, project settings and favorite models. Local names and switches stay on this machine.
+- `catalogue-<public-key>.json` holds one machine's last confirmed listing. Each owner reports to the hub, which shares the listings with members. They include project and scratch paths, repositories and settings, thread IDs, start IDs, titles, agents, branches, dates, relationships, unread and archive state, linked issues and pull requests, and [hourly usage](#tokens-and-cost). A disconnected thread's activity is unconfirmed.
 
-When upgrading an existing group, update all its members and let them sync before pairing a forgotten machine again. Check the membership list, since the older files do not say how each machine joined. Lithium reads version 1 and writes version 2 on the next change. Earlier daemons cannot read version 2.
+Only the owner stores the conversation, images, tool output, worktrees, terminals and provider sessions. The parent of a delegated task keeps the result. Drafts stay with the interface. The catalogue lets you find a thread while its owner is away, but you need the owner to read it.
 
-Alongside group membership, paired daemons share changes in live connections over their encrypted links. They identify machines by the public keys they already share. A report can pass through several members. Each daemon holds reports in memory and discards what it learned through a link when that link closes. The reports contain no thread, project, local name or switch. A daemon that predates reports can still connect with a compatible thread protocol.
+Daemons also share reports of live connections over encrypted links, identifying members by public key. These reports can pass through several members. Each daemon keeps them in memory until the link closes. They contain no threads, projects, local names or switches.
 
 ## Working on Lithium
 

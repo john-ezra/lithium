@@ -107,6 +107,7 @@ pub async fn serve(
     let (linked, mut links) = tokio::sync::mpsc::unbounded_channel();
     listening.spawn(daemon.machines.keep_listening(listen, linked.clone()));
     listening.spawn(daemon.machines.keep_exchanging());
+    listening.spawn(daemon.machines.clone().watch_catalogue(Arc::downgrade(&daemon)));
     let mut watching = tokio::task::JoinSet::new();
     watching.spawn(daemon.machines.clone().watch_native_skills());
     watching.spawn(watch::run(daemon.clone()));

@@ -1,6 +1,5 @@
-//! The groups the list shows, in its order, of the folders the client library's [`Grouping`] says are one: a project
-//! and its checkouts. A project is the record its home keeps, and a checkout is a folder of the same repository on
-//! another machine, which has nothing of the project but its place.
+//! A project groups matching repositories. The preferred checkout seeds a new draft. Every
+//! checkout contributes its owner's threads, including when that owner is offline.
 
 use lithium_client::data::Project;
 use lithium_client::group::{GroupKey, Grouping};
@@ -13,14 +12,12 @@ pub const NO_PROJECT: &str = "No project";
 /// This machine's folders first, then each paired machine's.
 pub struct Group<'a> {
     pub key: GroupKey,
-    /// The projects, which are one unless machines that are sat at each keep the repository as a project.
+    /// A preference can be unsettled while a folder awaits registration.
     homes: Vec<(ProjectAt, &'a Project)>,
     checkouts: Vec<(ProjectAt, &'a Project)>,
 }
 
 impl<'a> Group<'a> {
-    /// The project's name, as its home has it. Checkouts with no project to be seen go by their folder's name, which
-    /// is all their daemon titles them.
     pub fn title(&self) -> &'a str {
         match self.key {
             GroupKey::NoProject => NO_PROJECT,
@@ -45,15 +42,19 @@ impl<'a> Group<'a> {
         &self.checkouts
     }
 
-    /// The project a change to the group is made to, `machine` being that of the page shown. `None` for checkouts
-    /// with no project to be seen.
-    pub fn acts_on(&self, machine: Machine) -> Option<(ProjectAt, &'a Project)> {
-        self.homes.iter().find(|(at, _)| at.machine == machine).or(self.homes.first()).copied()
+    pub fn acts_on(&self, machine: Machine) -> (ProjectAt, &'a Project) {
+        self.homes.iter().find(|(at, _)| at.machine == machine).copied().unwrap_or_else(|| self.first())
     }
 
     pub fn starts_on(&self, machine: Machine, avoided: &[Machine]) -> Option<(ProjectAt, &'a Project)> {
-        let others = || self.homes.iter().filter(|(at, _)| !avoided.contains(&at.machine));
-        others().find(|(at, _)| at.machine == machine).or_else(|| others().next()).copied()
+        let eligible = |(at, _): &&(ProjectAt, &Project)| !avoided.contains(&at.machine);
+        self.homes
+            .iter()
+            .filter(eligible)
+            .find(|(at, _)| at.machine == machine)
+            .or_else(|| self.homes.iter().find(eligible))
+            .or_else(|| self.checkouts.iter().find(eligible))
+            .copied()
     }
 
     fn activity(&self) -> Option<u64> {

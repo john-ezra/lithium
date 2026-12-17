@@ -86,7 +86,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 13;
+pub const MACHINES_VERSION: u32 = 14;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,30 +113,81 @@ pub enum ConnectionHello {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum HubAction {
+    Status,
+    Create,
+    /// A confirmation names the exact configuration that was reviewed.
+    Migrate {
+        confirm: Option<String>,
+    },
+    MigrateVia {
+        name: String,
+    },
+    Move {
+        name: String,
+    },
+    Recover,
+    Rejoin {
+        name: String,
+        address: SocketAddr,
+        code: PairingCode,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    Preferences {
+        machine: Option<String>,
+        action: crate::preferences::PreferenceAction,
+    },
+    Hub {
+        action: HubAction,
+    },
     /// The named machine inventories its own personal skills. None names this machine.
-    PersonalSkills { machine: Option<String> },
+    PersonalSkills {
+        machine: Option<String>,
+    },
     /// The selected daemon resolves all paths and applies the change on its own machine.
-    Configure { machine: Option<String>, action: Configure },
+    Configure {
+        machine: Option<String>,
+        action: Configure,
+    },
     /// Read with None or set the named machine's startup at login. No running daemon is stopped.
-    Startup { machine: Option<String>, enabled: Option<bool> },
+    Startup {
+        machine: Option<String>,
+        enabled: Option<bool>,
+    },
     /// A machine manages its own release. None names this machine.
-    Release { machine: Option<String>, action: ReleaseAction },
+    Release {
+        machine: Option<String>,
+        action: ReleaseAction,
+    },
     /// Good once and for five minutes. Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`]
     /// where a member has that name.
-    Allow { name: String },
+    Allow {
+        name: String,
+    },
     /// Answered with [`MachinesAnswer::Done`] once both sides keep it.
-    Pair { name: String, address: SocketAddr, code: PairingCode },
+    Pair {
+        name: String,
+        address: SocketAddr,
+        code: PairingCode,
+    },
     /// Answered with [`MachinesAnswer::Machines`].
     List,
     /// Removes the member for every member, telling the machine itself where it can be dialed and is switched on.
     /// Answered with [`MachinesAnswer::Done`] once this daemon has let go of it.
-    Forget { name: String },
+    Forget {
+        name: String,
+    },
     /// Answered with [`MachinesAnswer::Done`] once linked, after which the connection carries the far daemon's
     /// connection unchanged, beginning with its `Hello`; or with [`MachinesAnswer::Unreachable`] or
     /// [`MachinesAnswer::Refused`].
-    Link { name: String },
+    Link {
+        name: String,
+    },
     /// As this machine's Tailscale lists them, contacting none of them. Answered with [`MachinesAnswer::Tailnet`], or
     /// with [`MachinesAnswer::Refused`] where Tailscale cannot be asked.
     Tailnet,
@@ -146,26 +197,46 @@ pub enum MachinesRequest {
     /// `device` is a name or address [`MachinesRequest::Tailnet`] lists. `port` defaults to [`SHARED_PORT`], and `name`
     /// to Tailscale's name for the device. A member already kept keeps its name, at the new address. Answered with
     /// [`MachinesAnswer::Paired`] once both sides keep it.
-    PairTailnet { device: String, name: Option<String>, port: Option<u16> },
+    PairTailnet {
+        device: String,
+        name: Option<String>,
+        port: Option<u16>,
+    },
     /// Answered with [`MachinesAnswer::Reachability`].
     Reachability,
     /// Kept across restarts, and in force at once where this machine listens. Answered with
     /// [`MachinesAnswer::Reachability`] once kept, or with [`MachinesAnswer::Refused`], changing nothing.
-    SetReachability { by: ReachableBy },
+    SetReachability {
+        by: ReachableBy,
+    },
     /// Ask this machine (None) or a reachable member to keep its new work role.
-    SetKind { machine: Option<String>, kind: MachineKind },
+    SetKind {
+        machine: Option<String>,
+        kind: MachineKind,
+    },
     /// Here alone, and kept across restarts. Off, the machine is told to stop each task this machine delegated there,
     /// each of which ends here as cancelled, and every link to it ends. Answered with [`MachinesAnswer::Switched`]
     /// within seconds, whether or not the machine answers.
-    Switch { name: String, on: bool },
+    Switch {
+        name: String,
+        on: bool,
+    },
     /// Answered with [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the code is used, revoked, run
     /// out, or unknown.
-    Revoke { code: u64 },
+    Revoke {
+        code: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Preferences {
+        status: Box<crate::preferences::PreferenceStatus>,
+    },
+    Hub {
+        summary: String,
+    },
     PersonalSkills {
         inventory: crate::configuration::PersonalSkills,
     },
@@ -362,13 +433,13 @@ pub const CODE_LABEL: &str = "lithium pairing code v1";
 
 pub const PROLOGUE: &str = "lithium link";
 
-pub const PAIRING: u8 = 0x11;
+pub const PAIRING: u8 = 0x21;
 
 pub const LINK: u8 = 0x12;
 
 pub const LINK_WITH_REPORTS: u8 = 0x22;
 
-pub const TAILNET_PAIRING: u8 = 0x13;
+pub const TAILNET_PAIRING: u8 = 0x23;
 
 pub const GROUP: u8 = 0x14;
 

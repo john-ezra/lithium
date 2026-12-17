@@ -209,6 +209,7 @@ pub fn build(
             reopening: Default::default(),
             page,
             homing,
+            offered_checkout: None,
             welcome,
             cover: Cover::default(),
             searched: None,
@@ -605,6 +606,8 @@ struct Screen {
     searched: Option<palette::SearchTarget>,
     page: Page,
     homing: bool,
+    /// Avoid reopening a dismissed chooser on each failed reconnect.
+    offered_checkout: Option<ProjectAt>,
     welcome: bool,
     cover: Cover,
     wanted: Option<ThreadAt>,
@@ -1882,7 +1885,9 @@ impl Screen {
                         self.empty_box(app);
                         if new.handoff.is_some() {
                             self.daemons.open_new_thread(NewThread::named(None, new.folder.clone()));
-                            self.leave_checkout(app);
+                            if let Some((machine, folder)) = self.list.preferred(self.on, &new.folder) {
+                                self.move_new(app, machine, folder);
+                            }
                             self.ask_head();
                         }
                         self.explicit_draft = false;
@@ -1937,8 +1942,28 @@ impl Screen {
         }
     }
 
+    fn apply_preferences(&mut self, app: &App) {
+        let Some(profile) = self.daemons.machines_listed().and_then(|group| group.preferences.as_deref()) else {
+            return;
+        };
+        let values = profile.effective();
+        if let Some(calls) = values.tool_calls.filter(|calls| self.visibility.chosen() != *calls) {
+            self.settings_act(app, Act::Visibility(calls));
+        }
+        if let Some(show) = values.loaded_skills.filter(|show| self.interface.shows_loaded_skills() != *show) {
+            self.settings_act(app, Act::LoadedSkills(show));
+        }
+        if let Some(lane) = values.readable_line_length.filter(|lane| self.interface.keeps_readable() != *lane) {
+            self.settings_act(app, Act::Readable(lane));
+        }
+        if let Some(all) = values.every_project.filter(|all| self.interface.lists_every_project() != *all) {
+            self.settings_act(app, Act::EveryProject(all));
+        }
+    }
+
     /// Each view draws again what moved of what it draws from.
     fn views_catch_up(&mut self, app: &App) {
+        self.apply_preferences(app);
         self.cells = app.session().cell_aspect();
         self.show_children(app);
         self.show_drafts(app);
@@ -1968,6 +1993,7 @@ impl Screen {
         }
         self.follow_avoided(app);
         self.page_moved(app);
+        self.offer_checkout(app);
         // What the page and a dialog draw from is more than any one part with a revision of its own, so they draw again
         // whenever anything moved.
         let revision = self.daemons.revision();
@@ -2353,8 +2379,13 @@ impl Screen {
         if self.avoids(self.on) {
             return Some(crate::list::NO_START_ON_MACHINE.to_owned());
         }
-        if new.handoff.is_none() && self.list.is_checkout(self.on, &new.folder) {
-            return Some(crate::list::NO_START_IN_CHECKOUT.to_owned());
+        if !self.up(self.on) && self.model().can_change_host() {
+            return Some("This machine is unavailable. Choose another checkout in Run context.".into());
+        }
+        // A catalogue has no providers or machine permissions. Keep the draft editable until the
+        // destination tells us what would run, even if the user sends as soon as it is selected.
+        if self.on != Machine::HERE && self.up(self.on) && !self.list.has_listed(self.on) {
+            return Some("Waiting for this machine’s providers and settings.".to_owned());
         }
         if let Some(branch) = self.daemons.switching(self.on, new.working_folder()) {
             return Some(still_switching(&branch));
@@ -2409,6 +2440,7 @@ impl Screen {
         // A place chosen by hand no longer follows the default one.
         self.homing = false;
         self.on = machine;
+        self.offered_checkout = None;
         self.see_new();
         self.ask_head();
         self.redraw(app);
@@ -2938,6 +2970,11 @@ impl Screen {
         if self.starting() {
             return;
         }
+        let (machine, folder) = match text {
+            None => self.list.preferred(machine, &folder).unwrap_or((machine, folder)),
+            Some(_) => (machine, folder),
+        };
+        self.offered_checkout = None;
         if self.on == machine
             && self.new_shown().is_some_and(|new| new.handoff.is_none() && new.folder == folder)
             && self.daemons.unsent().draft(DraftOf::New).is_empty()
@@ -3052,12 +3089,20 @@ impl Screen {
                 self.list.list_every_project(every);
                 self.list_changed(app);
             }
+            Act::Connect(machine) => self.daemons.connect(machine),
             Act::Accounts => self.cover(app, DialogKind::Accounts),
             Act::Writer => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Provider(..) | Act::RefreshProviders(_) | Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
+            Act::EditGroup(_)
+            | Act::FollowPreset(_)
+            | Act::ResetPreference(_)
+            | Act::Provider(..)
+            | Act::RefreshProviders(_)
+            | Act::Remove(_)
+            | Act::Home(_)
+            | Act::MakeHome { .. } => {}
         }
         self.marks.over(app);
     }
@@ -3101,7 +3146,7 @@ impl Screen {
     }
 
     fn show_setup(&mut self, app: &App, id: ProjectAt) {
-        let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)).cloned() else {
+        let Some(project) = self.list.on(id.machine).project(id.id).cloned() else {
             self.dialogs.borrow_mut().settings.tell("Not opened, as the daemon could not be reached.");
             return;
         };
@@ -3111,8 +3156,17 @@ impl Screen {
     }
 
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
+        let available = self.list.available_for_settings(id, &|machine| self.up(machine));
+        let machine = available.machine;
+        if machine != Machine::HERE && self.machines.has(machine) && self.up(machine) && !self.list.has_listed(machine)
+        {
+            self.daemons.connect(machine);
+            self.dialogs.borrow_mut().settings.wait_for_defaults(id, machine);
+            return;
+        }
+        let id = available;
         let on = self.list.on(id.machine);
-        let Some(project) = on.project(id.id).filter(|_| self.up(id.machine)) else { return };
+        let Some(project) = on.project(id.id) else { return };
         let defaults = project.defaults.clone();
         let title = self.list.project_named(app, id).map(|(title, on)| format!("{title}{on}")).unwrap_or_default();
         let own = defaults.model.as_ref().map(|model| model.agent.as_str());
@@ -3207,7 +3261,7 @@ impl Screen {
 
     fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> NewThread {
         let offered = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
-        let agent = agent.filter(|agent| machine == self.on || offered(agent));
+        let agent = agent.filter(|agent| machine == self.on || !self.list.has_listed(machine) || offered(agent));
         let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
         NewThread::carried(agent, carried, folder)
     }
@@ -3247,7 +3301,11 @@ impl Screen {
         });
         let mut children: Vec<&Task> = Vec::new();
         for task in &thread.tasks {
-            match children.iter_mut().find(|child| child.child == task.child && child.machine == task.machine) {
+            match children.iter_mut().find(|child| {
+                child.child == task.child
+                    && child.member == task.member
+                    && (task.member.is_some() || child.machine == task.machine)
+            }) {
                 Some(child) => *child = task,
                 None => children.push(task),
             }
@@ -3277,7 +3335,7 @@ impl Screen {
             let model = reached.model(task);
             let mut runs_on =
                 format!("{} · {}", crate::accounts::provider_name(&task.agent), model.as_deref().unwrap_or("default"));
-            if let Some(machine) = &task.machine {
+            if let Some(machine) = reached.remote_name(task) {
                 runs_on = format!("{runs_on} · on {machine}");
             }
             let (stops, subagent, title) = (runs, task.is_native(), task.title.clone());
@@ -3876,7 +3934,7 @@ impl Screen {
         }
     }
 
-    fn replace_shown(&mut self, app: &App, leave: LeavePermit, mut machine: Machine, shown: Showing) {
+    fn replace_shown(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
         // Hidden first, so that what it tells the daemon as it goes reaches the daemon of its own thread.
         let dialog = self.stack().dialog();
         let about = match self.stack().keys() {
@@ -3901,13 +3959,7 @@ impl Screen {
         let shown = match shown {
             Showing::Thread(conversation) => PageContents::Thread(conversation),
             Showing::New(new) => {
-                // A new thread in a project starts on its home, wherever it was asked for.
-                let home = self.home_for_new(machine, &new);
                 self.daemons.open_new_thread(*new);
-                if let Some((home, folder)) = home {
-                    self.daemons.move_new(home, folder);
-                    machine = home;
-                }
                 PageContents::New(UnstartedThread::default())
             }
         };
@@ -4390,24 +4442,19 @@ impl Screen {
         self.find_home(app);
     }
 
-    /// If a checkout's home appears after the user starts typing, carry the draft over to it.
-    fn leave_checkout(&mut self, app: &App) {
-        let Some(new) = self.new_shown() else { return };
-        let home = self.home_for_new(self.on, &new);
-        if let Some((machine, folder)) = home {
-            self.move_new(app, machine, folder);
+    fn offer_checkout(&mut self, app: &App) {
+        if self.up(self.on) || self.shown_id().is_some() {
+            self.offered_checkout = None;
+            return;
         }
-    }
-
-    fn home_for_new(&self, machine: Machine, new: &NewThread) -> Option<(Machine, String)> {
-        if new.handoff.is_some() {
-            return None;
+        let Some(project) = self.new_project() else { return };
+        if self.offered_checkout != Some(project) && !self.stack().covered() && self.works(app, Command::Host) {
+            self.offered_checkout = Some(project);
+            self.run(app, Command::Host);
         }
-        self.list.home_of_checkout(machine, &new.folder, &self.daemons.avoided())
     }
 
     fn find_home(&mut self, app: &App) {
-        self.leave_checkout(app);
         let Some(new) = self.new_shown() else { return };
         let NewThread { named, carried, folder, .. } = &*new;
         if !self.homing || self.stack().covered() || !self.page.box_empty(self.daemons.unsent(), self.on) {
@@ -4423,7 +4470,7 @@ impl Screen {
         };
         // A page in a folder leaves it for no thread without a project, unless no thread starts on its machine unasked.
         let placed = !folder.is_empty() && !self.avoids(self.on);
-        // Which project was at work most recently is not known until every machine has listed its own.
+        // Wait only for live workspaces already requested. The catalogue supplies the other projects.
         let home = match self.unlisted() {
             true => self.last_used(None),
             false => self.home(None).or_else(|| alone().filter(|_| !placed)),
@@ -4451,9 +4498,10 @@ impl Screen {
             Some(name) => self.machines.named(name)?,
             None => Machine::HERE,
         };
-        let project = self.list.read().project_in(machine, &last.folder).filter(|kept| !kept.checkout)?.id;
+        let (machine, folder) = self.list.preferred(machine, &last.folder)?;
+        let project = self.list.read().project_in(machine, &folder)?.id;
         let taken = Some(ProjectAt::new(machine, project)) != besides && !self.avoids(machine);
-        taken.then(|| (machine, last.folder.clone()))
+        taken.then_some((machine, folder))
     }
 
     fn avoids(&self, machine: Machine) -> bool {
@@ -4461,7 +4509,10 @@ impl Screen {
     }
 
     fn unlisted(&self) -> bool {
-        self.machines.all().into_iter().any(|machine| self.up(machine) && !self.list.has_listed(machine))
+        self.machines
+            .all()
+            .into_iter()
+            .any(|machine| self.up(machine) && !self.daemons.dormant(machine) && !self.list.has_listed(machine))
     }
 
     /// A thread followed before the link dropped that the daemon will not open again is one it no longer has.
@@ -5106,9 +5157,15 @@ impl DialogSurroundings for Screen {
                     one_line(app, &self.machines.name(machine))
                 },
                 controller: self.machines.is_controller(machine),
-                accounts: self.offered(machine).filter(|_| self.up(machine)).map(|offer| offer.accounts),
+                dormant: self.daemons.dormant(machine),
+                up: self.up(machine),
+                accounts: self
+                    .offered(machine)
+                    .filter(|_| self.up(machine) && (machine == Machine::HERE || self.list.has_listed(machine)))
+                    .map(|offer| offer.accounts),
             })
             .collect();
+        let group = self.daemons.machines_listed();
         settings::SettingsValues {
             on: self.on,
             models: self.daemons.models().clone(),
@@ -5117,6 +5174,8 @@ impl DialogSurroundings for Screen {
             themes: self.look.offered(),
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
+            preferences: group.and_then(|group| group.preferences.clone()),
+            presets: group.map(|group| group.presets.clone()).unwrap_or_default(),
             loaded_skills: self.interface.shows_loaded_skills(),
             readable: self.interface.keeps_readable(),
             every_project: self.interface.lists_every_project(),
@@ -5125,7 +5184,6 @@ impl DialogSurroundings for Screen {
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
             providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),
-            unreached: self.machines.all().into_iter().any(|machine| !self.up(machine)) || self.unlisted(),
         }
     }
 
@@ -7015,6 +7073,7 @@ mod tests {
             id: 1,
             child: ThreadId(5),
             machine: None,
+            member: None,
             title: "Write the notes".to_owned(),
             agent: "test".to_owned(),
             selection: None,
@@ -7432,7 +7491,7 @@ mod tests {
             let projects = projects_of(&threads);
             WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
-        let on_mini = |thread| vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(thread) }];
+        let on_mini = |thread| vec![RemoteChild { machine: "mini".to_owned(), member: None, thread: ThreadId(thread) }];
         let parent = summary(2, PROJECT, "Plan the release", ThreadState::Working);
         let archived = summary(7, PROJECT, "Old plan", ThreadState::Idle);
         let here = vec![
@@ -7471,7 +7530,7 @@ mod tests {
             let projects = projects_of(&threads);
             WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
-        let on_mini = vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(1) }];
+        let on_mini = vec![RemoteChild { machine: "mini".to_owned(), member: None, thread: ThreadId(1) }];
         let parent = summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working);
         app.proxy().send(list(vec![ThreadSummary { remote_children: on_mini, ..parent }])).unwrap();
         let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
@@ -7592,9 +7651,12 @@ mod tests {
         assert_eq!(retitled, Some((mini, ClientMessage::RegenerateTitle(request::RegenerateTitle { thread: THREAD }))));
         let project = project_of(SCRATCH);
         assert_eq!(removed, Some((Machine::HERE, ClientMessage::RemoveProject(request::RemoveProject { project }))));
-        let renamed =
-            ClientMessage::RenameProject(request::RenameProject { project, title: "No project of mine".to_owned() });
-        assert_eq!(sent.borrow().last(), Some(&(mini, renamed)));
+        let renamed = ClientMessage::EditProject(request::EditProject {
+            machine: Some("mini".to_owned()),
+            project,
+            change: request::ProjectChange::Rename("No project of mine".to_owned()),
+        });
+        assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, renamed)));
     }
 
     #[test]
@@ -7691,6 +7753,52 @@ mod tests {
         let entries = settings.lines().filter(|line| line.contains("Remove project")).count();
         let beside = settings.lines().any(|line| line.contains("Checkout on mini") && line.contains(checkout));
         assert!(entries == 1 && beside, "{settings}");
+    }
+
+    /// Reconnecting to the preferred machine while typing must never redirect the draft back to it.
+    #[test]
+    fn choosing_another_checkout_pins_the_new_thread_to_its_folder_when_the_preferred_machine_returns() {
+        let (app, machines, sent) = among(100, 30, thread_page(earlier()), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let (here, there) = ("/home/someone/atlas", "/Users/someone/atlas");
+        let list = |project: Project, threads: Vec<ThreadSummary>| WholeList {
+            agents: vec!["test".to_owned()],
+            choosing: Vec::new(),
+            accounts: Vec::new(),
+            remembered: Default::default(),
+            projects: vec![project],
+            threads,
+        };
+        let local = Project { checkout: true, ..project(here) };
+        app.proxy().send(list(local, vec![summary(1, here, "Fix the list", ThreadState::Idle)])).unwrap();
+        app.proxy().send(FromMachine { machine: mini, said: list(project(there), vec![]) }).unwrap();
+        app.press("alt+l");
+        for (machine, request) in repositories_asked() {
+            let folder = if machine == mini { there } else { here };
+            let repository = Some("github.com/someone/atlas".to_owned());
+            let projects = vec![ProjectRepository { project: project_of(folder), repository }];
+            app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
+        }
+        settled(&app);
+        app.proxy().send(FromMachine { machine: mini, said: dropped() }).unwrap();
+        settled(&app);
+        app.press("n");
+        let alternatives = settled(&app);
+        app.press("enter");
+        app.type_text("Check the setup");
+        app.proxy().send(FromMachine { machine: mini, said: Reconnected }).unwrap();
+        app.proxy().send(FromMachine { machine: mini, said: list(project(there), vec![]) }).unwrap();
+        settled(&app);
+        app.press("enter");
+        let starts: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter_map(|(machine, message)| match message {
+                ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, vec![(Machine::HERE, here.to_owned())], "{alternatives}");
     }
 
     /// In the page's own machine and folder the work would land in the wrong place, and a wider mode than chosen would
@@ -7958,8 +8066,8 @@ mod tests {
         app.type_text(" two");
         app.press("enter");
         let renamed = sent.borrow().last().cloned();
-        let said = replying(|asked| matches!(asked, ClientMessage::RenameProject(_)), Ok(()));
-        app.proxy().send(FromMachine { machine: b, said }).unwrap();
+        let said = replying(|asked| matches!(asked, ClientMessage::EditProject(_)), Ok(()));
+        app.proxy().send(said).unwrap();
         choose(&app, "Fix the site");
         app.press("enter");
         let far = Thread { folder: "/Users/b/web".to_owned(), project: project_of("/Users/b/web"), ..earlier() };
@@ -7977,7 +8085,14 @@ mod tests {
         let project = project_of("/Users/b/web");
         assert_eq!(
             renamed,
-            Some((b, ClientMessage::RenameProject(request::RenameProject { project, title: "web two".to_owned() })))
+            Some((
+                Machine::HERE,
+                ClientMessage::EditProject(request::EditProject {
+                    machine: Some("B".to_owned()),
+                    project,
+                    change: request::ProjectChange::Rename("web two".to_owned()),
+                })
+            ))
         );
         assert_eq!((on, unnamed(&[last])), (b, vec![message(THREAD, "Hello")]));
         assert!(moved.contains("Fix the site"), "{moved}");

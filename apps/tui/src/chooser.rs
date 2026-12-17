@@ -9,8 +9,8 @@ use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
-    Action, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice, RuntimeMode,
-    Selection,
+    Action, DefaultModel, Defaults, GitStanding, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice,
+    RuntimeMode, Selection,
 };
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt};
@@ -592,6 +592,9 @@ impl Chooser {
             },
             ChooserList::Mode => "Permissions".to_owned(),
             ChooserList::Defaults { title, .. } => format!("New threads in {}", one_line(app, title)),
+            ChooserList::RunOn { machines, on, .. } if !machines.iter().any(|(machine, _)| machine == on) => {
+                "Machine unavailable · Choose a checkout".to_owned()
+            }
             ChooserList::RunOn { .. } => "Run context".to_owned(),
         };
         self.title.set_text(cut_end(app, &title, inside));
@@ -622,6 +625,25 @@ impl Chooser {
     }
 }
 
+fn checkouts(app: &App, model: &feature::Model) -> Vec<(Machine, String)> {
+    model
+        .run_on()
+        .into_iter()
+        .map(|at| {
+            let name = model.machine_name(at.machine);
+            let label = match model.checkout_head(&at) {
+                Some(GitStanding::At(head)) => {
+                    format!("{name} · {}", crate::list::branch_shown(app, Some(&head), false))
+                }
+                Some(GitStanding::Outside) => name,
+                Some(GitStanding::Unsaid) => format!("{name} · branch unknown"),
+                None => format!("{name} · checking branch"),
+            };
+            (at.machine, label)
+        })
+        .collect()
+}
+
 impl Dialog for Chooser {
     fn view(&self) -> &View {
         &self.view
@@ -650,9 +672,9 @@ impl Dialog for Chooser {
         let (on, offered) = (model.on(), model.offered(model.on()));
         let subject = match (command, choosing(&model, command)) {
             (Command::Host, _) => {
-                let machines = model.run_on().into_iter().map(|at| (at.machine, model.machine_name(at.machine)));
-                let worktree = model.offers_worktree().then(|| wants_worktree(&model));
-                ChooserSubject::RunOn { machines: machines.collect(), on, worktree }
+                let machines = checkouts(app, &model);
+                let worktree = (model.reachable() && model.offers_worktree()).then(|| wants_worktree(&model));
+                ChooserSubject::RunOn { machines, on, worktree }
             }
             (_, None) => return,
             (Command::Mode, Some((selection, agent))) => ChooserSubject::Mode { agent, selection },
@@ -669,6 +691,11 @@ impl Dialog for Chooser {
         };
         let remembered = offered.as_ref().map(|offered| offered.remembered.clone()).unwrap_or_default();
         let names = offered.as_ref().map(|offered| offered.names()).unwrap_or_default();
+        if matches!(subject, ChooserSubject::RunOn { .. }) {
+            for at in around.model().run_on() {
+                around.daemons().ask_head(at.machine, at.folder);
+            }
+        }
         self.show(app, on, None, subject, remembered, names);
         for agent in self.agents.clone() {
             let _ = around.daemons().refresh_models(on, agent);
@@ -779,6 +806,18 @@ impl Feature for Chooser {
 
     /// Drawn again as the agents' models are listed, while it has the keys.
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        if let ChooserList::RunOn { machines, .. } = &mut self.shows {
+            if !cx.model().has_keys() {
+                return false;
+            }
+            let latest = checkouts(app, &cx.model());
+            if *machines == latest {
+                return false;
+            }
+            *machines = latest;
+            self.draw(app);
+            return true;
+        }
         let catalog = self.models.revision();
         if catalog == self.drawn || !cx.model().has_keys() {
             return false;

@@ -147,6 +147,10 @@ pub trait Listener: Send + Sync {
 pub trait Transport {
     /// Whether a connection took the line; none takes one for a machine not linked to, or while its link is down.
     fn send(&mut self, machine: Machine, line: ClientLine) -> bool;
+    /// Includes a link dialing or waiting to reconnect. Test transports usually carry every machine.
+    fn carries(&self, _machine: Machine) -> bool {
+        true
+    }
     fn link(&mut self, machine: Machine, name: &str);
     /// Nothing more is heard of it.
     fn unlink(&mut self, machine: Machine);
@@ -177,8 +181,7 @@ impl LinkTask {
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox::new(connection);
         let (refresh, requested) = watch::channel(());
-        let task =
-            tokio::spawn(keep(link.map(|up| (up, queue)), path, on, outbox.clone(), told, requested)).abort_handle();
+        let task = tokio::spawn(keep((link, queue), path, on, outbox.clone(), told, requested)).abort_handle();
         Self { outbox, task, refresh }
     }
 }
@@ -202,12 +205,19 @@ impl Transport for Links {
         self.carried.get(&machine).is_some_and(|carried| carried.outbox.send(line))
     }
 
+    fn carries(&self, machine: Machine) -> bool {
+        self.carried.contains_key(&machine)
+    }
+
     fn link(&mut self, machine: Machine, name: &str) {
-        let _on = self.runtime.enter();
-        let carried = Link::later(machine, name.to_owned(), self.path.clone(), self.listener.clone());
-        if let Some(before) = self.carried.insert(machine, carried) {
-            before.task.abort();
+        if let Some(link) = self.carried.get(&machine) {
+            link.refresh.send_replace(());
+            return;
         }
+        let _on = self.runtime.enter();
+        let told = Told { machine, listener: self.listener.clone() };
+        let link = LinkTask::start(None, self.path.clone(), Some(name.to_owned()), told);
+        self.carried.insert(machine, link);
     }
 
     fn unlink(&mut self, machine: Machine) {
@@ -642,14 +652,6 @@ impl Link {
         LinkTask::start(Some(self), path, on, told)
     }
 
-    /// Holds nothing up for a link not yet up: the app is told at once it is [`Disconnected`], as when a link drops.
-    fn later(machine: Machine, on: String, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
-        let told = Told { machine, listener };
-        let reason = format!("lithium has yet to reach {on}");
-        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, outage: Outage::Untried }));
-        LinkTask::start(None, path, Some(on), told)
-    }
-
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
     async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientLine>, told: &Told) -> Option<String> {
         let Self { mut lines, received, mut writer, numbering, .. } = self;
@@ -694,13 +696,19 @@ impl Backoff {
 }
 
 async fn keep(
-    mut link: Option<(Link, mpsc::UnboundedReceiver<ClientLine>)>,
+    (start, queue): (Option<Link>, mpsc::UnboundedReceiver<ClientLine>),
     path: PathBuf,
     on: Option<String>,
     outbox: Outbox,
     told: Told,
     mut refresh: watch::Receiver<()>,
 ) {
+    // A first dial already has a workspace subscription and the action that asked for it. Only the
+    // first connection may take that queue. A failure must settle its tickets before any retry.
+    let (mut link, mut first) = match start {
+        Some(up) => (Some((up, queue)), None),
+        None => (None, Some(queue)),
+    };
     let mut waits = Backoff::new();
     loop {
         if let Some((up, queue)) = link.take() {
@@ -722,6 +730,7 @@ async fn keep(
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
             Err(failed) => {
+                drop(first.take());
                 let (outage, reason) = (failed.outage, failed.error.to_string());
                 if !told.tell(Heard::Dropped(Disconnected { reason, outage })).await {
                     return;
@@ -735,6 +744,10 @@ async fn keep(
                 continue;
             }
         };
+        if let Some(queue) = first.take() {
+            link = Some((up, queue));
+            continue;
+        }
         let (connection, queue) = mpsc::unbounded_channel();
         // Taken as the app hears of it, in order with what it hears, so that what it sent before it learned of the new
         // connection never goes over it.
@@ -949,7 +962,7 @@ mod tests {
         let kept = runtime.block_on(async {
             tokio::time::timeout(
                 LONGEST_WAIT * 2,
-                keep(Some((link, queue)), path.clone(), None, outbox, told, watch::channel(()).1),
+                keep((Some(link), queue), path.clone(), None, outbox, told, watch::channel(()).1),
             )
             .await
         });

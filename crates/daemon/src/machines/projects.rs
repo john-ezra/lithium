@@ -1,0 +1,211 @@
+//! An owner's initial reports seed a project, including edits made before it learned
+//! registration succeeded. Once shared or edited at the hub, owner reports change only folders.
+
+use super::hub::Change;
+use super::noise::PublicKey;
+use super::roster::Roster;
+use super::{Machines, NOT_A_MEMBER, files};
+use crate::projects::{ProjectSettings, Projects, SharedProject};
+use lithium_protocol::request::{EditProject, ProjectChange};
+use lithium_protocol::{Project, ProjectId, ProjectRepository};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Definitions(Vec<Definition>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Checkout {
+    owner: PublicKey,
+    project: ProjectId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Definition {
+    repository: Option<String>,
+    folders: Vec<Checkout>,
+    preferred: Option<Checkout>,
+    // Only the original owner can supply pending edits. A pre-upgrade checkout can report
+    // before the machine that actually held the settings.
+    accepting_initial_settings: bool,
+    settings: ProjectSettings,
+}
+
+impl Definitions {
+    pub(super) fn preferred(&self, owner: PublicKey, project: ProjectId) -> Option<PublicKey> {
+        let place = Checkout { owner, project };
+        self.0.iter().find(|d| d.folders.contains(&place))?.preferred.map(|at| at.owner)
+    }
+
+    pub(super) fn forget(&mut self, owner: PublicKey) {
+        self.retain(|at| at.owner != owner);
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Checkout) -> bool) {
+        self.0.retain_mut(|definition| {
+            definition.folders.retain(&keep);
+            if definition.preferred.as_ref().is_some_and(|at| !keep(at)) {
+                definition.preferred = None;
+                definition.accepting_initial_settings = false;
+            }
+            !definition.folders.is_empty()
+        });
+    }
+
+    pub(super) fn register(&mut self, owner: PublicKey, projects: &[Project], repositories: &[ProjectRepository]) {
+        self.retain(|at| at.owner != owner || projects.iter().any(|project| project.id == at.project));
+        for project in projects {
+            let at = Checkout { owner, project: project.id };
+            let repository = repositories
+                .iter()
+                .find(|entry| entry.project == project.id)
+                .and_then(|entry| entry.repository.as_deref());
+            let current = self.0.iter().position(|definition| definition.folders.contains(&at));
+            let matching =
+                repository.and_then(|repo| self.0.iter().position(|d| d.repository.as_deref() == Some(repo)));
+            if let Some(current) = current {
+                let held = &mut self.0[current];
+                // A Git lookup can fail temporarily. Do not split a known checkout on a missing answer.
+                if repository.is_none() || matching == Some(current) || (matching.is_none() && held.folders.len() == 1)
+                {
+                    if let Some(repo) = repository {
+                        held.repository = Some(repo.to_owned());
+                    }
+                    held.adopt(at, project);
+                    continue;
+                }
+                self.retain(|known| known != &at);
+            }
+            let matching =
+                repository.and_then(|repo| self.0.iter_mut().find(|d| d.repository.as_deref() == Some(repo)));
+            if let Some(held) = matching {
+                held.folders.push(at);
+                held.adopt(at, project);
+            } else {
+                self.0.push(Definition {
+                    repository: repository.map(str::to_owned),
+                    folders: vec![at],
+                    preferred: (!project.checkout).then_some(at),
+                    accepting_initial_settings: true,
+                    settings: ProjectSettings::from_project(project),
+                });
+            }
+        }
+    }
+
+    pub(super) fn edit(&mut self, owner: PublicKey, project: ProjectId, change: ProjectChange) -> Result<(), String> {
+        let at = Checkout { owner, project };
+        let project = self
+            .0
+            .iter_mut()
+            .find(|definition| definition.folders.contains(&at))
+            .ok_or("This checkout has not registered with the hub. Reconnect the machine and try again.")?;
+        if change == ProjectChange::Prefer {
+            project.preferred = Some(at);
+        }
+        project.accepting_initial_settings = false;
+        project.settings.edit(change)
+    }
+}
+
+impl Definition {
+    fn adopt(&mut self, at: Checkout, project: &Project) {
+        if !self.accepting_initial_settings {
+            return;
+        }
+        if !project.checkout && self.preferred.is_none_or(|preferred| preferred == at) {
+            self.preferred = Some(at);
+            self.settings = ProjectSettings::from_project(project);
+        }
+        if self.folders.len() > 1 && self.preferred.is_some() {
+            self.accepting_initial_settings = false;
+        }
+    }
+}
+
+impl Machines {
+    pub(crate) fn attach_projects(&self, projects: &Arc<Projects>, git: &crate::Git) {
+        let _ = self.project_view.set((Arc::downgrade(projects), git.clone()));
+        if let Ok(roster) = self.roster() {
+            self.apply_projects(&roster);
+        }
+    }
+
+    // Called under the roster write lock, so use the already persisted key without acquiring it again.
+    pub(super) fn apply_projects(&self, roster: &Roster) {
+        let Some(projects) = self.project_view.get().and_then(|(projects, _)| projects.upgrade()) else { return };
+        let mut shared = std::collections::BTreeMap::new();
+        if let Some(authority) = &roster.authority {
+            let Ok(Some(key)) = files::read_key(&self.directory) else { return };
+            let own = key.public();
+            for definition in &authority.projects.0 {
+                if definition.accepting_initial_settings && definition.preferred.is_none() {
+                    continue;
+                }
+                for &at in definition.folders.iter().filter(|at| at.owner == own) {
+                    let preferred = definition.preferred == Some(at);
+                    let settings = definition.settings.clone();
+                    shared.insert(at.project, SharedProject { settings, preferred });
+                }
+            }
+        }
+        projects.apply(shared);
+    }
+
+    pub(super) fn projected_projects(roster: &Roster, owner: PublicKey, projects: &mut [Project]) {
+        let Some(authority) = &roster.authority else { return };
+        let eligible = roster.of(&owner).is_some_and(|kept| kept.entry.kind().is_both());
+        for project in projects {
+            let at = Checkout { owner, project: project.id };
+            if let Some(definition) = authority.projects.0.iter().find(|entry| entry.folders.contains(&at)) {
+                definition.settings.apply_to(project);
+                project.checkout = !eligible || definition.preferred != Some(at);
+            }
+        }
+    }
+
+    pub(super) fn register_projects(
+        &self,
+        owner: PublicKey,
+        projects: &[Project],
+        repositories: &[ProjectRepository],
+    ) -> Result<(), String> {
+        let own = self.key()?.public();
+        self.rewrite(|roster| {
+            if roster.hub() != Some(own) || (owner != own && !roster.enabled(owner)) {
+                return Ok(());
+            }
+            roster.authority_mut(own)?.projects.register(owner, projects, repositories);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) async fn edit_project(&self, projects: &Arc<Projects>, request: EditProject) -> Result<u64, String> {
+        let EditProject { machine, project, change } = request;
+        let roster = self.roster()?;
+        if roster.hub().is_none() {
+            if machine.is_some() {
+                return Err("Choose the group's hub before editing another machine's project.".into());
+            }
+            return projects.edit_local(project, change).await;
+        }
+        let own = self.key()?.public();
+        let owner = match machine {
+            None => own,
+            Some(name) => roster.member(&name).filter(|(_, local)| !local.off).ok_or(NOT_A_MEMBER)?.0.key,
+        };
+        // A new folder belongs to its owner until the first group definition arrives.
+        // A preference always requires the hub to confirm the selected checkout.
+        if owner == own
+            && change != ProjectChange::Prefer
+            && let Some(authority) = &roster.authority
+            && authority.hub != own
+            && !authority.projects.0.iter().any(|record| record.folders.contains(&Checkout { owner, project }))
+        {
+            return projects.edit_local(project, change).await;
+        }
+        self.administer(Change::Project { owner, project, change }).await?;
+        Ok(self.list.count())
+    }
+}

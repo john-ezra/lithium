@@ -220,11 +220,12 @@ impl Machines {
 
     /// `roster` must be held for writing. A machine with no entry, as one in no group, says nothing.
     pub(super) fn say_own(&self, roster: &mut Roster) -> Result<(), String> {
+        let Some(own) = files::read_key(&self.directory).map_err(|error| error.to_string())? else { return Ok(()) };
+        let own = own.public();
+        roster.confirm_preferences(own);
         if !self.reachable.in_force.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(own) = files::read_key(&self.directory).map_err(|error| error.to_string())? else { return Ok(()) };
-        let own = own.public();
         let (standing, listening) = self.reachability();
         roster.is_kind(own, standing.kind);
         if !listening.is_empty() {

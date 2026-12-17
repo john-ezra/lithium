@@ -1,5 +1,5 @@
 use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
-use super::threads::{Start, StartKind, Starting, ThreadFeed};
+use super::threads::{Start, StartKind, Starting};
 use super::{Connection, Replying};
 use crate::daemon::no_such_thread;
 use crate::github::Target;
@@ -16,23 +16,24 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
+    fn start_thread(&self, request: RequestId, asked: request::Start, delegated: bool) -> Replying {
+        let reply = asked.replier(request);
+        if !delegated && let Err(why) = self.daemon.machines.standing().require_host() {
+            return Replying::Now(reply.reply(Err(Failure::refused(why))));
+        }
+        let streamer = asked.streamer(request);
+        let request::Start { agent, folder, worktree, first, send_id } = asked;
+        let start = Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } };
+        Replying::Start(Starting { reply, streamer, start })
+    }
+
     /// Says, for each message a client sends, how it is carried out, and so when its reply comes. Every request gets a
     /// [`Replying`] that holds its one reply, which [`Connection::take`] sends.
     pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> io::Result<Replying> {
         let daemon = self.daemon;
         Ok(match message {
-            ClientMessage::Start(asked) => {
-                // Remote delegation uses Start over a link. A local conversation needs a project host.
-                if !self.linked
-                    && let Err(why) = daemon.machines.standing().require_host()
-                {
-                    return Ok(Replying::Now(asked.replier(request).reply(Err(Failure::refused(why)))));
-                }
-                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
-                let request::Start { agent, folder, worktree, first, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } };
-                Replying::Start(Starting { reply, streamer, start })
-            }
+            ClientMessage::Start(asked) => self.start_thread(request, asked, false),
+            ClientMessage::StartTask(asked) => self.start_thread(request, asked.0, self.linked),
             ClientMessage::Fork(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Fork { thread, reply: at, send_id } = asked;
@@ -79,40 +80,16 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     done_at(daemon.project_from_thread(asked.thread).await.map_err(Failure::refused))
                 })
             }
-            ClientMessage::RenameProject(asked) => {
-                let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::RenameProject { project, title } = asked;
-                Replying::run(reply, async move { listed(projects.rename(project, title).await.map(|at| ((), at))) })
-            }
-            ClientMessage::SetProjectDefaults(asked) => {
-                let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::SetProjectDefaults { project, defaults } = asked;
+            ClientMessage::EditProject(asked) => {
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                if self.linked {
+                    return Ok(Replying::Now(
+                        reply.reply(listed(Err("Edit the group project through your local daemon.".into()))),
+                    ));
+                }
                 Replying::run(reply, async move {
-                    listed(projects.set_defaults(project, defaults).await.map(|at| ((), at)))
+                    listed(daemon.machines.edit_project(daemon.projects(), asked).await.map(|at| ((), at)))
                 })
-            }
-            ClientMessage::SetProjectActions(asked) => {
-                let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::SetProjectActions { project, actions } = asked;
-                Replying::run(
-                    reply,
-                    async move { listed(projects.set_actions(project, actions).await.map(|at| ((), at))) },
-                )
-            }
-            ClientMessage::MakeProjectHome(asked) => {
-                let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::MakeProjectHome { project, carried } = asked;
-                Replying::run(
-                    reply,
-                    async move { listed(projects.make_home(project, carried).await.map(|at| ((), at))) },
-                )
-            }
-            ClientMessage::MakeProjectCheckout(asked) => {
-                let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                Replying::run(
-                    reply,
-                    async move { listed(projects.make_checkout(asked.project).await.map(|at| ((), at))) },
-                )
             }
             ClientMessage::RemoveProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
@@ -124,11 +101,11 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Open(asked) => {
                 let id = asked.thread;
                 let opened = daemon.open_thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
-                let source = opened.and_then(ThreadFeed::of);
+                let source = opened.and_then(|thread| self.thread_feed(thread));
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             ClientMessage::Workspace(asked) => {
-                let source = Ok(WorkspaceFeed::of(daemon.clone()));
+                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.linked));
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             // Another machine's client has no say in this machine's group.
@@ -337,8 +314,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 Replying::read(reply, async move { Ok(removable.await) })
             }
             ClientMessage::Repositories(asked) => {
+                let machines = daemon.machines.clone();
                 let (reply, repositories) = (asked.replier(request), daemon.projects().repositories(daemon.git()));
-                Replying::read(reply, async move { Ok(repositories.await) })
+                Replying::read(reply, async move {
+                    let repositories = repositories.await;
+                    machines.refresh_repositories(Some(repositories.clone()));
+                    Ok(repositories)
+                })
             }
             ClientMessage::Models(asked) => {
                 let (reply, models) = (asked.replier(request), daemon.agents().models(asked.agent));
@@ -389,7 +371,14 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Usage(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
-                Replying::read(reply, async move { daemon.usage(asked.starts).await.map_err(Failure::failed) })
+                let local = !self.linked;
+                Replying::read(reply, async move {
+                    let mut report = daemon.usage(Some(asked.starts.clone())).await.map_err(Failure::failed)?;
+                    if local {
+                        report.cached = daemon.machines.cached_usage(&asked.starts).map_err(Failure::failed)?;
+                    }
+                    Ok(report)
+                })
             }
             ClientMessage::PullRequest(asked) => {
                 let reply = asked.replier(request);

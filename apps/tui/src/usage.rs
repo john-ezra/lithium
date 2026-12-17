@@ -17,11 +17,11 @@ use figures::{Calendar, Figures, Past};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, Limits, UsageReport};
+use lithium_client::data::{Account, Limits};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
-use lithium_client::response::usage::UsageResponse;
+use lithium_client::response::usage::{GroupUsage, UsageResponse};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -88,36 +88,43 @@ impl Tab {
 /// What every machine was asked for when the dialog opened, and what has come back.
 struct Asked {
     calendar: Calendar,
-    reports: Vec<UsageReport>,
-    waiting: Vec<(Ticket, String)>,
-    /// Machines the figures are without, and why.
-    missing: Vec<(String, String)>,
+    group: GroupUsage,
+    waiting: Vec<(Ticket, Option<String>)>,
 }
 
 impl Asked {
-    fn now(app: &App, around: &mut dyn DialogSurroundings) -> Self {
+    fn now(around: &mut dyn DialogSurroundings) -> Self {
         let now = i64::try_from(around.now()).ok().and_then(|now| Timestamp::from_second(now).ok());
         let calendar = Calendar::new(&now.unwrap_or_else(Timestamp::now).to_zoned_datetime(TimeZone::system()));
-        let (mut waiting, mut missing) = (Vec::new(), Vec::new());
-        for machine in around.daemons().machines().all() {
-            let name = one_line(app, &around.model().machine_name(machine));
+        let (mut waiting, mut group) = (Vec::new(), GroupUsage::default());
+        let machines = around.daemons().machines();
+        let list = around.daemons().thread_list().read();
+        for machine in machines.all() {
+            let name = machines.paired_name(machine);
+            if machine != Machine::HERE && !list.listed.contains(&machine) {
+                group.failed(name, "no figures have been confirmed".into());
+                continue;
+            }
             match around.daemons().usage(machine, calendar.starts()) {
                 Ok(ticket) => {
                     around.hear(ticket);
                     waiting.push((ticket, name));
                 }
-                Err(error) => missing.push((name, error.to_string())),
+                Err(error) => group.failed(name, error.to_string()),
             }
         }
-        Self { calendar, reports: Vec::new(), waiting, missing }
+        Self { calendar, group, waiting }
     }
 
-    /// What the figures are without, a line each.
-    fn without(&self) -> Vec<String> {
-        let missing = self.missing.iter().map(|(name, why)| format!("{name} is not included: {why}."));
-        let names: Vec<&str> = self.waiting.iter().map(|(_, name)| name.as_str()).collect();
+    fn sources(&self, app: &App) -> Vec<String> {
+        let name = |owner: Option<&str>| one_line(app, owner.unwrap_or("This machine"));
+        let missing = self.group.missing().map(|(owner, why)| format!("{} is not included. {why}.", name(owner)));
+        let cached = self.group.cached().map(|(owner, at)| {
+            format!("{} included from the last listing at {}.", one_line(app, owner), crate::machines::clock(at / 1000))
+        });
+        let names: Vec<_> = self.waiting.iter().map(|(_, owner)| name(owner.as_deref())).collect();
         let waiting = (!names.is_empty()).then(|| format!("Waiting for {}.", names.join(", ")));
-        missing.chain(waiting).collect()
+        missing.chain(cached).chain(waiting).collect()
     }
 }
 
@@ -264,14 +271,14 @@ impl Usage {
     fn spent(&self, app: &App, inside: usize, measure: Measure) -> (Vec<Line>, Option<usize>) {
         let Some(asked) = &self.asked else { return (Vec::new(), None) };
         let quiet = |text: &str| said(app, text, inside);
-        let mut lines: Vec<Line> = asked.without().iter().flat_map(|without| quiet(without)).collect();
-        if asked.reports.is_empty() {
+        let mut lines: Vec<Line> = asked.sources(app).iter().flat_map(|source| quiet(source)).collect();
+        if asked.group.reports().len() == 0 {
             return (lines, None);
         }
         if !lines.is_empty() {
             lines.push(vec![]);
         }
-        let figures = Figures::of(&asked.calendar, &asked.reports, self.past);
+        let figures = Figures::of(&asked.calendar, asked.group.reports(), self.past);
         let (past, breakdown) = (self.past, self.breakdown);
         let (more, turned) = Spent { app, inside, figures: &figures, past, measure, breakdown }.lines();
         let turned = turned.map(|turned| lines.len() + turned);
@@ -393,7 +400,7 @@ impl Dialog for Usage {
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.window.to_first();
-        self.asked = Some(Asked::now(app, around));
+        self.asked = Some(Asked::now(around));
         self.view.visible(true);
         self.draw(app, around);
     }
@@ -441,10 +448,10 @@ impl Feature for Usage {
         let Some(at) = asked.waiting.iter().position(|(waiting, _)| *waiting == ticket) else { return };
         let (_, name) = asked.waiting.remove(at);
         match answer {
-            Answer::Response(Response::Usage(UsageResponse::Reported(report))) => asked.reports.push(report),
-            Answer::Response(Response::Refused(why)) => asked.missing.push((name, shown_reason(app, &why))),
+            Answer::Response(Response::Usage(UsageResponse::Reported(report))) => asked.group.received(name, report),
+            Answer::Response(Response::Refused(why)) => asked.group.failed(name, shown_reason(app, &why)),
             Answer::Response(_) => {}
-            Answer::Dropped => asked.missing.push((name, DROPPED.to_owned())),
+            Answer::Dropped => asked.group.failed(name, DROPPED.to_owned()),
         }
     }
 }

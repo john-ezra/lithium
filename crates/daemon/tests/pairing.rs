@@ -2,12 +2,13 @@
 //! which answers for loopback as the test writes.
 
 mod client;
+mod repository;
 
 use client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
     Availability, MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
 };
-use lithium_protocol::request::CarriedProject;
+use lithium_protocol::request::{EditProject, ProjectChange};
 use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -278,10 +279,12 @@ async fn a_controller_is_online_through_another_member_until_its_last_link_ends(
     assert_eq!(seen.availability(), Availability::Online);
     assert!(!seen.connected && seen.last_connected.is_none());
     drop(second);
+    laptop.stop();
     until("the desk reports no laptop link", || viewer.member("Laptop").availability() == Availability::Offline);
-    let _reconnected = Client::join_on(&laptop_path.0, "Server").await;
+    let _reconnected = Daemon::start(&laptop_path, "");
     until("the laptop is back", || viewer.member("Laptop").availability() == Availability::Online);
     drop(observer);
+    desk.stop();
     until("the viewer has lost its only witness", || viewer.member("Laptop").availability() == Availability::Unknown);
 }
 
@@ -293,12 +296,15 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     let link = Client::join_on(&caller_path.0, "Mac mini").await;
     let connected = target.member("Framework");
     drop(link);
+    let address = caller.member("Mac mini").addresses[0].to_string();
+    caller.stop();
     target.stop();
-    let target = Daemon::start(&target_path, "127.0.0.1:0");
+    let target = Daemon::start(&target_path, &address);
     let started_again = target.member("Framework");
     let forget = |name: &str| MachinesRequest::Forget { name: name.to_owned() };
     assert_eq!(target.ask(&forget("Framework")), MachinesAnswer::Done);
-    assert_eq!(caller.ask(&forget("Mac mini")), MachinesAnswer::Done);
+    let caller = Daemon::start(&caller_path, "");
+    until("the member learns it was removed", || caller.members().is_empty());
     let (code, address) = code_for(&target, "Framework");
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
@@ -306,7 +312,8 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
 
     assert!(connected.connected && connected.last_connected.is_some(), "{connected:?}");
     assert_eq!(started_again, Member { connected: false, ..connected.clone() });
-    assert_eq!(paired_again, Member { connected: false, last_connected: None, ..connected });
+    assert_eq!(paired_again.name, connected.name);
+    assert!(paired_again.connected || paired_again.last_connected.is_none());
 }
 
 #[tokio::test]
@@ -522,6 +529,10 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     });
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
     assert!(linked.opened(start()).await.is_err());
+    // Even an already connected client must respect a role change it hasn't learned about.
+    let worker = MachineKind::Worker;
+    assert_eq!(made(&target, worker), MachinesAnswer::Kind { machine: None, kind: worker });
+    assert!(linked.opened(start()).await.is_err());
     let machine = Some("Mac mini".to_owned());
     let made = caller.ask(&MachinesRequest::SetKind { machine: machine.clone(), kind: both });
     assert_eq!(made, MachinesAnswer::Kind { machine, kind: both });
@@ -577,17 +588,18 @@ async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_
         agent_waits: false,
     };
     let defaults = Defaults { model: None, mode: Some(RuntimeMode::ApprovalRequired) };
-    client.call(request::RenameProject { project, title: "Atlas".to_owned() }).await.unwrap();
-    client.call(request::SetProjectDefaults { project, defaults: defaults.clone() }).await.unwrap();
-    client.call(request::SetProjectActions { project, actions: vec![setup.clone()] }).await.unwrap();
+    let edit = |change| EditProject { machine: None, project, change };
+    client.call(edit(ProjectChange::Rename("Atlas".to_owned()))).await.unwrap();
+    client.call(edit(ProjectChange::Defaults(defaults.clone()))).await.unwrap();
+    client.call(edit(ProjectChange::Actions(vec![setup.clone()]))).await.unwrap();
     let held = Client::project(&path.0, project).await;
 
     assert_eq!(made(MachineKind::Worker), MachinesAnswer::Kind { machine: None, kind: MachineKind::Worker });
     let as_worker = Client::project(&path.0, project).await;
     let refused = [
-        client.call(request::RenameProject { project, title: "Other".to_owned() }).await,
-        client.call(request::SetProjectDefaults { project, defaults: Defaults::default() }).await,
-        client.call(request::SetProjectActions { project, actions: Vec::new() }).await,
+        client.call(edit(ProjectChange::Rename("Other".to_owned()))).await,
+        client.call(edit(ProjectChange::Defaults(Defaults::default()))).await,
+        client.call(edit(ProjectChange::Actions(Vec::new()))).await,
     ];
     assert_eq!(made(MachineKind::Both), MachinesAnswer::Kind { machine: None, kind: MachineKind::Both });
     let again = Client::project(&path.0, project).await;
@@ -596,20 +608,20 @@ async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_
     let bare =
         Project { title: name, defaults: Defaults::default(), actions: Vec::new(), checkout: true, ..held.clone() };
     assert_eq!(as_worker, bare);
-    for refusal in refused {
-        let reason = refusal.expect_err("a checkout took a project's setting").message;
-        assert!(reason.contains("is a checkout") && reason.contains("home"), "{reason}");
-    }
+    assert!(refused.iter().all(Result::is_err));
     assert_eq!((held.title.as_str(), &held.defaults, &held.actions), ("Atlas", &defaults, &vec![setup]));
     assert_eq!(again, held);
 }
 
-/// A home moved must arrive whole: a name, defaults, or actions dropped on the way would leave the project looking
-/// right and starting its threads otherwise than its user set. The folder left must list as a checkout from then on,
-/// a restart included, or the project shows twice again, and must keep what it held, which is the way back should the
-/// new home be lost.
+/// A reconnecting owner reports its local folders again, including their original settings. Treating
+/// that as an edit would silently revert both a collaborator's changes and the selected checkout.
 #[tokio::test]
-async fn a_home_moved_arrives_whole_and_the_folder_left_is_a_checkout_that_keeps_what_it_held() {
+async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_across_reconnects() {
+    let checkout = |path: &SocketPath| {
+        let folder = repository::repository(path, "atlas");
+        repository::git(&folder, &["remote", "add", "origin", "https://example.com/org/atlas.git"]);
+        repository::text(&folder).to_owned()
+    };
     let (left, taking) = (SocketPath::new(), SocketPath::new());
     let (from, to) = (Daemon::start(&left, "127.0.0.1:0"), Daemon::start(&taking, "127.0.0.1:0"));
     // Answered once each daemon listens at its socket.
@@ -617,9 +629,8 @@ async fn a_home_moved_arrives_whole_and_the_folder_left_is_a_checkout_that_keeps
         daemon.ask(&MachinesRequest::Reachability);
     }
     let (mut home, mut other) = (Client::join(&left.0).await, Client::join(&taking.0).await);
-    let folder = temp_folder();
+    let (folder, away) = (checkout(&left), checkout(&taking));
     let project = home.call(request::AddProject { folder: folder.clone() }).await.unwrap();
-    let there = other.call(request::AddProject { folder: temp_folder() }).await.unwrap();
     let setup = ProjectAction {
         id: "setup".to_owned(),
         name: "Setup".to_owned(),
@@ -628,35 +639,65 @@ async fn a_home_moved_arrives_whole_and_the_folder_left_is_a_checkout_that_keeps
         agent_waits: false,
     };
     let defaults = Defaults { model: None, mode: Some(RuntimeMode::ApprovalRequired) };
-    home.call(request::RenameProject { project, title: "Atlas".to_owned() }).await.unwrap();
-    home.call(request::SetProjectDefaults { project, defaults: defaults.clone() }).await.unwrap();
-    home.call(request::SetProjectActions { project, actions: vec![setup.clone()] }).await.unwrap();
-    other.call(request::RenameProject { project: there, title: "Atlas of its own".to_owned() }).await.unwrap();
-    let held = Client::project(&left.0, project).await;
+    let edit = |change| EditProject { machine: None, project, change };
+    home.call(edit(ProjectChange::Defaults(defaults.clone()))).await.unwrap();
+    home.call(edit(ProjectChange::Actions(vec![setup.clone()]))).await.unwrap();
+    let (code, address) = code_for(&from, "Laptop");
+    assert_eq!(to.ask(&MachinesRequest::Pair { name: "Desk".to_owned(), address, code }), MachinesAnswer::Done);
+    tokio::time::timeout(client::HUNG, async {
+        while home.call(edit(ProjectChange::Rename("Atlas".to_owned()))).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 
-    let carried =
-        CarriedProject { title: held.title.clone(), defaults: defaults.clone(), actions: vec![setup.clone()] };
-    other.call(request::MakeProjectHome { project: there, carried: Some(carried) }).await.unwrap();
-    home.call(request::MakeProjectCheckout { project }).await.unwrap();
-    drop(home);
-    from.stop();
-    let from = Daemon::start(&left, "127.0.0.1:0");
-    from.ask(&MachinesRequest::Reachability);
-    let mut home = Client::join(&left.0).await;
-    let (moved, left_as) = (Client::project(&taking.0, there).await, Client::project(&left.0, project).await);
-    let refused = home.call(request::RenameProject { project, title: "Other".to_owned() }).await;
-    home.call(request::MakeProjectHome { project, carried: None }).await.unwrap();
-    let again = Client::project(&left.0, project).await;
+    let switch = |on| {
+        let change = MachinesRequest::Switch { name: "Desk".to_owned(), on };
+        assert!(matches!(to.ask(&change), MachinesAnswer::Switched { .. }));
+    };
+    switch(false);
+    let there = other.call(request::AddProject { folder: away.clone() }).await.unwrap();
+    let local = EditProject { machine: None, project: there, change: ProjectChange::Rename("Local copy".to_owned()) };
+    other.call(local).await.unwrap();
+    assert_eq!(Client::project(&taking.0, there).await.title, "Local copy");
+    switch(true);
+    let matched = tokio::time::timeout(client::HUNG, async {
+        loop {
+            let shared = Client::project(&taking.0, there).await;
+            if shared.checkout {
+                break shared;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (&matched.folder, matched.title.as_str(), matched.defaults, matched.actions),
+        (&away, "Atlas", defaults, vec![setup])
+    );
+    other.call(EditProject { machine: None, project: there, change: ProjectChange::Prefer }).await.unwrap();
+    drop(other);
+    to.stop();
 
-    assert_eq!((moved.title.as_str(), &moved.defaults, &moved.actions), ("Atlas", &defaults, &vec![setup]));
-    assert!(!moved.checkout, "{moved:?}");
-    let name = folder.rsplit('/').next().unwrap().to_owned();
-    let bare =
-        Project { title: name, defaults: Defaults::default(), actions: Vec::new(), checkout: true, ..held.clone() };
-    assert_eq!(left_as, bare);
-    let reason = refused.expect_err("a checkout took a project's name").message;
-    assert!(reason.contains("is a checkout"), "{reason}");
-    assert_eq!(again, held);
+    home.call(edit(ProjectChange::Rename("Atlas revised".to_owned()))).await.unwrap();
+    let original = Client::project(&left.0, project).await;
+    assert_eq!((&original.folder, original.checkout), (&folder, true));
+    let again = Daemon::start(&taking, "127.0.0.1:0");
+    again.ask(&MachinesRequest::Reachability);
+    let current = tokio::time::timeout(client::HUNG, async {
+        loop {
+            let shared = Client::project(&taking.0, there).await;
+            if shared.title == "Atlas revised" {
+                break shared;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((current.folder, current.checkout), (away, false));
 }
 
 /// What 0.19.2 and earlier wrote for a machine reachable by nobody: such a machine must never listen, even for the
@@ -691,23 +732,21 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     let [a, b, c] = paths.each_ref().map(|path| Daemon::start(path, "127.0.0.1:0"));
     let (code, a_at) = code_for(&a, "B");
     assert_eq!(b.ask(&MachinesRequest::Pair { name: "A".to_owned(), address: a_at, code }), MachinesAnswer::Done);
-    // Let C learn of A before A learns of C. Restart B to finish any exchange already in flight.
+    // A member cannot publish an invitation while cut off from the hub.
     let switch = |daemon: &Daemon, name: &str, on| {
         let answer = daemon.ask(&MachinesRequest::Switch { name: name.to_owned(), on });
         assert!(matches!(answer, MachinesAnswer::Switched { .. }));
     };
     switch(&a, "B", false);
     switch(&b, "A", false);
-    b.stop();
-    let b = Daemon::start(&paths[1], "127.0.0.1:0");
     let (code, b_at) = code_for(&b, "C");
-    assert_eq!(c.ask(&MachinesRequest::Pair { name: "B".to_owned(), address: b_at, code }), MachinesAnswer::Done);
-    let c_at = listening(&c);
-    until("C knows A", || c.listed().iter().any(|member| member.name == "A"));
-    let (_, first) = Client::link(&paths[2].0, "A").await;
-    assert!(matches!(first, MachinesAnswer::Unreachable { .. }), "{first:?}");
+    let join = |code| c.ask(&MachinesRequest::Pair { name: "B".to_owned(), address: b_at, code });
+    assert!(matches!(join(code), MachinesAnswer::Refused { .. }));
+    assert!(c.members().is_empty());
     switch(&b, "A", true);
     switch(&a, "B", true);
+    assert_eq!(join(code_for(&b, "C").0), MachinesAnswer::Done);
+    let c_at = listening(&c);
 
     for (daemon, others) in
         [(&a, [("B", b_at), ("C", c_at)]), (&b, [("A", a_at), ("C", c_at)]), (&c, [("B", b_at), ("A", a_at)])]

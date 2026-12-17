@@ -2,7 +2,7 @@
 
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::revision::Revision;
-use lithium_protocol::{Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
+use lithium_protocol::{CachedListing, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -18,6 +18,8 @@ pub struct ThreadList {
     /// The machines whose daemon has listed its threads on the current connection. A thread's number from an earlier
     /// connection may name another conversation on a daemon that came back on other state.
     pub listed: HashSet<Machine>,
+    /// Last catalogue confirmation in milliseconds since the epoch, independent of a live listing.
+    pub confirmed: HashMap<Machine, u64>,
 }
 
 impl ThreadList {
@@ -42,11 +44,37 @@ impl ThreadList {
     }
 
     pub(crate) fn replace(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
+        self.contents(machine, projects, threads);
+        self.listed.insert(machine);
+    }
+
+    /// Returns whether the catalogue also replaces the repository and scratch folder information.
+    pub(crate) fn remember(&mut self, machine: Machine, listing: &CachedListing) -> bool {
+        let fresh = self.confirmed.insert(machine, listing.confirmed) != Some(listing.confirmed);
+        if self.listed.contains(&machine) {
+            return false;
+        }
+        if fresh {
+            self.contents(machine, &listing.projects, &listing.threads);
+            return true;
+        }
+        // A hub settings edit can change the projection of the same listing. Do not bring back a thread
+        // or checkout whose deletion we have since seen directly.
+        for project in &listing.projects {
+            if let Some(held) = self.projects.get_mut(&ProjectAt::new(machine, project.id))
+                && held.folder == project.folder
+            {
+                held.clone_from(project);
+            }
+        }
+        false
+    }
+
+    fn contents(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
         self.projects.extend(projects.iter().map(|project| (ProjectAt::new(machine, project.id), project.clone())));
         self.threads.extend(threads.iter().map(|thread| (ThreadAt::new(machine, thread.id), thread.clone())));
-        self.listed.insert(machine);
     }
 
     pub(crate) fn list(&mut self, machine: Machine, thread: &ThreadSummary) {
@@ -77,6 +105,7 @@ impl ThreadList {
 
     pub(crate) fn forget(&mut self, machine: Machine) {
         self.dropped(machine);
+        self.confirmed.remove(&machine);
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
     }

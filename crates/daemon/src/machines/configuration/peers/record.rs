@@ -56,6 +56,14 @@ pub(super) struct Version {
     pub package: Package,
 }
 
+impl Version {
+    // Compare histories without revealing the contents, their hashes or the authors.
+    pub(super) fn stamp(versions: &[&Self], previous: Option<&ContentHash>) -> ContentHash {
+        let clocks: std::collections::BTreeSet<_> = versions.iter().map(|v| &v.revision.clock).collect();
+        ContentHash(Sha256::digest(encode(&(previous, clocks))).into())
+    }
+}
+
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Record {
     pub name: String,

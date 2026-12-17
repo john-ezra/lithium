@@ -4,10 +4,11 @@
 //! when members connect. Stamps order edits to those details. Only a pairing made with knowledge of
 //! a removal can supersede it.
 
+use super::hub::Authority;
 use super::noise::PublicKey;
-use super::since_epoch;
-use lithium_protocol::Favorites;
+use super::{Machines, files, lock, since_epoch};
 use lithium_protocol::machines::{MachineKind, RECOVERED_REMOVAL, latest_group_time};
+use lithium_protocol::{Favorites, MemberId, Task, ThreadSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,6 +191,16 @@ pub(super) const TAKEN: &str =
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Roster {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_preferences: Option<super::preferences::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Authority>,
+    /// Only the current hub can start a move. A crash here leaves it frozen until resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<PublicKey>,
+    // Preferences for previously known devices convey no permission to rejoin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    returning: BTreeMap<PublicKey, Local>,
     members: Vec<StoredMember>,
     /// For indirect admissions only. Each receiver adds the authenticated sender and its own route to that sender.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -200,6 +211,10 @@ pub(super) struct Roster {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Shared {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<super::preferences::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Authority>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub library: bool,
     members: Vec<Entry>,
@@ -208,10 +223,230 @@ pub(super) struct Shared {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     via: BTreeMap<PublicKey, BTreeSet<PublicKey>>,
     #[serde(default, skip_serializing_if = "Favorites::is_empty")]
-    favorites: Favorites,
+    pub favorites: Favorites,
+}
+
+/// A local alias is private and may point to a different member on the receiver.
+impl PublicKey {
+    pub(super) fn member_id(self) -> MemberId {
+        let hash = Sha256::new().chain_update(b"lithium child owner").chain_update(self.0).finalize();
+        MemberId(files::hex(&hash.into()))
+    }
+}
+
+pub(super) struct ChildOwners(BTreeMap<String, (MemberId, String)>);
+
+impl ChildOwners {
+    fn identify(&self, name: &mut String, owner: Option<&MemberId>) -> MemberId {
+        let known = match owner {
+            Some(id) => self.0.values().find(|(member, _)| member == id),
+            None => self.0.get(name),
+        };
+        if let Some((member, label)) = known {
+            name.clone_from(label);
+            return member.clone();
+        }
+        // No longer paired. An unresolved ID prevents a fallback to a different machine by name.
+        *name = "another machine".into();
+        MemberId(String::new())
+    }
+}
+
+impl Machines {
+    pub(crate) fn linked_task(&self, task: &mut Task) {
+        if let Some(name) = &mut task.machine
+            && let Some(owners) = lock(&self.child_owners).as_ref()
+        {
+            task.member = Some(owners.identify(name, task.member.as_ref()));
+        }
+    }
+
+    pub(crate) fn linked_summary(&self, summary: &mut ThreadSummary) {
+        if summary.remote_children.is_empty() {
+            return;
+        }
+        let held = lock(&self.child_owners);
+        let Some(owners) = held.as_ref() else { return };
+        for child in &mut summary.remote_children {
+            child.member = Some(owners.identify(&mut child.machine, child.member.as_ref()));
+        }
+        let activity = &mut summary.activity;
+        for (index, task) in activity.tasks.iter_mut().enumerate() {
+            let Some(name) = &mut task.environment_id else { continue };
+            let before = name.clone();
+            owners.identify(name, None);
+            // The first running task can also name its machine in the wait reason.
+            if index == 0
+                && before != *name
+                && let Some(waiting) = &mut activity.waiting_on
+                && let Some(base) = waiting.strip_suffix(&format!(" on {before}"))
+            {
+                *waiting = format!("{base} on {name}");
+            }
+        }
+    }
 }
 
 impl Roster {
+    pub(super) fn member_names(&self, own: Option<PublicKey>) -> BTreeMap<MemberId, Option<String>> {
+        let peers = self.members().map(|(entry, local)| (entry.key.member_id(), Some(local.name.clone())));
+        peers.chain(own.map(|key| (key.member_id(), None))).collect()
+    }
+
+    pub(super) fn child_owners(&self) -> Option<ChildOwners> {
+        self.members().next()?;
+        let names =
+            self.members().map(|(entry, local)| (local.name.clone(), (entry.key.member_id(), entry.name.clone())));
+        Some(ChildOwners(names.collect()))
+    }
+
+    pub fn hub(&self) -> Option<PublicKey> {
+        Some(self.authority.as_ref()?.hub)
+    }
+
+    pub fn group_id(&self) -> Option<[u8; 16]> {
+        Some(self.authority.as_ref()?.group)
+    }
+
+    pub fn authority_mut(&mut self, own: PublicKey) -> Result<&mut Authority, String> {
+        if self.moving.is_some() {
+            return Err("Resume the hub move before changing group settings.".into());
+        }
+        self.authority
+            .as_mut()
+            .filter(|a| a.hub == own)
+            .ok_or_else(|| "Only the current hub can publish group changes.".into())
+    }
+
+    pub fn identify_self(&mut self, own: PublicKey, name: &str) {
+        if self.of(&own).is_none_or(|m| m.entry.name.is_empty()) {
+            let entry = self.entry_mut(own);
+            entry.name = name.to_owned();
+            entry.joining = stamp(entry.joining);
+        }
+    }
+
+    pub fn found_at(&mut self, key: PublicKey, address: SocketAddr) {
+        let entry = self.entry_mut(key);
+        if !entry.dialed_at().contains(&address) {
+            entry.found = Addresses::written(vec![address], &entry.found);
+        }
+    }
+
+    pub fn leave_for_replacement(&mut self) {
+        self.returning = self.members().map(|(entry, local)| (entry.key, local.clone())).collect();
+        self.reset_members();
+    }
+
+    pub fn reset_members(&mut self) {
+        self.members.clear();
+        self.via.clear();
+        self.authority = None;
+        self.moving = None;
+    }
+
+    /// A roster from the authenticated hub replaces membership. Names, switches and the
+    /// machine's own newer address and kind survive. A member can only report its own details.
+    pub fn receive(&mut self, mut incoming: Shared, own: PublicKey, peer: PublicKey) -> Result<(), String> {
+        let Some(kept) = self.of(&peer) else { return Ok(()) };
+        if kept.here.as_ref().is_none_or(|local| local.off) {
+            return Ok(());
+        }
+        let Some(authority) = &self.authority else {
+            // An interrupted upgrade must still reconcile removals from the previous group.
+            if incoming.authority.is_none() {
+                self.merge(incoming, &own, peer)?;
+            }
+            return Ok(());
+        };
+        check_stamps(incoming.members.iter_mut(), &incoming.favorites)?;
+        if authority.hub == peer && incoming.members.iter().any(|entry| entry.key == own && entry.removed) {
+            self.merge(incoming, &own, peer)?;
+            if !self.is_member(&peer) {
+                self.reset_members();
+            }
+            return Ok(());
+        }
+        let Some(other) = &incoming.authority else { return Ok(()) };
+        if other.group != authority.group {
+            return Ok(());
+        }
+        if authority.hub == peer || (other.hub == peer && other.succeeds(authority)) {
+            if other.revision < authority.revision {
+                return Ok(());
+            }
+            return self.install(incoming, own);
+        }
+        if let Some(report) = incoming.members.into_iter().find(|e| e.key == peer && !e.removed) {
+            let entry = self.entry_mut(peer);
+            entry.listens.take(report.listens);
+            entry.kind.take(report.kind);
+            if report.device > entry.device {
+                entry.device = report.device;
+            }
+        }
+        if self.hub() == Some(own) {
+            self.favorites.merge(&incoming.favorites);
+            if let Some(report) = incoming.report {
+                self.accept_preferences(own, peer, report);
+            }
+        }
+        Ok(())
+    }
+
+    /// Called only with an authenticated hub snapshot, or during an approved join.
+    pub fn install(&mut self, mut incoming: Shared, own: PublicKey) -> Result<(), String> {
+        let Some(authority) = incoming.authority.take() else { return Err("Missing group information.".into()) };
+        check_stamps(incoming.members.iter_mut(), &incoming.favorites)?;
+        if ![own, authority.hub].iter().all(|key| incoming.members.iter().any(|e| e.key == *key && !e.removed)) {
+            return Err("The group does not include this machine and its hub.".into());
+        }
+        self.favorites.merge(&incoming.favorites);
+        self.authority = Some(authority);
+        self.via.clear();
+        self.members.retain(|kept| incoming.members.iter().any(|entry| entry.key == kept.entry.key));
+        for mut entry in incoming.members {
+            let key = entry.key;
+            if let Some(kept) = self.of(&key) {
+                entry.found.take(kept.entry.found.clone());
+            }
+            if key == own
+                && let Some(kept) = self.of(&own)
+            {
+                entry.kind.take(kept.entry.kind);
+                entry.listens.take(kept.entry.listens.clone());
+            }
+            let local = if key == own || entry.removed {
+                None
+            } else {
+                let known = self.of(&key).and_then(|m| m.here.clone());
+                Some(known.unwrap_or_else(|| self.local_for(key, &entry.name)))
+            };
+            *self.entry_mut(key) = entry;
+            self.set_local(key, local);
+        }
+        Ok(())
+    }
+
+    pub fn name_here(&mut self, key: PublicKey, name: String) -> Result<String, String> {
+        if self.taken(&name, &key) {
+            return Err(TAKEN.into());
+        }
+        self.local_mut(&key).ok_or(super::NOT_A_MEMBER)?.name = name.clone();
+        Ok(name)
+    }
+
+    pub fn pairing_name(&self, key: PublicKey, naming: MemberName) -> Result<String, String> {
+        if let Some(local) = self.of(&key).and_then(|m| m.here.as_ref()) {
+            return Ok(local.name.clone());
+        }
+        match naming {
+            MemberName::Typed(name) if self.taken(&name, &key) => Err(TAKEN.into()),
+            MemberName::Typed(name) => Ok(name),
+            MemberName::Found(name) => Ok(self.named_after(&name)),
+        }
+    }
+
     /// Older daemons could have stored an impossible stamp. Preserve the value it labeled, including removals.
     pub fn repair_stamps(&mut self) {
         let latest = latest_group_time().as_secs();
@@ -235,13 +470,23 @@ impl Roster {
 
     pub fn shared(&self) -> Shared {
         let members = self.members.iter().map(|kept| kept.entry.clone()).collect();
-        Shared { members, via: self.via.clone(), favorites: self.favorites.clone(), ..Shared::default() }
+        Shared {
+            authority: self.authority.clone(),
+            members,
+            via: self.via.clone(),
+            favorites: self.favorites.clone(),
+            ..Shared::default()
+        }
     }
 
     /// A machine held as removed is told only its own entry.
     pub fn told_to(&self, key: &PublicKey) -> Shared {
         if self.is_member(key) {
-            return self.shared();
+            let mut shared = self.shared();
+            if self.hub() == Some(*key) {
+                shared.report = self.local_preferences;
+            }
+            return shared;
         }
         let mut reply = Shared::default();
         if let Some(kept) = self.of(key).filter(|kept| kept.entry.removed) {
@@ -255,7 +500,8 @@ impl Roster {
 
     /// The same members can have learned about one another by different routes.
     pub fn holds_exactly(&self, shared: &Shared) -> bool {
-        self.favorites == shared.favorites
+        self.authority == shared.authority
+            && self.favorites == shared.favorites
             && self.members.len() == shared.members.len()
             && self.members.iter().all(|kept| shared.members.contains(&kept.entry))
     }
@@ -280,6 +526,17 @@ impl Roster {
 
     pub fn local_mut(&mut self, key: &PublicKey) -> Option<&mut Local> {
         self.members.iter_mut().find(|kept| kept.entry.key == *key)?.here.as_mut()
+    }
+
+    pub(super) fn membership(&self, own: PublicKey) -> [u8; 32] {
+        // Exclude transient addresses and local aliases. A removal, even followed by
+        // re-pairing the same key, must invalidate every outstanding migration review.
+        let mut members = BTreeMap::new();
+        for kept in &self.members {
+            members.insert(kept.entry.key, (kept.entry.removed, kept.entry.notice()));
+        }
+        members.entry(own).or_default();
+        Sha256::digest(lithium_protocol::encode(&members)).into()
     }
 
     pub fn member_keys(&self) -> Vec<PublicKey> {
@@ -334,11 +591,10 @@ impl Roster {
     ) -> Result<String, &'static str> {
         let local = match self.of(&key).and_then(|kept| kept.here.clone()) {
             Some(local) => local,
-            None => Local::new(match naming {
+            None => match naming {
                 MemberName::Typed(name) if self.taken(&name, &key) => return Err(TAKEN),
-                MemberName::Typed(name) => name,
-                MemberName::Found(name) => self.named_after(&name),
-            }),
+                MemberName::Typed(name) | MemberName::Found(name) => self.local_for(key, &name),
+            },
         };
         let name = local.name.clone();
         let entry = self.entry_mut(key);
@@ -399,6 +655,15 @@ impl Roster {
         if self.of(&own).is_some_and(|kept| !kept.entry.removed && !said(&kept.entry.kind)) {
             let entry = self.entry_mut(own);
             entry.kind = Kind { is, stamp: stamp(entry.kind.stamp) };
+        }
+    }
+
+    fn local_for(&mut self, key: PublicKey, suggested: &str) -> Local {
+        if let Some(mut local) = self.returning.remove(&key) {
+            local.name = self.named_after(&local.name);
+            local
+        } else {
+            Local::new(self.named_after(suggested))
         }
     }
 
