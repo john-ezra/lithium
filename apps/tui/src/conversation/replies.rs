@@ -1,0 +1,429 @@
+//! Find and link selection share the one inline hook on each Markdown reply.
+use super::*;
+use crate::find::{self, FindStyles};
+use crate::links::{self, FoundLink, LinkContext};
+use opentui::widget::InlineSpan;
+
+pub(super) struct Replies {
+    finding: Option<Finding>,
+    linking: Rc<RefCell<LinkContext>>,
+    /// While a link is chosen, those of the replies shown when choosing began, in the order they read, and which one.
+    links: Option<(Vec<FoundLink>, usize)>,
+}
+
+impl Replies {
+    pub(super) fn new(folder: String, here: bool) -> Self {
+        Self { linking: Rc::new(RefCell::new(LinkContext::new(folder, here))), finding: None, links: None }
+    }
+
+    pub(super) fn finding(&self) -> bool {
+        self.finding.is_some()
+    }
+
+    /// Before a rebuild drops the hooked widgets. A new thread snapshot keeps the query, a retheme also keeps its place.
+    pub(super) fn take_find(&mut self) -> Option<(String, Option<usize>)> {
+        let finding = self.finding.take()?;
+        let sought = finding.marking.borrow().sought.iter().collect();
+        Some((sought, finding.at))
+    }
+
+    pub(super) fn hook_links(&self, markdown: &Markdown, id: ItemId) {
+        let linking = Rc::downgrade(&self.linking);
+        markdown.inline_hook(move |spans, context| links::linked(&linking, id, spans, context.source));
+    }
+
+    fn count_links(&self, markdown: &Markdown, item: &Item) -> Vec<FoundLink> {
+        self.linking.borrow_mut().count(item.id, &item.text);
+        markdown.rerun_inline_hook(|_| true);
+        self.linking.borrow_mut().counted()
+    }
+
+    fn mark_matches(&self, finding: &mut Finding, markdown: &Markdown, item: &Item) {
+        let (marking, id) = (Rc::downgrade(&finding.marking), item.id);
+        finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+        let (text, linking) = (item.text.clone(), Rc::downgrade(&self.linking));
+        markdown.inline_hook(move |spans, context| {
+            let spans = links::linked(&linking, id, spans, context.source);
+            mark_reply(&marking, id, &text, spans, context.source)
+        });
+        finding.hooked.push(id);
+        let counted = finding.marking.borrow_mut().counting.take();
+        let found = counted.map(|counted| counted.found).unwrap_or_default();
+        finding.matches.extend(found.into_iter().map(|offset| Match { item: id, offset }));
+    }
+}
+
+impl Conversation {
+    pub(super) fn restore_find(&mut self, app: &App, found: Option<(String, Option<usize>)>) {
+        if let Some((sought, at)) = found
+            && let Some((_, total)) = self.find(app, &sought, None)
+            && let Some(at) = at.filter(|at| *at < total)
+        {
+            self.step_to(app, at);
+        }
+    }
+
+    pub fn reply_links(&self) -> Vec<FoundLink> {
+        let mut found = Vec::new();
+        for item in &self.thread.read().items {
+            let reply = item.kind == ItemKind::AssistantText && item.state != ItemState::Open && !self.hidden(item.id);
+            let Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) =
+                self.items.get(&item.id).filter(|_| reply)
+            else {
+                continue;
+            };
+            found.extend(self.replies.count_links(markdown, item));
+        }
+        found
+    }
+
+    /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
+    /// whether it begins, which it does not where no reply names any.
+    pub fn choose_links(&mut self, app: &App) -> bool {
+        self.leave_review();
+        if self.replies.links.is_some() {
+            self.end_links();
+            return false;
+        }
+        if self.marked.is_some() {
+            self.mark(app, None);
+        }
+        let found = self.reply_links();
+        let (top, rows) = (self.scroll.scroll_position().1, f64::from(self.scroll.rect().height));
+        let in_sight = |link: &FoundLink| self.link_row(app, link).is_some_and(|row| row >= top && row < top + rows);
+        let Some(at) = found.iter().rposition(in_sight).or(found.len().checked_sub(1)) else { return false };
+        self.replies.links = Some((found, at));
+        self.mark_link(app, at);
+        true
+    }
+
+    pub fn chooses_links(&self) -> bool {
+        self.replies.links.is_some()
+    }
+
+    /// `None` while not choosing.
+    pub fn links_hints(&self) -> Option<Vec<Hint>> {
+        let (found, at) = self.replies.links.as_ref()?;
+        let (enter, elsewhere) = match &found[*at].target {
+            Target::File { .. } => ("show", self.replies.linking.borrow().here().then(|| Hint::own("e", "editor"))),
+            Target::PullRequest { .. } => ("show", Some(Hint::own("b", "browser"))),
+            Target::Web(_) => ("open in browser", None),
+        };
+        let hints =
+            [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), elsewhere, Some(Hint::own("esc", "back"))];
+        Some(hints.into_iter().flatten().collect())
+    }
+
+    pub(super) fn links_key(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
+        let (found, at) = self.replies.links.as_ref()?;
+        let (at, count, target) = (*at, found.len(), found[*at].target.clone());
+        match () {
+            () if key.matches("up") => self.mark_link(app, at.saturating_sub(1)),
+            () if key.matches("down") => self.mark_link(app, (at + 1).min(count - 1)),
+            () if key.matches("enter") => {
+                self.end_links();
+                return Some(Did::Follows { target, elsewhere: false });
+            }
+            () if (key.matches("e") && matches!(target, Target::File { .. }))
+                || (key.matches("b") && matches!(target, Target::PullRequest { .. })) =>
+            {
+                self.end_links();
+                return Some(Did::Follows { target, elsewhere: true });
+            }
+            () if key.matches("escape") => self.end_links(),
+            () => {
+                self.end_links();
+                return None;
+            }
+        }
+        Some(Did::Taken)
+    }
+
+    fn mark_link(&mut self, app: &App, at: usize) {
+        let Some((found, chosen)) = &mut self.replies.links else { return };
+        let was = std::mem::replace(chosen, at);
+        let (was, place) = (found[was].place.clone(), found[at].place.clone());
+        let theme = self.theme(app);
+        let look = Style::new().fg(theme.highlight_fg).bg(theme.highlight_bg);
+        self.replies.linking.borrow_mut().choose(Some(place.clone()), look);
+        self.draw_link(&was);
+        self.draw_link(&place);
+        self.once_laid_out(app, Self::link_in_sight);
+    }
+
+    pub(super) fn end_links(&mut self) {
+        let Some(place) = self.replies.links.take().and_then(|_| self.replies.linking.borrow().chosen().cloned())
+        else {
+            return;
+        };
+        self.replies.linking.borrow_mut().choose(None, Style::new());
+        self.draw_link(&place);
+    }
+
+    fn draw_link(&self, place: &links::LinkPlace) {
+        if let Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(&place.item) {
+            markdown.rerun_inline_hook(|source| LinkContext::holds(place, source));
+        }
+    }
+
+    fn link_row(&self, app: &App, link: &FoundLink) -> Option<f64> {
+        self.row_of(app, &Match { item: link.place.item, offset: link.offset })
+    }
+
+    /// Scrolled no further than brings its row into sight.
+    fn link_in_sight(&self, app: &App) {
+        let Some((found, at)) = &self.replies.links else { return };
+        let Some(row) = self.link_row(app, &found[*at]) else { return };
+        let (top, rows) = (self.scroll.scroll_position().1, f64::from(self.scroll.rect().height));
+        if row < top {
+            self.scroll.scroll_to(0.0, row.floor());
+        } else if row >= top + rows {
+            self.scroll.scroll_to(0.0, (row - rows + 1.0).max(0.0).floor());
+        }
+    }
+
+    /// Says which match it stepped to of how many, or nothing where nothing is looked for. What it found stays as found
+    /// until it is asked again. Code blocks are not searched, since they are drawn without a way to mark what they
+    /// hold.
+    pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
+        let theme = self.theme(app);
+        self.stop_find();
+        let sought = find::sought(query);
+        if sought.is_empty() {
+            self.lay_out_for_find(app);
+            return None;
+        }
+        let look = FindStyles::new(&theme);
+        let marking = Rc::new(RefCell::new(Marking { sought, active: None, look, counting: None }));
+        let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
+        for item in &self.thread.read().items {
+            // Text holding no match holds none as it reads.
+            let ranges = find::occurrences(&shown_text(item), &finding.marking.borrow().sought);
+            if ranges.is_empty() {
+                continue;
+            }
+            match self.items.get(&item.id) {
+                Some(ItemDisplay::Own { body: Body::Plain(_), .. }) => {
+                    finding.matches.extend(ranges.iter().map(|range| Match { item: item.id, offset: range.start }));
+                }
+                Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. })
+                    if item.kind == ItemKind::AssistantText && item.state != ItemState::Open =>
+                {
+                    self.replies.mark_matches(&mut finding, markdown, item);
+                }
+                _ => {}
+            }
+        }
+        let order: HashMap<ItemId, usize> =
+            self.thread.read().items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
+        let start = match from.and_then(|from| order.get(&from)) {
+            Some(&from) => {
+                finding.matches.iter().position(|found| order.get(&found.item).is_some_and(|at| *at >= from))
+            }
+            None => {
+                let top = self.scroll.scroll_position().1;
+                finding.matches.iter().position(|found| self.row_of(app, found).is_some_and(|row| row >= top))
+            }
+        };
+        let total = finding.matches.len();
+        let plain: Vec<ItemId> =
+            finding.matches.iter().map(|found| found.item).filter(|id| !finding.hooked.contains(id)).collect();
+        self.replies.finding = Some(finding);
+        self.lay_out_for_find(app);
+        for id in dedup(plain) {
+            self.mark_found(id);
+        }
+        if total == 0 {
+            return Some((0, 0));
+        }
+        let at = start.unwrap_or(0);
+        self.step_to(app, at);
+        Some((at, total))
+    }
+
+    pub fn find_step(&mut self, app: &App, forward: bool) -> Option<(usize, usize)> {
+        let finding = self.replies.finding.as_ref()?;
+        let total = finding.matches.len();
+        let Some(at) = finding.at else { return Some((0, total)) };
+        let at = if forward { (at + 1) % total } else { (at + total - 1) % total };
+        self.step_to(app, at);
+        Some((at, total))
+    }
+
+    pub fn found(&self) -> Option<(usize, usize)> {
+        self.replies.finding.as_ref().map(|finding| (finding.at.unwrap_or(0), finding.matches.len()))
+    }
+
+    pub fn end_find(&mut self, app: &App) {
+        self.stop_find();
+        self.lay_out_for_find(app);
+    }
+
+    /// Find coming or going changes what shows only under Zen.
+    fn lay_out_for_find(&mut self, app: &App) {
+        if self.visibility == Visibility::Zen {
+            self.lay_out(app);
+        }
+    }
+
+    fn stop_find(&mut self) {
+        let Some(finding) = self.replies.finding.take() else { return };
+        for id in &finding.hooked {
+            if let Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(id) {
+                self.replies.hook_links(markdown, *id);
+            }
+        }
+        for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {
+            if let (Some(ItemDisplay::Own { body: Body::Plain(text), .. }), Some(item)) =
+                (self.items.get(&found), item(&self.thread.read(), found))
+            {
+                text.set_text(shown_text(item).into_owned());
+            }
+        }
+    }
+
+    fn step_to(&mut self, app: &App, at: usize) {
+        let Some(finding) = self.replies.finding.as_ref() else { return };
+        let now = finding.matches[at].item;
+        if let Some(&under) = self.folded.get(&now).filter(|_| self.hidden(now)) {
+            self.open_fold(app, under, true);
+        }
+        let Some(finding) = self.replies.finding.as_mut() else { return };
+        let was = finding.at.replace(at).map(|was| finding.matches[was].item);
+        let nth = finding.matches[..at].iter().rev().take_while(|found| found.item == now).count();
+        finding.marking.borrow_mut().active = Some((now, nth));
+        if let Some(was) = was.filter(|was| *was != now) {
+            self.mark_found(was);
+        }
+        self.mark_found(now);
+        self.once_laid_out(app, Self::scroll_to_found);
+    }
+
+    fn mark_found(&self, id: ItemId) {
+        let thread = self.thread.read();
+        let (Some(finding), Some(item)) = (&self.replies.finding, item(&thread, id)) else { return };
+        match self.items.get(&id) {
+            Some(ItemDisplay::Own { body: Body::Plain(text), .. }) => {
+                let marking = finding.marking.borrow();
+                let ranges = find::occurrences(&shown_text(item), &marking.sought);
+                let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
+                let pieces = find::marked(
+                    vec![Span::raw(shown_text(item).into_owned())],
+                    |piece| piece,
+                    &ranges,
+                    active,
+                    &marking.look,
+                );
+                text.set_text(pieces);
+            }
+            Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) if finding.hooked.contains(&id) => {
+                // The hook numbers the matches only as it runs over the whole reply.
+                finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+                markdown.rerun_inline_hook(|_| true);
+                finding.marking.borrow_mut().counting = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn scroll_to_found(&self, app: &App) {
+        let Some(finding) = &self.replies.finding else { return };
+        let Some(row) = finding.at.and_then(|at| self.row_of(app, &finding.matches[at])) else { return };
+        let rows = f64::from(self.scroll.rect().height);
+        self.scroll.scroll_to(0.0, (row - (rows - 1.0) / 2.0).max(0.0).floor());
+    }
+
+    /// As the last frame laid it out. In a reply, which Markdown lays out, it is as far down its rows as the paragraph
+    /// holding it is down its lines; in what a closed fold hides, it is the fold's line.
+    fn row_of(&self, app: &App, found: &Match) -> Option<f64> {
+        let top = self.scroll.content_view().rect().screen_y;
+        if let Some(under) = self.folded.get(&found.item).filter(|_| self.hidden(found.item)) {
+            return Some(self.fold_lines.get(under)?.lines.line.rect().screen_y - top);
+        }
+        let thread = self.thread.read();
+        let item = item(&thread, found.item)?;
+        match self.items.get(&found.item)? {
+            ItemDisplay::Own { body: Body::Plain(text), .. } => {
+                let rect = text.rect();
+                let room = rect.width.max(0.0) as usize;
+                let above = wrapped(app, &item.text[..found.offset], room).len().saturating_sub(1);
+                Some(rect.screen_y - top + above as f64)
+            }
+            ItemDisplay::Own { body: Body::Markdown(markdown, _), .. } => {
+                let rect = markdown.rect();
+                let lines = item.text.lines().count().max(1);
+                let above = item.text[..found.offset].matches('\n').count();
+                Some(rect.screen_y - top + f64::from(rect.height) * above as f64 / lines as f64)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Finding {
+    matches: Vec<Match>,
+    at: Option<usize>,
+    marking: Rc<RefCell<Marking>>,
+    hooked: Vec<ItemId>,
+}
+
+/// `offset` is in bytes into the item's text, or, in a reply, into the paragraph holding the match.
+struct Match {
+    item: ItemId,
+    offset: usize,
+}
+
+struct Marking {
+    sought: Vec<char>,
+    active: Option<(ItemId, usize)>,
+    look: FindStyles,
+    counting: Option<Counting>,
+}
+
+/// Each match is placed by the offset in the reply's text of the paragraph holding it, found from `from` on, as
+/// paragraphs come in order.
+struct Counting {
+    item: ItemId,
+    from: usize,
+    found: Vec<usize>,
+}
+
+fn mark_reply(
+    marking: &Weak<RefCell<Marking>>,
+    item: ItemId,
+    text: &str,
+    pieces: Vec<InlineSpan>,
+    source: &str,
+) -> Vec<InlineSpan> {
+    let Some(marking) = marking.upgrade() else { return pieces };
+    let Ok(mut marking) = marking.try_borrow_mut() else { return pieces };
+    let read: String = pieces.iter().map(|piece| piece.span.content.as_ref()).collect();
+    let ranges = find::occurrences(&read, &marking.sought);
+    if ranges.is_empty() {
+        return pieces;
+    }
+    let first = match &mut marking.counting {
+        Some(counting) if counting.item == item => {
+            let at = text
+                .get(counting.from..)
+                .and_then(|rest| rest.find(source))
+                .map_or(counting.from, |at| counting.from + at);
+            counting.from = at;
+            let first = counting.found.len();
+            counting.found.extend(std::iter::repeat_n(at, ranges.len()));
+            Some(first)
+        }
+        _ => None,
+    };
+    let active = match (first, marking.active) {
+        (Some(first), Some((at, nth))) if at == item => nth.checked_sub(first).filter(|nth| *nth < ranges.len()),
+        _ => None,
+    };
+    find::marked(pieces, |piece| &mut piece.span, &ranges, active, &marking.look)
+}
+
+/// Removes only adjacent repeats, which suffices for ids in reading order.
+fn dedup(mut ids: Vec<ItemId>) -> Vec<ItemId> {
+    ids.dedup();
+    ids
+}
