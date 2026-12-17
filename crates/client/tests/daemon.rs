@@ -231,6 +231,7 @@ fn refreshing_providers_replaces_the_previous_logins_models_and_limits() {
         programs: &[],
         hears_limits: true,
         takes_arguments: false,
+        standard_speed: None,
         agent: Arc::new(move |_| {
             let (models, limits) = (current.clone(), current.clone());
             ProviderParts {

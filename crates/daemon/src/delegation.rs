@@ -6,7 +6,7 @@ mod choice;
 mod followup;
 pub(crate) mod remote;
 
-pub(crate) use choice::{ModelRequest, option_ids};
+pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
 pub(crate) use followup::send;
 
 use crate::agent::ListFuture;
@@ -78,7 +78,7 @@ pub(crate) async fn delegate(
     let plan = asked.plan.unwrap_or(held.plan);
     within(&held, mode, plan)?;
     let same_agent = (agent == parent_agent).then_some(&held);
-    let (model, options) = asked.model.settle_here(daemon.agents(), &agent, same_agent).await?;
+    let (model, options) = asked.model.settle_here(daemon, &agent, same_agent).await?;
     let selection = daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
     let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;

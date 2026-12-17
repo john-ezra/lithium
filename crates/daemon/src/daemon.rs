@@ -1446,6 +1446,7 @@ mod tests {
             programs: &[],
             hears_limits: true,
             takes_arguments: true,
+            standard_speed: None,
             agent: Arc::new(|_| {
                 let commander: Commander = Arc::new(|_| {
                     Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))

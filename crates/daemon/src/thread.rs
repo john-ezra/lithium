@@ -158,6 +158,7 @@ pub(crate) enum ListChange {
     /// The agent's name and the folder.
     Commands(String, String, CommandList),
     NewThreads(RuntimeMode, Option<String>),
+    AgentsStartFast(bool),
     Accounts,
     Models(String, lithium_protocol::ModelList),
     Writer(Writer),

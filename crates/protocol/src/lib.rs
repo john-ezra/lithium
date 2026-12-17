@@ -93,7 +93,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 115;
+pub const PROTOCOL_VERSION: u32 = 116;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +229,7 @@ requests! {
         MakeProjectCheckout => (),
         RemoveProject => (),
         SetDefaultMode => (),
+        LetAgentsStartFast => (),
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
@@ -397,6 +398,9 @@ pub struct Workspace {
     pub threads: Vec<ThreadSummary>,
     /// What a new thread runs in unless the user says otherwise.
     pub default_mode: RuntimeMode,
+    /// Whether an agent may start others in fast mode, which uses up an account's limits sooner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agents_start_fast: bool,
     /// The agent the user last sent a message on, if the daemon remembers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
@@ -451,6 +455,10 @@ pub enum WorkspaceUpdate {
         mode: RuntimeMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
+    },
+    /// As [`Workspace::agents_start_fast`].
+    AgentsStartFast {
+        allowed: bool,
     },
     Writer {
         writer: Writer,

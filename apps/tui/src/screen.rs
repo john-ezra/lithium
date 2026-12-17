@@ -2990,6 +2990,12 @@ impl Screen {
         }
     }
 
+    fn say_unless(&self, told: bool) {
+        if !told {
+            self.dialogs.borrow_mut().settings.tell("Not changed, as the daemon could not be reached.");
+        }
+    }
+
     fn settings_act(&mut self, app: &App, act: Act) {
         match act {
             Act::Notify(mode) => {
@@ -2998,10 +3004,12 @@ impl Screen {
                 }
             }
             Act::Mode(mode) => {
-                let on = self.on;
-                if !self.daemons.set_default_mode(on, mode) {
-                    self.dialogs.borrow_mut().settings.tell("Not changed, as the daemon could not be reached.");
-                }
+                let told = self.daemons.set_default_mode(self.on, mode);
+                self.say_unless(told);
+            }
+            Act::AgentsStartFast(allowed) => {
+                let told = self.daemons.let_agents_start_fast(self.on, allowed);
+                self.say_unless(told);
             }
             Act::Theme(choice) => {
                 self.look.choose(app, choice);
@@ -5113,6 +5121,7 @@ impl DialogSurroundings for Screen {
             readable: self.interface.keeps_readable(),
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
+            agents_start_fast: offered.as_ref().is_some_and(|offered| offered.agents_start_fast),
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
             providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),

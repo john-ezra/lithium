@@ -741,6 +741,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         remembered: remembered.clone(),
         threads,
         default_mode: RuntimeMode::Auto,
+        agents_start_fast: true,
         last_agent: Some(text.clone()),
         writer: writer.clone(),
         writers: vec![text.clone()],
@@ -756,6 +757,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         remembered: BTreeMap::new(),
         threads: Vec::new(),
         default_mode: RuntimeMode::FullAccess,
+        agents_start_fast: false,
         last_agent: None,
         writer: writer.clone(),
         writers: Vec::new(),
@@ -805,6 +807,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits }));
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
+    round_trip(&ClientMessage::LetAgentsStartFast(request::LetAgentsStartFast { allowed: true }));
+    round_trip(&WorkspaceUpdate::AgentsStartFast { allowed: true });
     round_trip(&ClientMessage::Seen(request::Seen { thread, turn: item }));
     round_trip(&ClientMessage::MarkUnread(request::MarkUnread { thread }));
     reply_round_trip(project.clone());

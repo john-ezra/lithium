@@ -1,8 +1,8 @@
 use super::Caller;
 use super::arguments::text;
 use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
-use crate::delegation::{mode_name, option_ids, remote};
-use lithium_protocol::{ModelList, ModelOption, RuntimeMode};
+use crate::delegation::{FAST_MODE_OFF, held_speed, mode_name, option_ids, remote};
+use lithium_protocol::{Account, ModelList, ModelOption, RuntimeMode, Workspace};
 use serde_json::{Map, Value, json};
 
 pub(super) const TOOL: Tool = Tool {
@@ -41,17 +41,27 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let (agent, _) = thread.runs_on();
         let held = thread.selection().unwrap_or_default();
         let modes: Vec<&str> = RuntimeMode::ALL.into_iter().map(mode_name).collect();
+        let accounts = caller.daemon.accounts().listed(caller.daemon.agents());
+        let mut options = held.options;
+        if let Some((speed, _)) = held_speed(&caller.daemon, &accounts, &agent) {
+            options.remove(&speed);
+        }
         let caller_said = json!({
             "thread": caller.thread.0,
             "agent": agent,
             "model": held.model,
-            "options": option_ids(&held.options),
+            "options": option_ids(&options),
             "runtimeMode": mode_name(held.mode),
             "interactionMode": if held.plan { "plan" } else { "default" },
         });
+        let mut answer = json!({"caller": caller_said});
+        if !caller.daemon.remembered().agents_start_fast() {
+            answer["fastMode"] = json!(FAST_MODE_OFF);
+        }
         if let Some(machine) = machine {
-            let agents = there(&caller, &machine, &modes).await?;
-            return Ok(json!({"caller": caller_said, "environmentId": machine, "agents": agents}));
+            answer["agents"] = there(&caller, &machine, &modes).await?.into();
+            answer["environmentId"] = json!(machine);
+            return Ok(answer);
         }
         let agents: Vec<Value> = caller
             .daemon
@@ -66,12 +76,13 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                         "runtimeModes": modes,
                         "interactionModes": ["default", "plan"],
                     });
-                    said_of(&mut said, models.as_ref());
+                    said_of(&mut said, models.as_ref(), &caller, &accounts, &agent);
                     said
                 }
             })
             .collect();
-        Ok(json!({"caller": caller_said, "agents": agents}))
+        answer["agents"] = agents.into();
+        Ok(answer)
     })
 }
 
@@ -80,7 +91,7 @@ async fn there(caller: &Caller, machine: &str, modes: &[&str]) -> Result<Vec<Val
     let unreached = |unreached: remote::ReachFailure| refused(unreached.refusal());
     let dropped = |_| Failure { code: "orchestration_error", message: format!("The link to {machine} dropped.") };
     let mut far = remote::reach(&caller.daemon.machines, machine).await.map_err(unreached)?;
-    let (agents, choosing, _) = far.list().await.map_err(dropped)?;
+    let Workspace { agents, choosing, accounts, .. } = far.workspace().await.map_err(dropped)?;
     let mut said = Vec::new();
     for agent in agents {
         if !choosing.contains(&agent) {
@@ -88,27 +99,31 @@ async fn there(caller: &Caller, machine: &str, modes: &[&str]) -> Result<Vec<Val
             continue;
         }
         let mut listed = json!({"agent": agent, "runtimeModes": modes, "interactionModes": ["default", "plan"]});
-        said_of(&mut listed, far.models(&agent).await.map_err(dropped)?.as_ref());
+        let models = far.models(&agent).await.map_err(dropped)?;
+        said_of(&mut listed, models.as_ref(), caller, &accounts, &agent);
         said.push(listed);
     }
     Ok(said)
 }
 
-/// Adds to what is said of an agent the models it lists, each with the options it takes, or that none are listed.
-fn said_of(agent: &mut Value, list: Option<&ModelList>) {
+/// Adds to what is said of an agent the models it lists, each with the options a child may be given, or that none are
+/// listed.
+fn said_of(said: &mut Value, list: Option<&ModelList>, caller: &Caller, accounts: &[Account], agent: &str) {
     let Some(list @ ModelList::Listed { models, .. }) = list else {
-        agent["note"] = json!(UNLISTED);
+        said["note"] = json!(UNLISTED);
         return;
     };
+    let held = held_speed(&caller.daemon, accounts, agent).map(|(speed, _)| speed);
     let models = models.iter().map(|model| {
         let mut said = json!({"id": model.id, "name": model.name});
-        let options = list.options_of(Some(&model.id));
+        let options = list.options_of(Some(&model.id)).iter().filter(|option| Some(&option.id) != held.as_ref());
+        let options: Vec<Value> = options.map(option).collect();
         if !options.is_empty() {
-            said["options"] = options.iter().map(option).collect();
+            said["options"] = options.into();
         }
         said
     });
-    agent["models"] = models.collect();
+    said["models"] = models.collect();
 }
 
 /// By ids alone, which are all a call names them by.

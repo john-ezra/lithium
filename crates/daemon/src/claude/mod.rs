@@ -12,7 +12,7 @@ mod usage;
 pub use translate::takes_up;
 
 use crate::account::Account;
-use crate::accounts::{LaunchSetup, ProviderGeneration, required_program};
+use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, RewindFuture,
@@ -217,6 +217,10 @@ enum Program {
 }
 
 impl Claude {
+    pub fn standard_speed() -> StandardSpeed {
+        options::standard_speed()
+    }
+
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
         // An adapter with no process of its own has no program to hold a token for, so any it is handed is dead at
         // once.

@@ -1,3 +1,4 @@
+use crate::accounts::StandardSpeed;
 use crate::agent::effort_label;
 use lithium_protocol::{Model, ModelList, ModelOption, OptionValue, Options};
 use serde::Deserialize;
@@ -29,6 +30,7 @@ const LARGER_WINDOW: &str = "[1m]";
 const LARGER: &str = "1m";
 
 const FAST: &str = "on";
+const NORMAL: &str = "off";
 
 pub(super) struct ResolvedOptions {
     pub model: Option<String>,
@@ -49,6 +51,14 @@ pub(super) fn compile(model: Option<&str>, options: &Options) -> ResolvedOptions
 
 fn value(id: &str, label: &str, default: bool) -> OptionValue {
     OptionValue { id: id.to_owned(), label: label.to_owned(), description: String::new(), default }
+}
+
+fn normal_speed() -> OptionValue {
+    value(NORMAL, "Normal", true)
+}
+
+pub(super) fn standard_speed() -> StandardSpeed {
+    (FAST_MODE.to_owned(), normal_speed())
 }
 
 /// A model listed again with its larger context window becomes that model with the window to choose. `None` if `listed`
@@ -96,7 +106,7 @@ pub fn models(listed: serde_json::Value) -> Option<ModelList> {
             offered.push(ModelOption { id: EFFORT.to_owned(), label: "Reasoning".to_owned(), values });
         }
         if model.supports_fast_mode == Some(true) {
-            let values = vec![value("off", "Normal", true), value(FAST, "Fast", false)];
+            let values = vec![normal_speed(), value(FAST, "Fast", false)];
             offered.push(ModelOption { id: FAST_MODE.to_owned(), label: "Fast Mode".to_owned(), values });
         }
         if windowed(&id) {

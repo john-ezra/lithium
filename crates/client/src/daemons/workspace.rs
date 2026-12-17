@@ -66,6 +66,9 @@ impl Daemons {
             WorkspaceUpdate::NewThreads { mode, agent } => {
                 self.offered_mut(machine, |offered| (offered.default_mode, offered.last_agent) = (mode, agent));
             }
+            WorkspaceUpdate::AgentsStartFast { allowed } => {
+                self.offered_mut(machine, |offered| offered.agents_start_fast = allowed);
+            }
             WorkspaceUpdate::ConfigurationChanged => self.commands.forget(machine),
             WorkspaceUpdate::Commands { agent, folder, commands } => {
                 self.listed_commands(FolderAt { machine, folder }, agent, commands);
@@ -101,6 +104,7 @@ impl Daemons {
             favorites,
             threads,
             default_mode,
+            agents_start_fast,
             last_agent,
             writer,
             writers,
@@ -117,6 +121,7 @@ impl Daemons {
             offered.remembered = remembered;
             offered.accounts = accounts;
             (offered.default_mode, offered.last_agent) = (default_mode, last_agent);
+            offered.agents_start_fast = agents_start_fast;
             offered.writer = Some(WriterOffer { writer, writers });
         });
         self.ask_repositories(machine);

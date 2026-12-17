@@ -231,6 +231,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         programs: &["claude", "node"],
         hears_limits: true,
         takes_arguments: true,
+        standard_speed: Some(Claude::standard_speed()),
         agent: Arc::new(move |launching| {
             let writer = Some(claude_writer(&claude_git, launching.clone()));
             let claude = claude.on(launching);
@@ -244,6 +245,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         programs: &["codex"],
         hears_limits: true,
         takes_arguments: true,
+        standard_speed: Some(Codex::standard_speed()),
         agent: Arc::new(move |launching| {
             let writer = Some(codex_writer(&codex_git, launching.clone()));
             let codex = codex.on(launching);
@@ -258,6 +260,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         programs: &["agy"],
         hears_limits: true,
         takes_arguments: false,
+        standard_speed: None,
         agent: Arc::new(move |launching| {
             let antigravity = antigravity.on(launching);
             let (lister, commander) = (antigravity.lister(), antigravity.commander());

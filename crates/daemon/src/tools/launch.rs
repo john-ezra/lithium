@@ -111,7 +111,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let asked_by = AskedBy::agent(&held);
         let asked = ModelRequest { model: text(&model, "model", usize::MAX)?, options: options(&model)? };
         let same_agent = (agent == caller_agent).then_some(&held);
-        let settled = asked.settle_here(caller.daemon.agents(), &agent, same_agent).await;
+        let settled = asked.settle_here(&caller.daemon, &agent, same_agent).await;
         let (model, options) = settled.map_err(refused)?;
         let selection = caller.daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
         let unnamed = |error: std::io::Error| Failure {

@@ -437,6 +437,8 @@ pub struct DaemonOffer {
     pub remembered: BTreeMap<String, RememberedChoice>,
     pub last_agent: Option<String>,
     pub default_mode: RuntimeMode,
+    /// As [`Workspace::agents_start_fast`](lithium_protocol::Workspace::agents_start_fast).
+    pub agents_start_fast: bool,
     pub accounts: Vec<Account>,
     pub writer: Option<WriterOffer>,
     /// Threads without a project are known by starting in it.
@@ -1840,6 +1842,11 @@ impl Daemons {
     /// Whether the daemon was told. The offers hold the mode once it tells it.
     pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
         self.up(machine) && self.send(machine, request::SetDefaultMode { mode })
+    }
+
+    /// As [`Self::set_default_mode`].
+    pub fn let_agents_start_fast(&mut self, machine: Machine, allowed: bool) -> bool {
+        self.up(machine) && self.send(machine, request::LetAgentsStartFast { allowed })
     }
 
     pub fn head(&self, machine: Machine, folder: &str) -> Option<GitStanding> {

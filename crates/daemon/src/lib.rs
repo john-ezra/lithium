@@ -52,7 +52,7 @@ mod viewer;
 mod watch;
 mod writer;
 
-pub use accounts::{LaunchSetup, Provider, ProviderParts, Setup};
+pub use accounts::{LaunchSetup, Provider, ProviderParts, Setup, StandardSpeed};
 pub use agent::{
     Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, ItemInput,
     ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,

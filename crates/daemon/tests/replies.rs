@@ -82,10 +82,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::MergeFavorites(_) => 64,
         M::RefreshProviders(_) => 65,
         M::Usage(_) => 66,
+        M::LetAgentsStartFast(_) => 67,
     }
 }
 
-const KINDS: usize = 67;
+const KINDS: usize = 68;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -177,6 +178,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::MakeProjectHome { project, carried: None }.into(),
         request::MakeProjectCheckout { project }.into(),
         request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }.into(),
+        request::LetAgentsStartFast { allowed: true }.into(),
         request::Seen { thread, turn: item }.into(),
         request::MarkUnread { thread }.into(),
         request::Organize { thread, change: OrganizeAction::Pin }.into(),

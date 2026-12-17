@@ -155,6 +155,7 @@ fn holding(project: ProjectId) -> Workspace {
         remembered: Default::default(),
         threads: Vec::new(),
         default_mode: Default::default(),
+        agents_start_fast: false,
         last_agent: None,
         writer: Writer::default(),
         writers: Vec::new(),

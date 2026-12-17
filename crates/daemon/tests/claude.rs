@@ -2381,6 +2381,7 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
         programs: &[],
         hears_limits: false,
         takes_arguments: true,
+        standard_speed: None,
         agent: Arc::new(move |launching| {
             let claude = claude.on(launching);
             let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);

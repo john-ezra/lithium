@@ -45,6 +45,8 @@ After changing accounts or subscriptions in a provider’s CLI, open **Settings 
 
 Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
 
+Fast mode uses up your limits sooner, so a thread an agent starts runs at its provider’s standard speed, even when the agent’s own thread is in fast mode or the provider’s saved settings ask for it. To let agents start others in fast mode, open **Settings > Threads** on the machine they run on and turn on **Fast mode for subagents**. Subagents that Claude and Codex start inside their own programs follow those programs’ rules.
+
 Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
 
 #### Upgrading from a version without provider switches
@@ -205,7 +207,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     library-peers/       private revision records and copies of synchronized skills and documents
     library-merges/      private review copies and unfinished proposals
     accounts.json        enabled providers and launch presets on this machine
-    defaults.json        the permission mode new threads start in
+    defaults.json        the permission mode new threads start in, and whether agents may start others in fast mode
     usage.json           what deleted threads used, as hourly totals by model
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites

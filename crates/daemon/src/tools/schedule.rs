@@ -1,7 +1,7 @@
 use super::Caller;
 use super::arguments::{invalid, text};
 use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
-use crate::delegation::within;
+use crate::delegation::{held_speed, within};
 use crate::schedules::{self, ScheduleRequest, Trigger, time};
 use crate::thread::Thread;
 use lithium_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, ThreadId, ThreadMode};
@@ -147,6 +147,12 @@ fn schedule(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             let message = "bindToCurrentThread binds to this thread, which belongs to a different project.";
             return Err(invalid(message.to_owned()));
         }
+        let agent = parent.runs_on().0;
+        let mut selection = parent.selection();
+        let accounts = caller.daemon.accounts().listed(caller.daemon.agents());
+        if let Some(speed) = held_speed(&caller.daemon, &accounts, &agent) {
+            selection.get_or_insert_default().options.extend([speed]);
+        }
         let asked = ScheduleRequest {
             title,
             prompt,
@@ -156,8 +162,8 @@ fn schedule(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             thread_mode: if bind { ThreadMode::Continue } else { ThreadMode::NewThread },
             thread: bind.then(|| parent.id()),
             worktree: !bind,
-            agent: parent.runs_on().0,
-            selection: parent.selection(),
+            agent,
+            selection,
             request: text(&arguments, "clientRequestId", REQUEST_LIMIT)?
                 .map(|request| format!("{}:{request}", parent.id().0)),
         };

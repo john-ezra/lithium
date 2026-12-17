@@ -94,7 +94,7 @@ impl Section {
             Section::Keybindings => "Every key",
             Section::Configuration => "Shared instructions and skills",
             Section::Providers => "Providers by machine, launch options and text generation",
-            Section::Threads => "Permissions for new threads",
+            Section::Threads => "Permissions, and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Each project's defaults, setup, and checkouts",
             Section::SourceControl => "Linear",
@@ -143,7 +143,18 @@ impl Section {
                 "text generation",
                 "model",
             ],
-            Section::Threads => &["permissions", "mode", "default", "new threads", "supervised", "full access"],
+            Section::Threads => &[
+                "permissions",
+                "mode",
+                "default",
+                "new threads",
+                "supervised",
+                "full access",
+                "fast mode",
+                "speed",
+                "subagents",
+                "limits",
+            ],
             Section::ScheduledTasks => &["schedule", "scheduled", "tasks", "workflows"],
             Section::Projects => {
                 &["defaults", "project settings", "model", "new thread", "setup", "script", "worktree", "command"]
@@ -202,6 +213,7 @@ pub enum Act {
     Accounts,
     Writer,
     Mode(RuntimeMode),
+    AgentsStartFast(bool),
     Project(ProjectAt),
     Setup(ProjectAt),
     /// Shows where the home of the project could be: the project itself, or, of checkouts whose project no machine is
@@ -228,7 +240,8 @@ impl Act {
             | Act::LoadedSkills(_)
             | Act::Readable(_)
             | Act::EveryProject(_)
-            | Act::Mode(_) => "choose",
+            | Act::Mode(_)
+            | Act::AgentsStartFast(_) => "choose",
             Act::Provider(..) => "toggle",
             Act::RefreshProviders(_) => "refresh",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
@@ -260,6 +273,7 @@ pub struct SettingsValues {
     pub providers: Vec<ProviderHost>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
+    pub agents_start_fast: bool,
     pub projects: Vec<ProjectHeld>,
     /// Some machine of the group is not reachable, or has not listed its projects, so one may keep a project unseen.
     pub unreached: bool,
@@ -837,6 +851,12 @@ impl Settings {
                 lines.extend(RuntimeMode::ALL.into_iter().map(|mode| {
                     choice(Act::Mode(mode), mode_name(mode), mode_description(mode).to_owned(), held.mode == mode)
                 }));
+                lines.push(Line::Heading("Fast mode for subagents".to_owned()));
+                lines.push(Line::Said("Whether agents can start others in fast mode.".to_owned()));
+                let speeds = [(false, "Off", "The default"), (true, "On", "Uses your limits sooner")];
+                lines.extend(speeds.map(|(allowed, name, said)| {
+                    choice(Act::AgentsStartFast(allowed), name, said.to_owned(), held.agents_start_fast == allowed)
+                }));
             }
             Some(Section::Projects) if self.homing.is_some() => {
                 let chosen = held.projects.iter().find(|held| held.chosen_by() == self.homing);
@@ -1182,7 +1202,7 @@ mod tests {
             [ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired })]
         );
         let chosen: Vec<_> = told.lines().filter(|line| line.contains('●')).collect();
-        assert!(matches!(&chosen[..], [line] if line.contains("Auto-accept edits")), "{told}");
+        assert!(matches!(&chosen[..], [line, _] if line.contains("Auto-accept edits")), "{told}");
     }
 
     #[test]

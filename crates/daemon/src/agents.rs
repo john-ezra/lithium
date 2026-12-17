@@ -1,12 +1,12 @@
 //! The agents the daemon can run, each by name: how each is made, the models it offers, the commands it takes, and
 //! whether it writes text for the user.
 
-use crate::accounts::{LaunchSetup, Provider, ProviderParts};
+use crate::accounts::{LaunchSetup, Provider, ProviderParts, StandardSpeed};
 use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
-use lithium_protocol::{CommandList, ModelList};
+use lithium_protocol::{Account, CommandList, ModelList};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -127,6 +127,12 @@ impl Agents {
 
     pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &Provider, &LaunchSetup)> {
         self.providers.iter().map(|(kind, provider, launching)| (kind.as_str(), provider, launching))
+    }
+
+    /// By the provider `accounts`, this machine's or another's, give the agent.
+    pub(crate) fn standard_speed(&self, accounts: &[Account], agent: &str) -> Option<StandardSpeed> {
+        let account = accounts.iter().find(|account| account.id == agent)?;
+        self.providers().find(|(kind, ..)| *kind == account.provider)?.1.standard_speed.clone()
     }
 
     pub(crate) fn add(&self, id: &str, kind: &str, launching: LaunchSetup) {

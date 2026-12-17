@@ -8,10 +8,10 @@ use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest, PairingCode};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
-    Attachment, Delivery, ItemKind, LinearAnswer, LinearAsk, Model, ModelList, ModelOption, OptionValue, Project,
-    RemoteChild, RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode, request,
+    AccountChange, Attachment, CommandList, Delivery, ItemKind, LinearAnswer, LinearAsk, Model, ModelList, ModelOption,
+    OptionValue, Project, RemoteChild, RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode, request,
 };
-use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
+use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, Provider, ProviderParts, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -900,6 +900,61 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     assert_eq!(inherited["structuredContent"]["runtimeMode"], "approval-required", "{inherited}");
     client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
     assert_eq!(thread.tasks.len(), 1, "the refused child was started: {:?}", thread.tasks);
+    interrupt(&mut client, &mut thread).await;
+}
+
+/// A child in fast mode answers all the same, and only the account's limits show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_of_a_thread_in_fast_mode_runs_at_standard_speed_until_the_user_lets_agents_start_others_fast() {
+    let path = SocketPath::new();
+    let (registered, claude) = agents(&path, Duration::from_millis(5));
+    let provider = Provider {
+        name: "Claude".to_owned(),
+        programs: &[],
+        hears_limits: false,
+        takes_arguments: false,
+        standard_speed: Some(Claude::standard_speed()),
+        agent: Arc::new(move |_| {
+            let claude = claude.clone();
+            let constructor = Arc::new(move |folder: &Path, kept| Box::new(claude.agent(folder, kept)) as _);
+            let unlisted = || ModelList::Unavailable { reason: "-".to_owned() };
+            let uncommanded = || CommandList::Unavailable { reason: "-".to_owned() };
+            ProviderParts {
+                constructor,
+                lister: Arc::new(move || Box::pin(std::future::ready(unlisted()))),
+                commander: Arc::new(move |_: &Path| Box::pin(std::future::ready(uncommanded()))),
+                asker: None,
+                changed: None,
+                live: false,
+                writer: None,
+            }
+        }),
+    };
+    client::start_daemon(&path, registered.provide("anthropic", provider));
+    let mut client = Client::join(&path.0).await;
+    let change = AccountChange::SetProviderEnabled { provider: "anthropic".to_owned(), enabled: true };
+    client.call(request::ChangeAccount { change }).await.unwrap_or_else(|failure| panic!("{}", failure.message));
+    let mut thread = client.start("anthropic", &temp_folder()).await;
+    let options = [("fastMode".to_owned(), effort("on"))].into();
+    let held = Selection { model: Some(LISTED_AS.to_owned()), options, ..Selection::default() };
+    send_on(&mut client, &thread, HOLD, Some(held)).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let runs_fast = async |fast: bool| {
+        let started = async || (self::options(&path).await["settings"]["fastMode"] == fast).then_some(());
+        until("started a child at the speed", started).await;
+    };
+    runs_fast(true).await;
+
+    let refused = bridge.delegate(json!({"task": "Hi.", "target": {"options": {"fastMode": "on"}}})).await;
+    started(&bridge.delegate(json!({"task": "Say hello."})).await);
+    runs_fast(false).await;
+    client.call(request::LetAgentsStartFast { allowed: true }).await.unwrap_or_else(|failure| panic!("{failure:?}"));
+    started(&bridge.delegate(json!({"task": "Say hello."})).await);
+    runs_fast(true).await;
+
+    assert!(refused.to_string().contains("fast_mode_off"), "{refused}");
+    client.follow_until(&mut thread, |thread| thread.tasks.len() == 2).await;
     interrupt(&mut client, &mut thread).await;
 }
 

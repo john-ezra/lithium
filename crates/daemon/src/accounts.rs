@@ -9,7 +9,7 @@ use crate::remembered::Remembered;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{AccountChange, Limits};
+use lithium_protocol::{AccountChange, Limits, OptionValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -24,6 +24,10 @@ const VERSION: u32 = 2;
 
 const LONGEST_ID: usize = 64;
 
+/// The option that sets how fast a provider's models answer, and its value at which they use up an account's limits no
+/// sooner than usual.
+pub type StandardSpeed = (String, OptionValue);
+
 pub struct Provider {
     /// Also the first account's name, until the user renames it.
     pub name: String,
@@ -31,6 +35,8 @@ pub struct Provider {
     pub programs: &'static [&'static str],
     pub hears_limits: bool,
     pub takes_arguments: bool,
+    /// `None` where its models answer at one speed.
+    pub standard_speed: Option<StandardSpeed>,
     pub agent: Arc<dyn Fn(LaunchSetup) -> ProviderParts + Send + Sync>,
 }
 

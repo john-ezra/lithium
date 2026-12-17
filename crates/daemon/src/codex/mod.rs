@@ -8,7 +8,7 @@ mod protocol;
 mod subagents;
 mod translate;
 
-use crate::accounts::{LaunchSetup, ProviderGeneration, Setup};
+use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, StandardSpeed};
 use crate::agent::item;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
@@ -108,6 +108,10 @@ pub struct Codex {
 }
 
 impl Codex {
+    pub fn standard_speed() -> StandardSpeed {
+        options::standard_speed()
+    }
+
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
         // With no process of its own, it has nothing to hold a token for, so any it is handed is dead at once.
         let launch = move |_, _, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
