@@ -371,11 +371,7 @@ impl Screen {
         if about && let Some(kind) = self.cover.take_dialog() {
             self.hide(app, kind);
         }
-        self.controls.reset();
-        let companions = self.panes.close_all();
-        for companion in &companions {
-            self.release_companion(app, *companion);
-        }
+        let had_panes = self.leave_panes(app);
         // The details are the thread's, and the list goes with the dialog it showed under.
         let goes =
             |beneath: &Column| *beneath == Column::Details || (dialog.is_some() && self.stack().dialog().is_none());
@@ -408,7 +404,7 @@ impl Screen {
         self.page.find.close();
         self.visited = None;
         self.arrived(app);
-        let changed = !companions.is_empty() || !self.panes.companions().is_empty();
+        let changed = had_panes || !self.panes.companions().is_empty();
         if about || (changed && !self.stack().covered()) {
             self.reveal(app);
         } else {
