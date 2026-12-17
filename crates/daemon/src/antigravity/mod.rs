@@ -27,9 +27,9 @@ use crate::usage::Count;
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities, EnvVariable,
-    ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
-    PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest,
-    SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    ErrorCode, Implementation, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta,
+    NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use lithium_protocol::{
     AcceptedAnswers, Answer, CommandList, Goal, GoalStatus, ItemId, ItemKind, Limit, Model, ModelList, Selection,
@@ -539,10 +539,15 @@ fn appending(tools: Tools) -> Meta {
     Meta::from_iter([("antigravity".to_owned(), serde_json::json!({"systemPrompt": {"append": guidance}}))])
 }
 
+fn introduction() -> InitializeRequest {
+    let lithium = Implementation::new("lithium", env!("CARGO_PKG_VERSION")).title("Lithium".to_owned());
+    InitializeRequest::new(ProtocolVersion::V1).client_info(lithium)
+}
+
 /// Antigravity puts its questions to the user only as a form, and only to a client that says it can show one.
 fn initialize() -> InitializeRequest {
     let forms = ElicitationCapabilities::new().form(ElicitationFormCapabilities::new());
-    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(ClientCapabilities::new().elicitation(forms))
+    introduction().client_capabilities(ClientCapabilities::new().elicitation(forms))
 }
 
 fn cancelled() -> RequestPermissionResponse {

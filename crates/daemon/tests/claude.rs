@@ -100,9 +100,10 @@ fn launched(launches: &Path) -> Vec<Value> {
     lines.lines().map(|line| unguided(serde_json::from_str(line).unwrap())).collect()
 }
 
-/// The daemon hands `claude` its whole environment, which in these tests is `PATH` alone.
+/// The daemon hands `claude` its whole environment, which in these tests is `PATH` alone, and Lithium's name.
 fn spawned(mut options: Value) -> Value {
-    options["env"] = json!({"PATH": std::env::var("PATH").unwrap()});
+    let name = concat!("lithium/", env!("CARGO_PKG_VERSION"));
+    options["env"] = json!({"PATH": std::env::var("PATH").unwrap(), "CLAUDE_AGENT_SDK_CLIENT_APP": name});
     options
 }
 

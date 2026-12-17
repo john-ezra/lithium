@@ -1,10 +1,11 @@
 use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text};
 use crate::accounts::LaunchSetup;
-use crate::claude::launch;
+use crate::claude::{CLIENT_APP, launch};
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use lithium_protocol::Bytes;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -145,7 +146,8 @@ async fn run(
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
     std::fs::write(&file, input).map_err(cannot)?;
     let input = File::open(&file).map_err(cannot)?;
-    let ran = git.program("claude", folder, &args, Some(input), &[], WRITING_LIMIT).await?;
+    let named = [(CLIENT_APP.0, OsStr::new(CLIENT_APP.1))];
+    let ran = git.program("claude", folder, &args, Some(input), &named, WRITING_LIMIT).await?;
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     // A stream of JSON is a message to a line, the result last.
     let stdout = match images {

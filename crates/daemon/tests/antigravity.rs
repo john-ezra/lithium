@@ -99,13 +99,14 @@ fn expected(steps: &[Step]) -> Vec<Value> {
 }
 
 /// Capabilities Lithium does not offer compare equal whether said off or left out, and Lithium's guidance is dropped:
-/// its words are the daemon's, not these tests' to hold. Whether forms are offered is dropped too, since the recordings
-/// made before Lithium offered them hold none.
+/// its words are the daemon's, not these tests' to hold. Whether forms are offered and the client's name are dropped
+/// too, since the recordings made before Lithium sent them hold neither.
 fn normal(line: &Value) -> Value {
     let mut line = line.clone();
     if line["method"] == "initialize" {
         let mut params: InitializeRequest = serde_json::from_value(line["params"].clone()).unwrap();
         params.client_capabilities.elicitation = None;
+        params.client_info = None;
         line["params"] = serde_json::to_value(params).unwrap();
     }
     if let Some(params) = line.get_mut("params").and_then(Value::as_object_mut) {
@@ -234,7 +235,6 @@ async fn lithium_offers_antigravity_neither_the_users_files_nor_a_terminal() {
         .filter(|capability| capability.as_bool() == Some(true))
         .collect();
     assert!(on.is_empty(), "{initialize}");
-    assert_eq!(initialize["params"].get("clientInfo"), None);
 }
 
 /// Antigravity offers no fork that Lithium uses, so the fork opens a session of its own and its first message carries

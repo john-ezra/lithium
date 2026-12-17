@@ -187,6 +187,11 @@ const ADAPTER_ENVIRONMENT: &[&str] = &[
     "PATH",
 ];
 
+/// How the SDK has an app name itself to Anthropic. It goes beside `claude`'s own label for having been started by the
+/// SDK, which some of what `claude` does depends on.
+pub(crate) const CLIENT_APP: (&str, &str) =
+    ("CLAUDE_AGENT_SDK_CLIENT_APP", concat!("lithium/", env!("CARGO_PKG_VERSION")));
+
 /// Holds what it is handed for as long as the adapter's program runs.
 type Launch = dyn Fn(Option<ThreadId>, Option<ToolToken>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
@@ -259,6 +264,8 @@ impl Claude {
         // As Node reads an environment that is not UTF-8.
         let claudes =
             environment.iter().map(|(name, value)| (name.to_string_lossy().into(), value.to_string_lossy().into()));
+        // Last, over the name of an app the daemon was itself started by.
+        let claudes = claudes.chain([(CLIENT_APP.0.to_owned(), json!(CLIENT_APP.1))]);
         Self {
             launch: Arc::new(launch),
             program: Program::Given(program),
