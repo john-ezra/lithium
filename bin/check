@@ -10,8 +10,10 @@ cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked
 codex_schema=$(bin/codex-schema --check 2> /dev/null | tail -n 1)
 [ -n "$codex_schema" ] || codex_schema="bin/check: the comparison with the installed codex ended without a word"
-cargo build --locked --bin lithiumd --bin lithium --bin reach-claude --bin reach-shell
 target=${CARGO_TARGET_DIR:-target}
+cargo build --locked --bin lithiumd --bin lithium --bin reach-claude --bin reach-shell \
+    --message-format=json-render-diagnostics > "$target/check-artifacts.jsonl"
+bin/crate-notices < "$target/check-artifacts.jsonl" > /dev/null
 reach=0
 cargo run --locked --quiet -p lithium-reach -- \
     "$target/debug/lithiumd" "$target/debug/lithium" "$target/debug/reach-claude" "$target/debug/reach-shell" ||

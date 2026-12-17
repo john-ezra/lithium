@@ -4,6 +4,7 @@ description = "A development tool that runs Lithium's programs and reports every
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 default-run = "lithium-reach"
 
 [dependencies]

@@ -146,3 +146,11 @@ On the laptop, press `Alt+L` and open the project. Its threads stay on the machi
 - [Update Lithium](docs/TECHNICAL.md#upgrading) and choose which reachable machines start Lithium at login, from any member of the group.
 
 See the [technical manual](docs/TECHNICAL.md) for configuration, command-line options, and building Lithium from source.
+
+## License and contributions
+
+Lithium is source-available under [FSL-1.1-MIT](LICENSE.md). You can use it for free at home and at work, including to build commercial software. You can read, modify and share the code under the license. You need separate permission to offer Lithium or a derivative as a competing commercial product or service.
+
+Each version also becomes available under MIT two years after we first make that version available. Third-party material keeps its own license.
+
+Before submitting a change, read the [contributor agreement](CONTRIBUTING.md). You keep your copyright and allow us to release your contribution as part of Lithium under MIT sooner.

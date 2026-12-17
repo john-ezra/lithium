@@ -747,10 +747,13 @@ The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daem
 `bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, or `macos-arm64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
+- `LICENSE.md`, Lithium's license, and `licenses/`, the notices for Rust dependencies, T3 Code text and LiteLLM prices.
 - `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
 - `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
 - `install.sh`, the copy of the install script that `lithium update` runs.
+
+`bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Both `bin/check` and `bin/package` check for missing notices offline.
 
 Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
 
@@ -765,7 +768,7 @@ On macOS the daemon runs inside an app because macOS keeps a folder permission, 
 bin/check
 ```
 
-It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, and runs every test. It also runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK nor a login.
+It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, runs every test and checks that the Rust dependency notices can be collected. It also runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK nor a login.
 
 On Linux it checks that disabled providers stay idle and holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
 

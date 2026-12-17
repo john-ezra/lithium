@@ -37,6 +37,8 @@ bin/fetch-opentui
 version=$(cargo pkgid -p lithiumd | sed 's/.*@//')
 name="lithium-$version-$platform"
 target=${CARGO_TARGET_DIR:-target}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 # The paths of the dependencies' sources, which a panic's message names, are given from Cargo's home, which is in the
 # user's own; the workspace's are already relative.
@@ -44,12 +46,16 @@ target=${CARGO_TARGET_DIR:-target}
 up=$(printf '%s\n' "$daemon" | sed 's|[^/][^/]*|..|g')
 LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui \
     RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo" \
-    cargo build --profile dist --locked --bin lithiumd --bin lithium
+    cargo build --profile dist --locked --bin lithiumd --bin lithium \
+        --message-format=json-render-diagnostics > "$work/artifacts.jsonl"
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 root="$work/$name"
-mkdir -p "$root/bin" "$root/$daemon" "$root/lib/opentui" "$root/lib/claude"
+mkdir -p "$root/bin" "$root/$daemon" "$root/lib/opentui" "$root/lib/claude" "$root/licenses"
+cp LICENSE.md "$root/"
+# The daemon embeds T3 Code's agent guidance and handoff text, and LiteLLM's prices.
+cp crates/daemon/src/guidance/LICENSE "$root/licenses/T3-Code"
+cp crates/daemon/src/usage/LICENSE "$root/licenses/LiteLLM"
+bin/crate-notices < "$work/artifacts.jsonl" > "$root/licenses/Rust"
 cp "$target/dist/lithium" "$root/bin/"
 cp "$target/dist/lithiumd" "$root/$daemon/"
 if [ "$daemon" != bin ]; then

@@ -1,0 +1,30 @@
+#!/usr/bin/env node
+const { readdirSync, readFileSync } = require("node:fs");
+const { basename, dirname, join, relative } = require("node:path");
+
+// Cargo reports each compiled target, including cached ones. A crate can produce several.
+const crates = new Set();
+for (const line of readFileSync(0, "utf8").trimEnd().split("\n")) {
+  const message = JSON.parse(line);
+  if (message.reason === "compiler-artifact" && message.package_id.startsWith("registry+")) {
+    crates.add(dirname(message.manifest_path));
+  }
+}
+if (!crates.size) throw new Error("Cargo reported no registry crates");
+
+for (const root of [...crates].sort()) {
+  const crate = basename(root);
+  const files = readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(file => file.isFile() && /^(licen[cs]e|copying|copyright|notice|authors)\b/i.test(file.name))
+    .map(file => relative(root, join(file.parentPath, file.name)))
+    .sort();
+  console.log(`\n=== ${crate} ===\n`);
+  // Some crates omit the upstream license from the published package. Keep a copy for that exact version.
+  if (!files.some(file => dirname(file) === "." && /^(licen[cs]e|copying)\b/i.test(file))) {
+    console.log(readFileSync(join("licenses", crate), "utf8"));
+  }
+  for (const file of files) {
+    console.log(`--- ${file} ---\n`);
+    console.log(readFileSync(join(root, file), "utf8"));
+  }
+}

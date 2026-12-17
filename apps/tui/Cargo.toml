@@ -4,6 +4,7 @@ description = "The Lithium terminal interface, a client of the daemon"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 jiff.workspace = true

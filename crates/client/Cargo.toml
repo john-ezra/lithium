@@ -4,6 +4,7 @@ description = "What every Lithium client knows of the daemons it reaches, apart 
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 lithium-protocol.workspace = true
