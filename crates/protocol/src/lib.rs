@@ -1020,8 +1020,9 @@ pub enum ThreadEvent {
     Released {
         items: Vec<ItemId>,
     },
-    /// The agent's program is given the waiting message as part of the running turn. The message waits on until the
-    /// agent takes it in, as [`Self::Steered`] says, or the turn ends without that, which leaves it to a turn of its own.
+    /// The agent's program is given the waiting message as part of the running turn, which ends a hold on it. The message
+    /// waits on until the agent takes it in, as [`Self::Steered`] says, or the turn ends without that, which leaves it to
+    /// a turn of its own.
     Steering {
         message: ItemId,
     },
@@ -2291,7 +2292,7 @@ impl Thread {
             }
             ThreadEvent::Steering { message } => {
                 if let Some(waiting) = self.waiting.iter_mut().find(|waiting| waiting.id == *message) {
-                    waiting.steering = true;
+                    (waiting.steering, waiting.held) = (true, false);
                 }
             }
             ThreadEvent::Steered { message, at } => self.join(*message, *at),
