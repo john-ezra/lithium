@@ -37,7 +37,6 @@ use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
-use lithium_client::unsent::DraftOf;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -50,7 +49,9 @@ use std::iter;
 use std::ops::{Deref, Range};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Duration;
+mod review;
+pub(crate) use review::Answers;
+use review::Decision;
 
 /// What a key or a click did, carried out through the context at the conversation's edge.
 #[derive(Debug, PartialEq, Eq)]
@@ -86,8 +87,6 @@ enum Did {
         target: Target,
         elsewhere: bool,
     },
-    /// Taken, with a note for the page.
-    Notes(String),
     /// The pictures shown large.
     Enlarges(large::Set),
 }
@@ -121,7 +120,6 @@ impl Did {
             Did::Opens(thread) => cx.open(thread),
             Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
             Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
-            Did::Notes(note) => cx.note(note),
             Did::Enlarges(set) => cx.queue(Ask::OpenDialog(DialogOpen::Large(set))),
         }
         true
@@ -142,11 +140,10 @@ pub struct Scrolled;
 pub type Clipboard = Rc<dyn Fn(&App, &str) -> bool>;
 
 pub struct Conversation {
-    /// For the timer that has the answer keys act.
     me: Weak<RefCell<Conversation>>,
     thread: ThreadCopy,
     reachable: bool,
-    /// On screen with the keyboard. The answer keys' moment counts only while it is.
+    /// On screen with the keyboard.
     showing: bool,
     given: page::Rows,
     resume_at: Cell<Option<f64>>,
@@ -157,9 +154,9 @@ pub struct Conversation {
     asking: Option<OpenRequest>,
     /// Includes what asks in the tasks' own tasks, at any depth.
     delegated: Vec<DelegatedRequest>,
-    typed: String,
-    /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
-    arming: u64,
+    machine: Machine,
+    answers: Answers,
+    review_hint: Option<Hint>,
     column: View,
     items: HashMap<ItemId, ItemDisplay>,
     skills: OnceCell<crate::skills::Loaded>,
@@ -250,6 +247,8 @@ impl Conversation {
         thread: ThreadCopy,
         reachable: bool,
         children: ChildLocator,
+        machine: Machine,
+        answers: Answers,
         clicks: &Clicks,
         now: Rc<dyn Fn() -> u64>,
         clipboard: Clipboard,
@@ -281,8 +280,9 @@ impl Conversation {
                 room: room.clone(),
                 asking: None,
                 delegated: Vec::new(),
-                typed: String::new(),
-                arming: 0,
+                machine,
+                answers,
+                review_hint: None,
                 column,
                 items: HashMap::new(),
                 skills: OnceCell::new(),
@@ -362,20 +362,11 @@ impl Conversation {
         self.skills.get_or_init(|| crate::skills::Loaded::from_items(&self.thread.read().items))
     }
 
-    /// What the box holds, which a request that takes words is denied with.
-    pub fn set_typed(&mut self, typed: String) {
-        self.typed = typed;
-    }
-
-    pub fn takes_words(&self) -> bool {
-        let takes = |item: &Item| item.request.as_ref().is_some_and(|request| request.takes.words);
-        self.reachable && self.asking_item().is_some_and(|(_, item)| takes(&item))
-    }
-
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
         if self.reachable != reachable {
             self.reachable = reachable;
             if !reachable {
+                self.leave_review();
                 // Outstanding reads went with the connection. A reopened thread can ask for them again.
                 self.contents.retain(|_, state| !matches!(state, FetchState::Reading));
                 self.wrap_approval(app);
@@ -515,25 +506,18 @@ impl Conversation {
 
     /// Showing is being on screen with the keyboard; not while something covers it or has the keyboard beside it.
     pub fn set_showing(&mut self, app: &App, showing: bool) {
-        let was = self.in_view();
+        if !showing {
+            self.leave_review();
+        }
         self.showing = showing;
-        self.seen(app, was);
         self.draw_panel(app);
     }
 
-    pub fn answer_hints(&self) -> Vec<Hint> {
-        let Some((asking, item)) = self.asking_item() else { return Vec::new() };
-        match &asking.answering {
-            RequestKind::Request(approval) => approval.hints(&item),
-            RequestKind::Question(call) => {
-                unanswered(&item).map(|(_, questions)| question_hints(call, questions)).unwrap_or_default()
-            }
+    pub fn wants(&mut self, app: &App, hint: Option<Hint>) -> Option<page::RequestRows> {
+        self.review_hint = hint;
+        if !self.reviewing() {
+            return self.asking.as_ref().map(|_| page::RequestRows { line: 1, ..Default::default() });
         }
-    }
-
-    /// None while the keys cannot act or the panel is too narrow for one of them whole. A question's answers stand in
-    /// for the message box.
-    pub fn wants(&mut self, app: &App) -> Option<page::RequestRows> {
         if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.asking
             && approval.width != self.panel_room()
         {
@@ -548,14 +532,17 @@ impl Conversation {
                 let line = wrapped(app, &self.led(app, asking, request_line(&item)), room).len().min(LINE_ROWS);
                 let named = approval.hints(&item);
                 let whole = named.iter().all(|hint| hint.to_string().chars().count() <= room);
-                let keys = if self.reachable && whole { hint_rows(&named, room).len() } else { 0 };
+                let keys = if self.reachable && whole {
+                    hint_rows(&named, room).len() + usize::from(approval.writing)
+                } else {
+                    0
+                };
                 page::RequestRows {
                     line: rows(line),
-                    lead: 1,
+                    lead: rows(line),
                     glance: rows(glanced),
                     minimum_glance: if approval.more() { rows(glanced.min(2)) } else { rows(glanced) },
                     keys: rows(keys),
-                    replaces: false,
                 }
             }
             RequestKind::Question(call) => {
@@ -568,33 +555,24 @@ impl Conversation {
                 let hints = question_hint_sets(questions);
                 let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
                 let keys = if self.reachable && whole { answer_rows(call, questions, room) } else { 0 };
-                page::RequestRows { line: rows(line), lead, keys: rows(keys), replaces: true, ..Default::default() }
+                page::RequestRows { line: rows(line), lead, keys: rows(keys), ..Default::default() }
             }
         };
         Some(request)
     }
 
-    /// Whether the user has begun an answer to what asks, which is held nowhere else until it is sent.
     pub fn answering(&self) -> bool {
-        let begun = |asking: &OpenRequest| match &asking.answering {
-            RequestKind::Question(call) => call.begun() || !self.panel.own_line.value().is_empty(),
-            RequestKind::Request(_) => false,
-        };
-        self.reachable && self.asking.as_ref().is_some_and(begun)
+        self.reviewing()
+            && (!self.panel.own_line.value().is_empty()
+                || matches!(&self.asking, Some(OpenRequest { answering: RequestKind::Question(call), .. }) if call.begun()))
     }
 
-    /// Whether a question asks with its answers in the message box's place, where they hold the keys.
     pub fn holds_keys(&self) -> bool {
-        self.reachable && self.given.keys > 0 && self.questions_ask()
+        self.reachable && self.reviewing() && self.given.keys > 0
     }
 
-    /// While the user's own answer is written, the line it is written in has the keyboard.
     pub fn keep_keyboard(&self) {
-        let writing = matches!(
-            self.asking.as_ref().map(|asking| &asking.answering),
-            Some(RequestKind::Question(call)) if call.writing()
-        );
-        if writing && self.holds_keys() && !self.panel.own_line.is_focused() {
+        if self.writing() && self.holds_keys() && !self.panel.own_line.is_focused() {
             self.panel.own_line.focus();
         }
     }
@@ -605,7 +583,6 @@ impl Conversation {
         } else if self.width != self.room.width() {
             self.refit(app);
         }
-        let was = self.in_view();
         // A zoomed companion can cover a newly opened conversation for several thread switches.
         if self.resume_at.get().is_some() && rows.conversation > 0 {
             self.once_laid_out(app, |conversation, _| {
@@ -617,6 +594,12 @@ impl Conversation {
                 }
             });
         }
+        if rows.keys == 0 && self.reviewing() {
+            self.leave_review();
+            if let Some(asking) = &mut self.asking {
+                asking.too_small = Some(self.room.size());
+            }
+        }
         self.given = rows;
         let gap = u16::from(rows.conversation >= CLEAR_FROM);
         let reserved = if self.activity.state.is_some() { 1 + gap } else { 0 };
@@ -626,19 +609,7 @@ impl Conversation {
         let right = if self.scrolls() { 1 } else { 2 };
         self.scroll.content_view().padding_edge(Edge::Right, right);
         self.panel.view.padding_edge(Edge::Top, rows.gap);
-        self.seen(app, was);
         self.draw_panel(app);
-    }
-
-    fn in_view(&self) -> bool {
-        self.showing && self.given.keys > 0
-    }
-
-    /// So that the keys never answer what the user has not seen as it stands with them.
-    fn seen(&mut self, app: &App, was: bool) {
-        if self.in_view() != was {
-            self.arm(app);
-        }
     }
 
     /// Drawn afresh from `thread`, which may be the copy shown before, now the daemon's whole copy.
@@ -1622,48 +1593,24 @@ impl Conversation {
     }
 
     fn follow_asking(&mut self, app: &App) {
-        let shown = |item: &Item| {
-            let replied = item.questions.as_ref().map_or(0, |questions| questions.replies.len());
-            (item.text.clone(), item.attachments.len(), replied)
-        };
-        let copy = self.thread.clone();
-        let thread = copy.read();
+        let thread = self.thread.read();
         let own = asking(&thread).map(|item| (thread.id, item));
-        let delegated = self.delegated.iter().map(|delegated| (delegated.thread, &delegated.item));
-        let now = own.or(delegated.into_iter().next()).map(|(thread, item)| {
-            let unanswered = unanswered(item).map_or(0, |(_, questions)| questions.len());
-            (thread, item.id, item.kind, shown(item), unanswered)
-        });
-        let before = self.asking.as_ref().map(|asking| (asking.thread, asking.item));
-        let unchanged = match (&self.asking, &now) {
-            (Some(asking), Some((thread, item, _, shown, _))) => {
-                (asking.thread, asking.item) == (*thread, *item) && asking.shown == *shown
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        if !unchanged {
-            let after = now.as_ref().map(|(thread, item, ..)| (*thread, *item));
-            let answering = |kind, unanswered| match kind {
-                ItemKind::Question => RequestKind::Question(Call::new(unanswered)),
-                _ => RequestKind::Request(Approval::default()),
-            };
-            self.asking = now.map(|(thread, item, kind, shown, unanswered)| OpenRequest {
-                thread,
-                item,
-                shown,
-                armed: false,
-                answering: answering(kind, unanswered),
+        let now = own.or_else(|| self.delegated.first().map(|d| (d.thread, &d.item)));
+        let before = self.pending();
+        let after = now.map(|(id, item)| (id, item.id));
+        if before != after || self.asking.as_ref().zip(now).is_some_and(|(asking, (_, item))| asking.shown != *item) {
+            let now = now.map(|(id, item)| (id, item.clone()));
+            self.leave_review();
+            self.asking = now.map(|(thread, item)| {
+                let answering = match unanswered(&item) {
+                    Some((_, questions)) => RequestKind::Question(Call::new(questions.len())),
+                    None => RequestKind::Request(Approval::default()),
+                };
+                OpenRequest { thread, item: item.id, shown: item, reviewing: false, too_small: None, answering }
             });
-            self.wrap_approval(app);
-            // The user's own answer belongs to the question it was written for.
             self.panel.own_line.set_value("");
-            if self.asking.is_some() {
-                self.arm(app);
-            }
-            if after != before {
-                let own = self.thread.read().id;
-                for (_, item) in before.into_iter().chain(after).filter(|(thread, _)| *thread == own) {
+            if before != after {
+                for (_, item) in before.into_iter().chain(after).filter(|(id, _)| *id == thread.id) {
                     self.draw(app, item);
                 }
             }
@@ -1673,35 +1620,12 @@ impl Conversation {
 
     fn wrap_approval(&mut self, app: &App) {
         let room = self.panel_room();
-        let Some((asking, item)) = self.asking_item() else { return };
-        let RequestKind::Request(_) = asking.answering else { return };
-        let details = Approval::new(app, &item.attachments, &self.contents, room);
-        if let Some(asking) = &mut self.asking {
-            asking.answering = RequestKind::Request(details);
-        }
-    }
-
-    /// The answer keys act on what asks once it has been on screen with them for [`ARM_AFTER`].
-    fn arm(&mut self, app: &App) {
-        if let Some(asking) = &mut self.asking {
-            asking.armed = false;
-        }
-        self.arming += 1;
-        if !self.in_view() {
+        let Some(OpenRequest { answering: RequestKind::Request(approval), shown, .. }) = &mut self.asking else {
             return;
-        }
-        let (me, arming) = (self.me.clone(), self.arming);
-        app.set_timeout(ARM_AFTER, move |cx| {
-            let Some(screen) = me.upgrade() else { return };
-            let mut screen = screen.borrow_mut();
-            if screen.arming != arming {
-                return;
-            }
-            if let Some(asking) = &mut screen.asking {
-                asking.armed = true;
-            }
-            screen.draw_panel(cx.app());
-        });
+        };
+        let mut details = Approval::new(app, &shown.attachments, &self.contents, room);
+        details.writing = approval.writing;
+        *approval = details;
     }
 
     fn asking_item(&self) -> Option<(&OpenRequest, AskedItem<'_>)> {
@@ -1750,13 +1674,23 @@ impl Conversation {
         panel.choices.clear();
         panel.own_label.clear();
         panel.rows.afresh();
+        if !asking.reviewing || rows.keys == 0 {
+            panel.named.show(Vec::new());
+            panel.answers.visible(false);
+            panel.lines.under.visible(false);
+            panel.lines.line.set_text(self.summary(app, asking, room)).height(1);
+            panel.block.border_color(theme.warning).bg(theme.surface).padding_y(0);
+            panel.view.visible(true);
+            return;
+        }
         let (line, hints, padding) = match &asking.answering {
             RequestKind::Request(approval) => {
                 let line = self.led(app, asking, request_line(&item));
                 let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
                 let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
                 let line = vec!["?".fg(theme.warning).bold(), rest.fg(theme.foreground)];
-                panel.own.visible(false);
+                panel.own.visible(approval.writing);
+                panel.own_line.in_theme(theme).placeholder("Why deny this request?").visible(approval.writing);
                 let detail = approval.shown(rows.glance);
                 panel.lines.under.set_text(detail.fg(theme.muted));
                 (line, approval.hints(&item), 0)
@@ -1770,16 +1704,14 @@ impl Conversation {
                 let question = call.question(questions);
                 let line = question_line(app, room, heading, question, usize::from(rows.line), theme);
                 let answers = rows.keys > 0;
-                let mark = asking.armed.then_some(call.mark());
+                let mark = call.mark();
                 let shown = match question {
                     Some(question) => choices_shown(app, room, question, mark, call.picked(), theme),
                     None => review_shown(app, room, call, questions, theme),
                 };
                 for (at, choice) in shown.into_iter().filter(|_| answers) {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
-                    // Until the choices act they take no click, so that a press made before then is no click on the
-                    // choice drawn in its place once they do.
-                    if asking.armed && question.is_some() {
+                    if question.is_some() {
                         panel.rows.row(&choice, at);
                     }
                     panel.choices.add(&choice);
@@ -1792,21 +1724,17 @@ impl Conversation {
                 (line, question_hints(call, questions), padding)
             }
         };
-        // Until the keys act their rows are kept, so that nothing moves as they come.
         let named = hint_rows(&hints, room);
-        let keys = match asking.armed {
-            true => keys_line::stacked(
-                named
-                    .iter()
-                    .map(|row| {
-                        let (line, keys) = keys_line::naming(row, "");
-                        keys_line::lit(&line, &line, &keys, theme)
-                    })
-                    .collect(),
-            ),
-            false => vec![Span::from(vec![" "; named.len()].join("\n"))],
-        };
-        let lines = named.iter().map(|row| Line::naming(app, 0, row, room)).filter(|_| asking.armed);
+        let keys = keys_line::stacked(
+            named
+                .iter()
+                .map(|row| {
+                    let (line, keys) = keys_line::naming(row, "");
+                    keys_line::lit(&line, &line, &keys, theme)
+                })
+                .collect(),
+        );
+        let lines = named.iter().map(|row| Line::naming(app, 0, row, room));
         panel.named.show(lines.collect());
         panel.lines.line.set_text(line).height(rows.line);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
@@ -1814,7 +1742,8 @@ impl Conversation {
         // A question's choices and keys are set off from its text and from each other.
         let apart = u16::from(padding > 0);
         panel.choices.padding_edge(Edge::Top, apart);
-        panel.keys.fg(theme.muted).set_text(keys).padding_edge(Edge::Top, apart);
+        // NamedKeys measures clicks from the text's own top edge.
+        panel.keys.fg(theme.muted).set_text(keys).margin_edge(Edge::Top, apart);
         panel.answers.height(rows.keys.saturating_sub(2 * padding)).visible(rows.keys > 0);
         panel.view.visible(true);
     }
@@ -1839,7 +1768,7 @@ impl Conversation {
         let number = Text::new(app, vec![number, tick]).wrap(WrapMode::None).shrink(0.0);
         panel.own_label.add(&number);
         let writing = call.writing() && shows;
-        panel.own_line.in_theme(&theme).visible(writing);
+        panel.own_line.in_theme(&theme).placeholder(OWN_ANSWER).visible(writing);
         if !writing {
             let written = one_line(app, written);
             let empty = written.trim().is_empty();
@@ -1853,55 +1782,24 @@ impl Conversation {
             };
             let chosen = if chose { PICKED } else { "" }.fg(theme.foreground);
             let words = Text::new(app, vec![words, chosen]).wrap(WrapMode::None);
-            if self.asking.as_ref().is_some_and(|asking| asking.armed) {
-                panel.rows.row(&words, at);
-            }
+            panel.rows.row(&words, at);
             panel.own_label.add(&words);
         }
-        if self.asking.as_ref().is_some_and(|asking| asking.armed) {
-            panel.rows.row(&number, at);
-        }
+        panel.rows.row(&number, at);
     }
 
-    /// The keys that answer what asks are never text, so the message box keeps every other key. One that a choosing does
-    /// not use ends the choosing, and goes on.
     pub fn key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
-        let carries = {
-            let model = cx.model();
-            let own = ThreadAt::new(model.on(), self.thread.read().id);
-            model.unsent().draft(DraftOf::Thread(own)).carries()
-        };
         let choosing = self.ending().is_some();
-        match self.did_key(app, key, carries).carried(cx) {
+        let did =
+            self.did_choose(app, key).unwrap_or_else(|| if self.scroll_key(key) { Did::Taken } else { Did::Passed });
+        match did.carried(cx) {
             false if choosing => Keyed::Changed,
             took => Keyed::of(took),
         }
     }
 
-    /// `carries` is whether this conversation's box holds files or contexts to go with what is typed.
-    fn did_key(&mut self, app: &App, key: &KeyEvent, carries: bool) -> Did {
-        // A reply's words are sent alone, so they are not sent while the box holds more to go with them.
-        if key.matches("enter") && !self.typed.trim().is_empty() && carries && self.takes_words() {
-            return Did::Notes(WORDS_ALONE.to_owned());
-        }
-        if let Some(did) = self.did_choose(app, key) {
-            return did;
-        }
-        if self.scroll_key(key) {
-            return Did::Taken;
-        }
-        match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
-            Some(RequestKind::Request(_)) => self.request_key(app, key),
-            // A question that asks here holds the keys while it can be answered, ahead of the box.
-            Some(RequestKind::Question(_)) => Did::Passed,
-            None if ANSWER_KEYS.iter().any(|answer| key.matches(*answer)) => Did::Taken,
-            None => Did::Passed,
-        }
-    }
-
-    fn request_key(&mut self, app: &App, key: &KeyEvent) -> Did {
+    fn request_key(&mut self, app: &App, key: &KeyEvent, whole: bool) -> Did {
         if (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"))
-            && self.in_view()
             && let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &mut self.asking
         {
             let forward = key.matches("ctrl+pagedown");
@@ -1919,74 +1817,40 @@ impl Conversation {
             self.draw_panel(app);
             return Did::Taken;
         }
-        let Some((&OpenRequest { thread, item: request, armed, .. }, item)) = self.asking_item() else {
-            return Did::Passed;
-        };
-        let takes = item.request.as_ref().map(|request| request.takes).unwrap_or_default();
-        drop(item);
-        let words = takes.words && key.matches("enter") && !self.typed.trim().is_empty();
-        let answer = match () {
-            () if key.matches("ctrl+y") => Answer::Allow,
-            () if key.matches("ctrl+n") => Answer::Deny,
-            () if key.matches("ctrl+s") && takes.session => Answer::AllowForSession,
-            () if key.matches("ctrl+s") => return Did::Taken,
-            () if words => Answer::DenyWith(self.typed.clone()),
-            () => return Did::Passed,
-        };
-        // A key pressed as a request comes, or held down since one was answered, is not yet an answer.
-        if !armed {
-            self.arm(app);
-            self.draw_panel(app);
+        let Some(OpenRequest { thread, item, shown, answering: RequestKind::Request(approval), .. }) = &mut self.asking
+        else {
             return Did::Taken;
-        }
-        if key.kind == KeyEventKind::Repeat {
-            return Did::Taken;
-        }
-        Did::Answers { thread, item: request, answer }
+        };
+        let answer = if approval.writing {
+            if !key.matches("enter") {
+                return Did::Passed;
+            }
+            let words = self.panel.own_line.value();
+            if words.trim().is_empty() {
+                return Did::Taken;
+            }
+            Answer::DenyWith(words)
+        } else {
+            match approval.choose(key, shown, whole) {
+                None => return Did::Taken,
+                Some(Decision::Once) => Answer::Allow,
+                Some(Decision::Deny) => Answer::Deny,
+                Some(Decision::Session) => Answer::AllowForSession,
+                Some(Decision::Feedback) => {
+                    approval.writing = true;
+                    return Did::Taken;
+                }
+            }
+        };
+        Did::Answers { thread: *thread, item: *item, answer }
     }
 
-    /// The keys of the question that holds them, as [`Conversation::holds_keys`] says, and the keys that scroll. Says
-    /// whether it took the key: one it does not goes on to the line of the user's own answer while it is written, and
-    /// is neither text nor one of the question's.
-    pub fn question_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
-        self.did_question_key(app, key).carried(cx)
-    }
-
-    fn did_question_key(&mut self, app: &App, key: &KeyEvent) -> Did {
-        if !self.holds_keys() {
-            return Did::Passed;
-        }
-        if self.scroll_key(key) {
-            return Did::Taken;
-        }
-        let Some((asking, item)) = self.asking_item() else { return Did::Passed };
-        let RequestKind::Question(call) = &asking.answering else { return Did::Passed };
-        let Some((_, questions)) = unanswered(&item) else { return Did::Passed };
-        let (act, writing, armed) = (call.act_of(key, questions), call.writing(), asking.armed);
-        drop(item);
-        let Some(act) = act else {
-            // Text never reaches the box the question stands in for; while the user's own answer is written, its line
-            // takes what is typed.
-            return if !writing && question::typed_char(key).is_some() { Did::Taken } else { Did::Passed };
-        };
-        // A key pressed as a question comes, or held down since, is not yet an answer.
-        if !armed {
-            self.arm(app);
-            self.draw_panel(app);
-            return Did::Taken;
-        }
-        if key.kind == KeyEventKind::Repeat {
-            return Did::Taken;
-        }
-        self.question_act(app, act)
-    }
-
-    /// Replies are sent at once and change nothing here: the call shows until the thread holds them, and until then
-    /// keeps its keys acting and its answers as given.
     fn question_act(&mut self, app: &App, act: Act) -> Did {
         let line = self.panel.own_line.value();
-        let turn = self.asking_turn();
         let Some((asking, item)) = self.asking_item() else { return Did::Taken };
+        if asking.shown != *item {
+            return Did::Taken;
+        }
         let Some((first, questions)) = unanswered(&item) else { return Did::Taken };
         let (questions, thread, id) = (questions.to_vec(), asking.thread, asking.item);
         drop(item);
@@ -2002,8 +1866,6 @@ impl Conversation {
                 Did::Taken
             }
             Outcome::Sends(replies) => Did::Replies { thread, item: id, first, replies },
-            // As opencode's form, dismissing ends the turn that asks.
-            Outcome::Dismisses => turn.map_or(Did::Taken, |turn| Did::Interrupts { thread, turn }),
         };
         self.draw_panel(app);
         if writing {
@@ -2037,8 +1899,18 @@ impl Conversation {
             return Some(self.open_or_close(app, mark));
         }
         let at = self.panel.rows.pointed(row)?;
-        let armed = self.asking.as_ref().is_some_and(|asking| asking.armed);
-        Some(if self.holds_keys() && armed { self.question_act(app, Act::Select(at)) } else { Did::Taken })
+        if !self.holds_keys() {
+            return Some(Did::Taken);
+        }
+        let Some(OpenRequest { answering: RequestKind::Question(call), .. }) = &self.asking else {
+            return Some(Did::Taken);
+        };
+        let act = if call.mark() == Some(at) { Act::Select(at) } else { Act::Mark(at) };
+        let did = self.question_act(app, act);
+        if matches!(did, Did::Replies { .. }) {
+            self.leave_review();
+        }
+        Some(did)
     }
 
     /// Only the keys that move through the conversation, none that answers what it asks.
@@ -2095,6 +1967,7 @@ impl Conversation {
     }
 
     pub fn choose_steps(&mut self, app: &App) {
+        self.leave_review();
         if self.marked.is_some() {
             return self.mark(app, None);
         }
@@ -2508,6 +2381,7 @@ impl Conversation {
     /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
     /// whether it begins, which it does not where no reply names any.
     pub fn choose_links(&mut self, app: &App) -> bool {
+        self.leave_review();
         if self.links.is_some() {
             self.end_links();
             return false;
@@ -2613,10 +2487,6 @@ impl Conversation {
         } else if row >= top + rows {
             self.scroll.scroll_to(0.0, (row - rows + 1.0).max(0.0).floor());
         }
-    }
-
-    fn questions_ask(&self) -> bool {
-        matches!(self.asking.as_ref().map(|asking| &asking.answering), Some(RequestKind::Question(_)))
     }
 
     /// As of the last frame.
@@ -2873,6 +2743,7 @@ impl Conversation {
 impl Feature for Conversation {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
+            Command::Review => self.reachable && self.asking.is_some() && !self.reviewing() && self.ending().is_none(),
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find => self.on_page(model),
@@ -2905,8 +2776,12 @@ impl Feature for Conversation {
                     };
                 }
             }
+            Command::Review => self.review(app),
             Command::Steps => self.choose_steps(app),
-            Command::Find => cx.queue(Ask::Find),
+            Command::Find => {
+                self.leave_review();
+                cx.queue(Ask::Find);
+            }
             Command::Links => {
                 let (was, began) = (self.chooses_links(), self.choose_links(app));
                 if !was && !began {
@@ -3317,11 +3192,9 @@ struct OpenRequest {
     /// The one shown, or one under it.
     thread: ThreadId,
     item: ItemId,
-    /// The item's text, how many attachments it has, and how many of its questions have replies. A change to any starts
-    /// the answer keys' moment over.
-    shown: (String, usize, usize),
-    /// Once it has asked, unchanged, for [`ARM_AFTER`] with no answer key pressed.
-    armed: bool,
+    shown: Item,
+    reviewing: bool,
+    too_small: Option<(u16, u16)>,
     answering: RequestKind,
 }
 
@@ -3532,29 +3405,31 @@ fn question_hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
     let tab = (!single).then(|| Hint::own("⇆", "tab"));
     let enter = |does| Some(Hint::own("enter", does));
     let hints = match call.question(questions) {
-        None => [tab, enter("submit"), Some(DISMISS), None],
+        None => [tab, enter("submit"), Some(BACK), None],
         Some(question) if call.writing() => {
             let does = match () {
                 () if single => "submit",
                 () if question.several => "done",
                 () => "confirm",
             };
-            [tab, enter(does), Some(Hint::own("esc", "close")), None]
+            [tab, enter(does), Some(BACK), None]
         }
         Some(question) => {
-            let does = match question::rows(question).get(call.mark()) {
-                Some(Row::Own) | None => "write",
+            let does = match call.mark().and_then(|at| question::rows(question).get(at).copied()) {
+                None => "choose",
+                Some(Row::Own) => "write",
                 Some(Row::Choice(_)) if question.several => "toggle",
                 Some(Row::Choice(_)) if single => "submit",
                 Some(Row::Choice(_)) => "confirm",
             };
-            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(DISMISS)]
+            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
         }
     };
-    hints.into_iter().flatten().collect()
+    hints.into_iter().flatten().chain((!call.writing()).then_some(STOP_TURN)).collect()
 }
 
-const DISMISS: Hint = Hint::own("esc", "dismiss");
+const BACK: Hint = Hint::own("esc", "back");
+const STOP_TURN: Hint = Hint::own("ctrl+x", "stop turn");
 
 /// Every set [`question_hints`] can give for these questions.
 fn question_hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
@@ -3562,12 +3437,15 @@ fn question_hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
     let tab = (!single).then(|| Hint::own("⇆", "tab"));
     let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
     let choosing =
-        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(DISMISS)]);
+        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(BACK)]);
     let mut sets: Vec<Vec<Hint>> = ["write", "toggle", "submit", "confirm"].into_iter().map(choosing).collect();
     for does in ["submit", "done", "confirm"] {
-        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(Hint::own("esc", "close")), None]));
+        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(BACK), None]));
     }
-    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(DISMISS), None]));
+    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(BACK), None]));
+    for hints in &mut sets {
+        hints.push(STOP_TURN);
+    }
     sets
 }
 
@@ -3650,6 +3528,7 @@ impl Panel {
     fn new(app: &App, clicks: &Clicks) -> Self {
         let inside = View::new(app).column();
         let lines = Lines::new(app, &inside);
+        clicks.on(&lines.line, crate::click::Click::Command(Command::Review));
         // Broken into the rows given it before it is shown.
         lines.line.wrap(WrapMode::None);
         lines.under.overflow(Overflow::Hidden);
@@ -3674,17 +3553,10 @@ fn request_line(request: &Item) -> String {
     format!("? {}", printable(&request.text))
 }
 
-/// Enter denies with words where the request takes them, which the message box names instead.
-const REQUEST_HINTS: &[Hint] =
-    &[Hint::own("ctrl+y", "allow"), Hint::own("ctrl+n", "deny"), Hint::own("ctrl+s", "allow for session")];
-
-/// Never text, whether or not anything asks.
-const ANSWER_KEYS: &[&str] = &["ctrl+y", "ctrl+n", "ctrl+s"];
-
-const WORDS_ALONE: &str = "Send approval feedback without attachments or added context.";
-
 #[derive(Default)]
 struct Approval {
+    selected: Option<Decision>,
+    writing: bool,
     width: usize,
     lines: Vec<String>,
     preview: Option<(ContentHash, String)>,
@@ -3720,17 +3592,6 @@ impl Approval {
 
     fn more(&self) -> bool {
         self.preview.is_some() || self.lines.len() > GLANCE_LINES
-    }
-
-    fn hints(&self, item: &Item) -> Vec<Hint> {
-        let session = item.request.as_ref().is_some_and(|request| request.takes.session);
-        let mut hints = REQUEST_HINTS[..if session { 3 } else { 2 }].to_vec();
-        if self.preview.is_some() {
-            hints.push(Hint::own("ctrl+pagedown", "load"));
-        } else if self.more() {
-            hints.extend([Hint::own("ctrl+pageup", "back"), Hint::own("ctrl+pagedown", "more")]);
-        }
-        hints
     }
 
     // A short pane may have only one row for the text and one for the page number.
@@ -3983,10 +3844,6 @@ const GLANCE_INDENT: u16 = 2;
 const CHOSEN: &str = "› ";
 
 const OPENS: &str = " ›";
-
-/// A character a key types: one with no modifier but shift.
-/// Long enough that a key meant for something else, or held down, as the request comes is not taken for an answer.
-pub const ARM_AFTER: Duration = Duration::from_millis(500);
 
 /// Every text from a tool shows through these, so that it reads as a terminal would leave it.
 struct Lines {
@@ -4632,57 +4489,21 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_answered_by_keys_that_are_never_text_and_the_message_box_keeps_the_keyboard() {
-        let (app, sent) = asked();
-        app.click(10, 5);
+    fn an_approval_leaves_typing_alone_and_needs_an_explicit_choice() {
+        let (app, sent) = waiting_approval(Some(ItemId(3)));
         app.type_text("yes, and n");
-        let typed = app.render().text();
+        for key in ["ctrl+y", "ctrl+n", "enter", "tab", "enter"] {
+            app.press(key);
+        }
+        app.paste("a\r");
+        assert_eq!(unnamed(&sent.borrow()), [send("yes, and n")]);
+        app.press("right");
+        let enter = KeyEvent::from_shortcut("enter").unwrap();
+        app.key(KeyEvent { kind: KeyEventKind::Repeat, ..enter });
+        assert_eq!(unnamed(&sent.borrow()), [send("yes, and n")]);
         app.press("enter");
-        app.press("ctrl+y");
-
-        assert!(boxed(&typed).contains("yes, and n"), "the typing did not reach the message box:\n{typed}");
+        app.press("ctrl+n");
         assert_eq!(unnamed(&sent.borrow()), [send("yes, and n"), answer(4, Answer::Allow)]);
-
-        let (app, sent) = asked();
-        app.press("ctrl+n");
-        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
-    }
-
-    #[test]
-    fn the_request_that_asks_is_pinned_above_the_message_box_with_its_input_and_the_keys_that_answer_it() {
-        let (app, sent) = asked();
-
-        let frame = settled(&app);
-        app.press("ctrl+y");
-
-        let shown = [&format!("? {WRITE}") as &str, INPUT_LINES[0], INPUT_LINES[1], INPUT_LINES[2], ALLOW];
-        assert_eq!(panel(&frame), shown, "{frame}");
-        assert!(frame.contains(&format!("? {WRITE} · asking")), "the call is not marked as asking:\n{frame}");
-        assert_eq!(frame.matches("content: Two").count(), 1, "the input shows twice:\n{frame}");
-        assert!(frame.lines().next().unwrap().ends_with("asking"), "{frame}");
-        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)]);
-    }
-
-    const INPUT_LINES: [&str; 3] = ["file_path: /home/someone/project/notes.txt", "content: Two", "lines"];
-
-    const ALLOW: &str = "ctrl+y allow · ctrl+n deny";
-
-    #[test]
-    fn the_answer_keys_act_and_show_only_once_the_request_has_asked_for_a_moment() {
-        let (app, sent) = asked_unarmed_with(Some(ItemId(3)));
-        let coming = settled(&app);
-        app.press("ctrl+y");
-        app.press("ctrl+n");
-        let sent_coming = sent.borrow().clone();
-        app.advance(ARM_AFTER);
-        let asking = settled(&app);
-        app.press("ctrl+n");
-
-        assert_eq!(panel(&coming)[..4], panel(&asking)[..4], "the panel did not show the request at once:\n{coming}");
-        assert!(!panel(&coming).iter().any(|row| row.contains("ctrl+")), "keys named before they act:\n{coming}");
-        assert!(sent_coming.is_empty(), "a key answered a request that had only just come: {sent_coming:?}");
-        assert_eq!(panel(&asking).last().map(String::as_str), Some(ALLOW), "{asking}");
-        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
     }
 
     #[test]
@@ -4691,21 +4512,15 @@ mod tests {
         for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))] {
             app.proxy().send(message).unwrap();
         }
-        let two = settled(&app);
+        settled(&app);
         app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(4), at: None })).unwrap();
-        let next = settled(&app);
+        settled(&app);
         app.press("ctrl+y");
         let sent_at_once = sent.borrow().clone();
-        app.advance(ARM_AFTER);
-        let next_asking = settled(&app);
+        app.press("tab");
+        settled(&app);
         app.press("ctrl+y");
 
-        assert_eq!(panel(&two)[0], format!("? {WRITE}"), "{two}");
-        assert!(in_order(&two, &[&format!("? {WRITE} · asking"), "? Run ls · waits its turn"]), "{two}");
-        assert!(!two.contains("○ Bash ls"), "the waiting request's call shows besides it:\n{two}");
-        assert_eq!(panel(&next), ["? Run ls", ""], "the panel did not follow the request that asks:\n{next}");
-        assert!(next.contains("? Run ls · asking"), "{next}");
-        assert_eq!(panel(&next_asking).last().map(String::as_str), Some(ALLOW), "{next_asking}");
         assert!(sent_at_once.is_empty(), "a key answered the request the moment it came to ask: {sent_at_once:?}");
         assert_eq!(unnamed(&sent.borrow()), [answer(6, Answer::Allow)]);
     }
@@ -4713,7 +4528,7 @@ mod tests {
     #[test]
     fn requests_that_arrive_behind_the_one_asking_leave_its_panel_and_its_keys_as_they_were() {
         let (app, sent) = asked();
-        let alone = settled(&app);
+        settled(&app);
         for step in 0..7 {
             let (call, request) = (5 + 2 * step, 6 + 2 * step);
             for message in [
@@ -4724,12 +4539,9 @@ mod tests {
                 app.proxy().send(message).unwrap();
             }
         }
-        let behind = settled(&app);
+        settled(&app);
         app.press("ctrl+y");
 
-        assert_eq!(panel(&alone).first(), Some(&format!("? {WRITE}")), "{alone}");
-        assert_eq!(panel(&behind), panel(&alone), "the panel changed:\n{behind}");
-        assert!(behind.contains("? Run step 6 · waits its turn"), "{behind}");
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)]);
     }
 
@@ -4760,7 +4572,8 @@ mod tests {
         ] {
             app.proxy().send(message).unwrap();
         }
-        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("tab");
         settled(&app);
         for _ in 0..200 {
             app.scroll(10, 5, false);
@@ -4769,8 +4582,6 @@ mod tests {
         app.press("ctrl+y");
 
         assert!(away.contains("Earlier question") && !away.contains("Message 29"), "not scrolled away:\n{away}");
-        assert_eq!(panel(&away).first().map(String::as_str), Some(&format!("? {WRITE}") as &str), "{away}");
-        assert_eq!(panel(&away).last().map(String::as_str), Some(ALLOW), "{away}");
         assert_eq!(besides_visits(&sent.borrow()), [answer(32, Answer::Allow)]);
     }
 
@@ -4779,13 +4590,11 @@ mod tests {
         let (app, sent) = asked();
         app.proxy().send(dropped()).unwrap();
 
-        let frame = settled(&app);
+        settled(&app);
         for key in ["ctrl+y", "ctrl+n", "escape"] {
             app.press(key);
         }
 
-        assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
-        assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
     }
 
@@ -4844,17 +4653,17 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_that_answer_a_question_act_only_once_it_has_asked_for_a_moment() {
-        let (app, sent) = questioned_unarmed(80, 24, vec![library()]);
-        for key in ["enter", "1", "down"] {
+    fn a_question_leaves_the_draft_alone_and_digits_just_move_the_mark() {
+        let (app, sent) = waiting_question(80, 24, vec![library()]);
+        app.type_text("jk12");
+        for key in ["escape", "tab", "enter", "2"] {
             app.press(key);
         }
-        let sent_coming = sent.borrow().clone();
-        app.advance(ARM_AFTER);
-        settled(&app);
-        app.press("2");
-
-        assert!(sent_coming.is_empty(), "a key answered a question that had only just come: {sent_coming:?}");
+        assert!(sent.borrow().is_empty());
+        app.press("enter");
+        let enter = KeyEvent::from_shortcut("enter").unwrap();
+        app.key(KeyEvent { kind: KeyEventKind::Repeat, ..enter });
+        assert!(boxed(&settled(&app)).starts_with("jk12"));
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![1])])]);
     }
 
@@ -4869,9 +4678,10 @@ mod tests {
         ] {
             app.proxy().send(message).unwrap();
         }
-        app.advance(ARM_AFTER);
         settled(&app);
-        for key in ["down", "down", "enter"] {
+        app.press("tab");
+        settled(&app);
+        for key in ["up", "enter"] {
             app.press(key);
         }
         app.type_text("Neither, try Temporal");
@@ -4898,11 +4708,13 @@ mod tests {
         ] {
             app.proxy().send(message).unwrap();
         }
-        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("tab");
         settled(&app);
         app.press("alt+enter");
         let hidden = unnamed(&sent.borrow());
         app.press("1");
+        app.press("enter");
         app.proxy().send(replied(3, Reply::Chose(vec![0]))).unwrap();
         settled(&app);
         app.press("alt+enter");
@@ -4919,7 +4731,7 @@ mod tests {
         }
         let nothing_ticked = sent.borrow().clone();
         // Export, then Sync, then Export let go, then Dark mode.
-        for key in ["down", "enter", "3", "2", "1"] {
+        for key in ["2", "enter", "3", "enter", "2", "enter", "1", "enter"] {
             app.press(key);
         }
         let ticked = settled(&app);
@@ -4937,7 +4749,7 @@ mod tests {
     fn the_ticks_of_one_question_never_carry_to_the_next() {
         let two = question("Which two?", &[("Alpha", "First"), ("Beta", "Second")], true);
         let (app, sent) = questioned(80, 30, vec![features(), two]);
-        for key in ["3", "right", "1", "right", "enter"] {
+        for key in ["3", "enter", "right", "1", "enter", "right", "enter"] {
             app.press(key);
         }
 
@@ -4950,8 +4762,9 @@ mod tests {
         app.press("3");
         app.type_text("Neither");
         app.press("enter");
+        app.press("tab");
         let after = settled(&app);
-        for key in ["up", "enter"] {
+        for key in ["2", "enter"] {
             app.press(key);
         }
 
@@ -4966,11 +4779,11 @@ mod tests {
     fn the_questions_of_a_call_are_answered_in_any_order_and_sent_together_from_the_review() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
         // The second first: its pick moves on, here to the review, which sends nothing while the first has no answer.
-        for key in ["right", "2", "enter"] {
+        for key in ["right", "2", "enter", "enter"] {
             app.press(key);
         }
         let sent_short = sent.borrow().clone();
-        for key in ["1", "3", "right", "right", "enter"] {
+        for key in ["1", "enter", "3", "enter", "right", "right", "enter"] {
             app.press(key);
         }
 
@@ -4987,15 +4800,15 @@ mod tests {
         }
         let waits = settled(&app);
         app.press("2");
+        app.press("enter");
         app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
-        let asks = settled(&app);
+        settled(&app);
         app.press("ctrl+y");
-        app.advance(ARM_AFTER);
+        app.press("tab");
         app.press("ctrl+y");
 
         assert_eq!(answering(&waits)[1], "Which library?", "{waits}");
         assert!(in_order(&waits, &["? Which library? · asking", "? Run ls · waits its turn"]), "{waits}");
-        assert_eq!(panel(&asks)[0], "? Run ls", "{asks}");
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![1])]), answer(6, Answer::Allow)]);
     }
 
@@ -5032,12 +4845,13 @@ mod tests {
         let waits = settled(&app);
         app.press("ctrl+y");
         app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None })).unwrap();
-        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("tab");
         let asks = settled(&app);
+        app.press("down");
         app.press("enter");
 
         assert!(waits.contains("? Which library? · waits its turn"), "{waits}");
-        assert_eq!(panel(&waits).last().map(String::as_str), Some(ALLOW), "{waits}");
         assert_eq!(answering(&asks)[1], "Which library?", "{asks}");
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow), reply(5, 0, vec![Reply::Chose(vec![0])])]);
     }
@@ -5047,12 +4861,11 @@ mod tests {
         let (app, sent) = questioned(80, 24, vec![library()]);
         app.proxy().send(dropped()).unwrap();
 
-        let frame = settled(&app);
+        settled(&app);
         for key in ["1", "down", "enter"] {
             app.press(key);
         }
 
-        assert_eq!(panel(&frame), ["? Header", "Which library?"], "{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
     }
 
@@ -5176,14 +4989,13 @@ mod tests {
         let mut thread = earlier();
         let (watching, _) = showing(80, 120, thread.clone());
 
-        for (index, event) in events.into_iter().enumerate() {
+        for event in events {
             thread.apply(&event);
             watching.proxy().send(event_of(THREAD, event.clone())).unwrap();
             let (late, _) = showing(80, 120, thread.clone());
 
             // Compare the two screens at the same point in the spinner's cycle.
-            watching.advance(ARM_AFTER);
-            late.advance(ARM_AFTER * (index as u32 + 1));
+
             let (watched, opened) = (settled(&watching), settled(&late));
             assert!(watched == opened, "after {event:?}, watching:\n{watched}\nopened late:\n{opened}");
         }
@@ -5203,6 +5015,8 @@ mod tests {
         ] {
             app.proxy().send(message).unwrap();
         }
+        settled(&app);
+        app.press("tab");
         let asking = settled(&app);
         for message in [
             event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None }),

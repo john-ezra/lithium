@@ -343,10 +343,14 @@ fn converse_with_claude(
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.lithium.userdata(), &[others]);
-    for (turn, answer) in [(1, CONTROL_Y), (2, CONTROL_N)] {
+    for (turn, answer) in [(1, b"a\r"), (2, b"d\r")] {
         send(&mut terminal, CALL_A_TOOL)?;
         file.wait_until("a request for permission", |thread| answered(thread) == turn - 1 && asks(thread))?;
-        file.answer(&mut terminal, answer, |thread| answered(thread) == turn)?;
+        terminal.wait_for("tab review", WAIT)?;
+        terminal.type_keys(b"\t").map_err(|error| format!("cannot open review: {error}"))?;
+        terminal.wait_for("Allow once", WAIT)?;
+        terminal.type_keys(answer).map_err(|error| format!("cannot answer: {error}"))?;
+        file.wait_until("the request answered", |thread| answered(thread) == turn)?;
         file.wait_until("the end of its turn", |thread| turns_ended(thread) == turn)?;
     }
     send(&mut terminal, WAIT_TO_BE_INTERRUPTED)?;
@@ -411,8 +415,6 @@ fn woken(thread: &Thread) -> Result<String, String> {
 const DELEGATES_TO: &str = "This thread can delegate to: claude";
 
 const CONTROL_C: &[u8] = b"\x03";
-const CONTROL_Y: &[u8] = b"\x19";
-const CONTROL_N: &[u8] = b"\x0e";
 /// Ctrl+Alt+X, the key that stops a thread.
 const STOP: &[u8] = b"\x1b\x18";
 const ALT_C: &[u8] = b"\x1bc";
@@ -684,9 +686,6 @@ struct ThreadFile {
 /// pressed, so pressing it again cannot hold it up.
 const PRESS_AGAIN: Duration = Duration::from_millis(600);
 
-/// Drawn only once the keys act: a key pressed sooner only starts its wait for them over.
-const ANSWER_KEYS: &str = "ctrl+n deny";
-
 impl ThreadFile {
     fn new(state: &Path, others: &[&str]) -> Self {
         let others = others.iter().map(|other| (*other).to_owned()).collect();
@@ -714,18 +713,6 @@ impl ThreadFile {
 
     fn wait_until(&self, what: &str, holds: impl Fn(&Thread) -> bool) -> Result<(), String> {
         self.until(what, || Ok(()), holds)
-    }
-
-    /// A drawing of the keys that was not the request's last, and a press that came too soon for it, only bring
-    /// another.
-    fn answer(&self, terminal: &mut Terminal, key: &[u8], answered: impl Fn(&Thread) -> bool) -> Result<(), String> {
-        let press = || {
-            if !terminal.take(ANSWER_KEYS) {
-                return Ok(());
-            }
-            terminal.type_keys(key).map_err(|error| format!("cannot type into the interface: {error}"))
-        };
-        self.until("the request answered", press, answered)
     }
 
     fn press_until(

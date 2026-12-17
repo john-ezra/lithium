@@ -161,6 +161,7 @@ impl<'a> PaneSurroundings<'a> {
 /// What only the screen as a whole can say, for a pane to draw: which of its commands work, for the keys a pane's bar
 /// names, and what a new pane could show.
 pub struct PaneDrawFacts {
+    pub review: Option<Hint>,
     pub keys: Rc<RefCell<Keys>>,
     /// Of the commands whose keys reach a pane.
     pub works: HashSet<Command>,

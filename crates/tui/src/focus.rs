@@ -29,12 +29,11 @@ pub enum PageLayer {
     Menu,
     /// Choosing among the conversation's steps or links, which a key it does not use ends, as the command does.
     Choosing(Command),
-    /// A question the conversation asks, in the message box's place, whose own answer's line takes what is typed.
-    Question,
+    /// An approval or question the user chose to review.
+    Review,
     /// The box's own keys, while it edits a waiting message or has something attached to take off.
     MessageBox,
-    /// The conversation shown, or the new thread's page. A side chat's command the box holds goes first on enter, so
-    /// that it wins over an answer that would take the box's words.
+    /// The conversation or new thread on the page.
     Shown,
     /// Recalling what was sent, below the conversation's keys. What no layer takes is typed into the box.
     Typing,
@@ -43,11 +42,15 @@ pub enum PageLayer {
 impl PageLayer {
     /// Whether a key it does not take goes no further: find's line takes what is typed.
     pub fn holds_keys(self) -> bool {
-        matches!(self, PageLayer::Find | PageLayer::Question)
+        matches!(self, PageLayer::Find | PageLayer::Review)
     }
 }
 
 impl Layer {
+    pub fn can_review(self) -> bool {
+        matches!(self, Layer::Page(PageLayer::MessageBox) | Layer::Pane(Companion::Child(_)))
+    }
+
     /// Which of the table's commands run before the layer hears the key. The details column lets none through: it
     /// hears every key first, and goes on one it does not use.
     fn lets_through(self) -> Vec<Ahead> {
@@ -56,7 +59,7 @@ impl Layer {
             Layer::Page(PageLayer::Find | PageLayer::MessageBox) => vec![Ahead::Anywhere, Ahead::First],
             Layer::Page(PageLayer::Choosing(ending)) => vec![Ahead::Anywhere, Ahead::First, Ahead::Ending(ending)],
             // The box it stands in for never hears the key, so the page's commands run before it, as stop does.
-            Layer::Page(PageLayer::Question) => vec![Ahead::Anywhere, Ahead::First, Ahead::AfterFind],
+            Layer::Page(PageLayer::Review) => vec![Ahead::Anywhere, Ahead::First, Ahead::AfterFind],
             Layer::Page(PageLayer::Shown) => vec![Ahead::Anywhere, Ahead::AfterFind],
             _ => vec![Ahead::Anywhere],
         }
@@ -99,8 +102,7 @@ pub struct ThreadPane {
     pub menu: bool,
     /// The command that ends the choosing open, if one is.
     pub choosing: Option<Command>,
-    /// Whether a question the conversation asks holds the keys.
-    pub question: bool,
+    pub reviewing: bool,
 }
 
 /// What covers the panes: a column with the keys, and a dialog that may show over that column or over the panes.
@@ -181,7 +183,7 @@ pub struct Stack {
 
 impl Stack {
     /// Top down. The thread's pane is the message box over the page, its menu and a choosing over the box while they
-    /// are open, a question in the box's place while one asks, and find over all of them while it is open.
+    /// are open, a request while the user reviews it, and find over all of them while it is open.
     pub fn layers(self) -> impl Iterator<Item = Layer> {
         let thread = self.pane == Pane::Thread;
         let companion = match self.pane {
@@ -195,7 +197,7 @@ impl Stack {
             (thread && self.thread.finding).then_some(Layer::Page(PageLayer::Find)),
             (thread && self.thread.menu).then_some(Layer::Page(PageLayer::Menu)),
             self.thread.choosing.filter(|_| thread).map(|ending| Layer::Page(PageLayer::Choosing(ending))),
-            (thread && self.thread.question).then_some(Layer::Page(PageLayer::Question)),
+            (thread && self.thread.reviewing).then_some(Layer::Page(PageLayer::Review)),
             thread.then_some(Layer::Page(PageLayer::MessageBox)),
             thread.then_some(Layer::Page(PageLayer::Shown)),
             thread.then_some(Layer::Page(PageLayer::Typing)),

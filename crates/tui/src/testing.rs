@@ -1,4 +1,3 @@
-use crate::conversation::ARM_AFTER;
 use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
 use crate::notify::{Notifications, Notifier};
@@ -844,13 +843,13 @@ pub(crate) const WRITE: &str = "Write /home/someone/project/notes.txt";
 pub(crate) const INPUT: &str = "file_path: /home/someone/project/notes.txt\ncontent: Two\nlines";
 
 pub(crate) fn asked_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    let (app, sent) = asked_unarmed_with(call);
-    app.advance(ARM_AFTER);
+    let (app, sent) = waiting_approval(call);
+    app.press("tab");
     settled(&app);
     (app, sent)
 }
 
-pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+pub(crate) fn waiting_approval(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = screen_of_height(30);
     for message in [
         waiting(2, "Take notes"),
@@ -900,7 +899,7 @@ pub(crate) fn features() -> Question {
     )
 }
 
-pub(crate) fn questioned_unarmed(
+pub(crate) fn waiting_question(
     width: u16,
     height: u16,
     questions: Vec<Question>,
@@ -922,8 +921,8 @@ pub(crate) fn questioned(
     height: u16,
     questions: Vec<Question>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    let (app, sent) = questioned_unarmed(width, height, questions);
-    app.advance(ARM_AFTER);
+    let (app, sent) = waiting_question(width, height, questions);
+    app.press("tab");
     settled(&app);
     (app, sent)
 }

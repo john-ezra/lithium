@@ -111,6 +111,8 @@ On a Mac laptop, `Fn+↑` and `Fn+↓` give you Page Up and Page Down. In Termin
 
 In the message box, type `/` to direct the conversation, `$` to use an agent skill or `@` to find a file. Try `/model` to open the same picker as `Alt+M`. Use `/side How does this work?` to ask a question in a side chat. To start an empty side chat and leave your draft in place, press `Ctrl+Alt+A` or choose **Start a side chat** in search.
 
+When an agent asks a question or needs approval, keep typing. Press `Tab` to review the request. Use the arrows to pick an answer and Enter to send it. Esc returns to your draft. Each request opens with nothing selected.
+
 `Ctrl+C` quits Lithium. In a live terminal it interrupts the foreground program. If you have unsent work in any thread, Lithium asks before discarding it. Use the arrows to select a choice, `Enter` to act or `Esc` to go back. Your agents keep working. Run `lithium` again and press `Alt+L` to return to a conversation.
 
 ## Connect your machines

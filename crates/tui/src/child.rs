@@ -25,7 +25,7 @@ use lithium_client::unsent::{Draft, DraftOf};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -52,8 +52,6 @@ pub struct ChildPane {
     asking: View,
     question: Text,
     deleting: Option<Confirm>,
-    /// Whether a question its conversation asks held the keys when it was last drawn.
-    question_held: Cell<bool>,
 }
 
 /// T3 Code's words for it.
@@ -101,11 +99,13 @@ impl ChildPane {
             asking,
             question,
             deleting,
-            question_held: Cell::new(false),
         }
     }
 
     pub fn ask_to_delete(&mut self, app: &App) {
+        if let Some(conversation) = self.conversation() {
+            conversation.borrow_mut().leave_review();
+        }
         app.blur();
         self.deleting = Some(Confirm::new("Keep", "Delete"));
     }
@@ -174,7 +174,8 @@ impl ChildPane {
         self.said.set_text(said);
     }
 
-    fn draw(&self, app: &App, title: &str, status: &str, lit: bool, hints: Vec<Hint>, draft: &Draft) {
+    fn draw(&self, app: &App, heading: (&str, &str), lit: bool, hints: Vec<Hint>, draft: &Draft, review: Option<Hint>) {
+        let (title, status) = heading;
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
@@ -201,7 +202,7 @@ impl ChildPane {
                 let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
                 let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
                 let typed = typed.clamp(1, WRITING_LINES);
-                let wants = self.conversation().and_then(|conversation| conversation.borrow_mut().wants(app));
+                let wants = self.conversation().and_then(|conversation| conversation.borrow_mut().wants(app, review));
                 let wants = page::WantedRows { request: wants, message: typed + tray, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
             }
@@ -209,7 +210,7 @@ impl ChildPane {
         };
         self.writing.in_theme(&theme);
         self.tray.apply_theme(&theme);
-        // A question it asks stands in the box's place while it can be answered.
+        // A review takes the place of the side chat's box.
         let writes = self.side_chat && rows.message > 0;
         self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
         self.writing_box.visible(writes);
@@ -219,9 +220,7 @@ impl ChildPane {
                 conversation.borrow().keep_keyboard();
             }
         }
-        // Hidden, the box lost the keyboard, which it has again once the question is answered.
-        let held = self.conversation().is_some_and(|shown| shown.borrow().holds_keys());
-        if self.question_held.replace(held) && !held && writes && lit {
+        if writes && lit && self.deleting.is_none() && !self.writing.is_focused() {
             self.writing.focus();
         }
         self.tray.fit(app, draft, &self.writing, inside, rows.message, tray);
@@ -316,7 +315,7 @@ impl CompanionPane for ChildPane {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
                 });
                 let opens = conversation.is_some() && !side_chat;
-                // Enter and escape answer a question that holds the keys, which names its own keys.
+                // Review names its own keys.
                 let held = conversation.as_ref().is_some_and(|conversation| conversation.holds_keys());
                 let hints = [
                     opens.then(|| Hint::own("enter", "open thread")),
@@ -338,13 +337,14 @@ impl CompanionPane for ChildPane {
         // The pane fits it to its rows.
         drop(thread);
         drop(conversation);
-        ChildPane::draw(self, app, &named, &status, model.has_keys(), hints, &draft);
+        ChildPane::draw(self, app, (&named, &status), model.has_keys(), hints, &draft, drawing.review.clone());
     }
 }
 
 impl Feature for ChildPane {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
+            Command::Review if !self.side_chat || self.confirming() => false,
             Command::Image => self.side_chat && self.writing.is_focused(),
             Command::OpenImage => {
                 self.side_chat && self.writing_box.is_visible() && Tray::has_images(&self.draft(model))
@@ -450,9 +450,9 @@ impl ChildPane {
     fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
         let text = self.writing.text();
         let conversation = self.conversation().cloned();
-        // A question in the box's place holds the keys, as on the page, escape among them.
+        // Review handles its own keys, including Escape.
         if let Some(conversation) = conversation.as_ref().filter(|conversation| conversation.borrow().holds_keys()) {
-            return Keyed::of(conversation.borrow_mut().question_key(app, key, cx));
+            return Keyed::of(conversation.borrow_mut().review_key(app, key, cx));
         }
         let keyed =
             conversation.as_ref().map_or(Keyed::Passed, |conversation| conversation.borrow_mut().key(app, key, cx));

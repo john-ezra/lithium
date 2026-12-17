@@ -9,30 +9,7 @@ use std::time::{Duration, Instant};
 pub struct Terminal {
     keyboard: File,
     program_side: Option<OwnedFd>,
-    screen: Arc<(Mutex<ScreenState>, Condvar)>,
-}
-
-struct ScreenState {
-    /// Without the escape sequences that placed and styled it. A program that draws only what changed leaves a cell as
-    /// it was between the words it draws, so this tells one drawing from the next but cannot say what is shown.
-    text: Vec<u8>,
-    /// How much of `text` earlier takes have matched.
-    seen: usize,
-    escape: Escape,
-    screen: vt100::Parser,
-}
-
-impl ScreenState {
-    fn take(&mut self, text: &str) -> bool {
-        let unseen = &self.text[self.seen..];
-        match unseen.windows(text.len()).position(|window| window == text.as_bytes()) {
-            Some(at) => {
-                self.seen += at + text.len();
-                true
-            }
-            None => false,
-        }
-    }
+    screen: Arc<(Mutex<vt100::Parser>, Condvar)>,
 }
 
 impl Terminal {
@@ -56,8 +33,7 @@ impl Terminal {
             columns.try_into().map_err(io::Error::other)?,
             0,
         );
-        let drawn = ScreenState { text: Vec::new(), seen: 0, escape: Escape::default(), screen: shown };
-        let screen = Arc::new((Mutex::new(drawn), Condvar::new()));
+        let screen = Arc::new((Mutex::new(shown), Condvar::new()));
         let drawing = Arc::clone(&screen);
         std::thread::spawn(move || read_screen(File::from(ours), &drawing));
         Ok(Self { keyboard, program_side: Some(theirs), screen })
@@ -83,17 +59,12 @@ impl Terminal {
         self.keyboard.write_all(keys)
     }
 
-    /// Whether `text` was drawn after whatever an earlier take matched, which it then matches.
-    pub fn take(&self, text: &str) -> bool {
-        self.screen.0.lock().expect("the screen is consistent").take(text)
-    }
-
     pub fn wait_for(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         let (drawn, drawing) = &*self.screen;
         let mut drawn = drawn.lock().expect("the screen is consistent");
         loop {
-            let shown = drawn.screen.screen().contents();
+            let shown = drawn.screen().contents();
             if shown.lines().any(|line| line.contains(text)) {
                 return Ok(());
             }
@@ -106,55 +77,12 @@ impl Terminal {
     }
 }
 
-fn read_screen(mut output: File, screen: &(Mutex<ScreenState>, Condvar)) {
+fn read_screen(mut output: File, screen: &(Mutex<vt100::Parser>, Condvar)) {
     let mut buffer = [0; 4096];
     // The read fails once the program's side is closed everywhere.
     while let Ok(read @ 1..) = output.read(&mut buffer) {
         let mut drawn = screen.0.lock().expect("the screen is consistent");
-        let drawn = &mut *drawn;
-        drawn.screen.process(&buffer[..read]);
-        for &byte in &buffer[..read] {
-            if let Some(byte) = drawn.escape.feed(byte) {
-                drawn.text.push(byte);
-            }
-        }
+        drawn.process(&buffer[..read]);
         screen.1.notify_all();
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-enum Escape {
-    #[default]
-    Text,
-    /// Ends at its first byte that is not an intermediate one.
-    Start,
-    /// Ends at its final byte.
-    Control,
-    /// Such as a window title or a query; ends at a bell or a string terminator.
-    String,
-    /// Ends the string if a backslash follows.
-    StringEnding,
-}
-
-impl Escape {
-    fn feed(&mut self, byte: u8) -> Option<u8> {
-        let (next, text) = match (*self, byte) {
-            (Self::Text, 0x1b) => (Self::Start, None),
-            (Self::Text, byte) if byte >= 0x20 && byte != 0x7f => (Self::Text, Some(byte)),
-            (Self::Text, _) => (Self::Text, None),
-            (Self::Start, b'[') => (Self::Control, None),
-            (Self::Start, b']' | b'P' | b'_' | b'^' | b'X') => (Self::String, None),
-            (Self::Start, 0x20..=0x2f) => (Self::Start, None),
-            (Self::Start, _) => (Self::Text, None),
-            (Self::Control, 0x40..=0x7e) => (Self::Text, None),
-            (Self::Control, _) => (Self::Control, None),
-            (Self::String, 0x07) => (Self::Text, None),
-            (Self::String, 0x1b) => (Self::StringEnding, None),
-            (Self::String, _) => (Self::String, None),
-            (Self::StringEnding, b'\\') => (Self::Text, None),
-            (Self::StringEnding, _) => (Self::String, None),
-        };
-        *self = next;
-        text
     }
 }

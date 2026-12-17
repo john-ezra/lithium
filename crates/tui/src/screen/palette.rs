@@ -17,6 +17,7 @@ pub(super) struct SearchTarget {
     queued: Vec<ItemId>,
     turn: Option<ItemId>,
     child_turn: Option<ItemId>,
+    request: Option<(ThreadId, ItemId)>,
 }
 
 impl SearchTarget {
@@ -25,6 +26,7 @@ impl SearchTarget {
             && match command {
                 Command::SendNow => self.turn == current.turn && self.queued == current.queued,
                 Command::EditQueued => self.queued == current.queued,
+                Command::Review => self.request == current.request,
                 Command::Stop => self.turn == current.turn && self.child_turn == current.child_turn,
                 _ => true,
             }
@@ -49,7 +51,11 @@ impl Screen {
 
     pub(super) fn search_target(&self, app: &App) -> SearchTarget {
         let thread = self.model().thread_shown();
-        let focus = self.stack().keys();
+        // Search closes an active review and returns to the same conversation's box.
+        let focus = match self.stack().keys() {
+            Layer::Page(PageLayer::Review) => Layer::Page(PageLayer::MessageBox),
+            focus => focus,
+        };
         let row = (focus == Layer::Column(Column::Threads)).then(|| self.list.chosen(app)).flatten();
         let origin = Origin {
             machine: self.on,
@@ -73,6 +79,10 @@ impl Screen {
             queued,
             turn: thread.and_then(|thread| thread.running_turn),
             child_turn,
+            request: match focus {
+                Layer::Pane(Companion::Child(id)) => self.child(id).and_then(|child| child.borrow().pending()),
+                _ => self.page_conversation().and_then(|page| page.borrow().pending()),
+            },
         }
     }
 
@@ -94,6 +104,9 @@ impl Screen {
         ) && !(self.stack().pane() == Some(Pane::Thread) && self.page.message_box.is_focused())
         {
             return Some("Focus the thread's message box");
+        }
+        if command == Command::Review && !self.stack().keys().can_review() {
+            return Some("Focus the message box or side chat");
         }
         if self.works(app, command) {
             return None;
@@ -117,6 +130,7 @@ impl Screen {
             Command::AddToChat | Command::DeleteSideChat => "Focus a side chat",
             Command::TerminalNew | Command::TerminalClose | Command::TerminalScroll(_) => "Focus a terminal",
             Command::PullRequest => "No pull request here",
+            Command::Review => "No approval or question waiting",
             Command::Stop => "No running turn",
             Command::Rewind | Command::Fork => "Needs a previous turn",
             _ if entry.owner == Owner::List => "Choose a suitable row in Projects",
@@ -127,7 +141,7 @@ impl Screen {
         })
     }
 
-    fn action_key(&self, app: &App, command: Command) -> Option<String> {
+    pub(super) fn action_key(&self, app: &App, command: Command) -> Option<String> {
         let stack = self.stack();
         self.keys.borrow().effective(command, |key| {
             for (layer, before) in stack.walk() {

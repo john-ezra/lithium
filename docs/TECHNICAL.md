@@ -398,7 +398,14 @@ Ctrl+C quits Lithium outside a live terminal. If quitting would discard work, ev
 
 Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
-For Claude, Ctrl+S applies all the changes shown for this session. Those can include rules for whole tools, access to directories or a change of permission mode. An ordinary follow-up keeps the session grant. Choosing a stricter mode again applies it on your next message. Ctrl+Y allows only the current call. An explicit ask rule or a request without an available session grant leaves Ctrl+S off.
+An approval or question leaves the message box active in the thread or side chat. Enter still sends your message. It may steer the turn or wait in the queue while the agent needs an answer. The waiting notice stays in place until the request is resolved.
+
+Press Tab, click the notice or choose **Review approval or question** in search. An open completion menu keeps Tab. Each review starts with nothing selected. Esc returns to your draft without answering. Partial answers stay with the request while you switch threads, as long as the request has not changed.
+
+- For an approval, use the arrows or a highlighted letter to select a response, then press Enter. **Deny with feedback** opens its own input. Enter there sends the reason. When all details fit on screen, Ctrl+Y allows once, Ctrl+N denies and Ctrl+S allows for the session if offered. These shortcuts only act inside Review.
+- For a question, use the arrows or a number to mark a row. Enter picks that answer or opens **Type your own answer**. For a single question with one choice, Enter sends the answer. For several choices, Enter toggles each one. Use Tab to move through the questions and review your answers before submitting them together. To stop the asking turn, press Ctrl+X while choosing an answer.
+
+For Claude, **Allow for session** applies all the changes shown. Those can include rules for whole tools, access to directories or a change of permission mode. An ordinary follow-up keeps the session grant. Choosing a stricter mode again applies it on your next message. An explicit ask rule or a request without an available session grant leaves this option off.
 
 When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its details. If the prompt shows a preview, Ctrl+PageDown first loads the full request from the thread’s daemon.
 
@@ -409,6 +416,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
 | Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page and the list |
+| Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
 | Stop thread | `thread.stop` | Ctrl+Alt+X | The page |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |
 | Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |

@@ -36,8 +36,6 @@ pub const MESSAGE_LINES: u16 = 8;
 
 pub const PLACEHOLDER: &str = "Message the agent";
 
-const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
-
 /// How what the box holds is sent to the thread shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SendMode {
@@ -241,9 +239,8 @@ impl MessageBox {
 
     /// Rows the box's text would take `inside` the box's sides, as few as one, with the placeholder cut to one line so
     /// that an empty box wants one.
-    pub fn rows_wanted(&self, app: &App, inside: u16, words: bool) -> u16 {
-        let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
-        self.message.placeholder(cut_end(app, placeholder, usize::from(inside)));
+    pub fn rows_wanted(&self, app: &App, inside: u16) -> u16 {
+        self.message.placeholder(cut_end(app, PLACEHOLDER, usize::from(inside)));
         let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
         typed.map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES)).clamp(1, MESSAGE_LINES)
     }

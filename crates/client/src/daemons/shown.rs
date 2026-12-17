@@ -5,8 +5,7 @@
 
 use super::Daemons;
 use crate::machine::{ChildLocator, Machine, ThreadAt};
-use crate::unsent::DraftOf;
-use lithium_protocol::{Answer, ItemId, Reply, Task, Thread, ThreadId};
+use lithium_protocol::{Task, Thread, ThreadId};
 use std::collections::VecDeque;
 
 /// What the app shows of the threads.
@@ -15,11 +14,13 @@ pub struct Shown {
     pub page: Page,
     /// The threads of the panes beside the page.
     pub panes: Vec<ThreadAt>,
+    /// Keep receiving updates for parked answers until their requests change.
+    pub answering: Vec<ThreadAt>,
 }
 
 impl Default for Shown {
     fn default() -> Self {
-        Self { page: Page::New(Machine::HERE), panes: Vec::new() }
+        Self { page: Page::New(Machine::HERE), panes: Vec::new(), answering: Vec::new() }
     }
 }
 
@@ -86,6 +87,7 @@ impl Daemons {
         let wanted = |id: &ThreadAt| {
             page == Some(*id)
                 || self.shown.panes.contains(id)
+                || self.shown.answering.contains(id)
                 || page.is_some_and(|page| id.machine == page.machine && under.contains(&id.id))
                 || self.unsettled(*id)
                 || self.rewinding(*id)
@@ -127,23 +129,9 @@ impl Daemons {
         }
     }
 
-    /// What the drafts take of a thread's change, which spans the copy and the drafts: an edit of a waiting message that
-    /// went ends, as the page's box shows the thread, and words sent as a reply, or with a denial, leave the thread's
-    /// draft only once the thread has taken them, so an answer refused loses nothing typed, whatever shows by then. What
-    /// is attached waits for a message, which an answer is not.
-    pub(super) fn drafts_take(&mut self, id: ThreadAt, answered: Option<ItemId>) {
+    pub(super) fn drafts_take(&mut self, id: ThreadAt) {
         if self.shown.page == Page::Thread(id) {
             self.edit_gone(id);
-        }
-        let Some(item) = answered else { return };
-        let Some(thread) = self.thread(id) else { return };
-        let Some(item) = thread.items.iter().find(|held| held.id == item) else { return };
-        let answer = item.request.as_ref().and_then(|request| request.answer.as_ref());
-        let reply = item.questions.as_ref().and_then(|questions| questions.replies.last());
-        let ((Some(Answer::DenyWith(words)), _) | (_, Some(Reply::Wrote(words)))) = (answer, reply) else { return };
-        let of = DraftOf::Thread(id);
-        if self.unsent.draft(of).shown() == *words {
-            self.unsent.type_in(of, "");
         }
     }
 }

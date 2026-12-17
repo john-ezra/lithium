@@ -129,6 +129,7 @@ pub fn build(
     let clicks = Clicks::default();
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let clipboard: Clipboard = Rc::new(clipboard);
+    let answers = conversation::Answers::default();
     let keys = Rc::new(RefCell::new(keys));
     #[cfg(test)]
     let heard_in_tests = inbox.clone();
@@ -160,6 +161,8 @@ pub fn build(
                 copy,
                 true,
                 ChildLocator::new(on, machines.clone(), models.clone()),
+                on,
+                answers.clone(),
                 &clicks,
                 now.clone(),
                 clipboard.clone(),
@@ -232,6 +235,7 @@ pub fn build(
             detailed: Cell::new(false),
             previous_agents: None,
             now,
+            answers,
             clipboard,
             main,
             popup,
@@ -634,6 +638,7 @@ struct Screen {
     /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
     clipboard: Clipboard,
+    answers: conversation::Answers,
     main: View,
     popup: dialog::Layer,
     threads: Room,
@@ -840,6 +845,10 @@ impl Screen {
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
+        }
+        // Review can return to a nonempty box before the terminal finishes repeating Enter.
+        if key.kind == KeyEventKind::Repeat && key.matches("enter") && !self.stack().in_terminal() {
+            return true;
         }
         self.touch(app);
         self.refused.visible(false);
@@ -1206,7 +1215,9 @@ impl Screen {
         let pressed = self.pressed(key, |command| reaches.pane(command).then(|| self.works(app, command)));
         match pressed {
             KeyResolution::Runs(command) => {
-                self.run(app, command);
+                if command != Command::Review || key.kind == KeyEventKind::Press {
+                    self.run(app, command);
+                }
                 return true;
             }
             // A move with nowhere to go is not the pane's key either, which in the terminal would be its shell's.
@@ -1237,7 +1248,7 @@ impl Screen {
     fn command_key(&mut self, app: &App, key: &KeyEvent, commands: impl Fn(Command) -> bool) -> KeyResolution {
         let pressed = self.pressed(key, |command| commands(command).then(|| self.works(app, command)));
         if let KeyResolution::Runs(command) = pressed
-            && (command != Command::Quit || key.kind == KeyEventKind::Press)
+            && (!matches!(command, Command::Quit | Command::Review) || key.kind == KeyEventKind::Press)
         {
             self.run(app, command);
         }
@@ -1273,6 +1284,9 @@ impl Screen {
 
     fn works(&self, app: &App, command: Command) -> bool {
         let entry = keys::entry_of(command);
+        if command == Command::Review && !self.stack().keys().can_review() {
+            return false;
+        }
         // The terminal's keys are its shell's, even those run before the pane with the keys hears them.
         if command == Command::Quit
             && let Some(Companion::Terminal(number)) = self.stack().companion()
@@ -1968,7 +1982,11 @@ impl Screen {
     /// A pending briefing still needs the source's events after the user leaves its page.
     fn shown(&self) -> Shown {
         let page = self.shown_id().map_or(daemons::Page::New(self.on), daemons::Page::Thread);
-        Shown { page, panes: self.companions.children().keys().chain(self.handoffs.keys()).copied().collect() }
+        Shown {
+            page,
+            answering: self.answers.owners(&self.daemons),
+            panes: self.companions.children().keys().chain(self.handoffs.keys()).copied().collect(),
+        }
     }
 
     /// What the page draws of the library beyond its views, each against what it last drew: notes that waited on the
@@ -2002,7 +2020,11 @@ impl Screen {
         let Some(shown) = self.shown_id() else { return };
         let mut delegated = Vec::new();
         for id in self.daemons.delegated(shown) {
-            let Some(child) = self.daemons.thread(ThreadAt::new(shown.machine, id)) else { continue };
+            let at = ThreadAt::new(shown.machine, id);
+            if !self.daemons.follows(at) {
+                continue;
+            }
+            let Some(child) = self.daemons.thread(at) else { continue };
             if let Some(item) = conversation::asking(&child) {
                 let title = child.title().into_owned();
                 delegated.push(DelegatedRequest { thread: id, title, item: item.clone(), turn: child.running_turn });
@@ -2145,25 +2167,7 @@ impl Screen {
         self.page_acts(app, |page, around| page.follow_menu(edited, around));
     }
 
-    /// Each conversation with a box on screen answers a request with its draft: the page's, and each side chat's
-    /// pane's. Only the boxes' change handlers and the library's commands change a draft, never this, as a box may
-    /// still hold the page it is leaving.
-    fn show_typed(&mut self) {
-        let unsent = self.daemons.unsent();
-        let typed = |of| unsent.draft(of).shown();
-        let page = typed(self.page.draft_of(self.on));
-        if let PageContents::Thread(conversation) = &*self.page.shown {
-            conversation.borrow_mut().set_typed(page);
-        }
-        for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat()) {
-            if let Some(conversation) = pane.conversation() {
-                conversation.borrow_mut().set_typed(typed(DraftOf::Thread(*id)));
-            }
-        }
-    }
-
     fn draw_page(&mut self, app: &App) {
-        self.show_typed();
         let detailed = self.say_details(app);
         self.detailed.set(detailed);
         let facts = self.page_facts(app, detailed);
@@ -2183,7 +2187,10 @@ impl Screen {
         let on_button = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::Button);
         let halts = on_button.map(|entry| entry.command).find(|command| self.names(app, *command).is_some());
         let named = self.page.named_commands().chain(halts);
-        let keys = named.filter_map(|command| Some((command, bindings.key_of(command, works)?))).collect();
+        let keys = named
+            .filter_map(|command| Some((command, bindings.key_of(command, works)?)))
+            .chain(self.action_key(app, Command::Review).map(|key| (Command::Review, key)))
+            .collect();
         // Under a dialog, the key reaches no page.
         let reached = |command| bindings.key_of(command, works).filter(|_| self.stack().dialog().is_none());
         let shown = self.shown_id();
@@ -2523,6 +2530,8 @@ impl Screen {
             thread,
             reachable,
             children,
+            machine,
+            self.answers.clone(),
             &self.clicks,
             self.now.clone(),
             self.clipboard.clone(),
@@ -3394,7 +3403,6 @@ impl Screen {
             {
                 let Some(typed) = screen.companions.children().get(&id).map(|pane| pane.writing.text()) else { return };
                 screen.daemons.type_into(DraftOf::Thread(id), typed);
-                screen.show_typed();
                 screen.marks.pane(cx.app(), Companion::Child(id));
             }
         });
@@ -3636,6 +3644,8 @@ impl Screen {
                     thread.clone(),
                     reachable,
                     children,
+                    id.machine,
+                    self.answers.clone(),
                     &self.clicks,
                     now,
                     clipboard,
@@ -3815,7 +3825,7 @@ impl Screen {
     }
 
     fn stack(&self) -> Stack {
-        let (choosing, question) = match &*self.page.shown {
+        let (choosing, reviewing) = match &*self.page.shown {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 (conversation.ending(), conversation.holds_keys())
@@ -3823,7 +3833,7 @@ impl Screen {
             PageContents::New(_) => (None, false),
         };
         let menu = self.page.message_box.menu_shown().is_some();
-        let thread = ThreadPane { finding: self.page.find.is_open(), menu, choosing, question };
+        let thread = ThreadPane { finding: self.page.find.is_open(), menu, choosing, reviewing };
         self.cover.stack(self.panes.keys(), thread)
     }
 
@@ -4008,6 +4018,11 @@ impl Screen {
         let takes = keys::COMMANDS.iter().filter(|entry| takes_keys_in_panes(entry));
         let works = takes.map(|entry| entry.command).filter(|command| self.works(app, *command));
         PaneDrawFacts {
+            review: self.action_key(app, Command::Review).map(|key| Hint {
+                key: key.into(),
+                command: Some(Command::Review),
+                ..Hint::own("", "review")
+            }),
             keys: self.keys.clone(),
             works: works.collect(),
             offers: if self.panes.vacant().is_some() { self.offers(app) } else { Vec::new() },
@@ -4084,7 +4099,8 @@ impl Screen {
     }
 
     fn answering(&self) -> bool {
-        self.page_conversation().is_some_and(|conversation| conversation.borrow().answering())
+        self.answers.pending()
+            || self.page_conversation().is_some_and(|conversation| conversation.borrow().answering())
             || self.children_shown().any(|(_, conversation)| conversation.borrow().answering())
     }
 
@@ -4237,6 +4253,8 @@ impl Screen {
             thread,
             true,
             children,
+            machine,
+            self.answers.clone(),
             &self.clicks,
             self.now.clone(),
             self.clipboard.clone(),
@@ -4751,7 +4769,7 @@ impl Screen {
         self.flush(app);
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (offered, from) = match which {
-            DialogKind::Keys => (Vec::new(), Some(self.keys_here())),
+            DialogKind::Keys => (Vec::new(), Some(self.keys_here(app))),
             _ => {
                 let mut target = self.search_target(app);
                 let commands = self.palette_commands(app, &mut target);
@@ -4783,24 +4801,24 @@ impl Screen {
         self.marks.over(app);
     }
 
-    fn keys_here(&self) -> KeysOrigin {
+    fn keys_here(&self, app: &App) -> KeysOrigin {
         let (heading, hints) = match self.stack().keys() {
             Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
             Layer::Column(Column::Threads) => ("Here, in the projects list", self.list.named.all()),
             Layer::Column(Column::Details) => ("Here, in the details", details::HINTS.to_vec()),
+            Layer::Pane(Companion::Child(id))
+                if let Some(child) = self.child(id)
+                    && child.borrow().holds_keys() =>
+            {
+                ("Here, in review", child.borrow().answer_hints(app))
+            }
             Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
-            // Its keys take the place of those that answer what the thread asks.
-            Layer::Page(PageLayer::Find) => ("Here, on the page", self.page.named.all()),
-            _ => ("Here, on the page", self.answer_hints().into_iter().chain(self.page.named.all()).collect()),
+            Layer::Page(PageLayer::Review) if let Some(page) = self.page_conversation() => {
+                ("Here, in review", page.borrow().answer_hints(app))
+            }
+            _ => ("Here, on the page", self.page.named.all()),
         };
         KeysOrigin { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
-    }
-
-    fn answer_hints(&self) -> Vec<Hint> {
-        match &*self.page.shown {
-            PageContents::Thread(conversation) => conversation.borrow().answer_hints(),
-            PageContents::New(_) => Vec::new(),
-        }
     }
 
     /// The palette or the keys view goes, and what it went over shows again as it was.
@@ -5120,8 +5138,6 @@ impl DialogSurroundings for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::ARM_AFTER;
-    use crate::message_box::PLACEHOLDER;
     use crate::testing::WholeList;
     use crate::testing::*;
     use lithium_client::machine::Linked;
@@ -5136,7 +5152,6 @@ mod tests {
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
-    use std::time::Duration;
 
     #[test]
     fn a_title_on_another_machine_opens_there_even_when_its_thread_number_matches_the_one_shown() {
@@ -5297,7 +5312,7 @@ mod tests {
 
     #[test]
     fn while_the_link_is_down_the_page_says_why_and_that_it_reconnects_and_a_message_stays_in_the_box() {
-        let (app, sent) = asked();
+        let (app, sent) = waiting_approval(Some(ItemId(3)));
         app.proxy().send(dropped()).unwrap();
 
         app.type_text("Are you there?");
@@ -5512,14 +5527,14 @@ mod tests {
         let caught_up = settled(&app);
         app.press("enter");
         let sent_at_once = thread_requests(&sent.borrow());
-        app.advance(ARM_AFTER);
-        let armed = settled(&app);
-        for key in ["enter", "enter"] {
+        app.press("tab");
+        let reviewed = settled(&app);
+        for key in ["3", "enter", "enter"] {
             app.press(key);
         }
 
         assert!(caught_up.contains("? Which library? · asking"), "{caught_up}");
-        assert!(armed.contains("3. Neither"), "the words written are gone:\n{armed}");
+        assert!(reviewed.contains("3. Neither"), "the words written are gone:\n{reviewed}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
         assert_eq!(sent_at_once, [reply.clone(), open.clone()]);
         assert_eq!(thread_requests(&sent.borrow()), [reply.clone(), open, reply]);
@@ -5538,12 +5553,14 @@ mod tests {
         let caught_up = settled(&app);
         app.press("enter");
         let sent_at_once = thread_requests(&sent.borrow());
-        app.advance(ARM_AFTER);
+        app.press("tab");
         settled(&app);
+        app.press("enter");
+        assert_eq!(sent_at_once, thread_requests(&sent.borrow()));
+        app.press("down");
         app.press("enter");
 
         assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
-        assert!(in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? Header"]), "{caught_up}");
         assert_eq!(
             sent_at_once,
             [ClientMessage::Open(request::Open { thread: THREAD })],
@@ -5559,7 +5576,7 @@ mod tests {
     }
 
     #[test]
-    fn until_the_thread_shown_is_caught_up_nothing_is_sent_to_it_and_its_keys_act_after_their_moment() {
+    fn reconnecting_requires_review_again_before_answering() {
         let (app, sent) = asked();
         let mut thread = earlier();
         let asking = [
@@ -5587,7 +5604,7 @@ mod tests {
         settled(&app);
         app.press("ctrl+y");
         let sent_at_once = thread_requests(&sent.borrow());
-        app.advance(ARM_AFTER);
+        app.press("tab");
         app.press("ctrl+y");
         app.press("enter");
 
@@ -6050,7 +6067,7 @@ mod tests {
                 accounts: Vec::new(),
             })
             .unwrap();
-        app.advance(ARM_AFTER);
+        app.press("tab");
         settled(&app);
         app.press("alt+l");
         app.press("enter");
@@ -6060,7 +6077,7 @@ mod tests {
         let opened = settled(&app);
         app.press("ctrl+y");
         let sent_at_once = besides_leaving(&sent.borrow()).len();
-        app.advance(ARM_AFTER);
+        app.press("tab");
         app.press("ctrl+y");
 
         assert_eq!(sent_asking, [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
@@ -6074,7 +6091,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_comes_while_the_list_shows_is_not_answered_until_it_has_shown_for_a_moment() {
+    fn a_request_that_arrives_behind_the_list_requires_review_after_it_closes() {
         let (app, sent) = screen_of_height(30);
         for message in [waiting(2, "Take notes"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
             app.proxy().send(message).unwrap();
@@ -6085,14 +6102,14 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         settled(&app);
-        app.advance(ARM_AFTER);
+        app.press("tab");
         app.proxy().send(attached(4, inline(INPUT))).unwrap();
-        app.advance(ARM_AFTER);
+        app.press("tab");
         app.press("escape");
-        app.advance(Duration::from_millis(20));
+        settled(&app);
         app.press("ctrl+y");
         let sent_early = unnamed(&sent.borrow());
-        app.advance(ARM_AFTER);
+        app.press("tab");
         app.press("ctrl+y");
 
         assert_eq!(sent_early, [], "a request never seen was answered");
@@ -6101,7 +6118,7 @@ mod tests {
     }
 
     #[test]
-    fn coming_back_to_a_request_from_the_list_starts_its_moment_over_whichever_way_it_comes_back() {
+    fn leaving_for_the_list_ends_review_whichever_way_the_user_returns() {
         for back in ["escape", "alt+l", "enter"] {
             let (app, sent) = asked();
             app.proxy().send(WorkspaceUpdate::ProjectListed { project: project(PROJECT) }).unwrap();
@@ -6119,7 +6136,7 @@ mod tests {
             app.press(back);
             app.press("ctrl+y");
             let sent_early = answers();
-            app.advance(ARM_AFTER);
+            app.press("tab");
             app.press("ctrl+y");
 
             assert_eq!(sent_early, [], "{back} back from the list left the keys acting");
@@ -6744,19 +6761,15 @@ mod tests {
             app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
         }
         settled(&app);
-        app.advance(ARM_AFTER);
+        app.press("tab");
         settled(&app);
         (app, sent)
-    }
-
-    fn cut_in_panel(frame: &str) -> bool {
-        frame.lines().any(|row| row.trim_start().starts_with('┃') && row.trim_end().ends_with('…'))
     }
 
     #[test]
     fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them() {
         let (app, sent) = asked_long(7, false);
-        let frame = settled(&app);
+        settled(&app);
         app.press("ctrl+n");
         app.press("ctrl+y");
         let sent_short = unnamed(&sent.borrow());
@@ -6764,14 +6777,13 @@ mod tests {
         settled(&app);
         app.press("ctrl+n");
         let sent_at_once = unnamed(&sent.borrow());
-        app.advance(ARM_AFTER);
+        app.press("tab");
         settled(&app);
         app.press("ctrl+n");
+        assert!(unnamed(&sent.borrow()).is_empty());
+        app.press("d");
+        app.press("enter");
 
-        assert_eq!(frame.lines().count(), 7, "{frame}");
-        assert!(in_order(&frame, &["? Run cargo", PLACEHOLDER]), "{frame}");
-        assert!(cut_in_panel(&frame), "the request's line is not cut to its rows:\n{frame}");
-        assert!(!frame.contains("ctrl+y") && !frame.contains("ctrl+n"), "keys named that cannot act:\n{frame}");
         assert_eq!(sent_short, [], "a key acted that the screen had no room for");
         assert_eq!(sent_at_once, [], "a key acted the moment it came on screen");
         let deny = ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny });
@@ -7094,7 +7106,6 @@ mod tests {
         app.proxy().send(list).unwrap();
         settled(&app);
         app.proxy().send(thread_given(child)).unwrap();
-        app.advance(ARM_AFTER);
         settled(&app);
         app.type_text("draft");
         for key in ["alt+a", "ctrl+enter"] {
@@ -7103,6 +7114,8 @@ mod tests {
         }
         let on_child = settled(&app);
         app.press("alt+-");
+        settled(&app);
+        app.press("tab");
         let back = settled(&app);
 
         assert!(rows(&on_child)[0].contains("Write the notes"), "{on_child}");
@@ -7118,7 +7131,8 @@ mod tests {
         settled(&app);
         let asked_open = unnamed(&sent.borrow());
         app.proxy().send(thread_given(child)).unwrap();
-        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("tab");
         let asking = settled(&app);
         app.press("ctrl+y");
         let answered = unnamed(&sent.borrow());
@@ -7959,24 +7973,23 @@ mod tests {
 
     /// A reply is acted on by the agent and cannot be taken back.
     #[test]
-    fn a_choice_replies_only_to_a_click_made_once_it_acts_and_let_go_on_it() {
-        let (app, sent) = questioned_unarmed(80, 30, vec![library()]);
-        sent.borrow_mut().clear();
+    fn a_click_opens_review_and_a_drag_cannot_answer() {
+        let (app, sent) = waiting_question(80, 30, vec![library()]);
+        let frame = settled(&app);
+        let review = frame.lines().position(|line| line.contains("review")).unwrap() as u16;
+        app.click(10, review);
+        app.press("up");
+        app.press("enter");
+        app.type_text("Custom answer");
         let frame = settled(&app);
         let row = frame.lines().position(|line| line.contains("Luxon")).unwrap() as u16;
-
-        app.mouse(MouseEventKind::Down(MouseButton::Left), 70, row);
-        app.advance(ARM_AFTER);
+        app.click(12, row);
         settled(&app);
-        app.mouse(MouseEventKind::Up(MouseButton::Left), 70, row);
-        let early = unnamed(&sent.borrow());
-        app.mouse(MouseEventKind::Down(MouseButton::Left), 70, row);
-        app.mouse(MouseEventKind::Up(MouseButton::Left), 70, row - 8);
-        let dragged = unnamed(&sent.borrow());
-        app.click(70, row);
-
-        assert_eq!(early, Vec::new(), "a press made before the choices act replied");
-        assert_eq!(dragged, Vec::new(), "a press let go elsewhere replied");
+        app.mouse(MouseEventKind::Down(MouseButton::Left), 12, row);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), 12, row - 8);
+        assert!(unnamed(&sent.borrow()).is_empty());
+        settled(&app);
+        app.press("enter");
         let replies = vec![Reply::Chose(vec![1])];
         assert_eq!(
             unnamed(&sent.borrow()),
@@ -7997,13 +8010,84 @@ mod tests {
 
         assert!(dialog.contains("Search commands"), "{dialog}");
         assert_eq!(unnamed(&sent.borrow()), Vec::new(), "a click through the dialog replied");
-        assert!(!after.contains("Search commands") && after.contains("Luxon"), "{after}");
+        assert!(!after.contains("Search commands") && after.contains("Which library?"), "{after}");
     }
 
-    /// The words after a side chat command are the side chat's question, which a request open on the page would
-    /// otherwise send the agent as the reason it is denied.
     #[test]
-    fn a_side_chat_command_starts_a_side_chat_while_a_request_takes_words() {
+    fn accepting_feedback_cannot_erase_the_same_words_in_the_draft() {
+        let (app, sent) = screen_of_height(30);
+        let words = "Please use the other folder";
+        app.type_text(words);
+        for message in [
+            waiting(2, "Take notes"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            started(3, ItemKind::ToolCall, WRITE),
+            event(ThreadEvent::Asked {
+                item: ItemId(4),
+                text: WRITE.to_owned(),
+                call: Some(ItemId(3)),
+                input: None,
+                takes: AcceptedAnswers { session: false, words: true },
+                at: None,
+            }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        for key in ["tab", "f", "enter"] {
+            app.press(key);
+        }
+        app.type_text(words);
+        app.press("enter");
+        let answer = Answer::DenyWith(words.to_owned());
+        assert_eq!(
+            unnamed(&sent.borrow()),
+            [ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(4), answer: answer.clone() })]
+        );
+        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer, at: None })).unwrap();
+        settled(&app);
+        app.press("enter");
+        assert_eq!(unnamed(&sent.borrow()).last(), Some(&message_into(THREAD, words, ItemId(2))));
+    }
+
+    #[test]
+    fn a_childs_partial_answer_survives_a_parent_approval() {
+        let (parent, mut child, list) = delegating();
+        child.items.pop();
+        child.apply(&ThreadEvent::Questioned { item: ItemId(2), questions: vec![library()], at: None });
+        let (app, sent) = showing(90, 30, parent);
+        app.proxy().send(list).unwrap();
+        settled(&app);
+        app.proxy().send(thread_given(child)).unwrap();
+        settled(&app);
+        for key in ["tab", "up", "enter"] {
+            app.press(key);
+        }
+        app.type_text("Try another library");
+        for message in [
+            waiting(2, "New work"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            asks(3, "Run tests", None),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        app.press("ctrl+y");
+        assert!(!sent.borrow().iter().any(|msg| matches!(msg, ClientMessage::Answer(_) | ClientMessage::Reply(_))));
+        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(3), answer: Answer::Allow, at: None })).unwrap();
+        settled(&app);
+        for key in ["tab", "up", "enter", "enter"] {
+            app.press(key);
+        }
+        let replies = vec![Reply::Wrote("Try another library".to_owned())];
+        assert_eq!(
+            sent.borrow().last(),
+            Some(&ClientMessage::Reply(request::Reply { thread: ThreadId(5), item: ItemId(2), first: 0, replies }))
+        );
+    }
+
+    #[test]
+    fn a_side_chat_command_starts_a_side_chat_while_an_approval_waits() {
         let (app, sent) = screen_of_height(30);
         let asks = ThreadEvent::Asked {
             item: ItemId(4),
@@ -8022,7 +8106,6 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         settled(&app);
-        app.advance(ARM_AFTER);
 
         app.type_text("/side Which file is it?");
         app.press("enter");

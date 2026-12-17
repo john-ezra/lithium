@@ -68,8 +68,6 @@ pub struct RequestRows {
     pub minimum_glance: u16,
     /// None while they cannot act.
     pub keys: u16,
-    /// Whether, while its keys act, it stands in the message box's place, as a question does.
-    pub replaces: bool,
 }
 
 /// A part given none is not drawn.
@@ -108,30 +106,16 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
     let footer = if wants.footer { FOOTER_ROWS } else { 0 };
-    let answers = |left: &mut Left, rows: &mut Rows| {
-        // An approval and the details its keys act on must fit together.
-        if let Some(request) = wants.request.filter(|request| request.keys > 0)
-            && left.take_whole(request.keys.saturating_add(request.lead).saturating_add(request.minimum_glance)) > 0
-        {
-            rows.keys = request.keys;
-            rows.line = request.lead;
-            rows.glance = request.minimum_glance + left.take(request.glance - request.minimum_glance);
-        }
-    };
-    if wants.request.is_some_and(|request| request.replaces) {
-        answers(&mut left, &mut rows);
-    }
-    if wants.request.is_some_and(|request| request.glance > 0) {
-        // Keep a draft visible while Enter can send it. Only the footer gives way to a long approval.
-        rows.message = left.take_whole(BOX_ROWS + 1).min(1);
-        answers(&mut left, &mut rows);
-        if rows.message > 0 {
-            rows.footer = left.take_whole(footer);
-        }
-    } else if rows.keys == 0 {
+    // Review takes the box's place only if the choices and their context fit together.
+    if let Some(request) = wants.request.filter(|request| request.keys > 0)
+        && left.take_whole(request.keys.saturating_add(request.lead).saturating_add(request.minimum_glance)) > 0
+    {
+        rows.keys = request.keys;
+        rows.line = request.lead;
+        rows.glance = request.minimum_glance + left.take(request.glance - request.minimum_glance);
+    } else {
         rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
         rows.footer = if rows.message > 0 { footer } else { 0 };
-        answers(&mut left, &mut rows);
     }
     if let Some(request) = wants.request {
         rows.line += left.take(request.line.saturating_sub(rows.line));
@@ -1112,8 +1096,7 @@ impl Page {
             PageContents::New(_) => None,
         };
         let inside = self.lane.width().saturating_sub(BLOCK_SIDES);
-        let words = conversation.is_some_and(|conversation| conversation.borrow().takes_words());
-        let typed = self.message_box.rows_wanted(app, inside, words);
+        let typed = self.message_box.rows_wanted(app, inside);
         let subagent = self.subagent_parent(on).is_some();
         let page = self.draft(unsent, on);
         let tray = if subagent || self.editing().is_some() { 0 } else { Tray::rows_wanted(&page) };
@@ -1123,7 +1106,9 @@ impl Page {
         let menu = if self.find.is_open() { 0 } else { self.message_box.menu.wants() };
         let wants = WantedRows {
             session,
-            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow_mut().wants(app)),
+            request: conversation
+                .filter(|_| menu == 0)
+                .and_then(|conversation| conversation.borrow_mut().wants(app, facts.hint(Command::Review, "review"))),
             refusal: rows(about.len()),
             notice,
             goal,
@@ -1243,7 +1228,7 @@ impl Page {
             PageLayer::Find => self.find_key(app, key),
             PageLayer::Menu => self.menu_key(key, around.by(Part::MessageBox)),
             PageLayer::Choosing(_) => self.choosing_key(app, key, around.by(Part::Conversation)),
-            PageLayer::Question => self.question_key(app, key, around.by(Part::Conversation)),
+            PageLayer::Review => self.review_key(app, key, around.by(Part::Conversation)),
             PageLayer::MessageBox => self.box_key(key, around.by(Part::MessageBox)),
             PageLayer::Shown => self.shown_key(app, key, around),
             PageLayer::Typing => self.typing_key(key, around.by(Part::MessageBox)),
@@ -1257,7 +1242,6 @@ impl Page {
             () if key.matches("escape") => {
                 self.find.close();
                 conversation.borrow_mut().end_find(app);
-                // A question in the box's place keeps the keyboard where it was.
                 if !conversation.borrow().holds_keys() {
                     self.message_box.focus();
                 }
@@ -1304,13 +1288,9 @@ impl Page {
         if conversation.borrow_mut().choose(app, key, cx) { feature::Keyed::Took } else { feature::Keyed::Changed }
     }
 
-    fn question_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
+    fn review_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
         let PageContents::Thread(conversation) = &*self.shown else { return feature::Keyed::Passed };
-        if conversation.borrow_mut().question_key(app, key, cx) {
-            feature::Keyed::Took
-        } else {
-            feature::Keyed::Changed
-        }
+        if conversation.borrow_mut().review_key(app, key, cx) { feature::Keyed::Took } else { feature::Keyed::Changed }
     }
 
     fn box_key(&mut self, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
@@ -1335,8 +1315,6 @@ impl Page {
 
     fn shown_key(&mut self, app: &App, key: &KeyEvent, around: &mut Around) -> feature::Keyed {
         let cx = around.by(Part::MessageBox);
-        // As T3 Code lets a side chat command win over a request that would take the words as its answer, so do all the
-        // commands Lithium takes.
         let taken = || crate::slash::typed(&self.message_box.text(), &cx.model()).taken();
         if key.matches("enter") && self.editing().is_none() && taken() {
             self.message_box.send(SendMode::Steering, cx);

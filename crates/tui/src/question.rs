@@ -1,12 +1,10 @@
-//! A call of questions answered in the message box's place, as opencode's form answers them: a tab for each question
-//! and a last one that reviews the answers and sends them together, or, for a lone question that takes one choice, its
-//! choice sent the moment it is picked. Answers are held here until they are sent.
+//! The answers to a call stay together until the user submits them. Moving to an answer never sends it.
 
 use lithium_client::data::{Question, Reply};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 
 /// Its questions are those of the call without a reply, in their order.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Call {
     /// The question shown, counting from the first of them; one past the last is the review.
     tab: usize,
@@ -17,7 +15,7 @@ pub struct Call {
 
 #[derive(Clone, Debug, Default)]
 struct Draft {
-    mark: usize,
+    mark: Option<usize>,
     /// In order.
     picked: Vec<u32>,
     /// As last written; the answer only while `wrote`.
@@ -56,6 +54,7 @@ pub fn single(questions: &[Question]) -> bool {
 pub enum Act {
     /// The mark, by rows.
     Move(isize),
+    Mark(usize),
     /// The row at that place: a choice is picked, or ticked where the question takes several, and the user's own answer
     /// is begun.
     Select(usize),
@@ -65,14 +64,10 @@ pub enum Act {
     Tab(isize),
     /// The user's own answer given.
     Give,
-    /// The user's own answer left, kept as written.
-    Close,
     /// Left for the choice above it.
     Leave,
     /// Every answer sent, from the review.
     Submit,
-    /// The call put away unanswered.
-    Dismiss,
 }
 
 pub enum Outcome {
@@ -80,7 +75,6 @@ pub enum Outcome {
     /// The user's own answer is written from these words.
     Writes(String),
     Sends(Vec<Reply>),
-    Dismisses,
 }
 
 impl Call {
@@ -101,8 +95,20 @@ impl Call {
         self.tab
     }
 
-    pub fn mark(&self) -> usize {
-        self.draft().map_or(0, |draft| draft.mark)
+    pub fn mark(&self) -> Option<usize> {
+        self.draft()?.mark
+    }
+
+    pub fn pause(&mut self, line: &str) {
+        if self.writing {
+            self.keep(line);
+        }
+        if self.tab == self.drafts.len() {
+            self.tab = 0;
+        }
+        if let Some(draft) = self.drafts.get_mut(self.tab) {
+            draft.mark = None;
+        }
     }
 
     /// Whether any answer is picked or written and yet to be sent.
@@ -140,13 +146,9 @@ impl Call {
             let on = tabbed && !back && key.matches("tab");
             return match () {
                 () if key.matches("enter") => Some(Act::Give),
-                () if key.matches("escape") => Some(Act::Close),
                 () if key.matches("up") => Some(Act::Leave),
                 () => to(back, on),
             };
-        }
-        if key.matches("escape") {
-            return Some(Act::Dismiss);
         }
         let Some(question) = self.question(questions) else {
             return if key.matches("enter") { Some(Act::Submit) } else { to(back, on) };
@@ -154,7 +156,7 @@ impl Call {
         let count = rows(question).len();
         let typed = typed_char(key);
         // As opencode's form: what is typed on the row of the user's own answer begins it.
-        if self.mark() + 1 == count
+        if self.mark() == Some(count - 1)
             && let Some(typed) = typed.filter(|typed| *typed != ' ')
         {
             return Some(Act::Write(typed));
@@ -164,8 +166,8 @@ impl Call {
         match () {
             () if key.matches("up") || key.matches("k") => Some(Act::Move(-1)),
             () if key.matches("down") || key.matches("j") => Some(Act::Move(1)),
-            () if key.matches("enter") || (question.several && key.matches("space")) => Some(Act::Select(self.mark())),
-            () => digit.map(|digit| Act::Select(digit - 1)).or_else(|| to(back, on)),
+            () if key.matches("enter") || (question.several && key.matches("space")) => self.mark().map(Act::Select),
+            () => digit.map(|digit| Act::Mark(digit - 1)).or_else(|| to(back, on)),
         }
     }
 
@@ -184,24 +186,31 @@ impl Call {
                         Outcome::Kept
                     }
                 },
-                Act::Dismiss => Outcome::Dismisses,
                 _ => Outcome::Kept,
             };
         };
         let (rows, several) = (rows(question), question.several);
         // A click on a row while the user's own answer is written.
-        if self.writing && matches!(act, Act::Select(_)) {
+        if self.writing && matches!(act, Act::Mark(_) | Act::Select(_)) {
             self.keep(line);
         }
         let tab = self.tab;
         let Some(draft) = self.drafts.get_mut(tab) else { return Outcome::Kept };
         match act {
             Act::Move(by) => {
-                draft.mark = (draft.mark + rows.len()).saturating_add_signed(by) % rows.len();
+                draft.mark = Some(match draft.mark {
+                    Some(mark) => (mark + rows.len()).saturating_add_signed(by) % rows.len(),
+                    None if by < 0 => rows.len() - 1,
+                    None => 0,
+                });
+                Outcome::Kept
+            }
+            Act::Mark(row) => {
+                draft.mark = Some(row);
                 Outcome::Kept
             }
             Act::Select(row) => {
-                draft.mark = row;
+                draft.mark = Some(row);
                 match rows.get(row) {
                     Some(&Row::Choice(choice)) if several => {
                         match draft.picked.binary_search(&choice) {
@@ -234,14 +243,10 @@ impl Call {
                 Some(_) if !several => self.go(1, tabs),
                 _ => Outcome::Kept,
             },
-            Act::Close => {
-                self.keep(line);
-                Outcome::Kept
-            }
             Act::Leave => {
                 self.keep(line);
                 if let Some(draft) = self.drafts.get_mut(tab) {
-                    draft.mark = rows.len().saturating_sub(2);
+                    draft.mark = Some(rows.len().saturating_sub(2));
                 }
                 Outcome::Kept
             }
@@ -252,7 +257,6 @@ impl Call {
                 self.go(by, tabs)
             }
             Act::Submit => Outcome::Kept,
-            Act::Dismiss => Outcome::Dismisses,
         }
     }
 
