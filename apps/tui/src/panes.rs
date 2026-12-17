@@ -279,6 +279,22 @@ fn within(axis: Axis, size: u16, width: u16, height: u16) -> (u16, u16) {
     }
 }
 
+fn can_halve(area: frame::Area, pane: Pane, axis: Axis) -> bool {
+    let length = if axis == Axis::Across { area.width } else { area.height };
+    length >= 2 * frame::least_along(axis, &Node::Pane(pane)) + frame::RULE
+}
+
+/// Halved across its longer side as it looks, a cell being about twice as tall as it is wide, or across the other where
+/// only that leaves both halves their least.
+fn roomier_side(area: frame::Area, pane: Pane) -> Option<PaneDirection> {
+    let wide = area.width >= 2 * area.height;
+    match (can_halve(area, pane, Axis::Across), can_halve(area, pane, Axis::Down)) {
+        (true, down) if wide || !down => Some(PaneDirection::Right),
+        (_, true) => Some(PaneDirection::Down),
+        _ => None,
+    }
+}
+
 /// The pane split keeps the odd cell.
 fn halves(length: u16) -> (u16, u16) {
     let room = length.saturating_sub(frame::RULE);
@@ -353,9 +369,8 @@ impl Panes {
     pub fn split(&mut self, toward: PaneDirection, width: u16, height: u16) -> Result<Companion, Axis> {
         let axis = toward.axis();
         let room = frame::placed(&self.tree, width, height).into_iter().find(|(pane, _)| *pane == self.keys);
-        let along = |area: frame::Area| if axis == Axis::Across { area.width } else { area.height };
-        let needs = 2 * frame::least_along(axis, &Node::Pane(self.keys)) + frame::RULE;
-        if !frame::fits(&self.tree, width, height) || room.is_none_or(|(_, area)| along(area) < needs) {
+        let halves = room.is_some_and(|(_, area)| can_halve(area, self.keys, axis));
+        if !frame::fits(&self.tree, width, height) || !halves {
             return Err(axis);
         }
         let slot = std::iter::once(Slot::Launcher)
@@ -374,8 +389,8 @@ impl Panes {
         (self.keys, self.zoomed) = (Pane::Companion(new), false);
     }
 
-    /// Open beside the conversation. If the layout no longer fits, the frame temporarily shows the new pane alone.
-    pub fn open(&mut self, beside: Pane, companion: Companion, width: u16, height: u16) -> Option<Companion> {
+    /// If the layout no longer fits, the frame temporarily shows the new pane alone.
+    pub fn open(&mut self, companion: Companion, width: u16, height: u16) -> Option<Companion> {
         let with = Pane::Companion(companion);
         if self.shows(companion) {
             self.give(with);
@@ -385,9 +400,32 @@ impl Panes {
             self.replace(empty, companion);
             return Some(empty);
         }
-        self.tree.split(beside, PaneDirection::Right, with, width, height);
+        let (pane, toward) = self.gives_room(width, height);
+        self.tree.split(pane, toward, with, width, height);
         (self.keys, self.zoomed) = (with, false);
         None
+    }
+
+    /// The pane whose room a view opened shares, and the side of it the view takes: the pane that has the keys, or the
+    /// largest companion where that one is too small to share. The conversation gives up room only while nothing is to
+    /// its right, as T3 Code's panel takes room from it once however many views the panel holds.
+    fn gives_room(&self, width: u16, height: u16) -> (Pane, PaneDirection) {
+        let laid = frame::PaneLayout { panes: frame::placed(&self.tree, width, height), alone: false };
+        let first = match self.keys {
+            Pane::Thread => laid.beside(Pane::Thread, PaneDirection::Right).unwrap_or(Pane::Thread),
+            companion => companion,
+        };
+        if first == Pane::Thread {
+            return (Pane::Thread, PaneDirection::Right);
+        }
+        let companions = laid.panes.into_iter().filter(|(pane, _)| *pane != Pane::Thread);
+        let sides = companions.map(|(pane, area)| (pane, area, roomier_side(area, pane)));
+        let (pane, _, side) = sides
+            .max_by_key(|(pane, area, side)| {
+                (side.is_some(), *pane == first, u32::from(area.width) * u32::from(area.height))
+            })
+            .expect("a companion is open");
+        (pane, side.unwrap_or(PaneDirection::Right))
     }
 
     pub fn swap(&mut self, target: Pane) {

@@ -3680,12 +3680,10 @@ impl Screen {
     fn open_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
         self.controls.reset();
-        let mut beside = Pane::Thread;
         for companion in companions {
-            if let Some(replaced) = self.panes.open(beside, companion, middle, height) {
+            if let Some(replaced) = self.panes.open(companion, middle, height) {
                 self.release_companion(app, replaced);
             }
-            beside = Pane::Companion(companion);
         }
         self.reveal(app);
     }
