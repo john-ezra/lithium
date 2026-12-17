@@ -129,11 +129,6 @@ pub trait Dialog: Feature {
         false
     }
 
-    /// Whether it takes the whole screen, where the others take a panel over the page dimmed.
-    fn fills(&self) -> bool {
-        false
-    }
-
     /// Once it covers the page.
     fn shown(&mut self, _app: &App, _around: &mut dyn DialogSurroundings) {}
 

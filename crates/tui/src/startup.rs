@@ -116,7 +116,7 @@ fn ask() -> Result<Option<Startup>, Box<dyn std::error::Error>> {
         let choice = choice.clone();
         move |app: &App| {
             let (width, height) = app.size();
-            layer.fit(app, width, height, false);
+            layer.fit(app, width, height, dialog::Placement::Top);
             let theme = app.theme();
             body.clear();
             let said = "The background service keeps agents working when you close Lithium.";

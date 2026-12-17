@@ -130,10 +130,6 @@ impl Dialog for Large {
         true
     }
 
-    fn fills(&self) -> bool {
-        true
-    }
-
     fn shown(&mut self, app: &App, _: &mut dyn DialogSurroundings) {
         self.view.visible(true);
         self.draw(app);
