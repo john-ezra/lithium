@@ -1,5 +1,5 @@
 //! Each member follows its hub over a single encrypted subscription. An offline hub is retried independently
-//! of work links. Before the user migrates an older group, peers can still reconcile their last removals.
+//! of work links.
 
 use super::catalogue;
 use super::configuration::peers::{Packet, Selection};
@@ -29,7 +29,6 @@ const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
-    MigrateVia,
     Hub {
         operation: Box<super::hub::Operation>,
     },
@@ -155,7 +154,7 @@ impl Machines {
     /// Each exchange runs on its own, so that a member away holds up none. Every exchange under way ends with the
     /// future.
     pub(crate) fn keep_exchanging(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
-        self.exchange_with_all(true);
+        self.exchange_with_hub(true);
         let asked = lock(&self.exchanges.asked).take();
         let machines = self.clone();
         async move {
@@ -205,19 +204,34 @@ impl Machines {
     }
 
     /// Force an exchange with the hub, or only send what has changed.
-    pub(crate) fn exchange_with_all(&self, all: bool) {
-        self.ask_exchanges(|_| all);
+    pub(crate) fn exchange_with_hub(&self, force: bool) {
+        self.queue_exchange(|_| force);
     }
 
     pub(super) fn exchange_with(&self, key: &PublicKey, force: bool) {
-        self.ask_exchanges(|member| force && member == key);
+        self.queue_exchange(|hub| force && hub == key);
+    }
+
+    fn hub_address(&self) -> Option<(PublicKey, Vec<SocketAddr>)> {
+        let roster = self.roster().ok()?;
+        let hub = roster.hub()?;
+        let member = roster.of(&hub)?;
+        let addresses = member.entry.dialed_at();
+        (member.here.as_ref().is_some_and(|local| !local.off) && !addresses.is_empty()).then_some((hub, addresses))
+    }
+
+    fn queue_exchange(&self, force: impl FnOnce(&PublicKey) -> bool) {
+        let Some((key, addresses)) = self.hub_address() else { return };
+        if force(&key) || !self.exchanges.has_present(&key) {
+            let _ = self.exchanges.asks.send(Due { key, addresses, direct: None });
+        }
     }
 
     pub(crate) fn linear_changed(&self) {
         self.list.send(crate::thread::ListChange::LinearChanged);
         self.exchanges.revise();
         self.changed.send_replace(());
-        self.exchange_with_all(true);
+        self.exchange_with_hub(true);
     }
 
     // Membership must still hold when taking or copying the key, even for an exchange
@@ -261,13 +275,7 @@ impl Machines {
         let mut failures = 0usize;
         let mut connected_once = false;
         loop {
-            let current = || {
-                let roster = self.roster().ok()?;
-                let hub = roster.hub()?;
-                let at = roster.of(&hub).filter(|_| roster.enabled(hub))?.entry.dialed_at();
-                (!at.is_empty()).then_some((hub, at))
-            };
-            let Some((hub, addresses)) = current() else {
+            let Some((hub, addresses)) = self.hub_address() else {
                 if changed.changed().await.is_err() {
                     return;
                 }
@@ -313,14 +321,14 @@ impl Machines {
             loop {
                 tokio::select! {
                     _ = &mut following => {
-                        if current().is_some_and(|(key, _)| key == hub) {
+                        if self.hub_address().is_some_and(|(key, _)| key == hub) {
                             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                         }
                         break;
                     }
                     result = changed.changed() => {
                         if result.is_err() {return;}
-                        if current().as_ref().is_none_or(|(key, at)| *key != hub || at != &addresses) { break; }
+                        if self.hub_address().as_ref().is_none_or(|(key, at)| *key != hub || at != &addresses) { break; }
                     }
                 }
             }
@@ -362,19 +370,6 @@ impl Machines {
         let presence = standing.snapshot().unwrap_or_default();
         *sent = Some(presence.clone());
         Ok(Answer::Changed { revision: self.exchanges.present(), catalogue: *published.borrow(), presence })
-    }
-
-    fn ask_exchanges(&self, force: impl Fn(&PublicKey) -> bool) {
-        let Ok(roster) = self.roster() else { return };
-        let present = self.exchanges.present();
-        let given = lock(&self.exchanges.given).clone();
-        for (entry, local) in roster.members() {
-            let due = force(&entry.key) || given.get(&entry.key) != Some(&present);
-            let addresses = entry.dialed_at();
-            if due && !local.off && !addresses.is_empty() && roster.hub().is_none_or(|hub| hub == entry.key) {
-                let _ = self.exchanges.asks.send(Due { key: entry.key, addresses, direct: None });
-            }
-        }
     }
 
     pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
@@ -453,11 +448,7 @@ impl Machines {
         answer
     }
 
-    pub(super) async fn connect(
-        &self,
-        key: &PublicKey,
-        addresses: Vec<SocketAddr>,
-    ) -> Result<Connection, ExchangeFailure> {
+    async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
         let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
         for address in addresses {
             match tokio::time::timeout(LINKED_WITHIN, dial(GROUP, address, &own, key)).await {
@@ -621,12 +612,7 @@ impl Machines {
                 }
             }
             let answered = match request {
-                Some(Request::MigrateVia) => {
-                    return self.accept_migration(caller, Connection { stream, transport }).await;
-                }
-                Some(Request::Hub { operation }) => {
-                    Ok(Answer::Hub { result: self.hub_operation(caller, *operation).await })
-                }
+                Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
                 Some(Request::Observe { since }) => {
                     // Only one request can be outstanding. Detect a closed subscription even while idle.
                     let mut byte = [0u8];
@@ -692,13 +678,13 @@ impl Machines {
     }
 }
 
-pub(super) struct Connection {
-    pub(super) stream: TcpStream,
-    pub(super) transport: snow::TransportState,
+struct Connection {
+    stream: TcpStream,
+    transport: snow::TransportState,
 }
 
 impl Connection {
-    pub(super) async fn ask(&mut self, request: &Request) -> Result<Answer, ExchangeFailure> {
+    async fn ask(&mut self, request: &Request) -> Result<Answer, ExchangeFailure> {
         let asked = async {
             send(&mut self.stream, &mut self.transport, request).await?;
             receive::<Answer>(&mut self.stream, &mut self.transport).await

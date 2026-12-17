@@ -253,7 +253,7 @@ impl Daemon {
         let agents = Arc::new(agents);
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
-        machines.attach_projects(&projects, &git);
+        machines.attach_projects(&projects);
         let remembered = Remembered::open(&store, list.clone());
         let schedules = Schedules::open(store.schedules().to_owned())?;
         let syncing = Arc::default();

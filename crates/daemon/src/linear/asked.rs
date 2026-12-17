@@ -19,7 +19,7 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<Linea
     let changed = matches!(ask, LinearAsk::Connect { .. } | LinearAsk::Disconnect | LinearAsk::Bind { .. });
     let answered = match ask {
         LinearAsk::Sync => {
-            daemon.machines.exchange_with_all(true);
+            daemon.machines.exchange_with_hub(true);
             return (Ok(LinearAnswer::Syncing), At::default());
         }
         LinearAsk::Status => {

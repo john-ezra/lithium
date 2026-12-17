@@ -3,23 +3,20 @@
 //! came to know each machine.
 
 use super::noise::{PrivateKey, PublicKey};
-use super::roster::{Local, Roster};
+use super::roster::Roster;
 use lithium_protocol::machines::{MachineKind, ReachableBy};
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io;
-use std::net::SocketAddr;
 use std::path::Path;
 
 pub(super) const KEY: &str = "key";
 pub(super) const GROUP: &str = "group.json";
 pub(super) const REACHABLE: &str = "reachable.json";
-pub(super) const REACHES: &str = "reaches.json";
-pub(super) const ALLOWED: &str = "allowed.json";
 
 const VERSION: u32 = 1;
-// An earlier daemon would silently drop removal evidence on its next write.
+// Earlier daemons cannot preserve hub membership.
 const GROUP_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
@@ -84,15 +81,22 @@ pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
     crate::store::replace(&directory.join(KEY), &encode(&file))
 }
 
-/// Where none is kept yet, what the lists of an earlier Lithium make of it.
 pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
     let Some((version, text)) = read_text(directory, GROUP, "lithium-group")? else {
-        return read_before(directory);
+        return Ok(Roster::default());
     };
     if !matches!(version, VERSION | 2 | GROUP_VERSION) {
         return Err(unreadable(GROUP, format!("has unsupported group version {version}")));
     }
-    decode::<GroupFile>(&text).map(|file| file.roster).map_err(|error| unreadable(GROUP, format!("is {error}")))
+    let file = decode::<GroupFile>(&text).map_err(|error| unreadable(GROUP, format!("is {error}")))?;
+    // Standalone machines also save a roster, for example when a model is starred.
+    if file.roster.hub().is_none() && file.roster.members().next().is_some() {
+        return Err(unreadable(
+            GROUP,
+            "has members but no hub. Upgrade the group with Lithium Dev build 569 first.".into(),
+        ));
+    }
+    Ok(file.roster)
 }
 
 pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
@@ -164,50 +168,6 @@ pub(super) fn write_reachable(directory: &Path, own: Own) -> io::Result<()> {
     let format = "lithium-reachable".to_owned();
     let file = ReachableFile { format, version: REACHABLE_VERSION, kind: own.kind, by: own.by };
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
-}
-
-/// Read only from `reaches.json`, which a Lithium from before the group kept.
-#[derive(Deserialize)]
-struct Reached {
-    name: String,
-    addresses: Vec<SocketAddr>,
-    key: PublicKey,
-    #[serde(default)]
-    off: bool,
-}
-
-/// Read only from `allowed.json`, which a Lithium from before the group kept.
-#[derive(Deserialize)]
-struct Allowed {
-    name: String,
-    key: PublicKey,
-    #[serde(default)]
-    last_connected: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ListFile<T> {
-    machines: Vec<T>,
-}
-
-/// A name two machines had, one in each list, is taken by the one reached. Neither list is changed.
-fn read_before(directory: &Path) -> io::Result<Roster> {
-    let reached =
-        read::<ListFile<Reached>>(directory, REACHES, "lithium-reaches")?.map_or_else(Vec::new, |file| file.machines);
-    let mut allowed =
-        read::<ListFile<Allowed>>(directory, ALLOWED, "lithium-allowed")?.map_or_else(Vec::new, |file| file.machines);
-    let mut roster = super::roster::Roster::default();
-    for reached in reached {
-        let also = allowed.iter().position(|allowed| allowed.key == reached.key).map(|at| allowed.remove(at));
-        let last_connected = also.and_then(|allowed| allowed.last_connected);
-        let local = Local { name: reached.name, off: reached.off, last_connected };
-        roster.keep_before(reached.key, reached.addresses, local);
-    }
-    for allowed in allowed {
-        let local = Local { name: allowed.name, off: false, last_connected: allowed.last_connected };
-        roster.keep_before(allowed.key, Vec::new(), local);
-    }
-    Ok(roster)
 }
 
 pub(super) fn hex(bytes: &[u8; 32]) -> String {

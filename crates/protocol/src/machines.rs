@@ -2,7 +2,7 @@
 //! version as it is. A local client chooses it with its first line, a [`ConnectionHello`]. A connection that came over
 //! a link speaks only the thread protocol, so that no link is made from the far end of another.
 //!
-//! Membership runs both ways: every member reaches and allows every other, on the word of the member that added it.
+//! The hub admits each member. Members can then connect directly to one another.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off is kept by this daemon alone and copied to no other
 //! machine. A machine's [`MachineKind`] is its own to write, and every member is told it with the group.
@@ -117,22 +117,9 @@ pub enum ConnectionHello {
 pub enum HubAction {
     Status,
     Create,
-    /// A confirmation names the exact configuration that was reviewed.
-    Migrate {
-        confirm: Option<String>,
-    },
-    MigrateVia {
-        name: String,
-    },
-    Move {
-        name: String,
-    },
+    Move { name: String },
     Recover,
-    Rejoin {
-        name: String,
-        address: SocketAddr,
-        code: PairingCode,
-    },
+    Rejoin { name: String, address: SocketAddr, code: PairingCode },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,8 +178,7 @@ pub enum MachinesRequest {
     /// As this machine's Tailscale lists them, contacting none of them. Answered with [`MachinesAnswer::Tailnet`], or
     /// with [`MachinesAnswer::Refused`] where Tailscale cannot be asked.
     Tailnet,
-    /// Answered as [`MachinesRequest::Tailnet`] is. Also begins, answered by nothing, an exchange of rosters with every
-    /// member that can be dialed and is switched on, one attempt each.
+    /// Starts a repository refresh and requests an exchange with the hub. Answered as [`MachinesRequest::Tailnet`] is.
     Refresh,
     /// `device` is a name or address [`MachinesRequest::Tailnet`] lists. `port` defaults to [`SHARED_PORT`], and `name`
     /// to Tailscale's name for the device. A member already kept keeps its name, at the new address. Answered with

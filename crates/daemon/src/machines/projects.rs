@@ -25,18 +25,13 @@ struct Definition {
     repository: Option<String>,
     folders: Vec<Checkout>,
     preferred: Option<Checkout>,
-    // Only the original owner can supply pending edits. A pre-upgrade checkout can report
-    // before the machine that actually held the settings.
+    // Only the original owner can supply pending edits. A checkout can report
+    // before the machine that holds the settings.
     accepting_initial_settings: bool,
     settings: ProjectSettings,
 }
 
 impl Definitions {
-    pub(super) fn preferred(&self, owner: PublicKey, project: ProjectId) -> Option<PublicKey> {
-        let place = Checkout { owner, project };
-        self.0.iter().find(|d| d.folders.contains(&place))?.preferred.map(|at| at.owner)
-    }
-
     pub(super) fn forget(&mut self, owner: PublicKey) {
         self.retain(|at| at.owner != owner);
     }
@@ -124,8 +119,8 @@ impl Definition {
 }
 
 impl Machines {
-    pub(crate) fn attach_projects(&self, projects: &Arc<Projects>, git: &crate::Git) {
-        let _ = self.project_view.set((Arc::downgrade(projects), git.clone()));
+    pub(crate) fn attach_projects(&self, projects: &Arc<Projects>) {
+        let _ = self.project_view.set(Arc::downgrade(projects));
         if let Ok(roster) = self.roster() {
             self.apply_projects(&roster);
         }
@@ -133,7 +128,7 @@ impl Machines {
 
     // Called under the roster write lock, so use the already persisted key without acquiring it again.
     pub(super) fn apply_projects(&self, roster: &Roster) {
-        let Some(projects) = self.project_view.get().and_then(|(projects, _)| projects.upgrade()) else { return };
+        let Some(projects) = self.project_view.get().and_then(std::sync::Weak::upgrade) else { return };
         let mut shared = std::collections::BTreeMap::new();
         if let Some(authority) = &roster.authority {
             let Ok(Some(key)) = files::read_key(&self.directory) else { return };

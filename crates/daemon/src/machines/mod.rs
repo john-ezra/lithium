@@ -8,7 +8,6 @@ mod files;
 mod hub;
 mod kind;
 mod link;
-mod migration;
 mod noise;
 mod pairing;
 mod personal_skills;
@@ -22,7 +21,6 @@ mod succession;
 mod tailnet;
 #[cfg(test)]
 mod tests;
-mod upgrade;
 
 pub(crate) use files::Own;
 pub(crate) use kind::{NoAgentWork, agent_work};
@@ -70,7 +68,7 @@ pub(crate) struct Machines {
     // Keep the launch link before an upgrade moves it away from the running binary.
     launcher: Result<PathBuf, String>,
     updates: release::Updates,
-    project_view: std::sync::OnceLock<(std::sync::Weak<crate::projects::Projects>, crate::Git)>,
+    project_view: std::sync::OnceLock<std::sync::Weak<crate::projects::Projects>>,
     list: ListSender,
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
@@ -89,7 +87,6 @@ pub(crate) struct Machines {
     changed: watch::Sender<()>,
     reachable: reachable::ReachableSetting,
     exchanges: Exchanges,
-    migrations: migration::Migrations,
     lifecycle: tokio::sync::Mutex<()>,
     dialed: link::Failures,
     answered: link::Failures,
@@ -168,7 +165,6 @@ impl Machines {
             changed: watch::channel(()).0,
             reachable: reachable::ReachableSetting::load(store.machines()),
             exchanges: Exchanges::default(),
-            migrations: migration::Migrations::default(),
             lifecycle: tokio::sync::Mutex::new(()),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
@@ -238,7 +234,7 @@ impl Machines {
             MachinesRequest::Tailnet => self.tailnet().await,
             MachinesRequest::Refresh => {
                 self.refresh_repositories(None);
-                self.exchange_with_all(true);
+                self.exchange_with_hub(true);
                 self.tailnet().await
             }
             MachinesRequest::PairTailnet { device, name, port } => {
@@ -392,7 +388,7 @@ impl Machines {
             member_names: roster.member_names(own),
             hub: roster.hub_name(own),
             is_hub: own.is_some() && roster.hub() == own,
-            can_create_group: roster.hub().is_none() && members.is_empty(),
+            can_create_group: roster.hub().is_none(),
             presets: roster
                 .authority
                 .as_ref()
@@ -409,16 +405,7 @@ impl Machines {
     async fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
         let roster = self.roster()?;
         let key = roster.member(name).ok_or(NOT_A_MEMBER)?.0.key;
-        if roster.hub().is_none() {
-            self.change(|roster| {
-                if roster.hub().is_some() {
-                    return Err("The group changed. Retry removal.".into());
-                }
-                roster.remove(key)
-            })?;
-        } else {
-            self.administer(hub::Change::Remove { key }).await?;
-        }
+        self.administer(hub::Change::Remove { key }).await?;
         Ok(MachinesAnswer::Done)
     }
 
@@ -455,7 +442,6 @@ impl Machines {
             let before = self.roster()?;
             let mut roster = before.clone();
             let value = change(&mut roster)?;
-            roster.mark_removals()?;
             self.say_own(&mut roster)?;
             if let Some(hub) = roster.hub()
                 && before.hub() == Some(hub)
@@ -499,7 +485,7 @@ impl Machines {
             self.changed.send_replace(());
         }
         if revised {
-            self.exchange_with_all(false);
+            self.exchange_with_hub(false);
         }
         Ok(rewritten)
     }

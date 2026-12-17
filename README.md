@@ -117,8 +117,6 @@ When an agent asks a question or needs approval, keep typing. Press `Tab` to rev
 
 ## Connect your machines
 
-If you paired machines before Lithium had a hub, [upgrade them together](docs/TECHNICAL.md#upgrading-a-group-without-a-hub).
-
 For a new group, choose a machine that usually stays on as the **hub**. It shares the list of machines, projects and thread titles. If it goes offline, you can still open threads and delegate work on reachable machines.
 
 Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Environments**. For the installer example above, choose these [roles](docs/TECHNICAL.md#what-a-machine-is-for).

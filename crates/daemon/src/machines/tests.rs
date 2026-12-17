@@ -207,31 +207,6 @@ async fn a_code_makes_two_daemons_one_group_and_each_lists_the_other_as_kept() {
 }
 
 #[tokio::test]
-async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_and_switches_kept() {
-    let daemon = Daemon::new();
-    let directory = &daemon.machines.directory;
-    let (mini, desk, laptop) = ("07".repeat(32), "08".repeat(32), "09".repeat(32));
-    let reaches = format!(
-        r#"{{"format":"lithium-reaches","version":1,"machines":[{{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"{mini}","off":true,"agent_link":false}},{{"name":"hs420","addresses":["192.0.2.8:7300"],"key":"{desk}"}}]}}"#
-    );
-    let allowed = format!(
-        r#"{{"format":"lithium-allowed","version":1,"machines":[{{"name":"Desk","key":"{desk}","access":"full_control","last_connected":1764540000}},{{"name":"Framework","key":"{laptop}","access":"full_control"}}]}}"#
-    );
-    std::fs::write(directory.join(files::REACHES), &reaches).unwrap();
-    std::fs::write(directory.join(files::ALLOWED), &allowed).unwrap();
-
-    let members = daemon.list().await;
-
-    let at = |address: &str| address.parse::<SocketAddr>().unwrap();
-    let mini = Member { other_links: None, off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
-    let desk =
-        Member { other_links: None, last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
-    assert_eq!(members, [mini, desk, Member { other_links: None, ..member("Framework", &[]) }]);
-    let read = |name| std::fs::read_to_string(directory.join(name)).unwrap();
-    assert_eq!((read(files::REACHES), read(files::ALLOWED)), (reaches, allowed));
-}
-
-#[tokio::test]
 async fn a_wrong_a_used_and_an_expired_code_each_pair_nothing() {
     let (target, _caller, address) = paired().await;
     let other = Daemon::new();
@@ -271,6 +246,21 @@ async fn removing_a_machine_takes_it_out_of_the_group() {
     assert_eq!(caller.list().await, []);
     assert_eq!(target.list().await, []);
     assert!(matches!(target.ask(forget("Framework")).await, MachinesAnswer::Refused { .. }));
+}
+
+#[tokio::test]
+async fn a_machine_paired_again_ignores_its_previous_removal_notice() {
+    let (hub, laptop, address) = paired().await;
+    let member_key = laptop.machines.key().unwrap().public();
+    let hub_key = hub.machines.key().unwrap().public();
+    assert_eq!(hub.ask(MachinesRequest::Forget { name: "Framework".into() }).await, MachinesAnswer::Done);
+    let notice = hub.machines.roster().unwrap().told_to(&member_key);
+    laptop.machines.take(hub_key, notice.clone()).unwrap();
+
+    let code = hub.allow("Framework").await;
+    assert_eq!(laptop.pair("Mac mini", address, &code).await, MachinesAnswer::Done);
+    laptop.machines.take(hub_key, notice).unwrap();
+    assert_eq!(laptop.list().await, [member("Mac mini", &[address])]);
 }
 
 #[tokio::test]

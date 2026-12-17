@@ -1,7 +1,6 @@
 use super::hub::Change;
-use super::{Machines, MachinesAnswer, NOT_A_MEMBER, PublicKey, Roster, files, said};
-pub(super) use lithium_protocol::preferences::Values;
-use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile};
+use super::{Machines, MachinesAnswer, NOT_A_MEMBER, PublicKey, Roster};
+use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, Values};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -23,35 +22,6 @@ pub(super) struct Report {
 }
 
 impl Preferences {
-    pub(super) fn migrate(hub: PublicKey, values: BTreeMap<PublicKey, Values>) -> Result<Self, String> {
-        let defaults = *values.get(&hub).ok_or("Missing the hub's preferences")?;
-        let mut preferences = Self { defaults, ..Self::default() };
-        for (member, local) in values {
-            preferences.import(member, local)?;
-        }
-        Ok(preferences)
-    }
-
-    pub(super) fn import(&mut self, member: PublicKey, mut local: Values) -> Result<(), String> {
-        for key in Preference::ALL {
-            if local.get(key) == self.defaults.get(key) {
-                local.set(key, None)?;
-            }
-        }
-        self.reported.insert(member, Report { overrides: local, ..Report::default() });
-        Ok(())
-    }
-
-    pub(super) fn preview(&self, key: PublicKey) -> String {
-        let profile = self.profile(key, self.reported.get(&key).copied().unwrap_or_default());
-        let values = profile.effective();
-        Preference::ALL
-            .into_iter()
-            .filter_map(|key| Some(format!("{} {} ({})", key.name(), values.get(key)?, profile.source(key))))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
     pub(super) fn forget(&mut self, key: PublicKey) {
         self.reported.remove(&key);
         self.assigned.remove(&key);
@@ -164,12 +134,7 @@ impl Roster {
 }
 
 impl Machines {
-    pub(super) fn local_preferences(&self) -> Result<Values, String> {
-        if let Some(key) = files::read_key(&self.directory).map_err(said)?.map(|key| key.public())
-            && let Some(profile) = self.roster()?.preference_profile(key, key)
-        {
-            return Ok(profile.effective());
-        }
+    pub(super) fn initial_preferences(&self) -> Result<Preferences, String> {
         // Deserialize only the three display flags. Pane contents and recent paths stay here.
         let state = self.directory.parent().expect("machines is inside userdata");
         let mut values = match std::fs::read(state.join("interface.json")) {
@@ -182,7 +147,7 @@ impl Machines {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err("Cannot read the tool call preference".into()),
         }
-        Ok(values.over(Values::initial()))
+        Ok(Preferences { defaults: values.over(Values::initial()), ..Preferences::default() })
     }
 
     pub(super) async fn preferences(

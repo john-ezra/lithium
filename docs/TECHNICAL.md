@@ -91,8 +91,6 @@ Each line of the mise settings in the README's steps answers to something:
 
 ### Upgrading
 
-If your machines were paired before Lithium had a hub, [upgrade the group together](#upgrading-a-group-without-a-hub).
-
 Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
 **Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
@@ -108,16 +106,6 @@ Run `lithium update` to fetch a newer build on the selected channel through the 
 Keep linked machines on compatible builds. A change to the protocol interrupts connections until the other machines are updated too: an interface speaks only to a daemon of its own protocol. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
 After installing, `lithium update` offers to restart a managed daemon. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
-
-#### Upgrading a group without a hub
-
-1. [Update](#upgrading) the daemon and interface on every machine you want to keep together. An upgrade alone leaves the group unchanged. Choose one machine that [accepts connections](#how-a-machine-can-be-reached) as the hub. Check that `lithium pair --list` shows the same group everywhere. Keep each member online and switched on for the migration.
-2. On any controller that can only make outgoing connections, run `lithium pair --migrate-via <name>`. Use the controller's name for the chosen hub. This gives you five minutes to review and apply the migration without enabling a listener on the controller. Repeat the command if the connection expires.
-3. On the chosen hub, run `lithium pair --migrate`. Review every member's settings. The hub's [display preferences](#shared-preferences) become the group defaults. Differences on other machines become local overrides.
-4. Check the preferred machine for each project. Its previous home becomes preferred. If several machines kept the same repository as a project, the preview shows which home supplies the name, defaults and actions. Lithium uses the hub if it was a home, otherwise the first home listed. Each machine keeps its previous settings in `projects.json`.
-5. Run the `lithium pair --migrate <review>` command printed at the end to apply the review. If the settings change or the migration stops partway through, repeat the review on the same hub.
-
-Machine keys, local permissions, folders and thread histories stay in place. Lithium reads versions 1 and 2 of `group.json`. Groups with a hub use version 3, which older daemons cannot read.
 
 #### Reopening after an update
 
@@ -589,7 +577,7 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-You can work on one machine without a group. To create a group, choose a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group** in **Settings > Environments** there. You can also run `lithium pair --create-group`. It becomes the **hub**, regardless of [kind](#what-a-machine-is-for). If you pair two machines that have no group yet, the one accepting the connection becomes the hub. For machines paired on an older version, [review the migration](#upgrading-a-group-without-a-hub) instead.
+You can work on one machine without a group. To create a group, choose a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group** in **Settings > Environments** there. You can also run `lithium pair --create-group`. It becomes the **hub**, regardless of [kind](#what-a-machine-is-for). If you pair two machines that have no group yet, the one accepting the connection becomes the hub.
 
 The hub publishes membership, [preferences](#shared-preferences) and [projects](#where-a-project-lives). Check the current hub in **Settings > Environments** or with `lithium pair --hub`. A new machine can join through any listening member that can reach the hub. The hub must confirm each addition or removal.
 
@@ -598,8 +586,6 @@ If the hub goes offline, members keep their last confirmed group. You can start 
 ```
 lithium pair --hub
 lithium pair --create-group
-lithium pair --migrate [<review>]
-lithium pair --migrate-via <name>
 lithium pair --move-hub <name>
 lithium pair --recover-hub --confirm
 lithium pair --join-replacement <name> <pairing-link>

@@ -8,7 +8,7 @@ impl Machines {
             self.exchanges.revise();
         }
         self.changed.send_replace(());
-        self.exchange_with_all(true);
+        self.exchange_with_hub(true);
     }
 
     pub(in crate::machines) fn library_disconnected(&self, peer: PublicKey) {

@@ -6,7 +6,6 @@ use super::noise::PublicKey;
 use super::roster::{MemberName, Shared};
 use super::{Machines, named, said};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 
@@ -36,9 +35,6 @@ impl Machines {
         let Partner { key, naming, at, device } = peer;
         let own = self.key()?.public();
         let prior = self.roster()?;
-        if prior.hub().is_none() && prior.members().next().is_some() && !replace {
-            return Err("Migrate the group before pairing.".into());
-        }
         let name = prior.pairing_name(key, naming)?;
         let group = if replace { None } else { prior.group_id() };
         let offer = Offer { group, name: name.clone(), address: at };
@@ -59,14 +55,9 @@ impl Machines {
         };
         if host {
             if group.is_none() || (prior.hub() == Some(own) && prior.of(&own).is_none()) {
-                let preferences =
-                    super::preferences::Preferences::migrate(own, BTreeMap::from([(own, self.local_preferences()?)]))?;
                 self.change(|roster| {
                     if roster.hub().is_none() {
-                        if roster.members().next().is_some() {
-                            return Err("Migrate the group first.".into());
-                        }
-                        roster.authority = Some(self.new_group(own, preferences)?);
+                        roster.authority = Some(self.new_group(own)?);
                     }
                     roster.identify_self(own, &other.name);
                     if let Some(address) = other.address {
@@ -111,7 +102,7 @@ impl Machines {
             });
             send(stream, transport, &result.as_ref().map(|_| ()).map_err(Clone::clone)).await.map_err(said)?;
             if result.is_ok() {
-                self.exchange_with_all(true);
+                self.exchange_with_hub(true);
             }
             result
         }

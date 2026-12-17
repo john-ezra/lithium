@@ -27,8 +27,6 @@ Append --kind <kind> when pairing to set this machine's role first.
 Manage the group:
   --hub                        Show the current hub
   --create-group               Create a group with this machine as hub
-  --migrate [review]           Review an upgrade here, or apply the review
-  --migrate-via <hub>          Connect for migration without listening
   --move-hub <name>            Transfer authority, or resume the move
   --recover-hub --confirm      Replace a lost group from this machine
   --join-replacement <name> <link>
@@ -253,9 +251,6 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
     match *args {
         ["--hub"] => Ok(PairCommand::Hub(HubAction::Status)),
         ["--create-group"] => Ok(PairCommand::Hub(HubAction::Create)),
-        ["--migrate"] => Ok(PairCommand::Hub(HubAction::Migrate { confirm: None })),
-        ["--migrate", review] => Ok(PairCommand::Hub(HubAction::Migrate { confirm: Some(review.into()) })),
-        ["--migrate-via", name] => Ok(PairCommand::Hub(HubAction::MigrateVia { name: name.into() })),
         ["--move-hub", name] => Ok(PairCommand::Hub(HubAction::Move { name: name.into() })),
         ["--recover-hub", "--confirm"] => Ok(PairCommand::Hub(HubAction::Recover)),
         ["--join-replacement", name, link] => {
@@ -293,7 +288,7 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
         }
         [] => Err("choose a pairing action".to_owned()),
-        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on" | "--migrate-via")] => {
+        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on")] => {
             Err(format!("{action} requires a name. Try 'lithium pair {action} <name>'."))
         }
         ["--revoke"] => Err("--revoke requires a code number from 'lithium pair --list'".to_owned()),

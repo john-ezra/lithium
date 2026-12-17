@@ -5,17 +5,14 @@ use super::noise::{PublicKey, random_id};
 use super::preferences::Preferences;
 use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
-use super::upgrade::Inspection;
 use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
 use lithium_protocol::machines::{HubAction, MachinesAnswer};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub(super) const UNAVAILABLE: &str =
     "The hub is unavailable. Work can continue. Retry this change when the hub returns.";
-pub(super) const MIGRATE: &str = "Upgrade the machines together, then run lithium pair --migrate on the chosen hub.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Authority {
@@ -39,8 +36,6 @@ pub(super) enum Change {
 pub(super) enum Operation {
     Change { group: [u8; 16], change: Change },
     Locate { group: [u8; 16] },
-    Inspect,
-    Migrate { roster: Box<Shared>, reviewed: [u8; 32] },
     Prepare { roster: Box<Shared> },
     Transfer { roster: Box<Shared> },
 }
@@ -48,7 +43,6 @@ pub(super) enum Operation {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Outcome {
     Applied(Box<Shared>),
-    Inspected(Box<Inspection>),
     Prepared([u8; 32]),
     Ready,
 }
@@ -67,7 +61,6 @@ impl Roster {
             Some(key) => {
                 self.of(&key).and_then(|m| m.here.as_ref()).map_or_else(|| "Unavailable".into(), |l| l.name.clone())
             }
-            None if self.members().next().is_some() => MIGRATE.into(),
             None => "Local only".into(),
         }
     }
@@ -140,14 +133,14 @@ impl Machines {
         Ok(())
     }
 
-    pub(super) fn new_group(&self, own: PublicKey, preferences: Preferences) -> Result<Authority, String> {
+    pub(super) fn new_group(&self, own: PublicKey) -> Result<Authority, String> {
         let group = random_id().map_err(said)?;
         Ok(Authority {
             group,
             succession: self.succession(&group)?,
             hub: own,
             revision: 1,
-            preferences,
+            preferences: self.initial_preferences()?,
             projects: Definitions::default(),
         })
     }
@@ -166,21 +159,15 @@ impl Machines {
             HubAction::Create => {
                 self.require_listener()?;
                 let own = self.key()?.public();
-                let preferences = Preferences::migrate(own, BTreeMap::from([(own, self.local_preferences()?)]))?;
                 self.change(|roster| {
                     if roster.hub().is_some() {
                         return Err("This machine already belongs to a group.".into());
                     }
-                    if roster.members().next().is_some() {
-                        return Err(MIGRATE.into());
-                    }
-                    roster.authority = Some(self.new_group(own, preferences)?);
+                    roster.authority = Some(self.new_group(own)?);
                     Ok(())
                 })?;
                 "Created a group with this machine as hub.".into()
             }
-            HubAction::Migrate { confirm } => self.migrate(confirm).await?,
-            HubAction::MigrateVia { name } => self.migrate_via(&name).await?,
             HubAction::Move { name } => self.move_hub(&name).await?,
             HubAction::Recover => {
                 self.require_listener()?;
@@ -213,8 +200,7 @@ impl Machines {
     pub(super) async fn administer(&self, change: Change) -> Result<Roster, String> {
         let own = self.key()?.public();
         let roster = self.roster()?;
-        let hub = roster.hub().ok_or(MIGRATE)?;
-        let group = roster.group_id().ok_or(MIGRATE)?;
+        let &Authority { hub, group, .. } = roster.authority.as_ref().ok_or("Create or join a group first.")?;
         if hub == own {
             return self.commit_change(own, group, change);
         }
@@ -264,7 +250,7 @@ impl Machines {
         Ok(taken.roster)
     }
 
-    pub(super) async fn hub_operation(&self, caller: PublicKey, operation: Operation) -> Result<Outcome, String> {
+    pub(super) fn hub_operation(&self, caller: PublicKey, operation: Operation) -> Result<Outcome, String> {
         let own = self.key()?.public();
         let roster = self.roster()?;
         if !roster.enabled(caller) {
@@ -281,33 +267,6 @@ impl Machines {
                 }
                 Ok(Outcome::Applied(Box::new(roster.told_to(&caller))))
             }
-            Operation::Inspect => {
-                if roster.hub().is_some() && roster.hub() != Some(caller) {
-                    return Err("Another hub is already configured.".into());
-                }
-                Ok(Outcome::Inspected(Box::new(self.inspect(&roster, own).await?)))
-            }
-            Operation::Migrate { roster: shared, reviewed } => {
-                let inspection = self.inspect(&roster, own).await?;
-                if inspection.digest() != reviewed {
-                    return Err("Configuration changed. Review the migration again.".into());
-                }
-                self.change(|current| {
-                    if !current.enabled(caller)
-                        || shared.authority.as_ref().is_none_or(|a| a.hub != caller)
-                        || current.authority.is_some()
-                        || current.membership(own) != inspection.membership
-                    {
-                        return Err("This machine belongs to a different group.".into());
-                    }
-                    current.install(*shared, own)?;
-                    if current.membership(own) != inspection.membership {
-                        return Err("Membership changed. Review the migration again.".into());
-                    }
-                    Ok(())
-                })?;
-                Ok(Outcome::Ready)
-            }
             Operation::Prepare { roster: shared } => {
                 self.require_listener()?;
                 if roster.hub() != Some(caller)
@@ -321,7 +280,7 @@ impl Machines {
                     return Err("Refresh the group and retry the transfer.".into());
                 }
                 received.require_transfer_members()?;
-                Ok(Outcome::Prepared(self.verifier(&received.group_id().ok_or(MIGRATE)?)?))
+                Ok(Outcome::Prepared(self.verifier(&received.group_id().ok_or("Missing group information.")?)?))
             }
             Operation::Transfer { roster: shared } => {
                 if shared.authority.as_ref().is_none_or(|a| a.hub != own || Some(a.group) != roster.group_id()) {
@@ -345,14 +304,9 @@ impl Machines {
         addresses: Vec<SocketAddr>,
         operation: Operation,
     ) -> Result<Outcome, String> {
-        let migration = operation.for_migration();
-        if migration && let Some(route) = self.migrations.route(key) {
-            return route.ask(operation).await;
-        }
         let request = Request::Hub { operation: Box::new(operation) };
         match self.ask_direct(&key, addresses, &request).await {
             Ok(Answer::Hub { result }) => result,
-            _ if migration => Err(super::migration::UNREACHABLE.into()),
             _ => Err("Machine unavailable. Update and connect it before continuing.".into()),
         }
     }
@@ -402,7 +356,7 @@ impl Machines {
                 if roster.moving != Some(next) || roster.hub() != Some(own) || !roster.enabled(next) {
                     return Err("The transfer changed. Resume it.".into());
                 }
-                let authority = roster.authority.as_mut().ok_or(MIGRATE)?;
+                let authority = roster.authority.as_mut().ok_or("The group changed during transfer.")?;
                 self.retire(authority, next, verifier)
             })?;
         }
