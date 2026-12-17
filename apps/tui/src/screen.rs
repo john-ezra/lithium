@@ -9,7 +9,7 @@ mod reopen;
 mod workspace;
 
 use crate::agents::{self, Agent, Lineage};
-use crate::asked::{Instance, PendingRequest};
+use crate::asked::{Asked, Instance, PendingRequest};
 use crate::attach::{self, PasteOutcome};
 use crate::child::ChildPane;
 use crate::chooser::ChooserSubject;
@@ -256,7 +256,7 @@ pub fn build(
             host_status: crate::program_status::Host::default(),
             visibility,
             keys,
-            asked: HashMap::new(),
+            asked: Asked::default(),
             handoffs: HashMap::new(),
             queued: Vec::new(),
             removal_asked: false,
@@ -558,14 +558,6 @@ fn after_pause(
     }
 }
 
-/// Of a response that reached no feature, which a feature that waits on a command's answers hears and one that no
-/// longer does stops hearing.
-fn unheard(ticket: Ticket) {
-    if cfg!(debug_assertions) {
-        panic!("nothing hears the answer under {ticket:?}");
-    }
-}
-
 /// Which of a feature's kind answers: where the keys are, or what the page itself shows.
 #[derive(Clone, Copy)]
 enum Seat {
@@ -658,7 +650,7 @@ struct Screen {
     visibility: visibility::StoredVisibility,
     keys: Rc<RefCell<Keys>>,
     /// What was asked of a daemon and awaits its answer, by the ticket the answer comes back under.
-    asked: HashMap<Ticket, PendingRequest>,
+    asked: Asked,
     handoffs: HashMap<ThreadAt, SendId>,
     /// What the dialog lent out asked of the screen, carried out once it is given back.
     queued: Vec<Ask>,
@@ -735,7 +727,7 @@ impl Screen {
     /// rewind, or deletion of a side chat. What the answer changed of the library's copy every view has drawn already.
     fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
         let machine = ticket.machine();
-        let by = match self.asked.remove(&ticket) {
+        let by = match self.asked.answered(ticket) {
             Some(PendingRequest::Heard { by, .. }) => by,
             Some(PendingRequest::Thread(id)) => {
                 match response {
@@ -756,11 +748,16 @@ impl Screen {
             Some(PendingRequest::Delete(id)) => {
                 return self.side_chat_deleted(app, ThreadAt::new(machine, id), response);
             }
-            None => return unheard(ticket),
+            None => return,
         };
         if !self.heard_by(app, &by, ticket, machine, feature::Answer::Response(response)) {
-            self.daemons.stop_reading(ticket);
+            self.stop_hearing(ticket);
         }
+    }
+
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.asked.cancel(ticket);
+        self.daemons.stop_reading(ticket);
     }
 
     fn side_chat_deleted(&mut self, app: &App, id: ThreadAt, response: Response) {
@@ -820,7 +817,7 @@ impl Screen {
     /// Whether the thread is being opened, asked now or before.
     fn open_thread(&mut self, id: ThreadAt) -> bool {
         let Some(ticket) = self.daemons.open(id) else { return false };
-        self.asked.insert(ticket, PendingRequest::Thread(id.id));
+        self.asked.expect(ticket, PendingRequest::Thread(id.id));
         true
     }
 
@@ -1712,7 +1709,7 @@ impl Screen {
                     self.marks.panes(app);
                 }
                 Ask::Hear(ticket, machine) => {
-                    self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
+                    self.asked.expect(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
                 }
                 Ask::Run(command) if matches!(from, Instance::Dialog(DialogKind::Search)) => {
                     self.run_searched(app, command);
@@ -1816,10 +1813,7 @@ impl Screen {
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
                 Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
-                Ask::StopHearing(ticket) => {
-                    self.asked.remove(&ticket);
-                    self.daemons.stop_reading(ticket);
-                }
+                Ask::StopHearing(ticket) => self.stop_hearing(ticket),
             }
         }
         if self.page.unmarked_changed(&self.model()) {
@@ -2972,7 +2966,7 @@ impl Screen {
     fn ask_to_delete(&mut self, id: ThreadAt) -> bool {
         let asked = self.up(id.machine).then(|| self.daemons.delete_thread(id, false).ok()).flatten();
         let Some(ticket) = asked else { return false };
-        self.asked.insert(ticket, PendingRequest::Delete(id.id));
+        self.asked.expect(ticket, PendingRequest::Delete(id.id));
         true
     }
 
@@ -3801,21 +3795,10 @@ impl Screen {
         if start_given_back {
             self.start_refused(app, GAVE_UP.to_owned());
         }
-        // A request's answers end with the link, as an asking's does, so each feature that asked either hears so.
-        let mut lost: Vec<(Ticket, Instance)> = (self.asked.iter())
-            .filter_map(|(ticket, asked)| match asked {
-                PendingRequest::Heard { by, from } if *from == Some(machine) => Some((*ticket, by.clone())),
-                _ => None,
-            })
-            .collect();
-        lost.sort_by_key(|(ticket, _)| *ticket);
-        for (ticket, by) in lost {
-            self.asked.remove(&ticket);
+        for (ticket, by) in self.asked.disconnected(machine) {
             self.heard_by(app, &by, ticket, machine, feature::Answer::Dropped);
         }
-        let unanswered: Vec<PendingRequest> =
-            unanswered.into_iter().filter_map(|ticket| self.asked.remove(&ticket)).collect();
-        for asked in unanswered {
+        for asked in self.asked.unanswered(unanswered) {
             match asked {
                 PendingRequest::Thread(_) => self.refused(app, machine, asked, DROPPED),
                 // Whether or not it was done, the words are not lost.
@@ -4203,7 +4186,7 @@ impl DialogSurroundings for Screen {
             return;
         }
         if let Some(ticket) = self.daemons.rewind(id, message, files) {
-            self.asked.insert(ticket, PendingRequest::Rewind { thread: id.id, prompt });
+            self.asked.expect(ticket, PendingRequest::Rewind { thread: id.id, prompt });
         }
     }
 }
