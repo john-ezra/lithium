@@ -1,4 +1,5 @@
 use crate::click::{Clicks, PointerAction, RowClick};
+use crate::conversation;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Ask, Context, Feature, Model};
@@ -8,7 +9,9 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::panes::Companion;
 use crate::window::Window;
-use lithium_client::machine::ThreadAt;
+use lithium_client::data::{Task, Thread, ThreadId, ThreadState};
+use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
+use lithium_client::thread_list::ThreadList;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -32,6 +35,37 @@ pub struct Agent {
 }
 
 impl Agent {
+    fn child(task: &Task, reached: &ChildLocator, listed: &ThreadList, now_ms: u64) -> Self {
+        let at = reached.of(task);
+        let child = at.and_then(|at| listed.threads.get(&at));
+        let current = at.is_some_and(|at| listed.activity_current(at.machine));
+        let terminal = child.and_then(|c| c.activity.terminals.first()).copied();
+        let active = child.is_some_and(|c| crate::list::runs(c.state) || c.commands_running > 0)
+            || terminal.is_some_and(|t| t.working() || t.blocked());
+        let runs = task.ended.is_none();
+        let state = match child {
+            _ if !current && (runs || active) => "unknown",
+            Some(c) if c.state == ThreadState::Asking => "asking",
+            _ if terminal.is_some_and(|t| t.blocked()) => "terminal blocked",
+            Some(c) if c.state == ThreadState::Waiting => "waiting",
+            Some(c) if c.state == ThreadState::Working => "running",
+            Some(c) if c.commands_running > 0 => "background",
+            _ if terminal.is_some_and(|t| t.working()) => "terminal running",
+            _ => task
+                .ended
+                .as_ref()
+                .map_or(if child.is_some() { "running" } else { "starting" }, |end| conversation::outcome(end.status)),
+        };
+        let model = reached.model(task);
+        let mut runs_on =
+            format!("{} · {}", crate::accounts::provider_name(&task.agent), model.as_deref().unwrap_or("default"));
+        if let Some(machine) = reached.remote_name(task) {
+            runs_on = format!("{runs_on} · on {machine}");
+        }
+        let (stops, subagent, title) = (runs, task.is_native(), task.title.clone());
+        Agent { thread: at, task: Some(task.id), state, stops, subagent, title, runs_on, ran: task.ran_for(now_ms) }
+    }
+
     pub fn ended(&self) -> bool {
         matches!(self.state, "finished" | "failed" | "stopped")
     }
@@ -52,8 +86,52 @@ pub struct Lineage {
 }
 
 impl Lineage {
-    pub fn new(related: Vec<Agent>, children: Vec<Agent>) -> Self {
-        let (previous, active) = children.into_iter().partition(Agent::ended);
+    pub fn for_thread(thread: &Thread, on: Machine, listed: &ThreadList, reached: &ChildLocator, now: u64) -> Self {
+        let related = |id: ThreadId, state: &'static str| {
+            let summary = listed.threads.get(&ThreadAt::new(on, id))?;
+            let (title, runs_on) = (summary.title.clone(), crate::accounts::provider_name(&summary.agent).to_owned());
+            let (thread, task, ran, stops, subagent) = (Some(ThreadAt::new(on, id)), None, None, false, false);
+            Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
+        };
+        let parent = thread.delegated_from.as_ref().and_then(|from| related(from.thread, "parent"));
+        let source = thread
+            .forked_from
+            .as_ref()
+            .and_then(|from| related(from.thread, if from.is_handoff() { "handoff ←" } else { "forked from" }));
+        let handoffs = listed
+            .threads
+            .iter()
+            .filter_map(|(at, summary)| {
+                (at.machine == on && summary.handed_off_from == Some(thread.id)).then_some(at.id)
+            })
+            .filter_map(|id| related(id, "handoff →"));
+        // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
+        let side_chats = listed.side_chats(ThreadAt::new(on, thread.id));
+        let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
+            let state = if listed.activity_current(at.machine) && summary.state == ThreadState::Asking {
+                "side chat, asking"
+            } else {
+                "side chat"
+            };
+            related(at.id, state)
+        });
+        let related = parent.into_iter().chain(source).chain(handoffs).chain(side_chats).collect();
+
+        // A later task for the same child replaces its status without moving its place in the list.
+        let mut children: Vec<&Task> = Vec::new();
+        for task in &thread.tasks {
+            match children.iter_mut().find(|child| {
+                child.child == task.child
+                    && child.member == task.member
+                    && (task.member.is_some() || child.machine == task.machine)
+            }) {
+                Some(child) => *child = task,
+                None => children.push(task),
+            }
+        }
+        let now_ms = now.saturating_mul(1000);
+        let (previous, active) =
+            children.into_iter().rev().map(|task| Agent::child(task, reached, listed, now_ms)).partition(Agent::ended);
         Self { related, active, previous }
     }
 

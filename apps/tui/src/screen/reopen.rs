@@ -76,7 +76,7 @@ impl Screen {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             machine: self.machines.paired_name(self.on),
             thread: self.shown_id().map(|id| id.id),
-            explicit_draft: self.explicit_draft,
+            explicit_draft: self.staging.explicit_draft,
             parked: self.list.parked().map(|parked| LeftDraft::of(parked, &self.machines)).collect(),
             notes: self.dialogs.borrow().settings.updates.not_updated(),
             untaken: self.daemons.untaken(),
@@ -96,7 +96,7 @@ impl Screen {
         }
         match self.shown_id() {
             Some(id) => self.take_up_edit(app, id),
-            None => self.explicit_draft = explicit_draft,
+            None => self.staging.explicit_draft = explicit_draft,
         }
         if self.daemons.unsent().starting()
             && let Some(new) = self.page.shown.new_mut()

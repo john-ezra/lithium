@@ -2,11 +2,23 @@
 //! Only an explicit close or replacement can discard an unused side chat.
 
 use super::*;
+use crate::companions::{self, PaneDrawFacts};
+use crate::focus::takes_keys_in_panes;
+use crate::keys::Hint;
+use crate::launcher::Offer;
+use crate::panes::{Axis, Panes, StoredChild};
+use lithium_client::data::TerminalNumber;
+use std::collections::BTreeSet;
 
-#[derive(Default)]
+/// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
+pub(super) const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
+
 pub(super) struct Layout {
     current: Panes,
     undo: Option<Panes>,
+    /// Why the pane that has the keys was not split, until the next key or click.
+    refused: View,
+    refused_text: Text,
 }
 
 // Let focus and drawing inspect the tree. Every change to it goes through this module.
@@ -27,6 +39,17 @@ pub(super) enum Adjustment {
 }
 
 impl Layout {
+    pub(super) fn new(app: &App, main: &View) -> Self {
+        let refused_text = Text::new(app, "").wrap(WrapMode::None);
+        let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
+        main.add(&refused);
+        Self { current: Panes::default(), undo: None, refused, refused_text }
+    }
+
+    pub(super) fn clear_refusal(&self) {
+        self.refused.visible(false);
+    }
+
     pub(super) fn can_undo(&self) -> bool {
         self.undo.is_some()
     }
@@ -54,6 +77,98 @@ impl Layout {
 }
 
 impl Screen {
+    /// The pane is drawn again only where the key changed it, since a running terminal leaves its keys to its emulator.
+    pub(super) fn pane_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
+        let (answered, _) = self.lend_panes(app, |companions, around| {
+            companions.lend(companion, around, |pane, around| pane.answer(app, key, around))
+        });
+        match answered {
+            None => return false,
+            Some(true) => {
+                self.marks.pane(app, companion);
+                return true;
+            }
+            Some(false) => {}
+        }
+        let Some(pane) = self.companions.get(companion) else { return false };
+        let reaches = Reaches::of(pane);
+        let pressed = self.pressed(key, |command| reaches.pane(command).then(|| self.works(app, command)));
+        match pressed {
+            KeyResolution::Runs(command) => {
+                if command != Command::Review || key.kind == KeyEventKind::Press {
+                    self.run(app, command);
+                }
+                return true;
+            }
+            // A move with nowhere to go is not the pane's key either, which in the terminal would be its shell's.
+            KeyResolution::Idle if self.moves(key) => return true,
+            _ => {}
+        }
+        let (keyed, _) = self.lend_panes(app, |companions, around| {
+            companions.lend(companion, around, |pane, around| pane.key(app, key, around))
+        });
+        let Some(keyed) = keyed else { return false };
+        if keyed.changed() {
+            self.marks.pane(app, companion);
+        }
+        keyed.took()
+    }
+
+    pub(super) fn pane_at(&self, event: &MouseEvent) -> Option<Pane> {
+        let listed_over = self.stack().column() == Some(Column::Threads) && self.columns.threads == 0;
+        if self.stack().dialog().is_some() || listed_over {
+            return None;
+        }
+        let (x, y) = (f64::from(event.x), f64::from(event.y));
+        self.laid.panes.iter().map(|(pane, _)| *pane).find(|pane| match pane {
+            Pane::Thread => self.page.view.rect().contains(x, y),
+            Pane::Companion(companion) => self.companion_view(*companion).0.rect().contains(x, y),
+        })
+    }
+
+    pub(super) fn thread_covered(&self) -> bool {
+        self.laid.alone && matches!(self.panes.keys(), Pane::Companion(_))
+    }
+
+    pub(super) fn terminal_focused(&mut self, app: &App, number: TerminalNumber) {
+        if self.companions.terminals().get(&number).is_some_and(TerminalPage::has_focus) {
+            self.keys_to(app, Pane::Companion(Companion::Terminal(number)));
+        }
+    }
+
+    /// Whatever has the keys, so that the rows stay as they are under a view that takes them.
+    pub(super) fn panes_said(&self) -> Vec<details::PaneEntry> {
+        let hidden = match &*self.page.shown {
+            PageContents::Thread(conversation) => conversation
+                .borrow()
+                .thread()
+                .terminals
+                .iter()
+                .filter(|n| !self.panes.shows(Companion::Terminal(**n)))
+                .count(),
+            _ => 0,
+        };
+        let views = self.has_views();
+        let rows = [
+            (Command::PaneMenu, "Pane menu", false, views),
+            (Command::SplitRight, "New pane", self.panes.vacant().is_some(), views),
+            (Command::Changes, "Changes", self.panes.shows(Companion::Changes), self.has_changes()),
+            (Command::Terminal, "Terminal", !self.companions.terminals().is_empty(), views),
+        ];
+        let bindings = self.keys.borrow();
+        let said = rows.into_iter().filter(|row| row.3).map(|(command, name, open, _)| details::PaneEntry {
+            name: if command == Command::Terminal && hidden > 0 {
+                format!("Terminal · {hidden} hidden")
+            } else {
+                name.to_owned()
+            },
+            command,
+            key: bindings.key_of(command, |other| other == command),
+            open,
+        });
+        said.collect()
+    }
+
     /// Whether the thread shown has views to show beside it, whatever has the keys.
     pub(super) fn has_views(&self) -> bool {
         self.reachable() && matches!(*self.page.shown, PageContents::Thread(_))
@@ -249,8 +364,8 @@ impl Screen {
         let Some(Area { x, y, width, .. }) = self.laid.area(self.panes.keys()) else { return };
         let theme = app.theme();
         let said = cut_end(app, &format!(" {refused}"), usize::from(width));
-        self.refused_text.fg(theme.error).set_text(said);
-        self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
+        self.panes.refused_text.fg(theme.error).set_text(said);
+        self.panes.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
     }
 
     pub(super) fn open_pane(&mut self, app: &App, companion: Companion) {
@@ -470,6 +585,46 @@ impl Screen {
         }
     }
 
+    /// The thread `id` is a side chat beside, as its summary or its copy here says.
+    pub(super) fn side_chat_parent(&self, id: ThreadAt) -> Option<ThreadAt> {
+        let list = self.list.read();
+        let listed = list.threads.get(&id).filter(|summary| summary.side_chat).and_then(|summary| summary.parent);
+        let held = || self.daemons.thread(id).and_then(|thread| thread.side_chat_of());
+        listed.or_else(held).map(|parent| ThreadAt::new(id.machine, parent))
+    }
+
+    /// Yes while neither the list nor a copy of the thread has come, as they have not as the interface starts, so that
+    /// a pane remembered then is not lost before it can be told.
+    fn may_be_side_chat_of(&self, id: ThreadAt, parent: ThreadAt) -> bool {
+        let known = self.list.read().threads.contains_key(&id) || self.daemons.thread(id).is_some();
+        !known || self.side_chat_parent(id) == Some(parent)
+    }
+
+    pub(super) fn is_side_chat_pane(&self, id: ThreadAt) -> bool {
+        self.companions.children().get(&id).is_some_and(ChildPane::is_side_chat)
+    }
+
+    /// Of a side chat, whose deletion the list neither asked for nor tells of.
+    fn ask_to_delete(&mut self, id: ThreadAt) -> bool {
+        let asked = self.up(id.machine).then(|| self.daemons.delete_thread(id, false).ok()).flatten();
+        let Some(ticket) = asked else { return false };
+        self.asked.expect(ticket, PendingRequest::Delete(id.id));
+        true
+    }
+
+    pub(super) fn side_chat_deleted(&mut self, app: &App, id: ThreadAt, response: Response) {
+        match response {
+            Response::Thread(ThreadResponse::Deleted(not_removed)) => {
+                if let Some(started_by) = self.list.deleted(app, id, not_removed.as_deref()) {
+                    self.forget(started_by);
+                }
+                self.list_changed(app);
+            }
+            Response::Refused(reason) => self.refused(app, id.machine, PendingRequest::Delete(id.id), &reason),
+            _ => {}
+        }
+    }
+
     fn unused_side_chat(&self, id: ThreadAt) -> bool {
         self.companions.children().get(&id).is_some_and(|pane| pane.unused(&self.model()))
     }
@@ -572,6 +727,16 @@ impl Screen {
         self.redraw(app);
     }
 
+    /// `None` until its pane has the copy of its thread.
+    pub(super) fn child(&self, id: ThreadAt) -> Option<&Rc<RefCell<Conversation>>> {
+        self.companions.children().get(&id).and_then(ChildPane::conversation)
+    }
+
+    /// Those of the children's panes that have their thread.
+    pub(super) fn children_shown(&self) -> impl Iterator<Item = (ThreadAt, &Rc<RefCell<Conversation>>)> {
+        self.companions.conversations()
+    }
+
     fn listen_to_side_chat(&self, id: ThreadAt) {
         let Some(pane) = self.companions.children().get(&id) else { return };
         let this = self.this.clone();
@@ -670,7 +835,7 @@ impl Screen {
 
     /// After the views, the terminals that run hidden, the thread's pull requests in the order linked, then its children
     /// newest first, as the agents dialog lists them. The pull request T3 Code's panel would open takes its letter.
-    pub(super) fn offers(&self, app: &App) -> Vec<Offer> {
+    fn offers(&self, app: &App) -> Vec<Offer> {
         let views = [
             (Companion::Changes, Command::Changes, "Changes", "c"),
             (Companion::Terminal(self.next_terminal()), Command::Terminal, "New terminal", "t"),
@@ -737,6 +902,118 @@ impl Screen {
             if seen.insert(id) && !self.panes.shows(companion) {
                 offers.push(Offer { companion, name: one_line(app, &path), aside: Aside::Kind("file") });
             }
+        }
+    }
+
+    pub(super) fn place_companions(&self, height: u16) {
+        for companion in self.companions.every() {
+            let (view, room) = self.companion_view(companion);
+            match self.laid.area(Pane::Companion(companion)) {
+                Some(Area { x, y, width, height }) => {
+                    room.set(width, height);
+                    view.position(Edge::Left, x).position(Edge::Top, y).size(width, height).visible(true);
+                }
+                None => {
+                    room.set(0, room.height());
+                    view.visible(false);
+                }
+            }
+        }
+        let rules = frame::rules(&self.laid.panes, self.columns.middle, height);
+        self.rules.size(self.columns.middle, height).visible(!self.laid.alone).set_text(rules);
+        self.panes.clear_refusal();
+    }
+
+    fn companion_view(&self, companion: Companion) -> (&View, &Room) {
+        let pane = self.companions.get(companion).expect("a pane is kept while it is open");
+        (pane.view(), pane.room())
+    }
+
+    pub(super) fn draw_terminals(&mut self, app: &App) {
+        if !self.companions.terminals().is_empty() {
+            let drawing = self.drawing(app);
+            self.lend_panes(app, |companions, around| companions.draw_terminals(app, around, &drawing));
+        }
+    }
+
+    pub(super) fn draw_companions(&mut self, app: &App) {
+        let shown = self.panes.companions();
+        if shown.is_empty() {
+            return;
+        }
+        let drawing = self.drawing(app);
+        self.lend_panes(app, |companions, around| {
+            for companion in shown {
+                companions.lend(companion, around, |pane, around| {
+                    pane.placed(around);
+                    pane.draw(app, &around.model(), &drawing);
+                });
+            }
+        });
+    }
+
+    pub(super) fn draw_companion(&mut self, app: &App, companion: Companion) {
+        let drawing = self.drawing(app);
+        self.lend_panes(app, |companions, around| {
+            companions.lend(companion, around, |pane, around| pane.draw(app, &around.model(), &drawing));
+        });
+    }
+
+    /// Lends the panes, with what each reaches of the screen around them, carries out what each asked, and marks each
+    /// pane lent to be drawn again.
+    pub(super) fn with_panes<R>(
+        &mut self,
+        app: &App,
+        lent: impl FnOnce(&mut Companions, &mut companions::PaneSurroundings) -> R,
+    ) -> R {
+        let (made, lent) = self.lend_panes(app, lent);
+        for by in lent {
+            self.marks.pane(app, by.companion);
+        }
+        made
+    }
+
+    /// As [`Screen::with_panes`], to draw them, and so with nothing marked: what the panes were lent, then each pane lent.
+    fn lend_panes<R>(
+        &mut self,
+        app: &App,
+        lent: impl FnOnce(&mut Companions, &mut companions::PaneSurroundings) -> R,
+    ) -> (R, Vec<companions::Opened>) {
+        let keys_in = self.stack().companion();
+        let mut around = companions::PaneSurroundings::new(
+            self.on,
+            &self.page.shown,
+            &mut self.daemons,
+            &self.list,
+            keys_in,
+            &*self.now,
+        );
+        let made = lent(&mut self.companions, &mut around);
+        let lent = around.done();
+        let panes = lent.iter().map(|(by, _)| *by).collect();
+        for (by, asks) in lent {
+            self.carry_out(app, &Instance::Pane(by), asks);
+        }
+        (made, panes)
+    }
+
+    /// Which commands work, for the keys the panes' bars name, what the launcher offers where it shows, and how the
+    /// list names each child's pane.
+    fn drawing(&self, app: &App) -> PaneDrawFacts {
+        // A pane names only keys that reach it, and only a command that can take a key in a pane can take one of those.
+        let takes = keys::COMMANDS.iter().filter(|entry| takes_keys_in_panes(entry));
+        let works = takes.map(|entry| entry.command).filter(|command| self.works(app, *command));
+        PaneDrawFacts {
+            review: self.action_key(app, Command::Review).map(|key| Hint {
+                key: key.into(),
+                command: Some(Command::Review),
+                ..Hint::own("", "review")
+            }),
+            keys: self.keys.clone(),
+            works: works.collect(),
+            offers: if self.panes.vacant().is_some() { self.offers(app) } else { Vec::new() },
+            terminals: self.companions.terminals().len(),
+            named: self.companions.children().iter().map(|(id, pane)| (*id, pane.named(&self.list, self.on))).collect(),
         }
     }
 }

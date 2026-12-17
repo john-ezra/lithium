@@ -188,41 +188,9 @@ impl Screen {
         };
         self.leave_for(app, leave, machine, Showing::New(Box::new(Arc::unwrap_or_clone(new))));
         self.daemons.replace_new_draft(input);
-        self.explicit_draft = true;
+        self.staging.explicit_draft = true;
         self.show_page_draft(app);
         self.marks.page(app);
-    }
-
-    pub(super) fn new_with(&mut self, app: &App, machine: Machine, folder: String, text: Option<String>) {
-        if self.starting() {
-            return;
-        }
-        let (machine, folder) = match text {
-            None => self.list.preferred(machine, &folder).unwrap_or((machine, folder)),
-            Some(_) => (machine, folder),
-        };
-        self.offered_checkout = None;
-        if self.on == machine
-            && self.new_shown().is_some_and(|new| new.handoff.is_none() && new.folder == folder)
-            && self.daemons.unsent().draft(DraftOf::New).is_empty()
-        {
-            self.explicit_draft = true;
-            self.reveal(app);
-        } else if let Some(id) = self.list.empty_in(machine, &folder) {
-            self.open_draft(app, id);
-        } else {
-            let (_, agent, _) = self.here();
-            let new = self.new_from_here(machine, agent, folder);
-            if !self.show_page(app, machine, Showing::New(Box::new(new))) {
-                return;
-            }
-            self.explicit_draft = true;
-        }
-        if let Some(text) = text {
-            self.daemons.type_into(DraftOf::New, text);
-            self.show_page_draft(app);
-            self.marks.page(app);
-        }
     }
 
     /// A thread the connection does not follow yet is not asked to look, as the daemon may no longer have it; opening
@@ -311,7 +279,7 @@ impl Screen {
         if then_new {
             let new = self.new_from_here(machine, Some(agent), folder);
             if self.show_page(app, machine, Showing::New(Box::new(new))) {
-                self.explicit_draft = true;
+                self.staging.explicit_draft = true;
                 self.note("Started in background.".to_owned());
             }
             self.marks.page(app);
@@ -319,7 +287,7 @@ impl Screen {
     }
 
     fn leave_for(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
-        self.homing = false;
+        self.staging.homing = false;
         let listed = self.stack().keys() == Layer::Column(Column::Threads);
         let left = self.shown_id();
         let showing = match &shown {
@@ -332,7 +300,7 @@ impl Screen {
         }
         if let Some(new) = self.new_shown() {
             let input = self.daemons.replace_new_draft(Arc::default());
-            if !new.folder.is_empty() && (!input.is_empty() || (self.explicit_draft && new.handoff.is_none())) {
+            if !new.folder.is_empty() && (!input.is_empty() || (self.staging.explicit_draft && new.handoff.is_none())) {
                 self.list.park(Parked { machine: self.on, new, input });
             }
         }
@@ -386,7 +354,7 @@ impl Screen {
                 PageContents::New(UnstartedThread::default())
             }
         };
-        self.explicit_draft = false;
+        self.staging.explicit_draft = false;
         if let PageContents::Thread(conversation) = &*self.page.shown {
             let conversation = conversation.borrow();
             if let Some(id) = conversation.thread().started_by {

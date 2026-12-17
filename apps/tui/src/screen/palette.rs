@@ -1,5 +1,15 @@
 //! Search resolves commands before covering the current view. Check the target again after uncovering it.
 use super::*;
+use crate::search::KeysOrigin;
+
+pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
+    screen.borrow().dialogs.borrow().search.on_typed(after_pause(
+        screen,
+        search::PAUSE,
+        Screen::search_typed,
+        Screen::search_due,
+    ));
+}
 
 #[derive(PartialEq, Eq)]
 struct Origin {
@@ -34,6 +44,115 @@ impl SearchTarget {
 }
 
 impl Screen {
+    /// The other of the palette and the keys view goes first, so that this one shows over what that one covered.
+    pub(super) fn show_search(&mut self, app: &App, which: DialogKind) {
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
+            self.put_away(app);
+        }
+        // The keys view lists the keys of what it goes over as they are drawn.
+        self.flush(app);
+        // Asked before the view covers it, since what works depends on what has the keyboard.
+        let (offered, from) = match which {
+            DialogKind::Keys => (Vec::new(), Some(self.keys_here(app))),
+            _ => {
+                let mut target = self.search_target(app);
+                let commands = self.palette_commands(app, &mut target);
+                self.searched = Some(target);
+                (commands, None)
+            }
+        };
+        let settings = self.works(app, Command::Settings);
+        let focused = app.focused();
+        if self.stack().covered() {
+            match self.stack().keys() {
+                Layer::Dialog(dialog) => {
+                    self.dialogs.borrow().get(dialog).view().visible(false);
+                }
+                Layer::Column(Column::Threads) => self.list.covered(),
+                _ => {}
+            }
+            let dialog = self.cover.take_dialog();
+            self.cover.remember_search(dialog, focused);
+        }
+        self.put_up(app, which);
+        {
+            let search = &mut self.dialogs.borrow_mut().search;
+            match from {
+                Some(from) => search.show_keys(from, &self.keys.borrow()),
+                None => search.show(self.shown_id().map(|shown| shown.id), offered, settings),
+            }
+        }
+        self.marks.over(app);
+    }
+
+    fn keys_here(&self, app: &App) -> KeysOrigin {
+        let (heading, hints) = match self.stack().keys() {
+            Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
+            Layer::Column(Column::Threads) => ("Here, in the projects list", self.list.named.all()),
+            Layer::Column(Column::Details) => ("Here, in the details", details::HINTS.to_vec()),
+            Layer::Pane(Companion::Child(id))
+                if let Some(child) = self.child(id)
+                    && child.borrow().holds_keys() =>
+            {
+                ("Here, in review", child.borrow().answer_hints(app))
+            }
+            Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
+            Layer::Page(PageLayer::Review) if let Some(page) = self.page_conversation() => {
+                ("Here, in review", page.borrow().answer_hints(app))
+            }
+            _ => ("Here, on the page", self.page.named.all()),
+        };
+        KeysOrigin { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
+    }
+
+    /// The palette or the keys view goes, and what it went over shows again as it was.
+    pub(super) fn put_away(&mut self, app: &App) {
+        let Some((dialog, focused)) = self.cover.take_searched_from() else { return self.reveal(app) };
+        self.hide(app, DialogKind::Search);
+        self.cover.restore_dialog(dialog);
+        if let Some(dialog) = dialog {
+            self.dialogs.borrow().get(dialog).view().visible(true);
+        }
+        self.frame(app);
+        match self.stack().keys() {
+            Layer::Dialog(dialog) => self.dialogs.borrow_mut().get_mut(dialog).shown_again(app),
+            Layer::Column(Column::Threads) => self.list.shown_again(),
+            _ => {}
+        }
+        if let Some(focused) = focused {
+            app.focus(&focused);
+        }
+        self.marks.over(app);
+        // The page beside the threads gets back its room beside the details.
+        if self.page_shows() {
+            self.marks.page(app);
+        }
+    }
+
+    fn search_typed(&mut self, app: &App) -> u64 {
+        let typed = self.lend(app, DialogKind::Search, |dialogs, around| dialogs.search.typed(around));
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
+            self.marks.over(app);
+        }
+        typed
+    }
+
+    fn search_due(&mut self, app: &App, typed: u64) {
+        self.lend(app, DialogKind::Search, |dialogs, around| dialogs.search.due(typed, around));
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
+            self.marks.over(app);
+        }
+    }
+
+    pub(super) fn refresh_search(&mut self, app: &App) {
+        if self.stack().dialog() == Some(DialogKind::Search) {
+            let reason = crate::slash::reason(Command::Compact, &self.model());
+            if self.dialogs.borrow_mut().search.compact_availability(reason) {
+                self.marks.over(app);
+            }
+        }
+    }
+
     pub(super) fn run_searched(&mut self, app: &App, command: Command) {
         let current = self.search_target(app);
         if !self.searched.take().is_some_and(|before| {
@@ -49,7 +168,7 @@ impl Screen {
         self.marks.page(app);
     }
 
-    pub(super) fn search_target(&self, app: &App) -> SearchTarget {
+    fn search_target(&self, app: &App) -> SearchTarget {
         let thread = self.model().thread_shown();
         // Search closes an active review and returns to the same conversation's box.
         let focus = match self.stack().keys() {
@@ -173,7 +292,7 @@ impl Screen {
         })
     }
 
-    pub(super) fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<search::OfferedCommand> {
+    fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<search::OfferedCommand> {
         let thread = self
             .model()
             .thread_shown()
