@@ -247,6 +247,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                steering: false,
             },
             WaitingMessage {
                 agent: None,
@@ -257,6 +258,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                steering: false,
             },
         ],
         running_turn: Some(ItemId(0)),
@@ -860,6 +862,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             unattended: false,
         },
         ThreadEvent::TurnStarted { message: item, at: None },
+        ThreadEvent::Steering { message: item },
         ThreadEvent::Steered { message: item, at: None },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
@@ -1068,6 +1071,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            steering: false,
         }]
     );
     assert_eq!(while_first_runs.running_turn, Some(ItemId(0)));
@@ -1127,6 +1131,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            steering: false,
         }]
     );
     assert_eq!(

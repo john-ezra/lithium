@@ -498,11 +498,20 @@ impl Turn {
         OpenItem(self.record.ask_questions(questions))
     }
 
-    /// Returns the message as it stands, edits and all, once the thread's file records that it joins this turn; only
-    /// then may the agent give it to its program, and never again. `None`: the user removed it or interrupted the turn,
-    /// or the file cannot be written.
+    /// Returns the message as it stands, edits and all, once the thread's file records that the agent has it; only then
+    /// may the agent give it to its program, and never again in this turn. `None`: the user removed it or interrupted
+    /// the turn, or the file cannot be written.
+    ///
+    /// Until the agent says with [`Self::steered`] that its program took the message in, it waits. A turn that ends
+    /// before that leaves it to a turn of its own, so a program that could still take it in then must be let go.
     pub fn steer(&mut self, message: ItemId) -> Option<WaitingMessage> {
         self.record.steer(message)
+    }
+
+    /// The message joins the conversation here. Does nothing for one not given with [`Self::steer`] in this turn, or
+    /// taken in already.
+    pub fn steered(&mut self, message: ItemId) {
+        self.record.steered(message);
     }
 
     pub fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {

@@ -93,7 +93,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 114;
+pub const PROTOCOL_VERSION: u32 = 115;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1020,6 +1020,11 @@ pub enum ThreadEvent {
     Released {
         items: Vec<ItemId>,
     },
+    /// The agent's program is given the waiting message as part of the running turn. The message waits on until the
+    /// agent takes it in, as [`Self::Steered`] says, or the turn ends without that, which leaves it to a turn of its own.
+    Steering {
+        message: ItemId,
+    },
     /// The message joins the conversation here, complete, as a [`ItemKind::UserMessage`] among the turn's items.
     Steered {
         message: ItemId,
@@ -1943,6 +1948,9 @@ pub struct WaitingMessage {
     /// An agent, a scheduled task, or the daemon's wake sent it, so a hold on it ends once a later turn completes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
+    /// The agent's program has it, as [`ThreadEvent::Steering`] says, and the agent has yet to take it in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steering: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2270,6 +2278,7 @@ impl Thread {
                     attachments,
                     held,
                     unattended,
+                    steering: false,
                 });
             }
             ThreadEvent::Held { items } => self.hold(items, true),
@@ -2279,6 +2288,11 @@ impl Thread {
                 self.running_turn = Some(*message);
                 self.turns.push(*message);
                 self.join(*message, *at);
+            }
+            ThreadEvent::Steering { message } => {
+                if let Some(waiting) = self.waiting.iter_mut().find(|waiting| waiting.id == *message) {
+                    waiting.steering = true;
+                }
             }
             ThreadEvent::Steered { message, at } => self.join(*message, *at),
             ThreadEvent::WaitingEdited { item, text } => {
@@ -2345,6 +2359,9 @@ impl Thread {
                 }
                 self.ended = self.running_turn.take().or(self.ended);
                 self.starting = None;
+                for waiting in &mut self.waiting {
+                    waiting.steering = false;
+                }
             }
             ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::Rewound { message } => {
@@ -2432,6 +2449,7 @@ impl Thread {
                     attachments: Vec::new(),
                     held: *held,
                     unattended: true,
+                    steering: false,
                 });
                 for task in tasks {
                     if let Some(task) = self.task_mut(*task) {
@@ -2571,9 +2589,10 @@ impl Thread {
         self.waiting.insert(to, moving);
     }
 
-    /// The daemon's own wake messages are not the user's to change, remove, or send into a turn.
+    /// Neither the daemon's own wake messages nor one the agent's program already has are the user's to change, remove,
+    /// or send into a turn.
     pub fn users_waiting(&self, message: ItemId) -> bool {
-        self.waiting.iter().any(|waiting| waiting.id == message) && !self.is_wake(message)
+        self.waiting.iter().any(|waiting| waiting.id == message && !waiting.steering) && !self.is_wake(message)
     }
 
     /// A child thread's first message, the task its parent's agent gave it. Its project's setup may come before it.

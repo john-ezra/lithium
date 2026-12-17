@@ -1700,10 +1700,13 @@ mod tests {
         assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["First", "Answered"]);
     }
 
-    /// Takes a message into the turn as soon as it is offered one; its turns run until the user interrupts them.
+    /// Takes a message into the turn as soon as it is offered one, unless it is [`UNREAD`], which its program never takes
+    /// in; its turns run until the user interrupts them.
     struct Steered {
         given: Arc<Mutex<Vec<String>>>,
     }
+
+    const UNREAD: &str = "Unread";
 
     impl Agent for Steered {
         fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
@@ -1717,8 +1720,11 @@ mod tests {
                     match turn.from_user().await {
                         FromUser::Interrupt => break,
                         FromUser::Steer(message) => {
-                            if let Some(message) = turn.steer(message) {
-                                self.given.lock().unwrap().push(format!("steered {}", message.text));
+                            if let Some(steer) = turn.steer(message) {
+                                self.given.lock().unwrap().push(format!("steered {}", steer.text));
+                                if steer.text != UNREAD {
+                                    turn.steered(message);
+                                }
                             }
                         }
                         _ => {}
@@ -1837,6 +1843,35 @@ mod tests {
         );
         assert!(thread.subscribe().unwrap().0.waiting.is_empty());
         assert!(ended && closed && thread.stop().await);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_agent_had_yet_to_take_in_as_the_daemon_stopped_is_answered_once_it_comes_back() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, given, mut events, turn) = steering(&store).await;
+        thread.send(SentMessage { steer: Some(turn), ..SentMessage::typed(UNREAD.to_owned()) }).unwrap();
+        let unread = loop {
+            if let ThreadEvent::Steering { message } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+        assert!(thread.edit_waiting(unread, "Changed".to_owned()).is_err(), "the agent's program has it as it was");
+        assert!(thread.stop().await && store.close());
+        drop((thread, store, events));
+
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.resume(store.load(ThreadId(1)).unwrap());
+        let agent = Steered { given: Arc::clone(&given) };
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
+        let mut events = thread.subscribe().unwrap().1;
+        while thread.subscribe().unwrap().0.running_turn != Some(unread) {
+            events.recv().await.unwrap();
+        }
+
+        assert_eq!(*given.lock().unwrap(), ["First", "steered Unread", "Unread"]);
+        assert!(thread.subscribe().unwrap().0.waiting.is_empty());
+        assert!(thread.stop().await && store.close());
     }
 
     struct Listening {

@@ -298,15 +298,21 @@ impl TurnState {
         }
     }
 
-    /// Once the file has the change whole, the message is the agent's, part of the turn, and never given again.
+    /// Once the file has the change whole, the message is the agent's until the turn ends.
     fn steer(&self, log: &mut Log, message: ItemId) -> Option<WaitingMessage> {
         let running = self.live.as_ref()?;
         if running.pending.is_some() || running.interrupt.is_none() {
             return None;
         }
         let waiting = self.users_waiting(log, message)?.clone();
-        log.publish_whole(ThreadEvent::Steered { message, at: None }).ok()?;
+        log.publish_whole(ThreadEvent::Steering { message }).ok()?;
         Some(waiting)
+    }
+
+    fn steered(log: &mut Log, message: ItemId) {
+        if log.thread().waiting.iter().any(|waiting| waiting.id == message && waiting.steering) {
+            log.publish(ThreadEvent::Steered { message, at: None });
+        }
     }
 
     /// Only once the file has the change whole, so that a daemon that comes back never gives the agent what the user
@@ -488,6 +494,10 @@ impl TurnRecord {
     pub(crate) fn steer(&self, message: ItemId) -> Option<WaitingMessage> {
         let state = &mut *self.0.lock();
         state.turn.steer(&mut state.log, message)
+    }
+
+    pub(crate) fn steered(&self, message: ItemId) {
+        TurnState::steered(&mut self.0.lock().log, message);
     }
 
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {

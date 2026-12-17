@@ -38,7 +38,7 @@ use lithium_protocol::{
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -764,13 +764,14 @@ impl AntigravityAgent {
 
     /// Each message sent into the turn goes as a prompt of its own, whose answer then ends the turn in place of the
     /// last's. Until then `agy` is this future's alone, so that dropping the future ends it.
-    async fn follow(&mut self, mut connection: Connection, mut prompt: i64, turn: &mut Turn) -> Result<(), TurnFailed> {
+    async fn follow(&mut self, mut connection: Connection, prompt: i64, turn: &mut Turn) -> Result<(), TurnFailed> {
         let mut translator = Translator::new(&connection.session);
         let mut natives = subagents::Natives::new(turn.subagents());
         let mut items = item::Open::default();
         let mut asked: HashMap<ItemId, OpenRequest> = HashMap::new();
-        // The prompts a message sent into the turn took the place of, whose answers end nothing.
-        let mut superseded = Vec::new();
+        // Those yet to be answered, oldest first, with the message each sent into the turn that has yet to be taken in.
+        // `agy` answers the one it works on as it takes in the next, and refuses one while the user is asked something.
+        let mut prompts = VecDeque::from([(prompt, None)]);
         // Whether Antigravity has begun to answer, and so has taken the message.
         let mut taken = false;
         let mut interrupted = false;
@@ -809,16 +810,15 @@ impl AntigravityAgent {
                             }
                         }
                         FromUser::Steer(message) if connection.steers && !interrupted => {
-                            if let Some(message) = turn.steer(message) {
-                                apply(translator.steered(), turn, &mut items, &mut natives, &mut taken).await;
-                                let attached = turn.attached(&message.attachments);
-                                let text = connection.slashed(&message.text);
+                            if let Some(steer) = turn.steer(message) {
+                                let attached = turn.attached(&steer.attachments);
+                                let text = connection.slashed(&steer.text);
                                 let blocks = attach::prompt(&text, &attached, connection.prompts).await?;
                                 let (id, line) = connection
                                     .calls
                                     .call("session/prompt", PromptRequest::new(connection.session.clone(), blocks));
                                 connection.adapter.send(&line);
-                                superseded.push(std::mem::replace(&mut prompt, id));
+                                prompts.push_back((id, Some(message)));
                             }
                         }
                         // One this `agy` would not take into the turn waits for a turn of its own.
@@ -836,13 +836,33 @@ impl AntigravityAgent {
             let incoming = connection.calls.read(&line);
             // Each prompt sent into the turn is answered with what it used itself.
             if let Ok(Incoming::Answer { id, outcome: Ok(result), .. }) = &incoming
-                && (*id == prompt || superseded.contains(id))
+                && prompts.iter().any(|(prompt, _)| prompt == id)
                 && let (Some(used), Some(model)) = (translate::used(result), &connection.config.model)
             {
                 turn.meter("antigravity").count(vec![Count::of(model, used)]);
             }
+            if let Ok(Incoming::Answer { id, outcome, .. }) = &incoming
+                && let Some(at) = prompts.iter().position(|(prompt, _)| prompt == id)
+                && prompts.len() > 1
+            {
+                if at > 0 && outcome.is_err() {
+                    eprintln!(
+                        "lithiumd: Antigravity refused a message sent into a turn, so it waits for a turn of its own"
+                    );
+                    prompts.remove(at);
+                    continue;
+                }
+                if at + 1 < prompts.len() {
+                    prompts.drain(..=at);
+                    if let Some(message) = prompts[0].1.take().filter(|_| !interrupted) {
+                        apply(translator.steered(), turn, &mut items, &mut natives, &mut taken).await;
+                        turn.steered(message);
+                    }
+                    continue;
+                }
+            }
             match incoming {
-                Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
+                Ok(Incoming::Answer { id, outcome, .. }) if prompts.iter().any(|(prompt, _)| *prompt == id) => {
                     for (_, open) in asked {
                         eprintln!(
                             "lithiumd: answered as cancelled what was asked still open as Antigravity's turn ended"
@@ -943,7 +963,6 @@ impl AntigravityAgent {
                     eprintln!("lithiumd: refused a request of Antigravity's for a method Lithium does not serve");
                     connection.adapter.send(&rpc::refuse(id));
                 }
-                Ok(Incoming::Answer { id, .. }) if superseded.contains(&id) => {}
                 Ok(Incoming::Answer { .. } | Incoming::Stray) => {
                     eprintln!("lithiumd: skipped an answer from Antigravity to no call Lithium awaits");
                 }

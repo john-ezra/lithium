@@ -319,7 +319,8 @@ impl From<String> for Note {
 }
 
 /// The commands whose keys every page names.
-const NAMED: [Command; 5] = [Command::Project, Command::Model, Command::Mode, Command::Settings, Command::Updates];
+const NAMED: [Command; 6] =
+    [Command::Project, Command::Model, Command::Mode, Command::Settings, Command::Updates, Command::Queue];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -406,6 +407,7 @@ struct Unmarked {
 struct Queue {
     editing: bool,
     held: bool,
+    running: bool,
 }
 
 /// Which of the foot's lines above the message box have words to show.
@@ -460,6 +462,7 @@ enum PrimaryAction {
     Halt(Command),
     Save,
     Resume,
+    Steer,
     Send,
     Idle,
 }
@@ -699,7 +702,11 @@ impl Page {
                 let branch = [branch, one_line(app, &badge)].into_iter().chain(pulls);
                 let branch = branch.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
-                let queue = Queue { editing: conversation.editing().is_some(), held: thread.holds_queue() };
+                let queue = Queue {
+                    editing: conversation.editing().is_some(),
+                    held: thread.holds_queue(),
+                    running: thread.running_turn.is_some(),
+                };
                 (title, project, branch, agent, state, scrolled, queue)
             }
             PageContents::New(new) => {
@@ -764,20 +771,30 @@ impl Page {
         let choosing = self.to_start(unsent);
         let worktree = choosing && self.wants_worktree(unsent) && model.offers_worktree();
         let naming = choosing && self.choice.has_keyboard();
-        let Queue { editing, held } = queue;
+        let Queue { editing, held, running } = queue;
         let subagent = self.subagent_parent(on).is_some();
         let takes = matches!(*self.shown, PageContents::New(_)) || self.shown_allows(Action::Send);
         let sends = reachable && !naming && !rewinding && takes && !self.unplaced(unsent);
         let resumes = held && self.message_box.text().trim().is_empty() && !self.draft(unsent, on).carries();
         let sendable = self.typed_any(unsent, on);
+        let steers = sends && !editing && running && sendable;
         let primary = match facts.halts {
             Some(command) if !sendable && !editing => PrimaryAction::Halt(command),
             _ if sends && editing => PrimaryAction::Save,
             _ if sends && resumes => PrimaryAction::Resume,
+            _ if steers => PrimaryAction::Steer,
             _ if sends && sendable && !self.shown.starting() => PrimaryAction::Send,
             _ => PrimaryAction::Idle,
         };
+        let enter = match () {
+            () if resumes => "resume",
+            () if running => "steer",
+            () => "send",
+        };
+        let enter = (sends && !editing).then(|| Hint::own("enter", enter));
         let cue = [
+            enter.clone().filter(|_| steers),
+            facts.hint(Command::Queue, "queue").filter(|_| steers),
             (sends && editing).then(|| Hint::own("enter", "save")),
             (reachable && editing).then(|| Hint::own("esc", "cancel")),
             subagent.then(|| Hint::own("enter", "open parent")),
@@ -786,7 +803,7 @@ impl Page {
         ];
         // The page names no command's key here: the keys view lists every command's, and the cue its own.
         let hints = [
-            (sends && !editing).then(|| Hint::own("enter", if resumes { "resume" } else { "send" })),
+            enter.filter(|_| !steers),
             (reachable && editing).then(|| Hint::own("ctrl+x", "remove")),
             away.then(|| Hint::own("ctrl+end", "latest")),
             self.unattaches(unsent, on).then(|| Hint::own("backspace", "unattach")),
@@ -1024,7 +1041,7 @@ impl Page {
         let pressed = match primary {
             PrimaryAction::Halt(command) => key(command),
             PrimaryAction::Idle => None,
-            PrimaryAction::Save | PrimaryAction::Resume | PrimaryAction::Send => {
+            PrimaryAction::Save | PrimaryAction::Resume | PrimaryAction::Steer | PrimaryAction::Send => {
                 keys::key_named("enter").map(Click::Key)
             }
         };
@@ -1552,6 +1569,7 @@ fn primary_word(primary: PrimaryAction) -> String {
         PrimaryAction::Halt(command) => capitalized(keys::entry_of(command).hint),
         PrimaryAction::Save => "Save".to_owned(),
         PrimaryAction::Resume => "Resume".to_owned(),
+        PrimaryAction::Steer => "Steer".to_owned(),
         PrimaryAction::Send | PrimaryAction::Idle => "Send".to_owned(),
     }
 }

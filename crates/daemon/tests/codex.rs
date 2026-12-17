@@ -1,7 +1,7 @@
 mod client;
 
 use ItemKind::{
-    AssistantText, Failure, Interruption, Notice, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
+    AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
 };
 use client::{Client, Heard, Run, SocketPath, conversation, ending, subagents, supervised, temp_folder};
 use lithium_protocol::request;
@@ -623,7 +623,7 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_turn_ends_is_said_to_be_unread() {
+async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_turn_ends_has_a_turn_of_its_own() {
     let on_it = json!({"type": "agentMessage", "id": "turn-reply", "text": "On it"});
     let refused = json!({"id": 4, "error": {"code": -32600, "message": "no active turn to steer"}});
     let exchanges = vec![
@@ -632,6 +632,10 @@ async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_tu
             [turn_started(3, "turn"), told("item/completed", "turn", on_it)],
         ),
         exchange(json!({"id": 4, "method": "turn/steer"}), [turn_completed("turn", "completed"), refused]),
+        exchange(
+            turn_start(5, "conversation", "Second"),
+            [turn_started(5, "next")].into_iter().chain(reply("next", "And this")),
+        ),
     ];
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -651,22 +655,25 @@ async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_tu
     client.send(send("First", None)).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == AssistantText)).await;
     client.send(send("Second", thread.running_turn)).await;
-    client.settle(&mut thread).await;
+    client.follow_until(&mut thread, |thread| thread.items.len() == 4 && thread.running_turn.is_none()).await;
 
     let steer = json!({
         "id": 5, "method": "turn/steer",
-        "params": {"threadId": "conversation", "expectedTurnId": "turn", "input": [{"type": "text", "text": "Second"}]}
+        "params": {
+            "threadId": "conversation", "expectedTurnId": "turn", "clientUserMessageId": "2",
+            "input": [{"type": "text", "text": "Second"}]
+        }
     });
-    assert_eq!(played(&given).await[0][4..], [config_read(3), turn_start(4, "conversation", "First"), steer]);
-    let notice = "Codex did not take the message sent into this turn, so it has not read it. Send it again to have it \
-                  answered. Codex said: no active turn to steer";
+    let turn = |id, text| turn_start(id, "conversation", text);
+    let expected = [config_read(3), turn(4, "First"), steer, config_read(6), turn(7, "Second")];
+    assert_eq!(played(&given).await[0][4..], expected);
     assert_eq!(
         conversation(&thread),
         [
             (UserMessage, "First", false),
             (AssistantText, "On it", false),
             (UserMessage, "Second", false),
-            (Notice, notice, false)
+            (AssistantText, "And this", false),
         ]
     );
 }

@@ -600,6 +600,26 @@ impl LiveAdapter {
         self.adapter.send(&json!({"type": "stop_task", "id": self.calls, "task_id": task, "fields": []}));
     }
 
+    /// The subagents Claude waits for go on in the background, so that it can take up a message sent to it, as T3 Code
+    /// has them do. Nothing waits on the answers, since Claude Code reads its input in order.
+    fn stop_awaiting(&mut self) {
+        for call in self.natives.awaited() {
+            self.calls += 1;
+            let id = self.calls;
+            self.adapter.send(&json!({"type": "background_task", "id": id, "tool_use_id": call, "fields": []}));
+        }
+    }
+
+    /// Claude Code keeps its queue through an interrupt and goes on to it at once, so what Claude has yet to read is
+    /// taken back first, for the thread to give again. Claude Code says so of each before the turn's result.
+    fn interrupt(&mut self, unread: &[String]) {
+        for message in unread {
+            self.calls += 1;
+            self.adapter.send(&json!({"type": "withdraw", "id": self.calls, "message_uuid": message, "fields": []}));
+        }
+        self.adapter.send(&json!({"type": "interrupt"}));
+    }
+
     /// Whether the adapter still runs and has not reported its own failure in what is yet to be read.
     async fn caught_up(&mut self) -> bool {
         let Some(written) = self.adapter.written().await else { return false };
@@ -774,7 +794,7 @@ impl LiveAdapter {
                         // Claude is in no turn to stop, and the turn's end denies what it still asks.
                         FromUser::Interrupt if reading.over => return Next::Interrupted,
                         FromUser::Interrupt => {
-                            self.adapter.send(&json!({"type": "interrupt"}));
+                            self.interrupt(reading.translator.unread());
                             if reading.translator.interrupt() {
                                 return Next::Interrupted;
                             }
@@ -841,7 +861,7 @@ struct TurnReader {
     items: item::Open<Key>,
     asked: HashMap<ItemId, OpenRequest>,
     /// By the identifier it was sent with.
-    steers: HashMap<String, String>,
+    steers: HashMap<String, ItemId>,
     /// Claude is in no turn of its own, and the turn goes on only for what it still asks the user: one a request
     /// opened, or one Claude has ended well with a request of its background work unanswered.
     over: bool,
@@ -872,29 +892,24 @@ enum Read {
     AdapterFailed(String),
 }
 
-/// Claude names the turn that answers a message by this. A UUID of version 8, whose maker chooses its bits, made of
-/// both ids so that no two messages of a thread share one. Ids reach neither 2^60 for a thread nor 2^62 for an item,
-/// the bits it has for them.
-fn message_uuid(thread: ThreadId, message: ItemId) -> String {
-    let (thread, message) = (u128::from(thread.0), u128::from(message.0));
+/// Claude names the turn that answers a message by this. A UUID of version 8, whose maker chooses its bits, made of the
+/// message and the turn it is given to, which is its own unless it is sent into another. Claude Code ignores a message
+/// under a UUID it has seen, and one left unread is given again in another turn. Ids reach neither 2^60 for a thread nor
+/// 2^31 for an item, the bits it has for them.
+fn message_uuid(thread: ThreadId, turn: ItemId, message: ItemId) -> String {
+    let [thread, turn, message] = [thread.0, turn.0, message.0].map(u128::from);
     let uuid = (thread >> 12 & 0xffff_ffff_ffff) << 80
         | 0x8 << 76
         | (thread & 0xfff) << 64
         | 0b10 << 62
-        | message & 0x3fff_ffff_ffff_ffff;
+        | (turn & 0x7fff_ffff) << 31
+        | message & 0x7fff_ffff;
     let hex = format!("{uuid:032x}");
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
 fn user_message(content: Value, uuid: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "uuid": uuid})
-}
-
-fn unread(text: &str) -> String {
-    format!(
-        "Claude did not confirm reading the message sent into this turn before the turn ended, so it may not have read \
-         it. Send it again if needed: \"{text}\""
-    )
 }
 
 const WOKEN: &str = "Claude started this turn by itself.";
@@ -1078,10 +1093,9 @@ impl ClaudeAgent {
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
         loop {
             let (lines, ended) = match kept.line(turn, &mut reading, self.claude.starts_within).await {
-                Next::Interrupted | Next::Settled => return self.ended(kept, reading, turn, Ok(())),
+                Next::Interrupted | Next::Settled => return self.ended(kept, reading, Ok(())),
                 Next::NotStarted => {
                     eprintln!("lithiumd: let go of Claude's adapter, whose Claude Code did not start in time");
-                    say_unread(turn, &reading);
                     return Err(Unfinished::NotStarted);
                 }
                 Next::Steer(message) => {
@@ -1159,19 +1173,17 @@ impl ClaudeAgent {
                         reading.over = true;
                         reading.translator.outlast();
                     }
-                    Read::Ended(outcome) => return self.ended(kept, reading, turn, outcome),
+                    Read::Ended(outcome) => return self.ended(kept, reading, outcome),
                     Read::AdapterFailed(reason) => {
-                        say_unread(turn, &reading);
                         return Err(Unfinished::stopped(kept.adapter.stopped(Some(reason)).await, &reading.translator));
                     }
                 }
             }
             if ended {
-                say_unread(turn, &reading);
                 return Err(Unfinished::stopped(kept.adapter.stopped(None).await, &reading.translator));
             }
             if reading.settled() {
-                return self.ended(kept, reading, turn, Ok(()));
+                return self.ended(kept, reading, Ok(()));
             }
         }
     }
@@ -1184,39 +1196,33 @@ impl ClaudeAgent {
         let text = attachments::with_paths(&steer.text, &attached);
         let content = match attach::content(json!(text), &attached, &mut self.sent).await {
             Ok(content) => content,
-            // The message is the turn's now, so it goes, pointing Claude to every file.
+            // The message is Claude's now, so it goes, pointing Claude to every file.
             Err(_) => {
                 eprintln!("lithiumd: steered Claude without an image inline, which Claude does not take");
                 json!(text)
             }
         };
-        let uuid = message_uuid(turn.thread(), message);
+        let uuid = message_uuid(turn.thread(), turn.opening(), message);
         reading.translator.steer(uuid.clone());
-        reading.steers.insert(uuid.clone(), steer.text);
+        reading.steers.insert(uuid.clone(), message);
         let mut line = user_message(content, &uuid);
         line["priority"] = json!("next");
+        kept.stop_awaiting();
         kept.adapter.send(&line);
     }
 
-    /// Asks for the account's limits, which the turn's own lines cannot all name. After an interrupt with a message
-    /// sent into the turn still unread, the adapter is let go instead, since Claude Code keeps its queue through an
-    /// interrupt and would answer it next.
+    /// Asks for the account's limits, which the turn's own lines cannot all name. With a message sent into the turn
+    /// still in Claude Code's queue, as one could not be taken back from it, the adapter is let go instead: Claude would
+    /// answer it next, and the thread is to give it again in a turn of its own.
     fn ended(
         &mut self,
         mut kept: LiveAdapter,
         reading: TurnReader,
-        turn: &mut Turn,
         outcome: Result<(), String>,
     ) -> Result<(), Unfinished> {
-        let unread = reading.translator.interrupted() && !reading.translator.unread().is_empty();
-        if unread {
-            say_unread(turn, &reading);
-        }
         deny_open(&mut kept.adapter, reading.asked);
-        if unread {
-            eprintln!(
-                "lithiumd: let go of Claude's adapter, which holds unread a message sent into a turn the user interrupted"
-            );
+        if !reading.translator.unread().is_empty() {
+            eprintln!("lithiumd: let go of Claude's adapter, which holds unread a message sent into a turn that ended");
         } else {
             kept.ask_usage();
             self.kept = Some(kept);
@@ -1229,7 +1235,7 @@ impl ClaudeAgent {
             eprintln!("lithiumd: skipped a line from Claude's adapter, which is {error}");
             Vec::new()
         });
-        let TurnReader { translator, items, asked, then, .. } = reading;
+        let TurnReader { translator, items, asked, steers, then, .. } = reading;
         for step in steps {
             if let Some(answer) = kept.answers(&step) {
                 kept.adapter.send(&answer);
@@ -1310,6 +1316,11 @@ impl ClaudeAgent {
                         turn.context(ContextUsage { used: *used, size: self.windows.get(model).copied() });
                     }
                 }
+                Step::Steered(message) => {
+                    if let Some(message) = steers.remove(&message) {
+                        turn.steered(message);
+                    }
+                }
                 Step::Background(background) => kept.backgrounded(background),
                 Step::Goal(GoalSaid::Active(objective)) => {
                     turn.set_goal(Some(Goal { objective, status: GoalStatus::Active }));
@@ -1348,12 +1359,6 @@ fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, OpenRequest>) {
             eprintln!("lithiumd: denied a permission request still open when Claude's turn ended");
         }
         adapter.send(&asked.unaskable());
-    }
-}
-
-fn say_unread(turn: &mut Turn, reading: &TurnReader) {
-    for text in reading.translator.unread().iter().filter_map(|message| reading.steers.get(message)) {
-        turn.say(ItemKind::Notice, &unread(text));
     }
 }
 
@@ -1443,7 +1448,7 @@ impl Agent for ClaudeAgent {
                     return Ok(());
                 }
             };
-            let uuid = message_uuid(turn.thread(), turn.opening());
+            let uuid = message_uuid(turn.thread(), turn.opening(), turn.opening());
             let sent = self.sent;
             let kept = match self.handed.take() {
                 // Claude began a turn of its own before taking the message up, and has the message still, unless its
@@ -1620,12 +1625,14 @@ mod tests {
     }
 
     #[test]
-    fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_and_its_own_id() {
-        let (highest_thread, highest_item) = (ThreadId((1 << 60) - 1), ItemId((1 << 62) - 1));
+    fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_its_turn_and_its_own_id() {
+        let uuid = |thread, turn, message| message_uuid(ThreadId(thread), ItemId(turn), ItemId(message));
+        let highest = (1 << 31) - 1;
 
-        assert_eq!(message_uuid(ThreadId(0x1234), ItemId(0)), "00000000-0001-8234-8000-000000000000");
-        assert_eq!(message_uuid(ThreadId(0x1234), ItemId(1)), "00000000-0001-8234-8000-000000000001");
-        assert_eq!(message_uuid(highest_thread, highest_item), "ffffffff-ffff-8fff-bfff-ffffffffffff");
-        assert_eq!(message_uuid(ThreadId(1 << 59), ItemId(1 << 61)), "80000000-0000-8000-a000-000000000000");
+        assert_eq!(uuid(0x1234, 0, 0), "00000000-0001-8234-8000-000000000000");
+        assert_eq!(uuid(0x1234, 0, 1), "00000000-0001-8234-8000-000000000001");
+        assert_eq!(uuid(0x1234, 2, 1), "00000000-0001-8234-8000-000100000001");
+        assert_eq!(uuid((1 << 60) - 1, highest, highest), "ffffffff-ffff-8fff-bfff-ffffffffffff");
+        assert_eq!(uuid(1 << 59, 1 << 30, 0), "80000000-0000-8000-a000-000000000000");
     }
 }

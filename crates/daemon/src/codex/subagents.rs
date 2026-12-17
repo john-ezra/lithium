@@ -294,7 +294,7 @@ impl Native {
         if self.again && shows {
             self.again = false;
             let sent = match item {
-                Some(ThreadItem::UserMessage { content }) => text(content),
+                Some(ThreadItem::UserMessage { content, .. }) => text(content),
                 _ => String::new(),
             };
             self.told.resume(translator.turn().to_owned(), sent);
@@ -334,9 +334,11 @@ impl Native {
                     self.end(status, result, turns);
                     continue;
                 }
-                // What the subagent's conversation runs on, how full its context is, and its plan, are not its
-                // parent's.
-                Translated::Settled(_) | Translated::Context(_) | Translated::Todos(_) => continue,
+                // What the subagent's conversation runs on, how full its context is, its plan, and what it was sent,
+                // are not its parent's.
+                Translated::Settled(_) | Translated::Context(_) | Translated::Todos(_) | Translated::Steered(_) => {
+                    continue;
+                }
             };
             // Codex's word of how it stands may end it before its turn does.
             if !self.ended {

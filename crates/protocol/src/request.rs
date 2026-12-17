@@ -100,9 +100,9 @@ pub struct Send {
     pub steer: Option<ItemId>,
 }
 
-/// Takes effect only if the turn `turn` opened runs and its agent has taken up what opened it; the message joins it as
-/// [`ThreadEvent::Steered`] once taken. An agent that cannot steer, a turn that ends first, and a command such as
-/// `/compact` leave the message waiting.
+/// Takes effect only if the turn `turn` opened runs and its agent has taken up what opened it; the message is then given
+/// to the agent as [`ThreadEvent::Steering`], and joins the turn as [`ThreadEvent::Steered`] once the agent takes it in.
+/// An agent that cannot steer, a turn that ends first, and a command such as `/compact` leave the message waiting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendNow {
     pub thread: ThreadId,

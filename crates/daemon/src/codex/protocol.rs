@@ -430,6 +430,8 @@ pub enum UserInput {
 pub struct TurnSteerParams {
     pub thread_id: String,
     pub expected_turn_id: String,
+    /// Named again by the [`ThreadItem::UserMessage`] the input becomes.
+    pub client_user_message_id: String,
     pub input: Vec<UserInput>,
 }
 
@@ -1374,7 +1376,10 @@ pub enum ThreadItem {
         id: String,
     },
     /// For a subagent's conversation, what its parent sent it.
+    #[serde(rename_all = "camelCase")]
     UserMessage {
+        #[serde(default)]
+        client_id: Option<String>,
         content: Vec<UserContent>,
     },
     /// A call of the first kind of Codex's tools for its subagents. A start names the conversation each runs in once
@@ -1877,6 +1882,7 @@ mod tests {
             ClientRequest::TurnSteer(TurnSteerParams {
                 thread_id: thread(),
                 expected_turn_id: "turn".to_owned(),
+                client_user_message_id: "7".to_owned(),
                 input: vec![UserInput::Text { text: "And this".to_owned() }],
             }),
             ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
@@ -2309,7 +2315,10 @@ mod tests {
                 text: "Hi".to_owned(),
                 phase: Some(MessagePhase::FinalAnswer),
             },
-            ThreadItem::UserMessage { content: vec![UserContent::Text { text: "Read a.txt".to_owned() }] },
+            ThreadItem::UserMessage {
+                client_id: Some("7".to_owned()),
+                content: vec![UserContent::Text { text: "Read a.txt".to_owned() }],
+            },
             ThreadItem::CollabAgentToolCall {
                 id: "item".to_owned(),
                 tool: CollabTool::SpawnAgent,

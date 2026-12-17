@@ -374,6 +374,8 @@ Press Alt+K to search actions, projects, threads and messages. Start with `>` to
 
 Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits. In the message box, `/` opens conversation commands. Use `$` for the agent’s skills and `@` for files.
 
+While an agent works, Enter sends your message into its turn and Alt+Enter queues it for the next one. A message sent into the turn shows **waiting to be read** until the agent takes it in. Claude reads between steps, once a running command has finished. It doesn’t wait for its subagents: they continue in the background. If the turn ends before the agent reads your message, the message goes back in the queue. After you stop a turn the queue is paused, and Enter in an empty message box resumes it.
+
 | Type | What happens |
 | --- | --- |
 | `/model`, `/effort`, `/permissions` | Opens a picker. These choices also appear in Alt+K. |

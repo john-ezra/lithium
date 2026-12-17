@@ -58,7 +58,8 @@ impl Thread {
                 Run { id, ordinal: 0, status: self.run_status(id, &self.items[start..end]), items: start..end }
             })
             .collect();
-        let queued = self.waiting.iter().map(|message| Run {
+        // One given to the agent is for the running turn, and has a run of its own only if that turn ends first.
+        let queued = self.waiting.iter().filter(|message| !message.steering).map(|message| Run {
             id: message.id,
             ordinal: 0,
             status: RunStatus::Queued,

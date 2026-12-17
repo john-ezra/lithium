@@ -843,8 +843,9 @@ impl Conversation {
             let label = match (edited, message.held) {
                 (true, ..) => "editing",
                 (false, true) => "queue paused",
+                (false, false) if message.steering => "waiting to be read",
                 (false, false) if starting == Some(message.id) => "",
-                (false, false) => "waiting",
+                (false, false) => "queued",
             };
             let shown = (text, edited, label.to_owned());
             if row.shown.as_ref() != Some(&shown) {
@@ -4275,14 +4276,14 @@ mod tests {
                 ClientMessage::SendNow(request::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) }),
             ]
         );
-        assert!(in_order(&editing, &["Queued one", "editing", "Queued two", "waiting"]), "{editing}");
+        assert!(in_order(&editing, &["Queued one", "editing", "Queued two", "queued"]), "{editing}");
         assert!(boxed(&editing).contains("Queued one, changed"), "{editing}");
         assert!(boxed(&saved).contains("draft") && !saved.contains("editing"), "{saved}");
         assert!(boxed(&gone).contains("draft") && !gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
     #[test]
-    fn a_waiting_message_shows_as_waiting_below_the_running_turn_and_joins_the_conversation_when_its_turn_starts() {
+    fn a_waiting_message_says_below_the_running_turn_what_it_waits_for_and_joins_the_conversation_as_its_turn_starts() {
         let (app, _) = screen_of_height(30);
         for message in [
             waiting(2, "Ping"),
@@ -4295,6 +4296,8 @@ mod tests {
         }
 
         let waits = app.render().text();
+        app.proxy().send(event(ThreadEvent::Steering { message: ItemId(4) })).unwrap();
+        let steering = app.render().text();
         for message in [
             event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
             event(ThreadEvent::TurnCompleted { at: None }),
@@ -4305,9 +4308,10 @@ mod tests {
         }
         let joined = app.render().text();
 
-        assert!(in_order(&waits, &["Ping", "Pong, streamed.", "Second question", "waiting"]), "{waits}");
+        assert!(in_order(&waits, &["Ping", "Pong, streamed.", "Second question", "queued"]), "{waits}");
+        assert!(in_order(&steering, &["Pong, streamed.", "Second question", "waiting to be read"]), "{steering}");
         assert!(in_order(&joined, &["Pong, streamed.", "Second question", "Second answer"]), "{joined}");
-        assert!(!joined.contains("waiting"), "it still shows as waiting:\n{joined}");
+        assert!(!joined.contains("waiting") && !joined.contains("queued"), "it still shows as waiting:\n{joined}");
     }
 
     #[test]
@@ -4343,7 +4347,7 @@ mod tests {
         app.proxy().send(ThreadSaid::Snapshot(Box::new(thread))).unwrap();
 
         let frame = app.render().text();
-        assert!(in_order(&frame, &["Running", "Next", "waiting"]), "{frame}");
+        assert!(in_order(&frame, &["Running", "Next", "queued"]), "{frame}");
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
     }
 

@@ -4,7 +4,7 @@
 //   {"type":"interrupt"}
 //   {"type":"permission_result","id","result"}
 //   a call, each with "id" and "fields": supported_models, supported_commands, skills, set_model,
-//   apply_flag_settings, stop_task, usage
+//   apply_flag_settings, stop_task, background_task, withdraw, usage
 //   anything else is a user message for the prompt
 //
 // Out, every message the SDK yields, whole, and:
@@ -167,6 +167,11 @@ async function dispatch(conversation) {
       answer(message.id, message.fields, () => conversation.applyFlagSettings(message.settings));
     } else if (message.type === "stop_task") {
       answer(message.id, message.fields, () => conversation.stopTask(message.task_id));
+    } else if (message.type === "background_task") {
+      answer(message.id, message.fields, () => conversation.backgroundTasks(message.tool_use_id));
+    } else if (message.type === "withdraw") {
+      // The SDK has it, though its types leave it out.
+      answer(message.id, message.fields, () => conversation.cancelAsyncMessage(message.message_uuid));
     } else if (message.type === "usage") {
       // Without skipBehaviors, Claude Code reads every transcript of the last seven days to fill a part not asked for.
       answer(message.id, message.fields, () =>

@@ -43,6 +43,7 @@ impl ThreadChange {
             | ThreadEvent::PullRequestFound { .. }
             | ThreadEvent::MessageWaiting { .. }
             | ThreadEvent::TurnStarted { .. }
+            | ThreadEvent::Steering { .. }
             | ThreadEvent::Steered { .. }
             | ThreadEvent::WaitingEdited { .. }
             | ThreadEvent::WaitingRemoved { .. }

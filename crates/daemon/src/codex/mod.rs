@@ -430,8 +430,13 @@ impl Server {
         Ok((RequestId::Number(id), owed))
     }
 
-    fn steer(&mut self, turn: &str, input: Vec<UserInput>) -> RequestId {
-        let params = TurnSteerParams { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
+    fn steer(&mut self, turn: &str, message: ItemId, input: Vec<UserInput>) -> RequestId {
+        let params = TurnSteerParams {
+            thread_id: self.conversation.clone(),
+            expected_turn_id: turn.to_owned(),
+            client_user_message_id: message.0.to_string(),
+            input,
+        };
         let id = self.next_id();
         self.adapter.send(&protocol::request(id, ClientRequest::TurnSteer(params)));
         RequestId::Number(id)
@@ -1197,13 +1202,8 @@ impl Following<'_> {
             }
             Incoming::Response { id, outcome } if self.steering.contains(&id) => {
                 self.steering.retain(|steer| *steer != id);
-                if let Err(error) = outcome {
-                    let why = format!(
-                        "Codex did not take the message sent into this turn, so it has not read it. Send it again to \
-                         have it answered. Codex said: {}",
-                        error.message
-                    );
-                    self.turn.say(ItemKind::Notice, &why);
+                if outcome.is_err() {
+                    eprintln!("lithiumd: Codex refused a message sent into a turn, so it waits for a turn of its own");
                 }
                 None
             }
@@ -1431,19 +1431,19 @@ impl Following<'_> {
                 let turn = self.translator.as_ref()?.turn().to_owned();
                 if !self.interrupted
                     && self.ended.is_none()
-                    && let Some(message) = self.turn.steer(message)
+                    && let Some(steer) = self.turn.steer(message)
                 {
-                    let attached = self.turn.attached(&message.attachments);
-                    let input = match input(&message.text, &attached).await {
+                    let attached = self.turn.attached(&steer.attachments);
+                    let input = match input(&steer.text, &attached).await {
                         Ok(input) => input,
-                        // The message is the turn's now, so it goes without the image inline, pointing Codex to every
+                        // The message is Codex's now, so it goes without the image inline, pointing Codex to every
                         // file.
                         Err(TurnFailed(_)) => {
                             eprintln!("lithiumd: steered Codex without an image inline, which could not be read");
-                            vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
+                            vec![UserInput::Text { text: attachments::with_paths(&steer.text, &attached) }]
                         }
                     };
-                    self.steering.push(self.server.steer(&turn, input));
+                    self.steering.push(self.server.steer(&turn, message, input));
                 }
             }
         }
@@ -1467,6 +1467,11 @@ impl Following<'_> {
             Step::Settled(settings) => self.turn.settings(settings),
             Step::Context(context) => self.turn.context(context),
             Step::Todos(todos) => self.turn.todos(todos),
+            Step::Steered(message) => {
+                if let Ok(message) = message.parse() {
+                    self.turn.steered(ItemId(message));
+                }
+            }
             Step::Ended(outcome) => {
                 if let Some(translator) = &self.translator {
                     self.server.commands.left(translator.running_commands());
