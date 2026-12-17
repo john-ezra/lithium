@@ -409,7 +409,7 @@ For Claude, **Allow for session** applies all the changes shown. Those can inclu
 
 When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its details. If the prompt shows a preview, Ctrl+PageDown first loads the full request from the thread’s daemon.
 
-The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `crates/tui/src/keys.rs`, so a change to a command there changes its row here.
+The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `apps/tui/src/keys.rs`, so a change to a command there changes its row here.
 
 | Command | Name | Default key | Where |
 | --- | --- | --- | --- |
@@ -652,13 +652,13 @@ Alongside group membership, paired daemons share changes in live connections ove
 
 ### Layout
 
-The repository is one Cargo workspace with six crates, and one adapter.
+The repository is one Cargo workspace with seven crates, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
 
+- `apps/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
 - `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It depends on the protocol crate and on nothing of a terminal's.
 - `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command.
-- `crates/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
 - `adapters/claude` is a small Node program that hosts Anthropic's Agent SDK and holds no logic. The daemon starts one for each Claude thread. Codex and Antigravity need no adapter, since the daemon speaks to their own programs.

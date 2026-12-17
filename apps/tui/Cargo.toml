@@ -40,4 +40,4 @@ inotify.workspace = true
 lithium-protocol.workspace = true
 lithium-testing.workspace = true
 # For the daemon itself, which the tests stop and start again under a running interface.
-lithiumd = { path = "../daemon" }
+lithiumd = { path = "../../crates/daemon" }
