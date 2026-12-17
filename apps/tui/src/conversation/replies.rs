@@ -1,4 +1,5 @@
 //! Find and link selection share the one inline hook on each Markdown reply.
+use super::items::Message;
 use super::*;
 use crate::find::{self, FindStyles};
 use crate::links::{self, FoundLink, LinkContext};
@@ -66,13 +67,13 @@ impl Conversation {
     pub fn reply_links(&self) -> Vec<FoundLink> {
         let mut found = Vec::new();
         for item in &self.thread.read().items {
-            let reply = item.kind == ItemKind::AssistantText && item.state != ItemState::Open && !self.hidden(item.id);
-            let Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) =
-                self.items.get(&item.id).filter(|_| reply)
-            else {
-                continue;
-            };
-            found.extend(self.replies.count_links(markdown, item));
+            if item.kind == ItemKind::AssistantText
+                && item.state != ItemState::Open
+                && !self.folding.hidden(item.id)
+                && let Some(Message::Reply(markdown)) = self.items.message(item.id)
+            {
+                found.extend(self.replies.count_links(markdown, item));
+            }
         }
         found
     }
@@ -161,7 +162,7 @@ impl Conversation {
     }
 
     fn draw_link(&self, place: &links::LinkPlace) {
-        if let Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(&place.item) {
+        if let Some(Message::Reply(markdown)) = self.items.message(place.item) {
             markdown.rerun_inline_hook(|source| LinkContext::holds(place, source));
         }
     }
@@ -202,11 +203,11 @@ impl Conversation {
             if ranges.is_empty() {
                 continue;
             }
-            match self.items.get(&item.id) {
-                Some(ItemDisplay::Own { body: Body::Plain(_), .. }) => {
+            match self.items.message(item.id) {
+                Some(Message::Plain(_)) => {
                     finding.matches.extend(ranges.iter().map(|range| Match { item: item.id, offset: range.start }));
                 }
-                Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. })
+                Some(Message::Reply(markdown))
                     if item.kind == ItemKind::AssistantText && item.state != ItemState::Open =>
                 {
                     self.replies.mark_matches(&mut finding, markdown, item);
@@ -214,11 +215,10 @@ impl Conversation {
                 _ => {}
             }
         }
-        let order: HashMap<ItemId, usize> =
-            self.thread.read().items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
-        let start = match from.and_then(|from| order.get(&from)) {
-            Some(&from) => {
-                finding.matches.iter().position(|found| order.get(&found.item).is_some_and(|at| *at >= from))
+
+        let start = match from.and_then(|from| self.items.position(from)) {
+            Some(from) => {
+                finding.matches.iter().position(|found| self.items.position(found.item).is_some_and(|at| at >= from))
             }
             None => {
                 let top = self.scroll.scroll_position().1;
@@ -259,23 +259,16 @@ impl Conversation {
         self.lay_out_for_find(app);
     }
 
-    /// Find coming or going changes what shows only under Zen.
-    fn lay_out_for_find(&mut self, app: &App) {
-        if self.visibility == Visibility::Zen {
-            self.lay_out(app);
-        }
-    }
-
     fn stop_find(&mut self) {
         let Some(finding) = self.replies.finding.take() else { return };
         for id in &finding.hooked {
-            if let Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(id) {
+            if let Some(Message::Reply(markdown)) = self.items.message(*id) {
                 self.replies.hook_links(markdown, *id);
             }
         }
         for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {
-            if let (Some(ItemDisplay::Own { body: Body::Plain(text), .. }), Some(item)) =
-                (self.items.get(&found), item(&self.thread.read(), found))
+            if let (Some(Message::Plain(text)), Some(item)) =
+                (self.items.message(found), item(&self.thread.read(), found))
             {
                 text.set_text(shown_text(item).into_owned());
             }
@@ -285,7 +278,7 @@ impl Conversation {
     fn step_to(&mut self, app: &App, at: usize) {
         let Some(finding) = self.replies.finding.as_ref() else { return };
         let now = finding.matches[at].item;
-        if let Some(&under) = self.folded.get(&now).filter(|_| self.hidden(now)) {
+        if let Some(under) = self.folding.hiding_fold(now) {
             self.open_fold(app, under, true);
         }
         let Some(finding) = self.replies.finding.as_mut() else { return };
@@ -302,8 +295,8 @@ impl Conversation {
     fn mark_found(&self, id: ItemId) {
         let thread = self.thread.read();
         let (Some(finding), Some(item)) = (&self.replies.finding, item(&thread, id)) else { return };
-        match self.items.get(&id) {
-            Some(ItemDisplay::Own { body: Body::Plain(text), .. }) => {
+        match self.items.message(id) {
+            Some(Message::Plain(text)) => {
                 let marking = finding.marking.borrow();
                 let ranges = find::occurrences(&shown_text(item), &marking.sought);
                 let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
@@ -316,7 +309,7 @@ impl Conversation {
                 );
                 text.set_text(pieces);
             }
-            Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) if finding.hooked.contains(&id) => {
+            Some(Message::Reply(markdown)) if finding.hooked.contains(&id) => {
                 // The hook numbers the matches only as it runs over the whole reply.
                 finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
                 markdown.rerun_inline_hook(|_| true);
@@ -337,25 +330,24 @@ impl Conversation {
     /// holding it is down its lines; in what a closed fold hides, it is the fold's line.
     fn row_of(&self, app: &App, found: &Match) -> Option<f64> {
         let top = self.scroll.content_view().rect().screen_y;
-        if let Some(under) = self.folded.get(&found.item).filter(|_| self.hidden(found.item)) {
-            return Some(self.fold_lines.get(under)?.lines.line.rect().screen_y - top);
+        if let Some(under) = self.folding.hiding_fold(found.item) {
+            return Some(self.folding.fold_line(under)?.rect().screen_y - top);
         }
         let thread = self.thread.read();
         let item = item(&thread, found.item)?;
-        match self.items.get(&found.item)? {
-            ItemDisplay::Own { body: Body::Plain(text), .. } => {
+        match self.items.message(found.item)? {
+            Message::Plain(text) => {
                 let rect = text.rect();
                 let room = rect.width.max(0.0) as usize;
                 let above = wrapped(app, &item.text[..found.offset], room).len().saturating_sub(1);
                 Some(rect.screen_y - top + above as f64)
             }
-            ItemDisplay::Own { body: Body::Markdown(markdown, _), .. } => {
+            Message::Reply(markdown) => {
                 let rect = markdown.rect();
                 let lines = item.text.lines().count().max(1);
                 let above = item.text[..found.offset].matches('\n').count();
                 Some(rect.screen_y - top + f64::from(rect.height) * above as f64 / lines as f64)
             }
-            _ => None,
         }
     }
 }

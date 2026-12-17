@@ -1,5 +1,5 @@
-//! Build, update and refit the same widgets for snapshots and streaming changes. The timeline owns their order,
-//! selection and scroll position.
+//! Each display belongs to one thread item, except requests drawn through their call. The conversation
+//! owns selection and scrolling, and folding decides which columns can show.
 use super::*;
 use crate::accounts::provider_name;
 use crate::fit::pre_wrapped;
@@ -7,11 +7,127 @@ use crate::{input, todos};
 use lithium_client::data::{Switch, Todo};
 use std::iter;
 
+pub(super) struct Items {
+    /// One per item from the start of the thread, in the same order.
+    displays: Vec<ItemDisplay>,
+    /// Only a rewind changes it.
+    at: HashMap<ItemId, usize>,
+    /// Behind the code block marked, in its reply's column, where the block's own background leaves it showing beside.
+    band: View,
+    opened: HashSet<ItemId>,
+}
+
+/// The text Find and link selection can reach.
+pub(super) enum Message<'a> {
+    Plain(&'a Text),
+    Reply(&'a Markdown),
+}
+
+impl Items {
+    pub(super) fn new(app: &App) -> Self {
+        let band = View::new(app).absolute().z_index(-1).position(Edge::Left, 0).position(Edge::Right, 0);
+
+        Self { displays: Vec::new(), at: HashMap::new(), band, opened: HashSet::new() }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.displays.clear();
+        self.at.clear();
+    }
+
+    pub(super) fn position(&self, id: ItemId) -> Option<usize> {
+        self.at.get(&id).copied()
+    }
+
+    pub(super) fn item<'a>(&self, thread: &'a Thread, id: ItemId) -> Option<&'a Item> {
+        thread.items.get(self.position(id)?).filter(|item| item.id == id)
+    }
+
+    fn display(&self, id: ItemId) -> Option<&ItemDisplay> {
+        self.displays.get(self.position(id)?)
+    }
+
+    /// A request that shows through its call draws the call instead.
+    pub(super) fn drawn_by(&self, id: ItemId) -> ItemId {
+        match self.display(id) {
+            Some(ItemDisplay::Through(call)) => *call,
+            _ => id,
+        }
+    }
+
+    pub(super) fn column(&self, id: ItemId) -> Option<&View> {
+        match self.display(id)? {
+            ItemDisplay::Own { column, .. } => Some(column),
+            ItemDisplay::Through(_) => None,
+        }
+    }
+
+    pub(super) fn message(&self, id: ItemId) -> Option<Message<'_>> {
+        match self.display(id)? {
+            ItemDisplay::Own { body: Body::Plain(text), .. } => Some(Message::Plain(text)),
+            ItemDisplay::Own { body: Body::Markdown(markdown, _), .. } => Some(Message::Reply(markdown)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn step_line(&self, id: ItemId) -> Option<&Text> {
+        match self.display(id)? {
+            ItemDisplay::Own { body: Body::Step(step), .. } => Some(&step.lines.line),
+            _ => None,
+        }
+    }
+
+    pub(super) fn place_step(&self, id: ItemId, run: Option<&View>) {
+        let Some(ItemDisplay::Own { column, body: Body::Step(step), .. }) = self.display(id) else { return };
+        match run {
+            Some(list) => _ = list.add(&step.view),
+            // Above the pictures under it.
+            None => _ = column.insert(0, &step.view),
+        }
+    }
+
+    /// The containing column, screen row and height of a code block at the top level of a reply.
+    pub(super) fn code_rows(&self, id: ItemId, at: usize) -> Option<(&View, f64, f64)> {
+        let ItemDisplay::Own { column, body: Body::Markdown(markdown, said), .. } = self.display(id)? else {
+            return None;
+        };
+        let (above, rows) = block_place(markdown, *said.codes.as_ref()?.get(at)?)?;
+        Some((column, markdown.rect().screen_y + above, rows))
+    }
+
+    pub(super) fn gallery<'a>(&'a self, hangs: Hangs, waiting: &'a [WaitingRow]) -> Option<&'a Gallery> {
+        match hangs {
+            Hangs::Under(id) => match self.display(id)? {
+                ItemDisplay::Own { gallery, .. } => gallery.as_ref(),
+                ItemDisplay::Through(_) => None,
+            },
+            Hangs::Said(id, at) => match self.display(id)? {
+                ItemDisplay::Own { body: Body::Markdown(_, said), .. } => said.galleries.get(at),
+                _ => None,
+            },
+            Hangs::Waiting(id) => waiting.iter().find(|row| row.id == id)?.gallery.as_ref(),
+        }
+    }
+}
+
 impl Conversation {
-    pub(super) fn way_to_show(&self, app: &App, thread: &Thread, item: &Item) -> ItemDisplay {
+    pub(super) fn add_items(&mut self, app: &App, thread: &Thread) {
+        // A task started before the first turn has no preceding item, even on replay.
+        self.add_cards(app);
+        while let Some(item) = thread.items.get(self.items.displays.len()) {
+            let (id, shown) = (item.id, self.way_to_show(app, thread, item));
+            self.folding.reserve(app, &self.column, item);
+            self.items.at.insert(id, self.items.displays.len());
+            self.items.displays.push(shown);
+            self.draw(app, id);
+            self.add_cards(app);
+        }
+    }
+
+    fn way_to_show(&self, app: &App, thread: &Thread, item: &Item) -> ItemDisplay {
         let theme = self.theme(app);
         if let Some(call) = item.request.as_ref().and_then(|request| request.call)
-            && let Some(ItemDisplay::Own { body: Body::Step(step), .. }) = self.items.get(&call)
+            && let Some(ItemDisplay::Own { body: Body::Step(step), .. }) = self.items.display(call)
             && step.thought.is_none()
         {
             return ItemDisplay::Through(call);
@@ -34,30 +150,11 @@ impl Conversation {
         if let Some(skills) = self.skills.get_mut() {
             skills.observe(item);
         }
-        let Some(display @ ItemDisplay::Own { .. }) = self.items.get_mut(&id) else { return };
-        #[cfg(test)]
-        self.redrawn.push(id);
+        let Some(at) = self.items.position(id) else { return };
+        let display = &mut self.items.displays[at];
         let drawing =
-            Drawing { room, thread, marked: self.marked, opened: &self.opened, contents: &self.contents, theme };
-        let finish = item.kind == ItemKind::AssistantText
-            && item.state != ItemState::Open
-            && !item.text.trim().is_empty()
-            && !self.codes.contains_key(&id);
-        let Drawn { hung, codes } = display.update(app, item, &drawing, &mut self.pictures, picture_room, finish);
-        if let Some(blocks) = codes
-            && let ItemDisplay::Own { column, body: Body::Markdown(markdown, _), .. } = display
-        {
-            let marks = iter::once(Mark::Message(id)).chain((0..blocks.len()).map(|at| Mark::Code(id, at)));
-            let (markdown, under) = (markdown.clone(), blocks.clone());
-            self.steps.text(column, marks, move |y| {
-                let y = f64::from(y) - markdown.rect().screen_y;
-                let holds = |block: &usize| {
-                    block_place(&markdown, *block).is_some_and(|(above, rows)| y >= above && y < above + rows)
-                };
-                under.iter().position(holds).map_or(0, |at| at + 1)
-            });
-            self.codes.insert(id, blocks);
-        }
+            Drawing { room, thread, marked: self.marked, opened: &self.items.opened, contents: &self.contents, theme };
+        let hung = display.update(app, item, &drawing, &mut self.pictures, picture_room, &self.steps);
         for (hangs, hung) in hung {
             self.choosable(app, hangs, hung);
         }
@@ -65,7 +162,7 @@ impl Conversation {
     }
 
     fn step_room(&self, id: ItemId) -> usize {
-        let indent = if self.gathered.contains_key(&id) { usize::from(GLANCE_INDENT) } else { 0 };
+        let indent = if self.folding.head(id).is_some() { usize::from(GLANCE_INDENT) } else { 0 };
         self.conversation_room().saturating_sub(indent)
     }
 
@@ -77,7 +174,7 @@ impl Conversation {
             room: 0,
             thread,
             marked: self.marked,
-            opened: &self.opened,
+            opened: &self.items.opened,
             contents: &self.contents,
             theme: &theme,
         };
@@ -92,15 +189,257 @@ impl Conversation {
             if let Some(ItemDisplay::Own {
                 body: body @ (Body::Step(_) | Body::Request { .. } | Body::Question { .. }),
                 ..
-            }) = self.items.get(&item.id)
+            }) = self.items.display(item.id)
             {
-                #[cfg(test)]
-                self.redrawn.push(item.id);
                 drawing.room = self.step_room(item.id);
                 draw_rows(body, app, item, open.get(&item.id).copied(), asking, &drawing);
             }
         }
     }
+
+    /// The conversation's gap parts only the items that show, so one with nothing to show must take no place.
+    pub(super) fn place(&self, id: ItemId) {
+        let thread = self.thread.read();
+        let (Some(ItemDisplay::Own { column, body, .. }), Some(item)) =
+            (self.items.display(id), self.items.item(&thread, id))
+        else {
+            return;
+        };
+
+        let shows = match self.folding.placement(id) {
+            Placement::Hidden => false,
+            Placement::Run(_) => true,
+            Placement::Item => body.shows(item),
+        };
+        // A side chat whose first message went to another provider has no conversation to hand it from.
+        let opens = item.kind == ItemKind::Switched && thread.items.first().is_some_and(|first| first.id == id);
+        column.visible(shows && !opens);
+    }
+
+    pub(super) fn fit_item_pictures(&self, app: &App) {
+        let (sent, returned, said) = (self.picture_room(), self.returned_room(), self.conversation_room());
+        for shown in &self.items.displays {
+            let ItemDisplay::Own { body, gallery, .. } = shown else { continue };
+            if let Some(gallery) = gallery {
+                gallery.fit(app, if let Body::Step(_) = body { returned } else { sent });
+            }
+            if let Body::Markdown(_, reply) = body {
+                reply.galleries.iter().for_each(|gallery| gallery.fit(app, said));
+            }
+        }
+    }
+
+    /// The pictures the step's calls returned, under it: a step alone shows its own, and the step that leads a run
+    /// those of every call the run gathers, each once, whether the run is open or closed, as T3 Code shows a group's
+    /// in a row under the group. A step gathered under another shows none.
+    pub(super) fn hang_pictures(&mut self, app: &App, step: ItemId) {
+        let Some(at) = self.items.position(step) else { return };
+        if !matches!(self.items.displays[at], ItemDisplay::Own { body: Body::Step(_), .. }) {
+            return;
+        }
+        let thread = self.thread.read();
+        let led = self.folding.picture_sources(&step);
+        let returned = led.iter().filter_map(|step| self.items.item(&thread, *step)).flat_map(|item| &item.attachments);
+        let mut wanted: Vec<(Source, String)> = Vec::new();
+        for attachment in returned {
+            if let Some(kept) = picture::pictured(attachment)
+                && !wanted.iter().any(|(held, _)| *held == kept)
+            {
+                wanted.push((kept, attachment_text(attachment)));
+            }
+        }
+        let room = self.returned_room();
+        let ItemDisplay::Own { column, gallery, .. } = &mut self.items.displays[at] else { return };
+        if gallery.is_none() && wanted.is_empty() {
+            return;
+        }
+        let gallery = gallery.get_or_insert_with(|| {
+            let gallery = Gallery::returned(app);
+            column.add(&gallery.view.padding_edge(Edge::Left, GLANCE_INDENT));
+            gallery
+        });
+        let hung = gallery.show(app, &mut self.pictures, &wanted, room);
+        self.choosable(app, Hangs::Under(step), hung);
+    }
+
+    /// A stand-alone step, or a message with its code blocks and pictures in reading order.
+    pub(super) fn add_item_marks(&self, item: &Item, marks: &mut Vec<Mark>) {
+        let id = item.id;
+        let Some(ItemDisplay::Own { body, .. }) = self.items.display(id) else { return };
+        match body {
+            Body::Step(_) if !body.shows(item) => return,
+            Body::Step(_) => marks.push(Mark::Step(id)),
+            Body::Plain(_) if !item.text.trim().is_empty() => marks.push(Mark::Message(id)),
+            Body::Markdown(_, said) => {
+                if said.codes.is_some() {
+                    marks.push(Mark::Message(id));
+                }
+                let start = marks.len();
+                let coded = said.codes.as_ref().map_or(0, Vec::len);
+                marks.extend((0..coded).map(|at| Mark::Code(id, at)));
+                marks.extend((0..said.galleries.len()).flat_map(|at| self.picture_marks(Hangs::Said(id, at))));
+                // Pictures can fall between code blocks. The last frame gives their reading order.
+                if coded > 0 && marks.len() > start + coded {
+                    let top = |mark: &Mark| self.rows_of(*mark).map_or(f64::MAX, |(top, _)| top);
+                    marks[start..].sort_by(|one, other| top(one).total_cmp(&top(other)));
+                }
+            }
+            _ => {}
+        }
+        marks.extend(self.picture_marks(Hangs::Under(id)));
+    }
+
+    /// As the last frame laid the reply out.
+    pub(super) fn place_band(&self, app: &App) {
+        let placed = match self.marked {
+            Some(Mark::Code(id, at)) => self.items.code_rows(id, at),
+            _ => None,
+        };
+        let Some((column, at, rows)) = placed else {
+            self.items.band.visible(false);
+            return;
+        };
+        if !self.items.band.parent().is_some_and(|parent| parent.is(column)) {
+            self.items.band.detach();
+            column.add(&self.items.band);
+        }
+        let top = at - column.rect().screen_y;
+        let band = self.items.band.position(Edge::Top, top as u16).height(rows as u16);
+        band.bg(self.theme(app).highlight_bg).visible(true);
+    }
+
+    pub(super) fn toggle_step(&mut self, app: &App, call: ItemId) -> Did {
+        let mut reads = Vec::new();
+        if self.items.opened.remove(&call) {
+            self.draw(app, call);
+            return Did::Taken;
+        }
+        self.items.opened.insert(call);
+        let thread = self.thread.clone();
+        let thread = thread.read();
+        let held = item(&thread, call);
+        let given = held.and_then(|held| held.input.as_ref()).and_then(Input::attachment);
+        let attachments = held.map(|held| held.attachments.as_slice()).unwrap_or_default();
+        for attachment in given.into_iter().chain(attachments) {
+            let Attachment::Stored { sha256, preview: Some(_), .. } = attachment else { continue };
+            if matches!(self.contents.get(sha256), Some(FetchState::Reading | FetchState::Read(_))) {
+                continue;
+            }
+            let fetched = match self.reachable {
+                true => {
+                    reads.push(*sha256);
+                    FetchState::Reading
+                }
+                false => FetchState::Failed(UNREACHABLE.to_owned()),
+            };
+            self.contents.insert(*sha256, fetched);
+        }
+        self.draw(app, call);
+        if reads.is_empty() { Did::Taken } else { Did::Reads(reads) }
+    }
+
+    pub(super) fn redraw_opened(&mut self, app: &App, sha256: ContentHash) {
+        let holds = |item: &Item| {
+            let given = item.input.as_ref().and_then(Input::attachment);
+            given
+                .into_iter()
+                .chain(&item.attachments)
+                .any(|attachment| matches!(attachment, Attachment::Stored { sha256: kept, .. } if *kept == sha256))
+        };
+        let calls: Vec<ItemId> = self
+            .items
+            .opened
+            .iter()
+            .copied()
+            .filter(|call| item(&self.thread.read(), *call).is_some_and(holds))
+            .collect();
+        // What a call opened was waiting for comes after the frame that held its line, so its line is held again,
+        // unless the user has since gone where it is out of sight.
+        let held = calls.iter().map(|call| Mark::Step(*call)).find(|call| self.in_sight(*call));
+        self.holding_mark(app, held, |conversation, app| {
+            for call in calls {
+                conversation.draw(app, call);
+            }
+        });
+    }
+}
+
+/// Where a reply's top-level block is, from the reply's top, and how many rows it takes. OpenTUI gives each block's rows
+/// on the screen cut off at its top edge, but whole in number, so they are counted down from the first: blocks stand
+/// one row apart.
+fn block_place(markdown: &Markdown, block: usize) -> Option<(f64, f64)> {
+    let rows = markdown.block_rows();
+    let taken = |rows: &std::ops::Range<u32>| f64::from(rows.end - rows.start);
+    let above = rows.get(..block)?.iter().map(|rows| taken(rows) + 1.0).sum();
+    Some((above, taken(rows.get(block)?)))
+}
+
+/// Its view sits in its item's column while it shows alone, and in its run's list while its run shows as a line of its
+/// own.
+struct Step {
+    view: View,
+    lines: Lines,
+    /// None for a call.
+    thought: Option<Thought>,
+}
+
+/// `held` is how many bytes of the item's text the Markdown holds.
+struct Thought {
+    whole: View,
+    markdown: Markdown,
+    held: usize,
+}
+
+enum ItemDisplay {
+    /// Its attachments show under it, as many as `attached`, unless its body is a step or glances at them: those that
+    /// are pictures in `gallery`, made with the first of them. A step's gallery holds the pictures its calls returned.
+    Own { column: View, body: Body, attached: usize, gallery: Option<Gallery> },
+    /// In that call's place while it waits for an answer; once it has ended, not at all, since what became of the call
+    /// says how it was answered.
+    Through(ItemId),
+}
+
+enum Body {
+    Plain(Text),
+    Note(Text),
+    Wake(Text),
+    Failure(Text),
+    Markdown(Markdown, Said),
+    Step(Step),
+    Request { line: View, lines: Lines },
+    Question { line: View, rows: Text },
+}
+
+impl Body {
+    /// Agent text shows nothing until some text that is not white space, which Markdown draws as nothing, or an
+    /// attachment comes, which it may never do, as when its turn fails first.
+    fn shows(&self, item: &Item) -> bool {
+        match self {
+            Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
+            Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
+            Body::Step(_) if item.kind == ItemKind::Todos => !item.todos.is_empty(),
+            Body::Plain(_) => !shown_text(item).is_empty() || !item.attachments.is_empty(),
+            Body::Note(_)
+            | Body::Wake(_)
+            | Body::Failure(_)
+            | Body::Step(_)
+            | Body::Request { .. }
+            | Body::Question { .. } => true,
+        }
+    }
+}
+
+/// What a reply's Markdown is given to draw.
+#[derive(Default)]
+struct Said {
+    /// Once the reply has ended, each code block's position among its top-level blocks.
+    codes: Option<Vec<usize>>,
+    /// How many bytes of the item's text it was read from.
+    held: usize,
+    /// One for each block of the reply that holds images, in the order they come.
+    galleries: Vec<Gallery>,
+    /// The galleries' views, which the reply's Markdown draws where [`blocks::read`] gave each a block.
+    places: Rc<RefCell<Vec<View>>>,
 }
 
 impl Body {
@@ -157,7 +496,7 @@ impl Body {
                     Thought { whole, markdown, held: 0 }
                 });
                 column.add(&view);
-                Body::Step(Step { view, lines, thought, away: false })
+                Body::Step(Step { view, lines, thought })
             }
             ItemKind::PermissionRequest => {
                 let inside = View::new(app).column();
@@ -193,12 +532,6 @@ impl Body {
     }
 }
 
-#[derive(Default)]
-struct Drawn {
-    hung: Vec<(Hangs, Range<usize>)>,
-    codes: Option<Vec<usize>>,
-}
-
 impl ItemDisplay {
     fn update(
         &mut self,
@@ -207,12 +540,11 @@ impl ItemDisplay {
         drawing: &Drawing,
         pictures: &mut Pictures,
         picture_room: usize,
-        finish: bool,
-    ) -> Drawn {
-        let Self::Own { column, body, attached, gallery } = self else { return Drawn::default() };
+        steps: &Window<Mark>,
+    ) -> Vec<(Hangs, Range<usize>)> {
+        let Self::Own { column, body, attached, gallery } = self else { return Vec::new() };
         let Drawing { thread, theme, room, .. } = *drawing;
         let id = item.id;
-        let mut codes = None;
         let mut hung = Vec::new();
         match body {
             Body::Plain(text) => {
@@ -247,9 +579,20 @@ impl ItemDisplay {
                     reply.held = item.text.len();
                 }
                 markdown.streaming(item.state == ItemState::Open);
-                if finish {
+
+                if item.state != ItemState::Open && !item.text.trim().is_empty() && reply.codes.is_none() {
                     let read = read.unwrap_or_else(|| blocks::read(&item.text));
-                    codes = Some(read.code_blocks.iter().map(|code| code.block).collect());
+                    let blocks: Vec<_> = read.code_blocks.iter().map(|code| code.block).collect();
+                    let marks = iter::once(Mark::Message(id)).chain((0..blocks.len()).map(|at| Mark::Code(id, at)));
+                    let (markdown, under) = (markdown.clone(), blocks.clone());
+                    steps.text(column, marks, move |y| {
+                        let y = f64::from(y) - markdown.rect().screen_y;
+                        let holds = |block: &usize| {
+                            block_place(&markdown, *block).is_some_and(|(above, rows)| y >= above && y < above + rows)
+                        };
+                        under.iter().position(holds).map_or(0, |at| at + 1)
+                    });
+                    reply.codes = Some(blocks);
                 }
             }
             Body::Step(_) | Body::Request { .. } | Body::Question { .. } => {
@@ -286,7 +629,8 @@ impl ItemDisplay {
             }
             *attached = item.attachments.len();
         }
-        Drawn { hung, codes }
+
+        hung
     }
 }
 

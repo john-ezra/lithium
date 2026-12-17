@@ -15,7 +15,7 @@ use crate::links::Target;
 use crate::list::ThreadStanding;
 use crate::panes::Companion;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
-use crate::steps::{self, Fold, Run};
+use crate::steps;
 use crate::theme::{self, BAR, LEFT, RIGHT, Themed};
 use crate::visibility::Visibility;
 use crate::window::Window;
@@ -42,9 +42,17 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+
+mod cards;
+mod folding;
 mod items;
 mod replies;
 mod review;
+
+use cards::Cards;
+pub(crate) use cards::outcome;
+use folding::{Folding, Placement};
+use items::Items;
 use replies::Replies;
 use review::Review;
 pub(crate) use review::{Answers, DelegatedRequest, asking};
@@ -146,58 +154,18 @@ pub struct Conversation {
     width: u16,
     filled: bool,
     column: View,
-    items: HashMap<ItemId, ItemDisplay>,
+    items: Items,
+    folding: Folding,
+    cards: Cards,
     skills: OnceCell<crate::skills::Loaded>,
-    /// The first `drawn` of the thread's items, in order, have been given a way to show.
-    drawn: usize,
     /// Of the copy, as the conversation last drew from it.
     drawn_at: Revision,
-    /// Of the names its children's cards show, as they were last drawn.
-    named_at: (Revision, Revision),
-    /// Only a rewind changes it.
-    at: HashMap<ItemId, usize>,
-    runs: Vec<Run>,
-    /// By the step that leads the run.
-    run_lines: HashMap<ItemId, RunLine>,
-    /// For each step of a run shown as a line of its own, the step that leads that run.
-    gathered: HashMap<ItemId, ItemId>,
-    folds: Vec<Fold>,
-    /// By the message the fold shows under.
-    fold_lines: HashMap<ItemId, FoldLine>,
-    /// By message; each shows only while it holds a fold's line.
-    under: HashMap<ItemId, View>,
-    /// For each item a fold hides while closed, the message that fold shows under.
-    folded: HashMap<ItemId, ItemId>,
-    /// For each task's card a fold hides while closed, the message that fold shows under.
-    folded_cards: HashMap<u32, ItemId>,
-    delegations: steps::Delegations,
-    visibility: Visibility,
-    /// What the mode in force leaves out.
-    left_out: HashSet<ItemId>,
-    /// Whether it leaves out every task's card, as Zen does.
-    cards_out: bool,
-    /// By the message each shows under.
-    opened_folds: HashSet<ItemId>,
-    /// By the task's number.
-    cards: HashMap<u32, Card>,
-    /// In the order they came, each holding the tasks started after one item.
-    groups: Vec<CardGroup>,
-    /// By the first task of each.
-    opened_groups: HashSet<u32>,
-    children: ChildLocator,
     /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
     marked: Option<Mark>,
     /// Whether what is marked was copied, until the mark moves.
     copied: Option<(Mark, bool)>,
     clipboard: Clipboard,
-    /// By reply, once it has ended: which of its top-level blocks each code block at its top is.
-    codes: HashMap<ItemId, Vec<usize>>,
-    /// Behind the code block marked, in its reply's column, where the block's own background leaves it showing beside.
-    band: View,
-    opened: HashSet<ItemId>,
-    /// By the step that leads each.
-    opened_runs: HashSet<ItemId>,
     steps: Window<Mark>,
     contents: HashMap<ContentHash, FetchState>,
     pictures: Pictures,
@@ -219,8 +187,6 @@ pub struct Conversation {
     around: View,
     review: Review,
     pub view: View,
-    #[cfg(test)]
-    redrawn: Vec<ItemId>,
 }
 
 impl Conversation {
@@ -240,7 +206,6 @@ impl Conversation {
         visibility: Visibility,
     ) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
-        let band = View::new(app).absolute().z_index(-1).position(Edge::Left, 0).position(Edge::Right, 0);
         let activity = Activity::new(app);
         let zen_preview = Text::new(app, "").padding_edge(Edge::Left, INDENT).wrap(WrapMode::None).visible(false);
         let waiting = View::new(app).column().gap(1).visible(false);
@@ -263,37 +228,15 @@ impl Conversation {
                 filled: room.filled(),
                 room: room.clone(),
                 column,
-                items: HashMap::new(),
+                items: Items::new(app),
+                folding: Folding::new(visibility),
+                cards: Cards::new(children),
                 skills: OnceCell::new(),
-                drawn: 0,
                 drawn_at: Revision::default(),
-                named_at: Default::default(),
-                at: HashMap::new(),
-                runs: Vec::new(),
-                run_lines: HashMap::new(),
-                gathered: HashMap::new(),
-                folds: Vec::new(),
-                fold_lines: HashMap::new(),
-                under: HashMap::new(),
-                folded: HashMap::new(),
-                folded_cards: HashMap::new(),
-                delegations: HashMap::new(),
-                visibility,
-                left_out: HashSet::new(),
-                cards_out: false,
-                opened_folds: HashSet::new(),
-                cards: HashMap::new(),
-                groups: Vec::new(),
-                opened_groups: HashSet::new(),
-                children,
                 now,
                 marked: None,
                 copied: None,
                 clipboard,
-                codes: HashMap::new(),
-                band,
-                opened: HashSet::new(),
-                opened_runs: HashSet::new(),
                 steps: Window::new(clicks),
                 contents: HashMap::new(),
                 pictures: Pictures::new({
@@ -312,8 +255,6 @@ impl Conversation {
                 around,
                 review,
                 view,
-                #[cfg(test)]
-                redrawn: Vec::new(),
             })
         });
         conversation.borrow_mut().draw_afresh(app);
@@ -349,26 +290,9 @@ impl Conversation {
             }
             self.draw_waiting(app);
             self.draw_activity(app);
-            for run in self.runs.iter().filter(|run| run.live) {
-                self.draw_run(app, run.head());
-            }
+            self.redraw_live_runs(app);
         }
         self.draw_panel(app);
-    }
-
-    /// The cards draw again, as they name the machine and the model each child runs on.
-    fn name_children(&mut self, app: &App) {
-        self.named_at = self.children.revision();
-        if self.marked.is_some_and(|mark| !self.marks().contains(&mark)) {
-            self.mark(app, None);
-        }
-        for task in self.cards.keys().copied().collect::<Vec<_>>() {
-            self.draw_card(app, task);
-        }
-    }
-
-    fn child(&self, id: u32) -> Option<ThreadAt> {
-        self.children.of(self.thread.read().task(id)?)
     }
 
     /// The scrollbar and the gap before it are kept whether or not the scrollbar shows.
@@ -389,60 +313,15 @@ impl Conversation {
     /// In the room there is now, and by the shape of the terminal's cells as it is now known.
     fn fit_pictures(&mut self, app: &App) {
         self.cells = app.session().cell_aspect();
-        let (sent, returned, said) = (self.picture_room(), self.returned_room(), self.conversation_room());
-        for shown in self.items.values() {
-            let ItemDisplay::Own { body, gallery, .. } = shown else { continue };
-            if let Some(gallery) = gallery {
-                gallery.fit(app, if let Body::Step(_) = body { returned } else { sent });
-            }
-            if let Body::Markdown(_, reply) = body {
-                reply.galleries.iter().for_each(|gallery| gallery.fit(app, said));
-            }
-        }
+        self.fit_item_pictures(app);
+        let sent = self.picture_room();
         for gallery in self.waiting_messages.iter().filter_map(|row| row.gallery.as_ref()) {
             gallery.fit(app, sent);
         }
     }
 
-    /// The pictures the step's calls returned, under it: a step alone shows its own, and the step that leads a run
-    /// those of every call the run gathers, each once, whether the run is open or closed, as T3 Code shows a group's
-    /// in a row under the group. A step gathered under another shows none.
-    fn hang_pictures(&mut self, app: &App, step: ItemId) {
-        if !matches!(self.items.get(&step), Some(ItemDisplay::Own { body: Body::Step(_), .. })) {
-            return;
-        }
-        let thread = self.thread.read();
-        let led = match (self.gathered.get(&step), self.run_lines.get(&step)) {
-            (Some(_), Some(line)) => line.run.steps.as_slice(),
-            (Some(_), None) => &[],
-            (None, _) => std::slice::from_ref(&step),
-        };
-        let returned =
-            led.iter().filter_map(|step| item_at(&thread, &self.at, *step)).flat_map(|item| &item.attachments);
-        let mut wanted: Vec<(Source, String)> = Vec::new();
-        for attachment in returned {
-            if let Some(kept) = picture::pictured(attachment)
-                && !wanted.iter().any(|(held, _)| *held == kept)
-            {
-                wanted.push((kept, attachment_text(attachment)));
-            }
-        }
-        let room = self.returned_room();
-        let Some(ItemDisplay::Own { column, gallery, .. }) = self.items.get_mut(&step) else { return };
-        if gallery.is_none() && wanted.is_empty() {
-            return;
-        }
-        let gallery = gallery.get_or_insert_with(|| {
-            let gallery = Gallery::returned(app);
-            column.add(&gallery.view.padding_edge(Edge::Left, GLANCE_INDENT));
-            gallery
-        });
-        let hung = gallery.show(app, &mut self.pictures, &wanted, room);
-        self.choosable(app, Hangs::Under(step), hung);
-    }
-
     fn picture(&self, hangs: Hangs, at: usize) -> Option<&Picture> {
-        gallery(&self.items, &self.waiting_messages, hangs)?.picture(at)
+        self.items.gallery(hangs, &self.waiting_messages)?.picture(at)
     }
 
     /// Each picture newly hung is one of what the mark moves through, which a click reaches as the keys do.
@@ -518,15 +397,8 @@ impl Conversation {
         self.width = self.room.width();
         self.refit_items(app);
         self.fit_pictures(app);
-        for head in self.run_lines.keys() {
-            self.draw_run(app, *head);
-        }
-        for under in self.fold_lines.keys() {
-            self.draw_fold(app, *under);
-        }
-        for group in 0..self.groups.len() {
-            self.draw_group(app, group);
-        }
+        self.refit_folding(app);
+        self.refit_groups(app);
         self.draw_activity(app);
         self.once_laid_out(app, Self::place_band);
     }
@@ -540,23 +412,10 @@ impl Conversation {
         self.items.clear();
         self.skills.take();
         self.pictures.clear(app);
-        self.at.clear();
-        self.runs.clear();
-        self.run_lines.clear();
-        self.gathered.clear();
-        self.folds.clear();
-        self.fold_lines.clear();
-        self.under.clear();
-        self.folded.clear();
-        self.folded_cards.clear();
-        self.delegations.clear();
-        self.left_out.clear();
+        self.folding.clear();
         self.cards.clear();
-        self.groups.clear();
-        self.drawn = 0;
         self.waiting.clear();
         self.waiting_messages.clear();
-        self.codes.clear();
         self.add_new(app);
         self.lay_out(app);
         self.follow_asking(app);
@@ -659,21 +518,7 @@ impl Conversation {
             self.choosable(app, Hangs::Waiting(message.id), hung);
         }
         self.draw_waiting(app);
-        // A task started before the first turn has no preceding item, even on replay.
-        self.add_cards(app);
-        while let Some(item) = thread.items.get(self.drawn) {
-            let (id, shown) = (item.id, self.way_to_show(app, &thread, item));
-            if matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake) {
-                let under = View::new(app).column().padding_edge(Edge::Left, INDENT).visible(false);
-                self.column.add(&under);
-                self.under.insert(id, under);
-            }
-            self.items.insert(id, shown);
-            self.at.insert(id, self.drawn);
-            self.drawn += 1;
-            self.draw(app, id);
-            self.add_cards(app);
-        }
+        self.add_items(app, &thread);
     }
 
     fn starting(&self, thread: &Thread) -> Option<ItemId> {
@@ -713,123 +558,9 @@ impl Conversation {
         self.waiting.visible(!self.waiting_messages.is_empty());
     }
 
-    fn add_cards(&mut self, app: &App) {
-        let theme = self.theme(app);
-        let new =
-            |task: &&Task| !self.cards.contains_key(&task.id) && task.after.is_none_or(|id| self.at.contains_key(&id));
-        let tasks: Vec<(u32, Option<ItemId>)> =
-            self.thread.read().tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
-        let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread.read()) };
-        for (task, after) in tasks {
-            let after = steps::card_after(&delegations, after);
-            let card = Card::new(app, &theme);
-            self.steps.row(&card.row, Mark::Card(task));
-            let group = match self.groups.iter().position(|group| group.after == after) {
-                Some(group) => group,
-                None => {
-                    let group = CardGroup::new(app, &self.column, after);
-                    self.steps.row(&group.lines.row, Mark::Group(task));
-                    self.groups.push(group);
-                    self.groups.len() - 1
-                }
-            };
-            self.groups[group].members.add(&card.view);
-            self.groups[group].tasks.push(task);
-            self.cards.insert(task, card);
-            self.draw_card(app, task);
-        }
-    }
-
-    /// A row gives way only once its call has completed, which it does once, so cards only ever join a group.
-    fn regroup(&mut self, app: &App) {
-        let mut at = 0;
-        while at < self.groups.len() {
-            for task in self.groups[at].tasks.clone() {
-                let after =
-                    steps::card_after(&self.delegations, self.thread.read().task(task).and_then(|task| task.after));
-                if after == self.groups[at].after {
-                    continue;
-                }
-                match self.groups.iter().position(|group| group.after == after) {
-                    Some(into) => {
-                        let card = &self.cards[&task].view;
-                        card.detach();
-                        self.groups[into].members.add(card);
-                        self.groups[into].tasks.push(task);
-                        self.groups[at].tasks.retain(|id| *id != task);
-                    }
-                    None => self.groups[at].after = after,
-                }
-            }
-            match self.groups[at].tasks.is_empty() {
-                true => self.groups.remove(at).view.detach(),
-                false => at += 1,
-            }
-        }
-        for at in 0..self.groups.len() {
-            self.draw_group(app, at);
-        }
-    }
-
-    fn draw_card(&self, app: &App, id: u32) {
-        let theme = self.theme(app);
-        let thread = self.thread.read();
-        let (Some(card), Some(task)) = (self.cards.get(&id), thread.task(id)) else { return };
-        card.view.visible(!self.card_folded(id));
-        let chosen = self.marked == Some(Mark::Card(id));
-        card.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
-        card.gutter.visible(chosen);
-        card.chevron.visible(self.child(id).is_some());
-        let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
-        let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
-        let on = match &task.selection {
-            Some(_) => self.children.model(task).unwrap_or_else(|| "its default model".to_owned()),
-            None => "its own defaults".to_owned(),
-        };
-        let mut runs_on =
-            format!("{} · {}", one_line(app, crate::accounts::provider_name(&task.agent)), one_line(app, &on));
-        if let Some(machine) = self.children.remote_name(task) {
-            runs_on = format!("{runs_on} · on {}", one_line(app, &machine));
-        }
-        let ran = task.ran_for(self.now_ms()).map(|ran| format!(" · {}", elapsed(ran))).unwrap_or_default();
-        card.standing.set_text(format!("{kind} · {state}{ran}"));
-        card.heading.set_text([one_line(app, &task.title), runs_on].join("\n"));
-        let result = task.ended.as_ref().map(|ended| match &ended.result {
-            Attachment::Inline { text, .. } => printable(&blocks::preview(text)),
-            Attachment::Stored { preview, .. } => {
-                preview.as_deref().map(|text| printable(&blocks::preview(text))).unwrap_or_default()
-            }
-            Attachment::File { .. } => String::new(),
-        });
-        let progress = task.progress.as_deref().map(|progress| one_line(app, progress));
-        let detail = result.or(progress);
-        let opening: Vec<&str> = detail.iter().flat_map(|detail| detail.lines()).take(RESULT_LINES).collect();
-        card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
-        if let Some(group) = self.groups.iter().position(|group| group.tasks.contains(&id)) {
-            self.draw_group(app, group);
-        }
-    }
-
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> u64 {
         (self.now)().saturating_mul(1000)
-    }
-
-    fn card_folded(&self, id: u32) -> bool {
-        self.cards_out || self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
-    }
-
-    /// While find is on, Zen gives way to Hide all, so that a match in a reply Zen leaves out can show.
-    fn in_force(&self) -> Visibility {
-        match self.visibility {
-            Visibility::Zen if self.replies.finding() => Visibility::HideAll,
-            visibility => visibility,
-        }
-    }
-
-    pub fn set_visibility(&mut self, app: &App, visibility: Visibility) {
-        self.visibility = visibility;
-        self.lay_out(app);
     }
 
     fn draw_activity(&mut self, app: &App) {
@@ -837,12 +568,12 @@ impl Conversation {
         let turn = thread.running_turn.filter(|_| self.reachable);
         let starting = self.starting(&thread).is_some();
         let state = (starting || turn.is_some()).then(|| thread.state());
-        let started = turn.and_then(|id| item_at(&thread, &self.at, id)?.started);
-        let thinking = starting || state == Some(ThreadState::Working) && steps::thinking(&thread, &self.left_out);
+        let started = turn.and_then(|id| self.items.item(&thread, id)?.started);
+        let thinking = starting || state == Some(ThreadState::Working) && self.folding.thinking(&thread);
         let muted = self.theme(app).muted;
         self.activity.show(state, started, thinking, muted, self.now_ms());
 
-        let preview = (thinking && self.in_force() == Visibility::Zen).then(|| steps::live_answer(&thread)).flatten();
+        let preview = thinking.then(|| self.folding.live_answer(&thread)).flatten();
         self.zen_preview.visible(preview.is_some());
         if let Some(preview) = preview {
             let room = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
@@ -860,238 +591,31 @@ impl Conversation {
         }
     }
 
-    fn draw_group(&self, app: &App, at: usize) {
-        let theme = self.theme(app);
-        let (Some(group), theme) = (self.groups.get(at), &theme) else { return };
-        let thread = self.thread.read();
-        let tasks: Vec<&Task> = group.tasks.iter().filter_map(|id| thread.task(*id)).collect();
-        group.view.visible(!group.tasks.iter().all(|id| self.card_folded(*id)));
-        let together = tasks.len() > 1;
-        let opened = !together || self.opened_groups.contains(&group.lead());
-        group.head.visible(together);
-        group.members.visible(opened).padding_edge(Edge::Left, if together { GLANCE_INDENT } else { 0 });
-        if !together {
-            return;
-        }
-        let chosen = self.marked == Some(Mark::Group(group.lead()));
-        group.lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
-        let room = group.lines.choose(self.conversation_room().saturating_sub(QUOTED), chosen);
-        let active = tasks.iter().any(|task| task.ended.is_none());
-        let failed =
-            tasks.iter().any(|task| task.ended.as_ref().is_some_and(|ended| ended.status == TaskStatus::Failed));
-        let mut agents: Vec<&str> = Vec::new();
-        for task in &tasks {
-            let name = crate::accounts::provider_name(&task.agent);
-            if !agents.contains(&name) {
-                agents.push(name);
-            }
-        }
-        let what = format!("{} subagents · {}", tasks.len(), agents.join(", "));
-        let ran = ran_together(&tasks, self.now_ms()).map(elapsed).unwrap_or_default();
-        let mark = (if opened { "▾" } else { "▸" }).fg(theme.muted);
-        group.lines.show(app, room, mark, &what, &ran, !opened && !active);
-        let color = match (active, failed) {
-            (true, _) => theme.accent,
-            (false, true) => theme.error,
-            (false, false) => theme.muted,
-        };
-        let stands = cut_end(app, &standing(&tasks), room.saturating_sub(GLANCE_INDENT.into()));
-        group.lines.under.set_text(stands.fg(color)).visible(true);
-    }
-
     pub fn tick(&self, app: &App) {
         self.activity.tick(self.now_ms());
-        let running: Vec<u32> =
-            self.thread.read().tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.id).collect();
-        for task in running {
-            self.draw_card(app, task);
-        }
+        self.tick_cards(app);
     }
 
-    /// A request that shows through its call draws the call instead.
     fn draw(&mut self, app: &App, id: ItemId) {
-        let id = match self.items.get(&id) {
-            Some(ItemDisplay::Through(call)) => *call,
-            _ => id,
-        };
+        let id = self.items.drawn_by(id);
         self.draw_item(app, id);
-        let head = self.gathered.get(&id).copied();
+        let head = self.folding.head(id);
         if let Some(head) = head {
             self.draw_run(app, head);
         }
         self.hang_pictures(app, head.unwrap_or(id));
     }
 
-    /// The conversation's gap parts only the items that show, so one with nothing to show must take no place.
-    fn place(&self, id: ItemId) {
-        let thread = self.thread.read();
-        let (Some(ItemDisplay::Own { column, body, .. }), Some(item)) =
-            (self.items.get(&id), item_at(&thread, &self.at, id))
-        else {
-            return;
-        };
-        let shows = self.gathered.get(&id).map_or(body.shows(item), |head| *head == id);
-        // A side chat whose first message went to another provider has no conversation to hand it from.
-        let opens = item.kind == ItemKind::Switched && thread.items.first().is_some_and(|first| first.id == id);
-        column.visible(shows && !opens && !self.hidden(id) && !self.delegations.contains_key(&id));
-    }
-
-    fn hidden(&self, id: ItemId) -> bool {
-        self.left_out.contains(&id) || self.folded.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
-    }
-
-    fn place_fold(&self, app: &App, fold: &Fold) {
-        for id in &fold.hides {
-            self.place(*id);
-        }
-        for task in &fold.cards {
-            self.draw_card(app, *task);
-        }
-    }
-
-    /// Folds before runs, since runs gather only what no closed fold hides. A thread may hold thousands of items, of
-    /// which an event or a key changes only a few, so only the folds and runs that changed are drawn again, and only
-    /// the items whose place changed.
-    fn lay_out(&mut self, app: &App) {
-        let visibility = self.in_force();
-        let steps::Layout { folds, runs, delegations, left_out } =
-            steps::layout(&self.thread.read(), &self.opened_folds, visibility);
-        let held = self.place_held(&folds);
-        let came_or_went: Vec<ItemId> = (self.delegations.keys())
-            .filter(|id| !delegations.contains_key(id))
-            .chain(delegations.keys().filter(|id| !self.delegations.contains_key(id)))
-            .copied()
-            .collect();
-        self.delegations = delegations;
-        let left_or_back: Vec<ItemId> = self.left_out.symmetric_difference(&left_out).copied().collect();
-        self.left_out = left_out;
-        let cards_out = visibility == Visibility::Zen;
-        let cards_changed = std::mem::replace(&mut self.cards_out, cards_out) != cards_out;
-        self.draw_activity(app);
-        let refolded = self.refold(app, folds);
-        self.regather(app, runs);
-        if !came_or_went.is_empty() {
-            self.regroup(app);
-        }
-        for id in came_or_went.into_iter().chain(left_or_back) {
-            self.place(id);
-        }
-        if cards_changed {
-            for task in self.cards.keys().copied().collect::<Vec<_>>() {
-                self.draw_card(app, task);
-            }
-        }
-        for fold in &refolded {
-            self.place_fold(app, fold);
-        }
-        if let Some(held) = held {
-            self.hold_place(app, held);
-        }
-        let marked = match self.marked {
-            Some(
-                Mark::Step(id)
-                | Mark::Run(id)
-                | Mark::Message(id)
-                | Mark::Code(id, _)
-                | Mark::Picture(Hangs::Under(id) | Hangs::Said(id, _), _),
-            ) if self.hidden(id) => self.folded.get(&id).map(|&under| Mark::Fold(under)),
+    fn settle_mark(&mut self, app: &App) {
+        let marked = match self.marked.and_then(|mark| self.folding.visible_mark(mark)) {
             Some(Mark::Picture(hangs, at)) if self.picture(hangs, at).is_none() => None,
-            Some(Mark::Fold(under)) if !self.fold_lines.contains_key(&under) => None,
-            Some(Mark::Step(step)) => match self.gathered.get(&step) {
-                Some(&head) if !self.opened_runs.contains(&head) => Some(Mark::Run(head)),
-                _ => Some(Mark::Step(step)),
-            },
-            Some(Mark::Run(head)) if !self.run_lines.contains_key(&head) => Some(Mark::Step(head)),
-            Some(Mark::Card(task)) if self.card_folded(task) => {
-                self.folded_cards.get(&task).map(|&under| Mark::Fold(under))
-            }
-            Some(Mark::Card(task)) => match self.groups.iter().find(|group| group.tasks.contains(&task)) {
-                Some(group) if group.tasks.len() > 1 && !self.opened_groups.contains(&group.lead()) => {
-                    Some(Mark::Group(group.lead()))
-                }
-                _ => Some(Mark::Card(task)),
-            },
+            Some(Mark::Card(task)) => Some(self.cards.visible_mark(task)),
             marked => marked,
         };
         if marked != self.marked {
             self.put_mark(app, marked);
             self.once_laid_out(app, |conversation, _| conversation.mark_in_sight());
         }
-    }
-
-    /// Returns the folds that changed, both as they were and as they are, whose items and cards are then to be placed
-    /// again.
-    fn refold(&mut self, app: &App, folds: Vec<Fold>) -> Vec<Fold> {
-        let (same, kept) = unchanged(&self.folds, &folds);
-        let gone: Vec<Fold> = self.folds.drain(same..self.folds.len() - kept).collect();
-        let came = &folds[same..folds.len() - kept];
-        for fold in &gone {
-            for id in &fold.hides {
-                self.folded.remove(id);
-            }
-            for task in &fold.cards {
-                self.folded_cards.remove(task);
-            }
-            if !came.iter().any(|came| came.under == fold.under)
-                && let (Some(_), Some(under)) = (self.fold_lines.remove(&fold.under), self.under.get(&fold.under))
-            {
-                under.clear().visible(false);
-            }
-        }
-        for fold in came {
-            self.folded.extend(fold.hides.iter().map(|id| (*id, fold.under)));
-            self.folded_cards.extend(fold.cards.iter().map(|task| (*task, fold.under)));
-            let Some(under) = self.under.get(&fold.under) else { continue };
-            let line = self.fold_lines.entry(fold.under).or_insert_with(|| {
-                let line = FoldLine::new(app, under, fold.clone());
-                self.steps.row(&line.lines.row, Mark::Fold(fold.under));
-                line
-            });
-            line.fold = fold.clone();
-            under.visible(true);
-        }
-        let refolded: Vec<Fold> = gone.into_iter().chain(came.iter().cloned()).collect();
-        self.folds = folds;
-        for fold in &refolded {
-            self.draw_fold(app, fold.under);
-        }
-        refolded
-    }
-
-    /// Only where the conversation is scrolled away from its end and a fold among `folds`, closed, would move what
-    /// shows: the item at the top of what shows, from the first such fold's message on, and how far below the top it
-    /// starts, as of the last frame.
-    fn place_held(&self, folds: &[Fold]) -> Option<(ItemId, f64)> {
-        let (same, kept) = unchanged(&self.folds, folds);
-        let mut came = folds[same..folds.len() - kept].iter().filter(|fold| !self.opened_folds.contains(&fold.under));
-        let from = *self.at.get(&came.next()?.under)?;
-        if !self.away_from_end() {
-            return None;
-        }
-        let top = self.scroll.rect().screen_y;
-        self.thread.read().items[from..].iter().find_map(|item| {
-            let Some(ItemDisplay::Own { column, .. }) = self.items.get(&item.id) else { return None };
-            let rect = column.rect();
-            (rect.height > 0.0 && rect.screen_y + f64::from(rect.height) > top)
-                .then_some((item.id, rect.screen_y - top))
-        })
-    }
-
-    /// Where a closed fold now hides the item, the fold's line goes at the top.
-    fn hold_place(&self, app: &App, (id, below): (ItemId, f64)) {
-        self.once_laid_out(app, move |conversation, _| {
-            let top = conversation.scroll.content_view().rect().screen_y;
-            let row = match conversation.folded.get(&id).filter(|_| conversation.hidden(id)) {
-                Some(under) => conversation.fold_lines.get(under).map(|line| (line.lines.row.rect().screen_y, 0.0)),
-                None => match conversation.items.get(&id) {
-                    Some(ItemDisplay::Own { column, .. }) => Some((column.rect().screen_y, below)),
-                    _ => None,
-                },
-            };
-            if let Some((at, below)) = row {
-                conversation.scroll.scroll_to(0.0, (at - top - below).max(0.0).floor());
-            }
-        });
     }
 
     /// Until the next frame lays it out, the conversation shows where its widgets were.
@@ -1106,131 +630,6 @@ impl Conversation {
             then(&conversation, cx.app());
             false
         });
-    }
-
-    fn open_fold(&mut self, app: &App, under: ItemId, open: bool) {
-        let changed = if open { self.opened_folds.insert(under) } else { self.opened_folds.remove(&under) };
-        let Some(fold) = self.fold_lines.get(&under).map(|line| line.fold.clone()).filter(|_| changed) else { return };
-        self.lay_out(app);
-        self.place_fold(app, &fold);
-        self.draw_fold(app, under);
-    }
-
-    fn draw_fold(&self, app: &App, under: ItemId) {
-        let theme = self.theme(app);
-        let (Some(line), theme) = (self.fold_lines.get(&under), &theme) else { return };
-        let chosen = self.marked == Some(Mark::Fold(under));
-        line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
-        let room = line.lines.choose(self.conversation_room(), chosen);
-        let mark = if self.opened_folds.contains(&under) { "▾" } else { "▸" };
-        line.lines.show(app, room, mark.fg(theme.muted), &line.fold.label(), "", true);
-    }
-
-    fn regather(&mut self, app: &App, runs: Vec<Run>) {
-        let (same, kept) = unchanged(&self.runs, &runs);
-        let gone: Vec<Run> = self.runs.drain(same..self.runs.len() - kept).collect();
-        let changed = same..runs.len() - kept;
-        let regathered: Vec<ItemId> =
-            gone.iter().chain(&runs[changed.clone()]).flat_map(|run| &run.steps).copied().collect();
-        // A step absent here is new, or was no step before.
-        let mut led_before: HashMap<ItemId, ItemId> = HashMap::new();
-        for step in gone.iter().flat_map(|run| &run.steps) {
-            if let Some(head) = self.gathered.remove(step) {
-                led_before.insert(*step, head);
-            }
-        }
-        let leads: HashSet<ItemId> = runs[changed.clone()].iter().filter(|run| run.gathered()).map(Run::head).collect();
-        for run in gone.iter().filter(|run| run.gathered() && !leads.contains(&run.head())) {
-            if let Some(line) = self.run_lines.remove(&run.head()) {
-                line.view.detach();
-            }
-        }
-        let mut redrawn = Vec::new();
-        for run in runs[changed.clone()].iter().filter(|run| run.gathered()) {
-            let head = run.head();
-            let Some(ItemDisplay::Own { column, .. }) = self.items.get(&head) else { continue };
-            let line = self.run_lines.entry(head).or_insert_with(|| {
-                let line = RunLine::new(app, column, run.clone());
-                self.steps.row(&line.lines.row, Mark::Run(head));
-                line
-            });
-            line.run = run.clone();
-            // The list keeps the steps it holds in order up to the first that comes to it, from which each is added
-            // again, in order, at its end.
-            let mut moved = false;
-            for id in &run.steps {
-                self.gathered.insert(*id, head);
-                let Some(ItemDisplay::Own { body: Body::Step(step), .. }) = self.items.get_mut(id) else { continue };
-                let arrived = led_before.get(id) != Some(&head);
-                moved |= arrived;
-                if moved {
-                    line.list.add(&step.view);
-                }
-                step.away = true;
-                if arrived {
-                    redrawn.push(*id);
-                }
-            }
-        }
-        let alone = runs[changed.clone()].iter().filter(|run| !run.gathered()).flat_map(|run| &run.steps);
-        for id in led_before.keys().chain(alone) {
-            if self.gathered.contains_key(id) {
-                continue;
-            }
-            let Some(ItemDisplay::Own { column, body: Body::Step(step), .. }) = self.items.get_mut(id) else {
-                continue;
-            };
-            if std::mem::replace(&mut step.away, false) {
-                // Above the pictures under it.
-                column.insert(0, &step.view);
-                redrawn.push(*id);
-            }
-        }
-        self.runs = runs;
-        for id in redrawn {
-            self.draw_item(app, id);
-        }
-        for step in regathered {
-            self.hang_pictures(app, step);
-        }
-        let heads: Vec<ItemId> = self.runs[changed].iter().filter(|run| run.gathered()).map(Run::head).collect();
-        for head in heads {
-            self.draw_run(app, head);
-        }
-    }
-
-    fn draw_run(&self, app: &App, head: ItemId) {
-        let theme = self.theme(app);
-        let (Some(line), theme) = (self.run_lines.get(&head), &theme) else { return };
-        let thread = self.thread.read();
-        let steps: Vec<&Item> = line.run.steps.iter().filter_map(|step| item_at(&thread, &self.at, *step)).collect();
-        let chosen = self.marked == Some(Mark::Run(head));
-        line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
-        let room = line.lines.choose(self.conversation_room(), chosen);
-        let opened = self.opened_runs.contains(&head);
-        line.list.visible(opened);
-        if !line.run.live || !self.reachable {
-            let last_call = steps.iter().rfind(|step| step.kind == ItemKind::ToolCall);
-            let failed = last_call.is_some_and(|call| call.state == ItemState::Failed);
-            let mark = if opened { "▾" } else { "▸" };
-            let mark = mark.fg(if failed { theme.error } else { theme.muted });
-            line.lines.show(app, room, mark, &steps::summary(&steps), "", true);
-            line.lines.under.visible(false);
-            return;
-        }
-        let Some(now) = steps::now(&steps) else { return };
-        let thought = steps::last_thought(&steps).filter(|_| !opened);
-        let opening = thought.map(|thought| one_line(app, &steps::preview(thought)));
-        let width = room.saturating_sub(GLANCE_INDENT.into());
-        let rows = opening.map(|opening| wrapped_within(app, &opening, width, THOUGHT_ROWS)).unwrap_or_default();
-        let mut preview = rows.as_slice();
-        if now.kind == ItemKind::Thinking {
-            let lead = preview.split_off_first().map_or("Thought", String::as_str);
-            line.lines.show(app, room, THOUGHT.fg(theme.muted), lead, "", true);
-        } else {
-            line.lines.show(app, room, call_mark(now.state, theme), &now.text, "", false);
-        }
-        line.lines.under.set_text(preview.join("\n").fg(theme.muted)).visible(!preview.is_empty());
     }
 
     pub fn key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
@@ -1356,29 +755,22 @@ impl Conversation {
 
     /// In the order they read.
     fn marks(&self) -> Vec<Mark> {
-        let mut marks = self.card_marks(None);
+        let mut marks = Vec::new();
+        self.add_card_marks(None, &mut marks);
         for item in &self.thread.read().items {
-            if let Some(line) = self.run_lines.get(&item.id) {
-                marks.push(Mark::Run(item.id));
-                if self.opened_runs.contains(&item.id) {
-                    marks.extend(line.run.steps.iter().map(|step| Mark::Step(*step)));
+            match self.folding.placement(item.id) {
+                Placement::Run(steps) => {
+                    marks.push(Mark::Run(item.id));
+                    marks.extend(steps.iter().copied().map(Mark::Step));
+                    marks.extend(self.picture_marks(Hangs::Under(item.id)));
                 }
-                marks.extend(self.picture_marks(Hangs::Under(item.id)));
-            } else if !self.gathered.contains_key(&item.id)
-                && !self.hidden(item.id)
-                && !self.delegations.contains_key(&item.id)
-                && let Some(ItemDisplay::Own { body: body @ Body::Step(_), .. }) = self.items.get(&item.id)
-                && body.shows(item)
-            {
-                marks.push(Mark::Step(item.id));
-                marks.extend(self.picture_marks(Hangs::Under(item.id)));
-            } else if !self.hidden(item.id) {
-                marks.extend(self.message_marks(item));
+                Placement::Item => self.add_item_marks(item, &mut marks),
+                Placement::Hidden => {}
             }
-            if self.fold_lines.contains_key(&item.id) {
+            if self.folding.fold_line(item.id).is_some() {
                 marks.push(Mark::Fold(item.id));
             }
-            marks.extend(self.card_marks(Some(item.id)));
+            self.add_card_marks(Some(item.id), &mut marks);
         }
         let waiting = self.waiting_messages.iter().map(|row| Hangs::Waiting(row.id));
         marks.extend(waiting.flat_map(|hangs| self.picture_marks(hangs)));
@@ -1386,87 +778,24 @@ impl Conversation {
     }
 
     fn picture_marks(&self, hangs: Hangs) -> impl Iterator<Item = Mark> + use<> {
-        let hung = gallery(&self.items, &self.waiting_messages, hangs).map_or(0, Gallery::len);
+        let hung = self.items.gallery(hangs, &self.waiting_messages).map_or(0, Gallery::len);
         (0..hung).map(move |at| Mark::Picture(hangs, at))
-    }
-
-    /// A message of the user's with words to copy, and a reply once it has ended, with its code blocks, and under
-    /// either the pictures that go with it. A reply's own pictures come among its code blocks, as the last frame laid
-    /// them out.
-    fn message_marks(&self, item: &Item) -> Vec<Mark> {
-        let id = item.id;
-        let mut marks = match self.items.get(&id) {
-            Some(ItemDisplay::Own { body: Body::Plain(_), .. }) if !item.text.trim().is_empty() => {
-                vec![Mark::Message(id)]
-            }
-            Some(ItemDisplay::Own { body: Body::Markdown(_, said), .. }) => {
-                let codes = self.codes.get(&id);
-                let mut within: Vec<Mark> = (0..codes.map_or(0, Vec::len)).map(|at| Mark::Code(id, at)).collect();
-                let coded = within.len();
-                within.extend((0..said.galleries.len()).flat_map(|at| self.picture_marks(Hangs::Said(id, at))));
-                if coded > 0 && within.len() > coded {
-                    let top = |mark: &Mark| self.rows_of(*mark).map_or(f64::MAX, |(top, _)| top);
-                    within.sort_by(|one, other| top(one).total_cmp(&top(other)));
-                }
-                codes.map(|_| Mark::Message(id)).into_iter().chain(within).collect()
-            }
-            Some(ItemDisplay::Own { body: Body::Step(_), .. }) | None => return Vec::new(),
-            Some(_) => Vec::new(),
-        };
-        marks.extend(self.picture_marks(Hangs::Under(id)));
-        marks
-    }
-
-    fn card_marks(&self, after: Option<ItemId>) -> Vec<Mark> {
-        let mut marks = Vec::new();
-        let shows = |group: &&CardGroup| group.after == after && !group.tasks.iter().all(|id| self.card_folded(*id));
-        for group in self.groups.iter().filter(shows) {
-            let together = group.tasks.len() > 1;
-            if together {
-                marks.push(Mark::Group(group.lead()));
-            }
-            if !together || self.opened_groups.contains(&group.lead()) {
-                let opens = |id: &&u32| !self.card_folded(**id) && self.child(**id).is_some();
-                marks.extend(group.tasks.iter().filter(opens).map(|id| Mark::Card(*id)));
-            }
-        }
-        marks
-    }
-
-    fn group_led_by(&self, lead: u32) -> Option<usize> {
-        self.groups.iter().position(|group| group.lead() == lead)
-    }
-
-    fn line_of(&self, mark: Mark) -> Option<&Text> {
-        match mark {
-            Mark::Fold(under) => self.fold_lines.get(&under).map(|line| &line.lines.line),
-            Mark::Run(head) => self.run_lines.get(&head).map(|line| &line.lines.line),
-            Mark::Group(lead) => self.group_led_by(lead).map(|at| &self.groups[at].lines.line),
-            Mark::Card(task) => self.cards.get(&task).map(|card| &card.standing),
-            Mark::Step(step) => match self.items.get(&step) {
-                Some(ItemDisplay::Own { body: Body::Step(step), .. }) => Some(&step.lines.line),
-                _ => None,
-            },
-            Mark::Message(_) | Mark::Code(..) | Mark::Picture(..) => None,
-        }
     }
 
     /// On the screen as of the last frame: its first row, and how many it takes.
     fn rows_of(&self, mark: Mark) -> Option<(f64, f64)> {
         let rect = match mark {
-            Mark::Message(id) => match self.items.get(&id)? {
-                ItemDisplay::Own { column, .. } => column.rect(),
-                ItemDisplay::Through(_) => return None,
-            },
+            Mark::Message(id) => self.items.column(id)?.rect(),
             Mark::Code(id, at) => {
-                let ItemDisplay::Own { body: Body::Markdown(markdown, _), .. } = self.items.get(&id)? else {
-                    return None;
-                };
-                let (above, rows) = block_place(markdown, *self.codes.get(&id)?.get(at)?)?;
-                return Some((markdown.rect().screen_y + above, rows));
+                let (_, top, rows) = self.items.code_rows(id, at)?;
+                return Some((top, rows));
             }
+            Mark::Fold(under) => self.folding.fold_line(under)?.rect(),
+            Mark::Run(head) => self.folding.run_line(head)?.rect(),
+            Mark::Group(lead) => self.cards.group_line(lead)?.rect(),
+            Mark::Card(task) => self.cards.card_line(task)?.rect(),
+            Mark::Step(step) => self.items.step_line(step)?.rect(),
             Mark::Picture(hangs, at) => self.picture(hangs, at)?.view().rect(),
-            mark => self.line_of(mark)?.rect(),
         };
         Some((rect.screen_y, f64::from(rect.height)))
     }
@@ -1511,11 +840,7 @@ impl Conversation {
             Mark::Fold(under) => self.draw_fold(app, under),
             Mark::Run(head) => self.draw_run(app, head),
             Mark::Step(step) => self.draw(app, step),
-            Mark::Group(lead) => {
-                if let Some(at) = self.group_led_by(lead) {
-                    self.draw_group(app, at);
-                }
-            }
+            Mark::Group(lead) => self.draw_group_led_by(app, lead),
             Mark::Card(task) => self.draw_card(app, task),
             Mark::Message(id) => self.draw(app, id),
             Mark::Code(..) => self.place_band(app),
@@ -1525,32 +850,6 @@ impl Conversation {
                 }
             }
         }
-    }
-
-    /// As the last frame laid the reply out.
-    fn place_band(&self, app: &App) {
-        let placed = match self.marked {
-            Some(Mark::Code(id, at)) => {
-                match (self.items.get(&id), self.codes.get(&id).and_then(|codes| codes.get(at))) {
-                    (Some(ItemDisplay::Own { column, body: Body::Markdown(markdown, _), .. }), Some(&block)) => {
-                        block_place(markdown, block).map(|(above, rows)| (column, markdown, above, rows))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some((column, markdown, above, rows)) = placed else {
-            self.band.visible(false);
-            return;
-        };
-        if !self.band.parent().is_some_and(|parent| parent.is(column)) {
-            self.band.detach();
-            column.add(&self.band);
-        }
-        let top = markdown.rect().screen_y - column.rect().screen_y + above;
-        let band = self.band.position(Edge::Top, top as u16).height(rows as u16);
-        band.bg(self.theme(app).highlight_bg).visible(true);
     }
 
     fn open_or_close(&mut self, app: &App, mark: Mark) -> Did {
@@ -1572,65 +871,22 @@ impl Conversation {
     }
 
     fn toggle(&mut self, app: &App, mark: Mark) -> Did {
-        let call = match mark {
-            Mark::Fold(under) => {
-                self.open_fold(app, under, !self.opened_folds.contains(&under));
-                return Did::Taken;
-            }
-            Mark::Run(head) => {
-                if !self.opened_runs.remove(&head) {
-                    self.opened_runs.insert(head);
-                }
-                self.draw_run(app, head);
-                return Did::Taken;
-            }
-            Mark::Group(lead) => {
-                if !self.opened_groups.remove(&lead) {
-                    self.opened_groups.insert(lead);
-                }
-                if let Some(at) = self.group_led_by(lead) {
-                    self.draw_group(app, at);
-                }
-                return Did::Taken;
-            }
-            Mark::Step(step) => step,
+        match mark {
+            Mark::Fold(under) => self.toggle_fold(app, under),
+            Mark::Run(head) => self.toggle_run(app, head),
+            Mark::Group(lead) => self.toggle_group(app, lead),
+            Mark::Step(step) => return self.toggle_step(app, step),
             Mark::Card(task) => {
                 return self.child(task).map_or(Did::Taken, Did::OpensBeside);
             }
             Mark::Message(_) | Mark::Code(..) => return self.copy(app, mark),
             Mark::Picture(hangs, at) => {
-                let hung = gallery(&self.items, &self.waiting_messages, hangs);
+                let hung = self.items.gallery(hangs, &self.waiting_messages);
                 let pictures = hung.map(|hung| hung.enlarged(app, &mut self.pictures)).unwrap_or_default();
                 return Did::Enlarges(large::Set { pictures, at });
             }
-        };
-        let mut reads = Vec::new();
-        if self.opened.remove(&call) {
-            self.draw(app, call);
-            return Did::Taken;
         }
-        self.opened.insert(call);
-        let thread = self.thread.clone();
-        let thread = thread.read();
-        let held = item(&thread, call);
-        let given = held.and_then(|held| held.input.as_ref()).and_then(Input::attachment);
-        let attachments = held.map(|held| held.attachments.as_slice()).unwrap_or_default();
-        for attachment in given.into_iter().chain(attachments) {
-            let Attachment::Stored { sha256, preview: Some(_), .. } = attachment else { continue };
-            if matches!(self.contents.get(sha256), Some(FetchState::Reading | FetchState::Read(_))) {
-                continue;
-            }
-            let fetched = match self.reachable {
-                true => {
-                    reads.push(*sha256);
-                    FetchState::Reading
-                }
-                false => FetchState::Failed(UNREACHABLE.to_owned()),
-            };
-            self.contents.insert(*sha256, fetched);
-        }
-        self.draw(app, call);
-        if reads.is_empty() { Did::Taken } else { Did::Reads(reads) }
+        Did::Taken
     }
 
     fn copy(&mut self, app: &App, mark: Mark) -> Did {
@@ -1655,23 +911,7 @@ impl Conversation {
             Err(reason) => FetchState::Failed(reason.to_owned()),
         };
         self.review_content(app, sha256);
-        let holds = |item: &Item| {
-            let given = item.input.as_ref().and_then(Input::attachment);
-            given
-                .into_iter()
-                .chain(&item.attachments)
-                .any(|attachment| matches!(attachment, Attachment::Stored { sha256: kept, .. } if *kept == sha256))
-        };
-        let calls: Vec<ItemId> =
-            self.opened.iter().copied().filter(|call| item(&self.thread.read(), *call).is_some_and(holds)).collect();
-        // What a call opened was waiting for comes after the frame that held its line, so its line is held again,
-        // unless the user has since gone where it is out of sight.
-        let held = calls.iter().map(|call| Mark::Step(*call)).find(|call| self.in_sight(*call));
-        self.holding_mark(app, held, |conversation, app| {
-            for call in calls {
-                conversation.draw(app, call);
-            }
-        });
+        self.redraw_opened(app, sha256);
     }
 
     pub fn chooses_steps(&self) -> bool {
@@ -1825,13 +1065,11 @@ impl Feature for Conversation {
     }
 
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
-        let (moved, named) = (self.thread.revision() != self.drawn_at, self.children.revision() != self.named_at);
+        let moved = self.thread.revision() != self.drawn_at;
         if moved {
             self.draw_since(app);
         }
-        if named {
-            self.name_children(app);
-        }
+        let named = self.refresh_children(app);
         if app.session().cell_aspect() != self.cells {
             self.fit_pictures(app);
         }
@@ -1903,91 +1141,6 @@ enum Hangs {
     Waiting(ItemId),
 }
 
-fn gallery<'a>(
-    items: &'a HashMap<ItemId, ItemDisplay>,
-    waiting: &'a [WaitingRow],
-    hangs: Hangs,
-) -> Option<&'a Gallery> {
-    match hangs {
-        Hangs::Under(id) => match items.get(&id)? {
-            ItemDisplay::Own { gallery, .. } => gallery.as_ref(),
-            ItemDisplay::Through(_) => None,
-        },
-        Hangs::Said(id, at) => match items.get(&id)? {
-            ItemDisplay::Own { body: Body::Markdown(_, said), .. } => said.galleries.get(at),
-            _ => None,
-        },
-        Hangs::Waiting(id) => waiting.iter().find(|row| row.id == id)?.gallery.as_ref(),
-    }
-}
-
-/// Where a reply's top-level block is, from the reply's top, and how many rows it takes. OpenTUI gives each block's rows
-/// on the screen cut off at its top edge, but whole in number, so they are counted down from the first: blocks stand
-/// one row apart.
-fn block_place(markdown: &Markdown, block: usize) -> Option<(f64, f64)> {
-    let rows = markdown.block_rows();
-    let taken = |rows: &std::ops::Range<u32>| f64::from(rows.end - rows.start);
-    let above = rows.get(..block)?.iter().map(|rows| taken(rows) + 1.0).sum();
-    Some((above, taken(rows.get(block)?)))
-}
-
-/// How many of `was` are the same as `is` at their start, and then how many more at their end.
-fn unchanged<T: PartialEq>(was: &[T], is: &[T]) -> (usize, usize) {
-    let same = was.iter().zip(is).take_while(|(was, is)| was == is).count();
-    let (was, is) = (&was[same..], &is[same..]);
-    (same, was.iter().rev().zip(is.iter().rev()).take_while(|(was, is)| was == is).count())
-}
-
-/// Its view sits in its item's column while it shows alone, and in its run's list while its run shows as a line of its
-/// own.
-struct Step {
-    view: View,
-    lines: Lines,
-    /// None for a call.
-    thought: Option<Thought>,
-    away: bool,
-}
-
-/// `held` is how many bytes of the item's text the Markdown holds.
-struct Thought {
-    whole: View,
-    markdown: Markdown,
-    held: usize,
-}
-
-struct RunLine {
-    run: Run,
-    view: View,
-    lines: Lines,
-    list: View,
-}
-
-impl RunLine {
-    fn new(app: &App, column: &View, run: Run) -> Self {
-        let view = View::new(app).column();
-        let lines = Lines::new(app, &view);
-        let list = View::new(app).column().padding_edge(Edge::Left, GLANCE_INDENT).visible(false);
-        view.add(&list);
-        column.insert(0, &view);
-        Self { run, view, lines, list }
-    }
-}
-
-struct FoldLine {
-    fold: Fold,
-    lines: Lines,
-}
-
-impl FoldLine {
-    fn new(app: &App, under: &View, fold: Fold) -> Self {
-        Self { fold, lines: Lines::new(app, under) }
-    }
-}
-
-fn item_at<'a>(thread: &'a Thread, at: &HashMap<ItemId, usize>, id: ItemId) -> Option<&'a Item> {
-    thread.items.get(*at.get(&id)?).filter(|item| item.id == id)
-}
-
 fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
     match reply {
         Reply::Chose(chosen) => {
@@ -1998,15 +1151,6 @@ fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
     }
 }
 
-enum ItemDisplay {
-    /// Its attachments show under it, as many as `attached`, unless its body is a step or glances at them: those that
-    /// are pictures in `gallery`, made with the first of them. A step's gallery holds the pictures its calls returned.
-    Own { column: View, body: Body, attached: usize, gallery: Option<Gallery> },
-    /// In that call's place while it waits for an answer; once it has ended, not at all, since what became of the call
-    /// says how it was answered.
-    Through(ItemId),
-}
-
 enum FetchState {
     Reading,
     Read(String),
@@ -2015,137 +1159,6 @@ enum FetchState {
 }
 
 const UNREACHABLE: &str = "the daemon cannot be reached";
-
-enum Body {
-    Plain(Text),
-    Note(Text),
-    Wake(Text),
-    Failure(Text),
-    Markdown(Markdown, Said),
-    Step(Step),
-    Request { line: View, lines: Lines },
-    Question { line: View, rows: Text },
-}
-
-impl Body {
-    /// Agent text shows nothing until some text that is not white space, which Markdown draws as nothing, or an
-    /// attachment comes, which it may never do, as when its turn fails first.
-    fn shows(&self, item: &Item) -> bool {
-        match self {
-            Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
-            Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
-            Body::Step(_) if item.kind == ItemKind::Todos => !item.todos.is_empty(),
-            Body::Plain(_) => !shown_text(item).is_empty() || !item.attachments.is_empty(),
-            Body::Note(_)
-            | Body::Wake(_)
-            | Body::Failure(_)
-            | Body::Step(_)
-            | Body::Request { .. }
-            | Body::Question { .. } => true,
-        }
-    }
-}
-
-/// What a reply's Markdown is given to draw.
-#[derive(Default)]
-struct Said {
-    /// How many bytes of the item's text it was read from.
-    held: usize,
-    /// One for each block of the reply that holds images, in the order they come.
-    galleries: Vec<Gallery>,
-    /// The galleries' views, which the reply's Markdown draws where [`blocks::read`] gave each a block.
-    places: Rc<RefCell<Vec<View>>>,
-}
-
-struct Card {
-    view: View,
-    row: View,
-    gutter: Text,
-    standing: Text,
-    chevron: Text,
-    heading: Text,
-    result: Text,
-}
-
-impl Card {
-    fn new(app: &App, theme: &Theme) -> Self {
-        let standing = Text::new(app, "").grow(1.0);
-        let chevron = Text::new(app, OPENS.fg(theme.muted)).shrink(0.0).wrap(WrapMode::None);
-        let first = View::new(app).row().child(&standing).child(&chevron);
-        let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(theme.muted));
-        let inside = View::new(app).column().grow(1.0).child(&first).child(&heading).child(&result);
-        let gutter = Text::new(app, CHOSEN).shrink(0.0).wrap(WrapMode::None).visible(false);
-        let row = View::new(app).row().child(&gutter).child(&inside);
-        let view = View::new(app).column().child(&quote(app, theme.muted, &row));
-        Self { view, row, gutter, standing, chevron, heading, result }
-    }
-}
-
-struct CardGroup {
-    after: Option<ItemId>,
-    tasks: Vec<u32>,
-    view: View,
-    head: View,
-    lines: Lines,
-    members: View,
-}
-
-impl CardGroup {
-    fn new(app: &App, column: &View, after: Option<ItemId>) -> Self {
-        let inside = View::new(app).column();
-        let lines = Lines::new(app, &inside);
-        let head = quote(app, app.theme().muted, &inside).visible(false);
-        let members = View::new(app).column().gap(1);
-        let view = View::new(app).column().gap(1).padding_edge(Edge::Left, INDENT).child(&head).child(&members);
-        column.add(&view);
-        Self { after, tasks: Vec::new(), view, head, lines, members }
-    }
-
-    /// Its first task, by which the group is known.
-    fn lead(&self) -> u32 {
-        self.tasks[0]
-    }
-}
-
-/// `now` is in milliseconds since the Unix epoch. None where the tasks' times are unknown.
-fn ran_together(tasks: &[&Task], now: u64) -> Option<u64> {
-    let start = tasks.iter().filter_map(|task| task.started).min()?;
-    let end = match tasks.iter().any(|task| task.ended.is_none()) {
-        true => now,
-        false => tasks
-            .iter()
-            .map(|task| task.ended.as_ref().and_then(|ended| ended.at))
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .max()?,
-    };
-    Some(end.saturating_sub(start))
-}
-
-fn standing(tasks: &[&Task]) -> String {
-    let mut counts = [("working", 0), ("done", 0), ("failed", 0), ("stopped", 0)];
-    for task in tasks {
-        let at = match task.ended.as_ref().map(|ended| ended.status) {
-            None => 0,
-            Some(TaskStatus::Completed) => 1,
-            Some(TaskStatus::Failed) => 2,
-            Some(TaskStatus::Cancelled | TaskStatus::Interrupted) => 3,
-        };
-        counts[at].1 += 1;
-    }
-    let counted = counts.iter().filter(|(_, count)| *count > 0);
-    counted.map(|(word, count)| format!("{count} {word}")).collect::<Vec<_>>().join(" · ")
-}
-
-const RESULT_LINES: usize = 3;
-
-pub(crate) fn outcome(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Completed => "finished",
-        TaskStatus::Failed => "failed",
-        TaskStatus::Cancelled | TaskStatus::Interrupted => "stopped",
-    }
-}
 
 fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
     if let Some(wake) = thread.watch_wake(message) {
