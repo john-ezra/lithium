@@ -2,6 +2,7 @@ use super::*;
 use crate::testing::*;
 use lithium_protocol::request;
 use lithium_protocol::{AcceptedAnswers, Bytes, ClientMessage, ContentHash, ThreadEvent};
+use opentui::input::KeyEventKind;
 
 mod approvals;
 mod delegation;

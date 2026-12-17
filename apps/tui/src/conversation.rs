@@ -14,15 +14,13 @@ use crate::fit::{
 };
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
-use crate::keys_line::{self, Line, NamedKeys};
 use crate::large;
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::list::ThreadStanding;
 use crate::panes::Companion;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
-use crate::question::{self, Act, Call, Outcome, Row};
 use crate::steps::{self, Fold, Run};
-use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, Themed};
+use crate::theme::{self, BAR, LEFT, RIGHT, Themed};
 use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
@@ -37,21 +35,21 @@ use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
-use opentui::input::{KeyEvent, KeyEventKind};
+use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use opentui::widget::{InlineSpan, Input as Field, MarkdownColors};
+use opentui::widget::{InlineSpan, MarkdownColors};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::iter;
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 mod review;
-pub(crate) use review::Answers;
-use review::Decision;
+use review::Review;
+pub(crate) use review::{Answers, DelegatedRequest, asking};
 
 /// What a key or a click did, carried out through the context at the conversation's edge.
 #[derive(Debug, PartialEq, Eq)]
@@ -143,20 +141,12 @@ pub struct Conversation {
     me: Weak<RefCell<Conversation>>,
     thread: ThreadCopy,
     reachable: bool,
-    /// On screen with the keyboard.
-    showing: bool,
-    given: page::Rows,
+    has_rows: bool,
     resume_at: Cell<Option<f64>>,
     room: Room,
     /// The room as the conversation was last drawn in it.
     width: u16,
     filled: bool,
-    asking: Option<OpenRequest>,
-    /// Includes what asks in the tasks' own tasks, at any depth.
-    delegated: Vec<DelegatedRequest>,
-    machine: Machine,
-    answers: Answers,
-    review_hint: Option<Hint>,
     column: View,
     items: HashMap<ItemId, ItemDisplay>,
     skills: OnceCell<crate::skills::Loaded>,
@@ -232,7 +222,7 @@ pub struct Conversation {
     scroll: ScrollBox,
     /// The activity line stays below the scroll area even while reading earlier messages.
     around: View,
-    panel: Panel,
+    review: Review,
     pub view: View,
     #[cfg(test)]
     redrawn: Vec<ItemId>,
@@ -263,26 +253,20 @@ impl Conversation {
         let scroll =
             ScrollBox::new(app).grow(1.0).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
         scroll.add(&column).add(&zen_preview).add(&waiting);
-        let panel = Panel::new(app, clicks);
+        let review = Review::new(app, room, clicks, machine, answers);
         let around = View::new(app).column().child(&scroll).child(&activity.view);
-        let view = View::new(app).column().child(&around).child(&panel.view);
+        let view = View::new(app).column().child(&around).child(review.view());
         let linking = Rc::new(RefCell::new(LinkContext::new(thread.read().folder.clone(), children.here())));
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
                 thread,
                 reachable,
-                showing: false,
-                given: page::Rows::default(),
+                has_rows: false,
                 resume_at: Cell::new(None),
                 width: room.width(),
                 filled: room.filled(),
                 room: room.clone(),
-                asking: None,
-                delegated: Vec::new(),
-                machine,
-                answers,
-                review_hint: None,
                 column,
                 items: HashMap::new(),
                 skills: OnceCell::new(),
@@ -333,7 +317,7 @@ impl Conversation {
                 links: None,
                 scroll: scroll.clone(),
                 around,
-                panel,
+                review,
                 view,
                 #[cfg(test)]
                 redrawn: Vec::new(),
@@ -366,10 +350,9 @@ impl Conversation {
         if self.reachable != reachable {
             self.reachable = reachable;
             if !reachable {
-                self.leave_review();
                 // Outstanding reads went with the connection. A reopened thread can ask for them again.
                 self.contents.retain(|_, state| !matches!(state, FetchState::Reading));
-                self.wrap_approval(app);
+                self.review.disconnected(app, &self.contents);
             }
             self.draw_waiting(app);
             self.draw_activity(app);
@@ -393,10 +376,6 @@ impl Conversation {
 
     fn child(&self, id: u32) -> Option<ThreadAt> {
         self.children.of(self.thread.read().task(id)?)
-    }
-
-    fn panel_room(&self) -> usize {
-        usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
     }
 
     /// The scrollbar and the gap before it are kept whether or not the scrollbar shows.
@@ -504,79 +483,6 @@ impl Conversation {
         }
     }
 
-    /// Showing is being on screen with the keyboard; not while something covers it or has the keyboard beside it.
-    pub fn set_showing(&mut self, app: &App, showing: bool) {
-        if !showing {
-            self.leave_review();
-        }
-        self.showing = showing;
-        self.draw_panel(app);
-    }
-
-    pub fn wants(&mut self, app: &App, hint: Option<Hint>) -> Option<page::RequestRows> {
-        self.review_hint = hint;
-        if !self.reviewing() {
-            return self.asking.as_ref().map(|_| page::RequestRows { line: 1, ..Default::default() });
-        }
-        if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.asking
-            && approval.width != self.panel_room()
-        {
-            self.wrap_approval(app);
-        }
-        let (asking, item) = self.asking_item()?;
-        let room = self.panel_room();
-        let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
-        let request = match &asking.answering {
-            RequestKind::Request(approval) => {
-                let glanced = approval.lines.len().min(GLANCE_LINES) + usize::from(approval.more());
-                let line = wrapped(app, &self.led(app, asking, request_line(&item)), room).len().min(LINE_ROWS);
-                let named = approval.hints(&item);
-                let whole = named.iter().all(|hint| hint.to_string().chars().count() <= room);
-                let keys = if self.reachable && whole {
-                    hint_rows(&named, room).len() + usize::from(approval.writing)
-                } else {
-                    0
-                };
-                page::RequestRows {
-                    line: rows(line),
-                    lead: rows(line),
-                    glance: rows(glanced),
-                    minimum_glance: if approval.more() { rows(glanced.min(2)) } else { rows(glanced) },
-                    keys: rows(keys),
-                }
-            }
-            RequestKind::Question(call) => {
-                let (_, questions) = unanswered(&item)?;
-                let theme = self.theme(app);
-                let heading = question_heading(app, call, questions, self.asker(asking).as_deref(), room, &theme);
-                let question = call.question(questions);
-                let line = question_line_rows(app, room, heading.is_empty(), question);
-                let lead = if heading.is_empty() || question.is_none() { 1 } else { 2 };
-                let hints = question_hint_sets(questions);
-                let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
-                let keys = if self.reachable && whole { answer_rows(call, questions, room) } else { 0 };
-                page::RequestRows { line: rows(line), lead, keys: rows(keys), ..Default::default() }
-            }
-        };
-        Some(request)
-    }
-
-    pub fn answering(&self) -> bool {
-        self.reviewing()
-            && (!self.panel.own_line.value().is_empty()
-                || matches!(&self.asking, Some(OpenRequest { answering: RequestKind::Question(call), .. }) if call.begun()))
-    }
-
-    pub fn holds_keys(&self) -> bool {
-        self.reachable && self.reviewing() && self.given.keys > 0
-    }
-
-    pub fn keep_keyboard(&self) {
-        if self.writing() && self.holds_keys() && !self.panel.own_line.is_focused() {
-            self.panel.own_line.focus();
-        }
-    }
-
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
         if self.filled != self.room.filled() {
             self.retheme(app);
@@ -594,13 +500,7 @@ impl Conversation {
                 }
             });
         }
-        if rows.keys == 0 && self.reviewing() {
-            self.leave_review();
-            if let Some(asking) = &mut self.asking {
-                asking.too_small = Some(self.room.size());
-            }
-        }
-        self.given = rows;
+        self.has_rows = rows.conversation > 0;
         let gap = u16::from(rows.conversation >= CLEAR_FROM);
         let reserved = if self.activity.state.is_some() { 1 + gap } else { 0 };
         let clear = u16::from(rows.conversation >= CLEAR_FROM + reserved);
@@ -608,8 +508,7 @@ impl Conversation {
         // As wide as both where no scrollbar shows, so that a message ends in the same column either way.
         let right = if self.scrolls() { 1 } else { 2 };
         self.scroll.content_view().padding_edge(Edge::Right, right);
-        self.panel.view.padding_edge(Edge::Top, rows.gap);
-        self.draw_panel(app);
+        self.fit_review(app, rows);
     }
 
     /// Drawn afresh from `thread`, which may be the copy shown before, now the daemon's whole copy.
@@ -1593,202 +1492,6 @@ impl Conversation {
         line.lines.under.set_text(preview.join("\n").fg(theme.muted)).visible(!preview.is_empty());
     }
 
-    fn follow_asking(&mut self, app: &App) {
-        let thread = self.thread.read();
-        let own = asking(&thread).map(|item| (thread.id, item));
-        let now = own.or_else(|| self.delegated.first().map(|d| (d.thread, &d.item)));
-        let before = self.pending();
-        let after = now.map(|(id, item)| (id, item.id));
-        if before != after || self.asking.as_ref().zip(now).is_some_and(|(asking, (_, item))| asking.shown != *item) {
-            let now = now.map(|(id, item)| (id, item.clone()));
-            self.leave_review();
-            self.asking = now.map(|(thread, item)| {
-                let answering = match unanswered(&item) {
-                    Some((_, questions)) => RequestKind::Question(Call::new(questions.len())),
-                    None => RequestKind::Request(Approval::default()),
-                };
-                OpenRequest { thread, item: item.id, shown: item, reviewing: false, too_small: None, answering }
-            });
-            self.panel.own_line.set_value("");
-            if before != after {
-                for (_, item) in before.into_iter().chain(after).filter(|(id, _)| *id == thread.id) {
-                    self.draw(app, item);
-                }
-            }
-        }
-        self.draw_panel(app);
-    }
-
-    fn wrap_approval(&mut self, app: &App) {
-        let room = self.panel_room();
-        let Some(OpenRequest { answering: RequestKind::Request(approval), shown, .. }) = &mut self.asking else {
-            return;
-        };
-        let mut details = Approval::new(app, &shown.attachments, &self.contents, room);
-        details.writing = approval.writing;
-        *approval = details;
-    }
-
-    fn asking_item(&self) -> Option<(&OpenRequest, AskedItem<'_>)> {
-        let asking = self.asking.as_ref()?;
-        let thread = self.thread.read();
-        // Searched from the end: almost always one of the newest.
-        let own = (asking.thread == thread.id).then(|| thread.items.iter().rposition(|item| item.id == asking.item));
-        let item = match own.flatten() {
-            Some(at) => AskedItem::Own(thread, at),
-            None => AskedItem::Delegated(asked_in(None, &self.delegated, asking.thread, asking.item)?),
-        };
-        Some((asking, item))
-    }
-
-    /// Each is the first that asks in its thread. Says whether that changed anything.
-    pub fn set_delegated(&mut self, app: &App, delegated: Vec<DelegatedRequest>) -> bool {
-        let changed = self.delegated != delegated;
-        if changed {
-            self.delegated = delegated;
-            self.follow_asking(app);
-        }
-        changed
-    }
-
-    fn led(&self, app: &App, asking: &OpenRequest, line: String) -> String {
-        match (self.asker(asking), line.strip_prefix("? ")) {
-            (Some(asker), Some(rest)) => format!("? {}: {rest}", one_line(app, &asker)),
-            _ => line,
-        }
-    }
-
-    /// The task's title where what asks is a task's.
-    fn asker(&self, asking: &OpenRequest) -> Option<String> {
-        let delegated = self.delegated.iter().find(|delegated| delegated.thread == asking.thread);
-        delegated.map(|delegated| delegated.title.clone())
-    }
-
-    fn draw_panel(&self, app: &App) {
-        let theme = self.theme(app);
-        let (panel, theme, rows) = (&self.panel, &theme, self.given);
-        let Some((asking, item)) = self.asking_item().filter(|_| rows.line > 0) else {
-            panel.view.visible(false);
-            return;
-        };
-        let room = self.panel_room();
-        panel.choices.clear();
-        panel.own_label.clear();
-        panel.rows.afresh();
-        if !asking.reviewing || rows.keys == 0 {
-            panel.named.show(Vec::new());
-            panel.answers.visible(false);
-            panel.lines.under.visible(false);
-            panel.lines.line.set_text(self.summary(app, asking, room)).height(1);
-            panel.block.border_color(theme.warning).bg(theme.surface).padding_y(0);
-            panel.view.visible(true);
-            return;
-        }
-        let (line, hints, padding) = match &asking.answering {
-            RequestKind::Request(approval) => {
-                let line = self.led(app, asking, request_line(&item));
-                let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
-                let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
-                let line = vec!["?".fg(theme.warning).bold(), rest.fg(theme.foreground)];
-                panel.own.visible(approval.writing);
-                panel.own_line.in_theme(theme).placeholder("Why deny this request?").visible(approval.writing);
-                let detail = approval.shown(rows.glance);
-                panel.lines.under.set_text(detail.fg(theme.muted));
-                (line, approval.hints(&item), 0)
-            }
-            RequestKind::Question(call) => {
-                let Some((_, questions)) = unanswered(&item) else {
-                    panel.view.visible(false);
-                    return;
-                };
-                let heading = question_heading(app, call, questions, self.asker(asking).as_deref(), room, theme);
-                let question = call.question(questions);
-                let line = question_line(app, room, heading, question, usize::from(rows.line), theme);
-                let answers = rows.keys > 0;
-                let mark = call.mark();
-                let shown = match question {
-                    Some(question) => choices_shown(app, room, question, mark, call.picked(), theme),
-                    None => review_shown(app, room, call, questions, theme),
-                };
-                for (at, choice) in shown.into_iter().filter(|_| answers) {
-                    let choice = Text::new(app, choice).wrap(WrapMode::None);
-                    if question.is_some() {
-                        panel.rows.row(&choice, at);
-                    }
-                    panel.choices.add(&choice);
-                }
-                match question {
-                    Some(question) => self.draw_own(app, room, question, call, mark, answers),
-                    None => _ = panel.own.visible(false),
-                }
-                let padding = if answers { QUESTION_PADDING } else { 0 };
-                (line, question_hints(call, questions), padding)
-            }
-        };
-        let named = hint_rows(&hints, room);
-        let keys = keys_line::stacked(
-            named
-                .iter()
-                .map(|row| {
-                    let (line, keys) = keys_line::naming(row, "");
-                    keys_line::lit(&line, &line, &keys, theme)
-                })
-                .collect(),
-        );
-        let lines = named.iter().map(|row| Line::naming(app, 0, row, room));
-        panel.named.show(lines.collect());
-        panel.lines.line.set_text(line).height(rows.line);
-        panel.lines.under.height(rows.glance).visible(rows.glance > 0);
-        panel.block.border_color(theme.warning).bg(theme.surface).padding_y(padding);
-        // A question's choices and keys are set off from its text and from each other.
-        let apart = u16::from(padding > 0);
-        panel.choices.padding_edge(Edge::Top, apart);
-        // NamedKeys measures clicks from the text's own top edge.
-        panel.keys.fg(theme.muted).set_text(keys).margin_edge(Edge::Top, apart);
-        panel.answers.height(rows.keys.saturating_sub(2 * padding)).visible(rows.keys > 0);
-        panel.view.visible(true);
-    }
-
-    /// The row of the user's own answer: the line it is written in while it is, and else what was written, or what the
-    /// row is for.
-    fn draw_own(&self, app: &App, room: usize, question: &Question, call: &Call, mark: Option<usize>, shows: bool) {
-        let (panel, theme) = (&self.panel, self.theme(app));
-        panel.own.visible(shows);
-        let at = question.choices.len();
-        let marked = mark == Some(at);
-        let (written, wrote) = call.words();
-        let tick = match (question.several, wrote) {
-            (false, _) => "",
-            (true, true) => TICKED,
-            (true, false) => UNTICKED,
-        };
-        let number = format!("{}. ", at + 1);
-        let left = room.saturating_sub(columns(app, &number) + columns(app, tick));
-        let number = if marked { number.fg(theme.warning).bold() } else { number.fg(theme.muted) };
-        let tick = tick.fg(if tick == TICKED { theme.foreground } else { theme.muted });
-        let number = Text::new(app, vec![number, tick]).wrap(WrapMode::None).shrink(0.0);
-        panel.own_label.add(&number);
-        let writing = call.writing() && shows;
-        panel.own_line.in_theme(&theme).placeholder(OWN_ANSWER).visible(writing);
-        if !writing {
-            let written = one_line(app, written);
-            let empty = written.trim().is_empty();
-            let chose = !question.several && wrote;
-            let room = left.saturating_sub(if chose { columns(app, PICKED) } else { 0 });
-            let words = cut_end(app, if empty { OWN_ANSWER } else { &written }, room);
-            let words = match (empty, marked) {
-                (_, true) => words.fg(theme.warning).bold(),
-                (true, false) => words.fg(theme.muted),
-                (false, false) => words.fg(theme.foreground),
-            };
-            let chosen = if chose { PICKED } else { "" }.fg(theme.foreground);
-            let words = Text::new(app, vec![words, chosen]).wrap(WrapMode::None);
-            panel.rows.row(&words, at);
-            panel.own_label.add(&words);
-        }
-        panel.rows.row(&number, at);
-    }
-
     pub fn key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
         let choosing = self.ending().is_some();
         let did =
@@ -1797,92 +1500,6 @@ impl Conversation {
             false if choosing => Keyed::Changed,
             took => Keyed::of(took),
         }
-    }
-
-    fn request_key(&mut self, app: &App, key: &KeyEvent, whole: bool) -> Did {
-        if (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"))
-            && let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &mut self.asking
-        {
-            let forward = key.matches("ctrl+pagedown");
-            if forward && let Some((hash, _)) = &approval.preview {
-                let hash = *hash;
-                if matches!(self.contents.get(&hash), Some(FetchState::Reading)) {
-                    return Did::Taken;
-                }
-                self.contents.insert(hash, FetchState::Reading);
-                self.wrap_approval(app);
-                self.draw_panel(app);
-                return Did::Reads(vec![hash]);
-            }
-            approval.turn(forward, self.given.glance);
-            self.draw_panel(app);
-            return Did::Taken;
-        }
-        let Some(OpenRequest { thread, item, shown, answering: RequestKind::Request(approval), .. }) = &mut self.asking
-        else {
-            return Did::Taken;
-        };
-        let answer = if approval.writing {
-            if !key.matches("enter") {
-                return Did::Passed;
-            }
-            let words = self.panel.own_line.value();
-            if words.trim().is_empty() {
-                return Did::Taken;
-            }
-            Answer::DenyWith(words)
-        } else {
-            match approval.choose(key, shown, whole) {
-                None => return Did::Taken,
-                Some(Decision::Once) => Answer::Allow,
-                Some(Decision::Deny) => Answer::Deny,
-                Some(Decision::Session) => Answer::AllowForSession,
-                Some(Decision::Feedback) => {
-                    approval.writing = true;
-                    return Did::Taken;
-                }
-            }
-        };
-        Did::Answers { thread: *thread, item: *item, answer }
-    }
-
-    fn question_act(&mut self, app: &App, act: Act) -> Did {
-        let line = self.panel.own_line.value();
-        let Some((asking, item)) = self.asking_item() else { return Did::Taken };
-        if asking.shown != *item {
-            return Did::Taken;
-        }
-        let Some((first, questions)) = unanswered(&item) else { return Did::Taken };
-        let (questions, thread, id) = (questions.to_vec(), asking.thread, asking.item);
-        drop(item);
-        let Some(OpenRequest { answering: RequestKind::Question(call), .. }) = self.asking.as_mut() else {
-            return Did::Taken;
-        };
-        let outcome = call.act(&questions, act, &line);
-        let writing = call.writing();
-        let did = match outcome {
-            Outcome::Kept => Did::Taken,
-            Outcome::Writes(words) => {
-                self.panel.own_line.set_value(words);
-                Did::Taken
-            }
-            Outcome::Sends(replies) => Did::Replies { thread, item: id, first, replies },
-        };
-        self.draw_panel(app);
-        if writing {
-            self.panel.own_line.focus();
-        }
-        did
-    }
-
-    /// The turn that asks what is shown asking.
-    fn asking_turn(&self) -> Option<ItemId> {
-        let asking = self.asking.as_ref()?;
-        let thread = self.thread.read();
-        if asking.thread == thread.id {
-            return thread.running_turn;
-        }
-        self.delegated.iter().find(|delegated| delegated.thread == asking.thread)?.turn
     }
 
     /// Whether the click was the conversation's.
@@ -1899,19 +1516,7 @@ impl Conversation {
         if let Some(mark) = self.steps.pointed(row) {
             return Some(self.open_or_close(app, mark));
         }
-        let at = self.panel.rows.pointed(row)?;
-        if !self.holds_keys() {
-            return Some(Did::Taken);
-        }
-        let Some(OpenRequest { answering: RequestKind::Question(call), .. }) = &self.asking else {
-            return Some(Did::Taken);
-        };
-        let act = if call.mark() == Some(at) { Act::Select(at) } else { Act::Mark(at) };
-        let did = self.question_act(app, act);
-        if matches!(did, Did::Replies { .. }) {
-            self.leave_review();
-        }
-        Some(did)
+        self.review_point(app, row)
     }
 
     /// Only the keys that move through the conversation, none that answers what it asks.
@@ -1951,7 +1556,7 @@ impl Conversation {
     }
 
     pub fn scroll_key(&self, key: &KeyEvent) -> bool {
-        if self.given.conversation == 0 {
+        if !self.has_rows {
             return false;
         }
         let page = f64::from(self.scroll.rect().height).max(1.0);
@@ -2308,12 +1913,7 @@ impl Conversation {
             Ok(text) => FetchState::Read(text.to_owned()),
             Err(reason) => FetchState::Failed(reason.to_owned()),
         };
-        if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.asking
-            && matches!(approval.preview, Some((hash, _)) if hash == sha256)
-        {
-            self.wrap_approval(app);
-            self.draw_panel(app);
-        }
+        self.review_content(app, sha256);
         let holds = |item: &Item| {
             let given = item.input.as_ref().and_then(Input::attachment);
             given
@@ -2493,7 +2093,7 @@ impl Conversation {
     /// As of the last frame.
     pub fn away_from_end(&self) -> bool {
         let below = (self.scroll.content_view().rect().height - self.scroll.rect().height).max(0.0).floor();
-        self.given.conversation > 0 && self.scroll.scroll_position().1 < f64::from(below)
+        self.has_rows && self.scroll.scroll_position().1 < f64::from(below)
     }
 
     pub fn reading_position(&self) -> Option<f64> {
@@ -2505,7 +2105,7 @@ impl Conversation {
     }
 
     pub fn scrolls(&self) -> bool {
-        self.given.conversation > 0 && self.scroll.content_view().rect().height > self.scroll.rect().height
+        self.has_rows && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
     pub fn set_editing(&mut self, app: &App, editing: Option<ItemId>) {
@@ -2744,7 +2344,7 @@ impl Conversation {
 impl Feature for Conversation {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
-            Command::Review => self.reachable && self.asking.is_some() && !self.reviewing() && self.ending().is_none(),
+            Command::Review => self.can_review(),
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find => self.on_page(model),
@@ -2777,7 +2377,7 @@ impl Feature for Conversation {
                     };
                 }
             }
-            Command::Review => self.review(app),
+            Command::Review => self.start_review(app),
             Command::Steps => self.choose_steps(app),
             Command::Find => {
                 self.leave_review();
@@ -3140,314 +2740,8 @@ impl FoldLine {
     }
 }
 
-/// What asks in a thread under the one shown, at any depth.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DelegatedRequest {
-    pub thread: ThreadId,
-    pub title: String,
-    /// The first that asks in it.
-    pub item: Item,
-    /// The turn it asks in, which dismissing a question interrupts.
-    pub turn: Option<ItemId>,
-}
-
 fn item_at<'a>(thread: &'a Thread, at: &HashMap<ItemId, usize>, id: ItemId) -> Option<&'a Item> {
     thread.items.get(*at.get(&id)?).filter(|item| item.id == id)
-}
-
-/// `thread` is the one shown, where it is to be looked in.
-fn asked_in<'a>(
-    thread: Option<&'a Thread>,
-    delegated: &'a [DelegatedRequest],
-    of: ThreadId,
-    id: ItemId,
-) -> Option<&'a Item> {
-    if let Some(thread) = thread.filter(|thread| thread.id == of) {
-        return item(thread, id);
-    }
-    delegated
-        .iter()
-        .find(|delegated| delegated.thread == of && delegated.item.id == id)
-        .map(|delegated| &delegated.item)
-}
-
-/// Asked in the thread shown, and read from its copy, or in one under it.
-enum AskedItem<'a> {
-    /// At that place in the snapshot.
-    Own(Arc<Thread>, usize),
-    Delegated(&'a Item),
-}
-
-impl Deref for AskedItem<'_> {
-    type Target = Item;
-
-    fn deref(&self) -> &Item {
-        match self {
-            AskedItem::Own(thread, at) => &thread.items[*at],
-            AskedItem::Delegated(item) => item,
-        }
-    }
-}
-
-struct OpenRequest {
-    /// The one shown, or one under it.
-    thread: ThreadId,
-    item: ItemId,
-    shown: Item,
-    reviewing: bool,
-    too_small: Option<(u16, u16)>,
-    answering: RequestKind,
-}
-
-enum RequestKind {
-    Request(Approval),
-    /// Made anew whenever another call asks, or the thread takes a reply to one of its questions.
-    Question(Call),
-}
-
-/// The questions without a reply, with where the first of them is among the call's.
-fn unanswered(item: &Item) -> Option<(u32, &[Question])> {
-    let questions = item.questions.as_ref()?;
-    let (first, _) = questions.next()?;
-    Some((first, &questions.asked[first as usize..]))
-}
-
-/// Above the question: whose it is where it is a task's, and then its header where it is alone, or else a tab for each
-/// question and one for the review, the answered marked, or where they do not fit which tab shows. Empty where there is
-/// none of these.
-fn question_heading(
-    app: &App,
-    call: &Call,
-    questions: &[Question],
-    asker: Option<&str>,
-    room: usize,
-    theme: &Theme,
-) -> Vec<Span<'static>> {
-    let room = room.saturating_sub(2);
-    let asker = asker.map(|asker| one_line(app, asker)).filter(|asker| !asker.is_empty());
-    if question::single(questions) {
-        let header = questions.first().map(|question| one_line(app, &question.header));
-        let parts: Vec<String> = [asker, header].into_iter().flatten().filter(|part| !part.is_empty()).collect();
-        return match parts.is_empty() {
-            true => Vec::new(),
-            false => vec![cut_end(app, &parts.join(" · "), room).fg(theme.muted)],
-        };
-    }
-    let lead = asker.map(|asker| format!("{asker} · ")).unwrap_or_default();
-    let label = |at: usize, question: &Question| match one_line(app, &question.header) {
-        header if header.is_empty() => format!("Question {}", at + 1),
-        header => cut_end(app, &header, TAB_MOST),
-    };
-    let answered = (0..questions.len()).filter(|&at| call.reply(at).is_some()).count();
-    let mut tabs: Vec<(String, bool)> = questions
-        .iter()
-        .enumerate()
-        .map(|(at, question)| {
-            let tick = if call.reply(at).is_some() { "✓ " } else { "" };
-            (format!("{tick}{}", label(at, question)), at == call.tab())
-        })
-        .collect();
-    tabs.push((SUBMIT.to_owned(), call.question(questions).is_none()));
-    let width = columns(app, &lead)
-        + tabs.iter().map(|(tab, _)| columns(app, tab)).sum::<usize>()
-        + TAB_GAP.len() * (tabs.len() - 1);
-    if width > room {
-        let at = call.tab();
-        let shown = match call.question(questions) {
-            Some(question) => format!("{lead}{} · {} of {}", label(at, question), at + 1, questions.len()),
-            None => format!("{lead}Review · {answered} of {} answered", questions.len()),
-        };
-        return vec![cut_end(app, &shown, room).fg(theme.muted)];
-    }
-    let mut shown = vec![lead.fg(theme.muted)];
-    for (at, (tab, current)) in tabs.into_iter().enumerate() {
-        if at > 0 {
-            shown.push(TAB_GAP.into());
-        }
-        shown.push(if current { tab.fg(theme.foreground).bold() } else { tab.fg(theme.muted) });
-    }
-    shown
-}
-
-/// Opencode's limit on a tab's label.
-const TAB_MOST: usize = 24;
-
-const TAB_GAP: &str = "  ";
-
-/// Opencode's name for the review's tab.
-const SUBMIT: &str = "Submit";
-
-/// The mark and the heading over the question's text where there is a heading, or else its text beside the mark alone,
-/// in `rows`; on the review, the heading alone.
-fn question_line(
-    app: &App,
-    room: usize,
-    heading: Vec<Span<'static>>,
-    question: Option<&Question>,
-    rows: usize,
-    theme: &Theme,
-) -> Vec<Span<'static>> {
-    let mark = "?".fg(theme.warning).bold();
-    let Some(question) = question else { return [mark, " ".into()].into_iter().chain(heading).collect() };
-    let text = printable(&question.text);
-    if heading.is_empty() {
-        let line = wrapped_within(app, &format!("? {text}"), room, rows).join("\n");
-        return vec![mark, line.strip_prefix('?').unwrap_or(&line).to_owned().fg(theme.foreground)];
-    }
-    let text = wrapped_within(app, &text, room, rows.saturating_sub(1)).join("\n");
-    let text = if text.is_empty() { String::new() } else { format!("\n{text}") };
-    [mark, " ".into()].into_iter().chain(heading).chain([text.fg(theme.foreground)]).collect()
-}
-
-/// As [`question_line`] draws it.
-fn question_line_rows(app: &App, room: usize, headless: bool, question: Option<&Question>) -> usize {
-    let Some(question) = question else { return 1 };
-    let text = printable(&question.text);
-    match headless {
-        true => wrapped(app, &format!("? {text}"), room).len().min(LINE_ROWS),
-        false => 1 + wrapped(app, &text, room).len().min(LINE_ROWS),
-    }
-}
-
-/// Each choice's number, its tick where the question takes several, and its label, marked where it is picked, with its
-/// description on a row of its own beneath: each row with the place of the choice it belongs to.
-fn choices_shown(
-    app: &App,
-    room: usize,
-    question: &Question,
-    mark: Option<usize>,
-    picked: &[u32],
-    theme: &Theme,
-) -> Vec<(usize, Vec<Span<'static>>)> {
-    let mut shown = Vec::new();
-    for (at, choice) in question.choices.iter().enumerate() {
-        let marked = mark == Some(at);
-        let number = format!("{}. ", at + 1);
-        let chosen = u32::try_from(at).is_ok_and(|at| picked.contains(&at));
-        let tick = match (question.several, chosen) {
-            (false, _) => "",
-            (true, true) => TICKED,
-            (true, false) => UNTICKED,
-        };
-        let after = if chosen && !question.several { PICKED } else { "" };
-        let lead = columns(app, &number) + columns(app, tick);
-        let label = cut_end(app, &one_line(app, &choice.label), room.saturating_sub(lead + columns(app, after)));
-        let (number, label) = match marked {
-            true => (number.fg(theme.warning).bold(), label.fg(theme.warning).bold()),
-            false => (number.fg(theme.muted), label.fg(theme.foreground)),
-        };
-        let tick = tick.fg(if tick == TICKED { theme.foreground } else { theme.muted });
-        shown.push((at, vec![number, tick, label, after.fg(theme.foreground)]));
-        let description = one_line(app, &choice.description);
-        if !description.is_empty() {
-            let description = cut_end(app, &description, room.saturating_sub(lead));
-            shown.push((at, vec![format!("{}{description}", " ".repeat(lead)).fg(theme.muted)]));
-        }
-    }
-    shown
-}
-
-/// Each question's header, or its text where it has none, and the answer held for it.
-fn review_shown(
-    app: &App,
-    room: usize,
-    call: &Call,
-    questions: &[Question],
-    theme: &Theme,
-) -> Vec<(usize, Vec<Span<'static>>)> {
-    let shown = questions.iter().enumerate().map(|(at, question)| {
-        let header = one_line(app, &question.header);
-        let named = if header.is_empty() { one_line(app, &question.text) } else { header };
-        let named = cut_end(app, &format!("{named}: "), room.min(REVIEW_NAME_MOST));
-        let left = room.saturating_sub(columns(app, &named));
-        let answer = match call.reply(at) {
-            Some(reply) => cut_end(app, &reply_words(app, question, &reply), left).fg(theme.foreground),
-            None => cut_end(app, NOT_ANSWERED, left).fg(theme.warning),
-        };
-        (at, vec![named.fg(theme.muted), answer])
-    });
-    shown.collect()
-}
-
-/// Opencode's limit on a name in its review.
-const REVIEW_NAME_MOST: usize = 42;
-
-const NOT_ANSWERED: &str = "not answered";
-
-/// The rows of a question's answers, or of the review: a row kept clear above them, the choices' rows and that of the
-/// user's own answer, or a row for each question; a row kept clear; the keys; and the rows kept clear inside the panel
-/// above and below.
-fn answer_rows(call: &Call, questions: &[Question], room: usize) -> usize {
-    let answers = match call.question(questions) {
-        Some(question) => {
-            question.choices.iter().map(|choice| 1 + usize::from(!choice.description.is_empty())).sum::<usize>() + 1
-        }
-        None => questions.len(),
-    };
-    let hints = question_hint_sets(questions).iter().map(|hints| hint_rows(hints, room).len()).max();
-    1 + answers + 1 + hints.unwrap_or_default() + usize::from(QUESTION_PADDING) * 2
-}
-
-/// Above and below inside the panel, as the message box it stands in for has.
-const QUESTION_PADDING: u16 = 1;
-
-const TICKED: &str = "[✓] ";
-
-const UNTICKED: &str = "[ ] ";
-
-/// After the choice picked where only one may be.
-const PICKED: &str = " ✓";
-
-const OWN_ANSWER: &str = "Type your own answer";
-
-/// For what is shown and marked, as opencode's form names them.
-fn question_hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
-    let single = question::single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let enter = |does| Some(Hint::own("enter", does));
-    let hints = match call.question(questions) {
-        None => [tab, enter("submit"), Some(BACK), None],
-        Some(question) if call.writing() => {
-            let does = match () {
-                () if single => "submit",
-                () if question.several => "done",
-                () => "confirm",
-            };
-            [tab, enter(does), Some(BACK), None]
-        }
-        Some(question) => {
-            let does = match call.mark().and_then(|at| question::rows(question).get(at).copied()) {
-                None => "choose",
-                Some(Row::Own) => "write",
-                Some(Row::Choice(_)) if question.several => "toggle",
-                Some(Row::Choice(_)) if single => "submit",
-                Some(Row::Choice(_)) => "confirm",
-            };
-            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
-        }
-    };
-    hints.into_iter().flatten().chain((!call.writing()).then_some(STOP_TURN)).collect()
-}
-
-const BACK: Hint = Hint::own("esc", "back");
-const STOP_TURN: Hint = Hint::own("ctrl+x", "stop turn");
-
-/// Every set [`question_hints`] can give for these questions.
-fn question_hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
-    let single = question::single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
-    let choosing =
-        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(BACK)]);
-    let mut sets: Vec<Vec<Hint>> = ["write", "toggle", "submit", "confirm"].into_iter().map(choosing).collect();
-    for does in ["submit", "done", "confirm"] {
-        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(BACK), None]));
-    }
-    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(BACK), None]));
-    for hints in &mut sets {
-        hints.push(STOP_TURN);
-    }
-    sets
 }
 
 /// Each shown whole, since it is something the user reads. Questions that ended without a reply to each say each was
@@ -3504,137 +2798,6 @@ fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
         }
         Reply::Wrote(words) => one_line(app, words),
     }
-}
-
-struct Panel {
-    view: View,
-    block: View,
-    lines: Lines,
-    answers: View,
-    choices: View,
-    /// The row of a question's own answer, after its choices.
-    own: View,
-    /// Its number, and what was written while it is not being written.
-    own_label: View,
-    /// Where the user's own answer is written. Kept as other rows are drawn afresh, so that it keeps the keyboard.
-    own_line: Field,
-    rows: Window<usize>,
-    keys: Text,
-    named: NamedKeys,
-}
-
-const LINE_ROWS: usize = 3;
-
-impl Panel {
-    fn new(app: &App, clicks: &Clicks) -> Self {
-        let inside = View::new(app).column();
-        let lines = Lines::new(app, &inside);
-        clicks.on(&lines.line, crate::click::Click::Command(Command::Review));
-        // Broken into the rows given it before it is shown.
-        lines.line.wrap(WrapMode::None);
-        lines.under.overflow(Overflow::Hidden);
-        let choices = View::new(app).column().shrink(0.0);
-        let own_label = View::new(app).row().shrink(0.0);
-        let own_line = Field::new(app).placeholder(OWN_ANSWER).grow(1.0).visible(false);
-        let own = View::new(app).row().height(1).child(&own_label).child(&own_line).visible(false);
-        let keys = Text::new(app, "");
-        let named = NamedKeys::new(clicks);
-        named.clicked_in(&keys);
-        let answers = View::new(app).column().overflow(Overflow::Hidden).child(&choices).child(&own).child(&keys);
-        inside.add(&answers);
-        let block = theme::block(app).child(&inside);
-        let view = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&block);
-        view.visible(false);
-        let rows = Window::new(clicks);
-        Self { view, block, lines, answers, choices, own, own_label, own_line, rows, keys, named }
-    }
-}
-
-fn request_line(request: &Item) -> String {
-    format!("? {}", printable(&request.text))
-}
-
-#[derive(Default)]
-struct Approval {
-    selected: Option<Decision>,
-    writing: bool,
-    width: usize,
-    lines: Vec<String>,
-    preview: Option<(ContentHash, String)>,
-    page: usize,
-}
-
-impl Approval {
-    fn new(app: &App, attachments: &[Attachment], contents: &HashMap<ContentHash, FetchState>, width: usize) -> Self {
-        let room = width.saturating_sub(GLANCE_INDENT.into());
-        let mut details = Self { width, ..Self::default() };
-        for attachment in attachments {
-            let text = match attachment {
-                Attachment::Stored { sha256, preview: Some(preview), .. } => match contents.get(sha256) {
-                    Some(FetchState::Read(text)) => printable(text),
-                    state => {
-                        let status = match state {
-                            Some(FetchState::Reading) => "Loading details…".to_owned(),
-                            Some(FetchState::Failed(why)) => {
-                                cut_end(app, &format!("Load failed: {}", printable_line(why)), room)
-                            }
-                            _ => "… preview".to_owned(),
-                        };
-                        details.preview = Some((*sha256, status));
-                        printable(preview)
-                    }
-                },
-                _ => attachment_text(attachment),
-            };
-            details.lines.extend(text.lines().flat_map(|line| broken(app, line, room)));
-        }
-        details
-    }
-
-    fn more(&self) -> bool {
-        self.preview.is_some() || self.lines.len() > GLANCE_LINES
-    }
-
-    // A short pane may have only one row for the text and one for the page number.
-    fn pages(&self, rows: u16) -> std::slice::Chunks<'_, String> {
-        let text = usize::from(rows).saturating_sub(usize::from(self.more()));
-        self.lines.chunks(text.max(1))
-    }
-
-    fn turn(&mut self, forward: bool, rows: u16) {
-        let last = self.pages(rows).len().saturating_sub(1);
-        let page = self.page.min(last);
-        self.page = if forward { (page + 1).min(last) } else { page.saturating_sub(1) };
-    }
-
-    fn shown(&self, rows: u16) -> String {
-        let mut pages = self.pages(rows);
-        let count = pages.len();
-        let page = self.page.min(count.saturating_sub(1));
-        let mut shown = pages.nth(page).unwrap_or_default().to_vec();
-        if let Some((_, status)) = &self.preview {
-            shown.push(status.clone());
-        } else if self.more() {
-            shown.push(format!("Page {} of {count}", page + 1));
-        }
-        shown.join("\n")
-    }
-}
-
-fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
-    let mut rows: Vec<Vec<&Hint>> = Vec::new();
-    for hint in hints {
-        match rows.last_mut() {
-            // Every hint is of characters one column wide.
-            Some(row)
-                if keys_line::naming(row, "").0.chars().count() + 3 + hint.to_string().chars().count() <= width =>
-            {
-                row.push(hint)
-            }
-            _ => rows.push(vec![hint]),
-        }
-    }
-    rows
 }
 
 enum ItemDisplay {
@@ -4082,11 +3245,6 @@ pub(crate) fn size_in_words(bytes: u64) -> String {
 fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
     // Searched from the end: almost always one of the newest.
     thread.items.iter().rev().find(|item| item.id == id)
-}
-
-/// The oldest still open; the others wait their turn.
-pub(crate) fn asking(thread: &Thread) -> Option<&Item> {
-    thread.items.iter().find(|item| item.kind.asks_the_user() && item.state == ItemState::Open)
 }
 
 fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
