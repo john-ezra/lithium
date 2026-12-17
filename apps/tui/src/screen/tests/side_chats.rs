@@ -1,0 +1,301 @@
+use super::*;
+
+/// Rows are joined as [`wrapped`] broke them: between words, or after a slash.
+fn under_bar(frame: &str) -> String {
+    // Skips the session row, which for these threads says only that the limits are not yet known.
+    let session = |row: &&str| row.trim().starts_with("limits:");
+    let rows: Vec<&str> = frame.lines().skip(1).skip_while(session).take_while(|row| !row.trim().is_empty()).collect();
+    let rows: Vec<String> = rows.iter().take_while(|row| !row.contains('┃')).map(|row| row.trim().to_owned()).collect();
+    rows.join(" ").replace("/ ", "/")
+}
+
+#[test]
+fn a_side_chat_command_starts_a_side_chat_while_an_approval_waits() {
+    let (app, sent) = screen_of_height(30);
+    let asks = ThreadEvent::Asked {
+        item: ItemId(4),
+        text: WRITE.to_owned(),
+        call: Some(ItemId(3)),
+        input: None,
+        takes: AcceptedAnswers { session: false, words: true },
+        at: None,
+    };
+    for message in [
+        waiting(2, "Take notes"),
+        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+        started(3, ItemKind::ToolCall, WRITE),
+        event(asks),
+    ] {
+        app.proxy().send(message).unwrap();
+    }
+    settled(&app);
+
+    app.type_text("/side Which file is it?");
+    app.press("enter");
+
+    let sent = sent.borrow();
+    assert!(
+        sent.iter().any(|message| matches!(message, ClientMessage::SideChat(request::SideChat { thread: THREAD, .. })))
+    );
+    assert!(!sent.iter().any(|message| matches!(message, ClientMessage::Answer(request::Answer { .. }))), "{sent:?}");
+}
+
+fn side_chat_opened(app: &TestApp) {
+    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+    let side_chat = Thread {
+        id: ThreadId(2),
+        started_by: None,
+        forked_from: Some(from),
+        turns: Vec::new(),
+        items: Vec::new(),
+        ended: None,
+        seen: None,
+        ..earlier()
+    };
+    app.proxy().send(thread_given(side_chat)).unwrap();
+    settled(app);
+}
+
+#[test]
+fn a_late_command_list_cannot_switch_a_marked_side_question_to_a_handoff() {
+    let (app, sent) = screen_of_height(30);
+    app.type_text("/");
+    app.press("up");
+    let commands = vec![lithium_protocol::Command { name: "compact".into(), description: None, hint: None }];
+    app.proxy()
+        .send(replying(
+            |asked| matches!(asked, ClientMessage::Commands(_)),
+            Ok(lithium_protocol::CommandList::Listed { commands, skills: vec![] }),
+        ))
+        .unwrap();
+    settled(&app);
+    app.press("enter");
+    app.type_text("Which file?");
+    app.press("enter");
+
+    let requests = sent.borrow();
+    assert!(requests.iter().any(|msg| matches!(msg, ClientMessage::SideChat(_))), "{requests:?}");
+    assert!(!requests.iter().any(|msg| matches!(msg, ClientMessage::Send(_))), "{requests:?}");
+}
+
+#[test]
+fn opening_a_side_chat_keeps_the_draft_and_its_file_in_the_parent() {
+    let (app, sent) = screen_of_height(30);
+    let directory = TestDirectory::new("side-parent");
+    let file = directory.0.join("notes.txt");
+    std::fs::write(&file, "For the parent").unwrap();
+    app.paste(&file.display().to_string());
+    app.type_text("Continue");
+    app.press("ctrl+alt+a");
+    side_chat_opened(&app);
+    app.type_text("An aside");
+    app.press("enter");
+    app.press("alt+o");
+    app.press("enter");
+    let sent = sent.borrow();
+    let deliveries: Vec<_> = sent
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::Send(send) => Some((send.thread, send.text.as_str(), &send.attachments[..])),
+            _ => None,
+        })
+        .collect();
+    let [(ThreadId(2), "An aside", []), (THREAD, "Continue", [attachment])] = deliveries.as_slice() else {
+        panic!("{deliveries:?}");
+    };
+    assert_eq!(attachment.bytes.0, b"For the parent");
+}
+
+/// A side chat beside the thread shown, with the keys, whose first message waits.
+fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    let (app, sent) = screen_of_height(30);
+    app.type_text("/side Which file is it?");
+    app.press("enter");
+    side_chat_opened(&app);
+    let first = sent.borrow().iter().find_map(|message| match message {
+        ClientMessage::Send(request::Send { thread: ThreadId(2), send_id, .. }) => Some(*send_id),
+        _ => None,
+    });
+    let waits = ThreadEvent::MessageWaiting {
+        agent: None,
+        item: ItemId(1),
+        text: "Which file is it?".to_owned(),
+        send_id: Some(first.expect("the side chat is sent its first message")),
+        selection: None,
+        attachments: Vec::new(),
+        held: false,
+        unattended: false,
+    };
+    app.proxy().send(event_of(ThreadId(2), waits)).unwrap();
+    (app, sent)
+}
+
+#[test]
+fn an_attachment_sent_alone_in_a_side_chat_goes_only_to_that_chat() {
+    let (app, sent) = side_chat_with_a_message();
+    settled(&app);
+    sent.borrow_mut().clear();
+    let directory = TestDirectory::new("side-attachment");
+    let file = directory.0.join("notes.txt");
+    std::fs::write(&file, "For the side chat").unwrap();
+
+    app.paste(&file.display().to_string());
+    app.press("enter");
+    app.press("alt+o");
+    app.type_text("Continue");
+    app.press("enter");
+
+    let sent = sent.borrow();
+    let deliveries: Vec<_> = sent
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::Send(send) => Some((send.thread, send.text.as_str(), &send.attachments[..])),
+            _ => None,
+        })
+        .collect();
+    let [(ThreadId(2), "", [attachment]), (THREAD, "Continue", [])] = deliveries.as_slice() else {
+        panic!("{deliveries:?}");
+    };
+    assert_eq!(attachment.bytes.0, b"For the side chat");
+}
+
+/// A message the user sent a side chat is their work, which closing its pane before the side chat has run would
+/// delete.
+#[test]
+fn closing_a_side_chat_whose_message_waits_keeps_it() {
+    let (app, sent) = side_chat_with_a_message();
+    let open = settled(&app);
+
+    app.press("escape");
+    let closed = settled(&app);
+
+    assert!(open.contains(SIDE_CHAT_PLACEHOLDER) && !closed.contains(SIDE_CHAT_PLACEHOLDER), "{open}\n{closed}");
+    let deleted = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete(request::Delete { .. })));
+    assert!(!deleted, "{:?}", sent.borrow());
+}
+
+/// A pane whose thread was left would go on showing a conversation that no longer changes.
+#[test]
+fn a_side_chat_is_followed_while_its_pane_shows_and_left_once_the_pane_closes() {
+    let (app, sent) = side_chat_with_a_message();
+    let left = || sent.borrow().contains(&leaving(ThreadId(2)));
+    let (kind, text) = (ItemKind::AssistantText, "It is main.rs.".to_owned());
+    for event in [
+        ThreadEvent::TurnStarted { message: ItemId(1), at: None },
+        ThreadEvent::ItemStarted { item: ItemId(2), kind, text, at: None },
+    ] {
+        app.proxy().send(event_of(ThreadId(2), event)).unwrap();
+    }
+    let beside = settled(&app);
+    let left_beside = left();
+    app.press("escape");
+    settled(&app);
+
+    assert!(beside.contains("It is main.rs.") && !left_beside, "{:?}\n{beside}", sent.borrow());
+    assert!(left(), "{:?}", sent.borrow());
+}
+
+#[test]
+fn side_chat_deletion_defaults_to_keep() {
+    let (app, sent) = side_chat_with_a_message();
+    let deleted =
+        || sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete(request::Delete { .. })));
+
+    app.press("ctrl+alt+d");
+    let asked = settled(&app);
+    app.press("enter");
+    let kept = settled(&app);
+    let unasked = deleted();
+    app.press("ctrl+alt+d");
+    app.press("right");
+    app.press("enter");
+    let closed = settled(&app);
+
+    assert!(asked.contains("Delete this side chat?"), "{asked}");
+    assert!(!unasked && kept.contains(SIDE_CHAT_PLACEHOLDER), "{:?}\n{kept}", sent.borrow());
+    let delete = ClientMessage::Delete(request::Delete { thread: ThreadId(2), remove_worktree: false });
+    assert!(sent.borrow().contains(&delete), "{:?}", sent.borrow());
+    assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
+}
+
+/// A key a side chat's choosing does not use ends the choosing and goes on, so its keys line names the side chat's
+/// own keys again: still naming the choosing's, it would offer enter to copy where enter sends what the box holds.
+#[test]
+fn a_key_that_ends_a_side_chats_choosing_names_its_own_keys_again() {
+    let (app, _) = screen_of_height(30);
+    app.press("ctrl+alt+a");
+    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+    let side_chat =
+        Thread { id: ThreadId(2), started_by: None, forked_from: Some(from), ended: None, seen: None, ..earlier() };
+    app.proxy().send(thread_given(side_chat)).unwrap();
+    settled(&app);
+
+    app.press("alt+v");
+    let choosing = settled(&app);
+    app.press("left");
+    let ended = settled(&app);
+
+    assert!(choosing.contains("enter copy"), "{choosing}");
+    assert!(!ended.contains("enter copy") && ended.contains("enter send"), "{ended}");
+}
+
+/// The costly fault is the user's words, or a deletion, reaching another conversation: a daemon back on other state
+/// holds another under the side chat's number, so its pane closes as the page says why, and neither the daemon coming
+/// back again nor the page coming back to the thread opens it.
+#[test]
+fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_closes_for_good() {
+    let (app, sent) = screen_of_height(30);
+    app.type_text("/side Which file is it?");
+    app.press("enter");
+    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+    let side_chat = Thread {
+        id: ThreadId(2),
+        started_by: Some(SendId::new().unwrap()),
+        forked_from: Some(from),
+        turns: Vec::new(),
+        items: Vec::new(),
+        ended: None,
+        seen: None,
+        ..earlier()
+    };
+    app.proxy().send(thread_given(side_chat)).unwrap();
+    settled(&app);
+    let other =
+        || Thread { started_by: Some(SendId::new().unwrap()), ..asked_in(2, "/srv/other", "Another store's question") };
+    let back = || {
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        app.proxy().send(opened_as(other())).unwrap();
+        app.proxy().send(thread_given(earlier())).unwrap();
+        settled(&app)
+    };
+    app.press("ctrl+alt+d");
+    let closed = back();
+    for key in ["right", "enter", "alt+o"] {
+        app.press(key);
+    }
+    app.type_text("Meant for the side chat");
+    app.press("enter");
+    back();
+    for key in ["alt+n", "alt+-"] {
+        app.press(key);
+        settled(&app);
+    }
+    app.proxy().send(opened_as(other())).unwrap();
+    let returned = settled(&app);
+
+    let why = "The daemon no longer has the thread “Side chat”: what it holds as thread 2 is another conversation";
+    assert!(under_bar(&closed).contains(why), "{closed}");
+    assert!(rows(&returned)[0].starts_with("Earlier question"), "{returned}");
+    for frame in [&closed, &returned] {
+        assert!(!frame.contains("Side chat ·") && !frame.contains("Its answer"), "{frame}");
+    }
+    let reached = |sent: &ClientMessage| match sent {
+        ClientMessage::Send(request::Send { thread, .. }) | ClientMessage::Delete(request::Delete { thread, .. }) => {
+            *thread == ThreadId(2)
+        }
+        _ => false,
+    };
+    let words = sent.borrow().iter().filter(|sent| reached(sent)).count();
+    assert_eq!(words, 1, "only the side chat's first message, before the daemon went: {:?}", sent.borrow());
+}
