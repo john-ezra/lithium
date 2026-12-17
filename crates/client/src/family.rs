@@ -138,7 +138,7 @@ impl Family {
 
     fn collect(&self, list: &ThreadList, at: ThreadAt, activity: &mut Activity) {
         if let Some(thread) = list.threads.get(&at) {
-            activity.include(at, thread, list.listed.contains(&at.machine));
+            activity.include(at, thread, list.activity_current(at.machine));
         }
         for child in self.children(at) {
             self.collect(list, *child, activity);

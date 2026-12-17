@@ -2226,7 +2226,7 @@ impl Screen {
         let children = shown.map(|at| family.children_activity(&listed, at)).unwrap_or_default();
         let side_chats = shown.map(|shown| listed.side_chats(shown)).unwrap_or_default();
         let asking = |(id, summary): &(ThreadAt, &ThreadSummary)| {
-            listed.listed.contains(&id.machine)
+            listed.activity_current(id.machine)
                 && summary.state == ThreadState::Asking
                 && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
         };
@@ -3292,7 +3292,7 @@ impl Screen {
         // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
         let side_chats = listed.side_chats(ThreadAt::new(self.on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
-            let state = if listed.listed.contains(&at.machine) && summary.state == ThreadState::Asking {
+            let state = if listed.activity_current(at.machine) && summary.state == ThreadState::Asking {
                 "side chat, asking"
             } else {
                 "side chat"
@@ -3315,7 +3315,7 @@ impl Screen {
         let children = children.into_iter().rev().map(|task| {
             let at = reached.of(task);
             let child = at.and_then(|at| listed.threads.get(&at));
-            let current = at.is_some_and(|at| listed.listed.contains(&at.machine));
+            let current = at.is_some_and(|at| listed.activity_current(at.machine));
             let terminal = child.and_then(|c| c.activity.terminals.first()).copied();
             let active = child.is_some_and(|c| crate::list::runs(c.state) || c.commands_running > 0)
                 || terminal.is_some_and(|t| t.working() || t.blocked());
@@ -4975,7 +4975,7 @@ impl Screen {
                 id,
                 thread.title.as_str(),
                 WatchedThread {
-                    state: listed.listed.contains(&id.machine).then_some(thread.state),
+                    state: listed.activity_current(id.machine).then_some(thread.state),
                     activity: activity.kind(),
                     unseen: thread.unseen,
                 },
@@ -4983,7 +4983,7 @@ impl Screen {
         });
         self.notifications.watch(app, self.focused, rows);
         let working = listed.threads.iter().any(|(id, thread)| {
-            listed.listed.contains(&id.machine) && matches!(thread.state, ThreadState::Working | ThreadState::Waiting)
+            listed.activity_current(id.machine) && matches!(thread.state, ThreadState::Working | ThreadState::Waiting)
         });
         if theme::steady_cursor(working) {
             self.marks.all(app);
@@ -7314,6 +7314,61 @@ mod tests {
             [ClientMessage::MarkUnread(request::MarkUnread { thread: THREAD })],
             "the mark did not stay"
         );
+    }
+
+    #[test]
+    fn a_remote_approval_rings_through_the_hub_only_while_the_owner_is_connected() {
+        let (app, machines, _) = among(104, 24, thread_page(earlier()), &["Desk", "Build"], |_| Machine::HERE);
+        let owner = machines.named("Build").unwrap();
+        in_settings(&app, &["General", "Sound only"]);
+        (0..2).for_each(|_| app.press("escape"));
+        let member = |name: &str, connected, other_links| Member {
+            name: name.into(),
+            addresses: Vec::new(),
+            kind: Default::default(),
+            off: false,
+            connected,
+            other_links: Some(other_links),
+            last_connected: None,
+        };
+        let group = |online: bool| {
+            GroupUpdate::Machines(lithium_protocol::MachinesListed {
+                hub: "Desk".into(),
+                members: vec![
+                    member("Desk", true, if online { vec!["Build".into()] } else { vec![] }),
+                    member("Build", false, if online { vec!["Desk".into()] } else { vec![] }),
+                ],
+                ..Default::default()
+            })
+        };
+        let listing = |confirmed, state| GroupUpdate::Catalogue {
+            listings: vec![lithium_protocol::CachedListing {
+                machine: "Build".into(),
+                confirmed,
+                projects: vec![project("/build")],
+                repositories: vec![],
+                scratch: None,
+                threads: vec![summary(1, "/build", "Deploy", state)],
+            }],
+        };
+        let report = |update| {
+            app.proxy().send(update).unwrap();
+            settled(&app);
+        };
+        report(group(true));
+        report(listing(1, ThreadState::Working));
+        report(listing(2, ThreadState::Asking));
+        assert_eq!(notifications(), ["bell"]);
+
+        app.proxy().send(FromMachine { machine: owner, said: dropped() }).unwrap();
+        settled(&app);
+        report(listing(2, ThreadState::Asking));
+        assert!(notifications().is_empty(), "the same approval rang again after a failed direct connection");
+
+        report(listing(3, ThreadState::Working));
+        report(group(false));
+        report(listing(4, ThreadState::Asking));
+        assert!(notifications().is_empty());
     }
 
     #[test]

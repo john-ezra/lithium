@@ -89,9 +89,12 @@ impl Roster {
         {
             return Err(NOT_A_MEMBER.into());
         }
+        let members = self.member_keys();
         let authority = self.authority_mut(own)?;
         match change {
-            Change::Preferences { target, action } => authority.preferences.publish(target, action)?,
+            Change::Preferences { target, action } => {
+                authority.preferences.publish(target, action, |key| key == own || members.contains(&key))?
+            }
             Change::Project { owner, project, change } => authority.projects.edit(owner, project, change)?,
             Change::Admit { key, name, address, device } => {
                 named(&name)?;

@@ -67,7 +67,7 @@ fn overall(list: &ThreadList) -> ProgramState {
             || thread.commands_running > 0
             || thread.tasks_running > 0
             || terminals.iter().any(|t| t.working() || t.blocked());
-        if !list.listed.contains(&at.machine) {
+        if !list.activity_current(at.machine) {
             unknown |= busy;
             continue;
         }

@@ -36,8 +36,10 @@ impl Links {
         (self.next, first)
     }
 
-    pub fn close(&mut self, id: u64) {
-        self.open.remove(&id);
+    /// Only the last link ends the member's presence.
+    pub fn close(&mut self, id: u64) -> Option<PublicKey> {
+        let (peer, _) = self.open.remove(&id)?;
+        self.open.values().all(|(key, _)| *key != peer).then_some(peer)
     }
 
     pub fn heard(&mut self, id: u64, snapshot: Snapshot) {

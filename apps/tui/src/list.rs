@@ -889,7 +889,7 @@ impl List {
         };
         let asks = |at: &ThreadAt| {
             !on_page(*at)
-                && list.listed.contains(&at.machine)
+                && list.activity_current(at.machine)
                 && list.threads.get(at).is_some_and(|thread| thread.state == ThreadState::Asking)
         };
         let rows = list.threads.keys().filter(|at| family.parent(**at).is_none());
@@ -1189,8 +1189,8 @@ impl List {
             _ if self.deleting.contains_key(&at) => ThreadStanding::Deleting,
             Some(ActivityKind::Asking) => ThreadStanding::In(ThreadState::Asking),
             Some(ActivityKind::TerminalBlocked) => ThreadStanding::TerminalBlocked,
-            _ if !list.listed.contains(&machine) && thread.unseen => ThreadStanding::Done,
-            _ if !list.listed.contains(&machine) => ThreadStanding::Unconfirmed,
+            _ if !list.activity_current(machine) && thread.unseen => ThreadStanding::Done,
+            _ if !list.activity_current(machine) => ThreadStanding::Unconfirmed,
             _ if thread.state == ThreadState::Failed && thread.unseen => ThreadStanding::In(ThreadState::Failed),
             _ if thread.state == ThreadState::Working => ThreadStanding::In(ThreadState::Working),
             Some(ActivityKind::Unconfirmed) => ThreadStanding::Unconfirmed,

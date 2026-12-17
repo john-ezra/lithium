@@ -67,7 +67,12 @@ impl Preferences {
         }
     }
 
-    pub(super) fn publish(&mut self, target: PublicKey, action: PreferenceAction) -> Result<(), String> {
+    pub(super) fn publish(
+        &mut self,
+        target: PublicKey,
+        action: PreferenceAction,
+        member: impl Fn(PublicKey) -> bool,
+    ) -> Result<(), String> {
         match action {
             PreferenceAction::Group { key, value } => self.defaults.set(key, Some(&value)),
             PreferenceAction::Preset { name, key, value } => {
@@ -91,10 +96,13 @@ impl Preferences {
                 Ok(())
             }
             PreferenceAction::Remove { name } => {
-                if self.assigned.values().any(|used| *used == name) {
+                // Recovery keeps assignments for machines that might rejoin. Only current members
+                // can block removal, and a later preset of the same name must start unassigned.
+                if self.assigned.iter().any(|(key, used)| *used == name && member(*key)) {
                     return Err("Detach the machines using this preset first".into());
                 }
                 self.presets.remove(&name).ok_or("No preset by that name")?;
+                self.assigned.retain(|_, used| *used != name);
                 Ok(())
             }
             PreferenceAction::Show | PreferenceAction::Local { .. } => {

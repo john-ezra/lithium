@@ -1,8 +1,8 @@
 //! The threads and projects each machine's daemon lists, as the library holds them from what the daemons say.
 
-use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
-use lithium_protocol::{CachedListing, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
+use lithium_protocol::{CachedListing, MachinesListed, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -18,11 +18,28 @@ pub struct ThreadList {
     /// The machines whose daemon has listed its threads on the current connection. A thread's number from an earlier
     /// connection may name another conversation on a daemon that came back on other state.
     pub listed: HashSet<Machine>,
+    /// A live catalogue can report activity, but only an owner's workspace can authorize an action.
+    via_hub: HashSet<Machine>,
     /// Last catalogue confirmation in milliseconds since the epoch, independent of a live listing.
     pub confirmed: HashMap<Machine, u64>,
 }
 
 impl ThreadList {
+    pub fn activity_current(&self, machine: Machine) -> bool {
+        self.listed.contains(&machine) || self.via_hub.contains(&machine)
+    }
+
+    pub(crate) fn reporting(&mut self, group: &MachinesListed, machines: &Machines) {
+        self.via_hub.clear();
+        let mut connected = group.members.iter().filter(|member| member.connected && !member.off);
+        if group.is_hub {
+            self.via_hub.extend(connected.filter_map(|member| machines.named(&member.name)));
+        } else if let Some(hub) = connected.find(|member| member.name == group.hub) {
+            let names = std::iter::once(&hub.name).chain(hub.other_links.iter().flatten());
+            self.via_hub.extend(names.filter_map(|name| machines.named(name)));
+        }
+    }
+
     /// The project on `machine` whose folder is `folder`.
     pub fn project_in(&self, machine: Machine, folder: &str) -> Option<&Project> {
         let mut projects = self.projects.iter().filter(|(at, _)| at.machine == machine);
@@ -100,11 +117,16 @@ impl ThreadList {
     /// The threads and projects stay, drawn as the machine last listed them, until the next connection lists anew.
     pub(crate) fn dropped(&mut self, machine: Machine) {
         self.listed.remove(&machine);
+        // The local daemon carries the catalogue independently of direct work connections.
+        if machine == Machine::HERE {
+            self.via_hub.clear();
+        }
         self.not_loaded.remove(&machine);
     }
 
     pub(crate) fn forget(&mut self, machine: Machine) {
         self.dropped(machine);
+        self.via_hub.remove(&machine);
         self.confirmed.remove(&machine);
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);

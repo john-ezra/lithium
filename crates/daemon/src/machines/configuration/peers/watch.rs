@@ -1,4 +1,4 @@
-use super::{Arc, ListChange, Machines, lock};
+use super::{Arc, ListChange, Machines, PublicKey, lock};
 use std::time::Duration;
 
 impl Machines {
@@ -9,6 +9,20 @@ impl Machines {
         }
         self.changed.send_replace(());
         self.exchange_with_all(true);
+    }
+
+    pub(in crate::machines) fn library_disconnected(&self, peer: PublicKey) {
+        let reports = &self.configuration.peer_status;
+        if reports.participating(peer)
+            && let Ok(roster) = self.roster()
+            && self.hub_contact(&roster, peer)
+        {
+            reports.offline(peer);
+            // Only the hub publishes a directory to the other members.
+            if roster.hub() != Some(peer) {
+                self.library_changed();
+            }
+        }
     }
 
     // Only opted-in machines watch metadata. Idle groups never dial each other on a timer.

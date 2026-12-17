@@ -53,6 +53,35 @@ async fn choosing_a_library_on_a_member_leaves_the_callers_library_in_place() {
 }
 
 #[tokio::test]
+async fn a_disconnected_member_cannot_still_report_its_library_as_current() {
+    let (hub, laptop, _) = paired().await;
+    let file = hub.create_library().await.join("AGENTS.md");
+    laptop.create_library().await;
+    hub.share(SkillSelection::All).await;
+    laptop.share(SkillSelection::All).await;
+    let mut changes = hub.machines.follow();
+    let mut connected = async |expected| {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while hub.list().await[0].connected != expected {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(laptop.machines.keep_exchanging());
+    connected(true).await;
+    laptop.sync("Mac mini").await;
+    let status = async || hub.configure(Configure::Status).await.peers.unwrap().machines.remove(0).status;
+    assert_eq!(status().await, "Current");
+    running.shutdown().await;
+    connected(false).await;
+    fs::write(file, "New instructions").unwrap();
+    assert_eq!(status().await, "Offline");
+}
+
+#[tokio::test]
 async fn offline_edits_of_different_files_in_one_skill_keep_both_working_versions() {
     let (desk, laptop, _) = paired().await;
     let left = desk.create_library().await.join("skills/review");

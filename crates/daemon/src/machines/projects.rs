@@ -200,7 +200,6 @@ impl Machines {
         if owner == own
             && change != ProjectChange::Prefer
             && let Some(authority) = &roster.authority
-            && authority.hub != own
             && !authority.projects.0.iter().any(|record| record.folders.contains(&Checkout { owner, project }))
         {
             return projects.edit_local(project, change).await;

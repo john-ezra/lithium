@@ -146,6 +146,9 @@ impl Daemons {
             }
             GroupUpdate::Catalogue { listings } => {
                 self.list.change(|list| {
+                    if let Some(group) = &self.machines_listed {
+                        list.reporting(group, &self.machines);
+                    }
                     for listing in listings {
                         let Some(machine) = self.machines.named(&listing.machine) else { continue };
                         if list.remember(machine, &listing) {
