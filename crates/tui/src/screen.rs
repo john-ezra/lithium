@@ -29,7 +29,7 @@ use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, Placed
 use crate::keys_line::KeysLine;
 use crate::launcher::{Aside, Offer};
 use crate::links::{self, Target};
-use crate::list::{DraftId, List, ListChoice, PageContext, Parked, SPIN_EVERY};
+use crate::list::{DraftId, List, ListChoice, PageContext, Parked, SPIN_EVERY, Spot};
 use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
@@ -1219,7 +1219,8 @@ impl Screen {
 
     /// Whether the key is bound to a move, wherever the move would go.
     fn moves(&self, key: &KeyEvent) -> bool {
-        self.pressed(key, |command| matches!(command, Command::Focus(_)).then_some(false)) == KeyResolution::Idle
+        self.pressed(key, |command| (matches!(command, Command::Focus(_)) || command.cycles()).then_some(false))
+            == KeyResolution::Idle
     }
 
     fn command_key(&mut self, app: &App, key: &KeyEvent, commands: impl Fn(Command) -> bool) -> KeyResolution {
@@ -1356,8 +1357,8 @@ impl Screen {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
                 self.columns.details > 0 && previous()
             }
-            Command::NextProject | Command::PreviousProject | Command::NextThread | Command::PreviousThread => {
-                !self.starting() && self.stack().panes_have_the_screen()
+            command if command.cycles() => {
+                !self.starting() && self.stack().panes_have_the_screen() && self.destination(command).is_some()
             }
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
@@ -1413,22 +1414,11 @@ impl Screen {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.marks.all(app);
             }
-            Command::NextProject | Command::PreviousProject => {
-                if let Some(project) =
-                    self.list.adjacent_project(self.current_group(), command == Command::PreviousProject)
-                {
-                    self.resume_project(app, project);
-                }
-            }
-            Command::NextThread | Command::PreviousThread => {
-                if let Some(project) = self.current_group() {
-                    let threads = self.list.project_threads(project);
-                    let index = threads.iter().position(|(id, _)| Some(*id) == self.shown_id());
-                    if let Some(next) = crate::list::cycle(threads.len(), index, command == Command::PreviousThread) {
-                        self.open(app, threads[next].0);
-                    }
-                }
-            }
+            command if command.cycles() => match self.destination(command) {
+                Some(Spot::Project(project)) => self.resume_project(app, project),
+                Some(Spot::Thread(thread)) => self.open(app, thread),
+                _ => {}
+            },
             Command::Back | Command::Forward => {
                 if let Some(to) = self.step_to(command == Command::Back) {
                     self.stepping = Some(to);
@@ -1439,8 +1429,8 @@ impl Screen {
             Command::Threads => self.show_list(app),
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
-            Command::Jump(row) => {
-                let choice = self.list.nth_thread(row, self.jumps_from());
+            Command::Jump(_) => {
+                let choice = self.destination(command).and_then(Spot::choice);
                 self.list_chose(app, choice);
             }
             Command::ThreadActionsCurrent => {
@@ -1515,6 +1505,29 @@ impl Screen {
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             command => keys::entry_of(command).title,
         }
+    }
+
+    fn destination(&self, command: Command) -> Option<Spot> {
+        match command {
+            Command::NextProject | Command::PreviousProject => {
+                self.list.adjacent_project(self.current_group(), command == Command::PreviousProject).map(Spot::Project)
+            }
+            Command::NextThread | Command::PreviousThread => {
+                let threads = self.list.project_threads(self.current_group()?);
+                let index = threads.iter().position(|(id, _)| Some(*id) == self.shown_id());
+                let next = crate::list::cycle(threads.len(), index, command == Command::PreviousThread)?;
+                Some(Spot::Thread(threads[next].0))
+            }
+            Command::Back | Command::Forward => {
+                Some(Spot::Thread(self.history[self.step_to(command == Command::Back)?]))
+            }
+            Command::Jump(row) => Spot::jump(&self.jump_rows(), row),
+            _ => None,
+        }
+    }
+
+    fn jump_rows(&self) -> Vec<Spot> {
+        self.list.jump_rows(self.jumps_from())
     }
 
     /// The row a thread is jumped to by counts from: the list's, where it has the keys, and else the page's.
@@ -4691,8 +4704,10 @@ impl Screen {
         let (offered, from) = match which {
             DialogKind::Keys => (Vec::new(), Some(self.keys_here())),
             _ => {
-                self.searched = Some(self.search_target(app));
-                (self.palette_commands(app), None)
+                let mut target = self.search_target(app);
+                let commands = self.palette_commands(app, &mut target);
+                self.searched = Some(target);
+                (commands, None)
             }
         };
         let settings = self.works(app, Command::Settings);
@@ -6112,7 +6127,6 @@ mod tests {
         settled(&app);
         app.type_text("For the notes");
         app.press("alt+c");
-        app.press("alt+left");
         app.press("alt+-");
         let back = settled(&app);
         app.press("alt+=");
@@ -7964,6 +7978,28 @@ mod tests {
         };
         app.proxy().send(thread_given(side_chat)).unwrap();
         settled(app);
+    }
+
+    #[test]
+    fn search_does_not_open_a_different_thread_after_the_list_moves() {
+        let (app, sent) = listing(100, 25, threads());
+        app.press("alt+k");
+        app.type_text(">next thread");
+        settled(&app);
+        app.proxy().send(listed(summary(5, PROJECT, "Another task", ThreadState::Idle))).unwrap();
+        settled(&app);
+        let before = sent.borrow().len();
+        app.press("enter");
+        settled(&app);
+        assert!(thread_requests(&sent.borrow()[before..]).is_empty(), "{:?}", &sent.borrow()[before..]);
+        app.press("alt+k");
+        app.type_text(">next thread");
+        app.press("enter");
+        settled(&app);
+        assert_eq!(
+            thread_requests(&sent.borrow()[before..]),
+            [ClientMessage::Open(request::Open { thread: ThreadId(5) })]
+        );
     }
 
     #[test]

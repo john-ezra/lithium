@@ -97,6 +97,12 @@ pub enum Command {
     AddProject,
 }
 
+impl Command {
+    pub fn cycles(self) -> bool {
+        matches!(self, Self::PreviousThread | Self::NextThread | Self::PreviousProject | Self::NextProject)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandPlace {
     /// Everywhere but the terminal.
@@ -338,12 +344,12 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::OpenImage, Owner::MessageBox, "composer.openImage", &["ctrl+alt+v"], CommandPlace::Page, "open image", "Open attached image large", &["image", "picture", "attached", "large", "expand", "preview", "view"]))),
     reaching(Reach::FILE, takes_keys(first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"])))),
     first(entry(Command::SettleCurrent, Owner::List, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"])),
-    reaching(Reach::PANES, first(entry(Command::PreviousProject, Owner::Shell, "navigation.previousProject", &["ctrl+alt+pageup"], CommandPlace::PageOrList, "previous project", "Previous project", &["switch", "project", "previous"]))),
-    reaching(Reach::PANES, first(entry(Command::NextProject, Owner::Shell, "navigation.nextProject", &["ctrl+alt+pagedown"], CommandPlace::PageOrList, "next project", "Next project", &["switch", "project", "next"]))),
-    reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", &["alt+pageup"], CommandPlace::PageOrList, "previous thread", "Previous thread in project", &["switch", "thread", "previous"]))),
-    reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", &["alt+pagedown"], CommandPlace::PageOrList, "next thread", "Next thread in project", &["switch", "thread", "next"]))),
-    first(entry(Command::Back, Owner::Shell, "navigation.back", &["alt+-"], CommandPlace::PageOrList, "back", "Go back", &["back", "previous", "history"])),
-    first(entry(Command::Forward, Owner::Shell, "navigation.forward", &["alt+="], CommandPlace::PageOrList, "forward", "Go forward", &["forward", "next", "history"])),
+    reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", &["alt+pageup"], CommandPlace::PageOrList, "previous thread", "Previous thread in project", &["cycle", "switch", "thread", "previous"]))),
+    reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", &["alt+pagedown"], CommandPlace::PageOrList, "next thread", "Next thread in project", &["cycle", "switch", "thread", "next"]))),
+    reaching(Reach::PANES, first(entry(Command::PreviousProject, Owner::Shell, "navigation.previousProject", &["ctrl+alt+pageup"], CommandPlace::PageOrList, "previous project", "Previous project", &["cycle", "switch", "project", "previous"]))),
+    reaching(Reach::PANES, first(entry(Command::NextProject, Owner::Shell, "navigation.nextProject", &["ctrl+alt+pagedown"], CommandPlace::PageOrList, "next project", "Next project", &["cycle", "switch", "project", "next"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Back, Owner::Shell, "navigation.back", &["alt+-"], CommandPlace::PageOrList, "back", "Go back", &["back", "previous", "history"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Forward, Owner::Shell, "navigation.forward", &["alt+="], CommandPlace::PageOrList, "forward", "Go forward", &["forward", "next", "history"]))),
     first(entry(Command::Jump(1), Owner::Shell, "thread.jump.1", &["ctrl+1"], CommandPlace::PageOrList, "jump", "Jump to thread 1", &[])),
     first(entry(Command::Jump(2), Owner::Shell, "thread.jump.2", &["ctrl+2"], CommandPlace::PageOrList, "jump", "Jump to thread 2", &[])),
     first(entry(Command::Jump(3), Owner::Shell, "thread.jump.3", &["ctrl+3"], CommandPlace::PageOrList, "jump", "Jump to thread 3", &[])),

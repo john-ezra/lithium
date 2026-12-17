@@ -64,6 +64,21 @@ pub(crate) enum Spot {
     Settled,
 }
 
+impl Spot {
+    pub fn jump(rows: &[Self], number: u8) -> Option<Self> {
+        rows.get(usize::from(number).checked_sub(1)?).copied()
+    }
+
+    pub fn choice(self) -> Option<ListChoice> {
+        match self {
+            Self::Thread(id) => Some(ListChoice::Open(id)),
+            Self::Draft(id) => Some(ListChoice::Draft(id)),
+            Self::Project(key) => Some(ListChoice::Resume(key)),
+            Self::Settled => None,
+        }
+    }
+}
+
 enum ListPrompt {
     /// The machine under the cursor.
     Machine(Machine),
@@ -1482,19 +1497,13 @@ impl List {
         self.rows(&self.copy.read()).iter().map(Row::spot).collect()
     }
 
-    pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ListChoice> {
+    pub fn jump_rows(&self, here: Option<ThreadAt>) -> Vec<Spot> {
         let list = self.copy.read();
         let rows = rows(self, &list, &self.family(), false, self.row_shown(here), self.settled_open);
-        rows.iter()
-            .filter_map(|row| match row.spot() {
-                Spot::Thread(id) => Some(ListChoice::Open(id)),
-                Spot::Draft(id) => Some(ListChoice::Draft(id)),
-                _ => None,
-            })
-            .nth(usize::from(row).checked_sub(1)?)
+        rows.iter().map(Row::spot).filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_))).collect()
     }
 
-    /// Whether [`List::nth_thread`] finds one, counted as [`rows`] lists them without listing them, since it is asked
+    /// Whether [`List::jump_rows`] has this row, counted as [`rows`] lists them without listing them, since it is asked
     /// whenever its key is.
     pub fn has_nth_thread(&self, row: u8, here: Option<ThreadAt>) -> bool {
         let (list, family, here) = (self.copy.read(), self.family(), self.row_shown(here));
@@ -1534,10 +1543,9 @@ impl List {
     }
 
     fn thread_rows(&self, here: Option<ThreadAt>) -> Vec<ThreadAt> {
-        let list = self.copy.read();
-        let rows = rows(self, &list, &self.family(), false, self.row_shown(here), self.settled_open);
-        rows.iter()
-            .filter_map(|row| match row.spot() {
+        self.jump_rows(here)
+            .into_iter()
+            .filter_map(|spot| match spot {
                 Spot::Thread(thread) => Some(thread),
                 _ => None,
             })
@@ -1648,16 +1656,11 @@ impl List {
             return Some(ListChoice::Run(Command::Threads));
         }
         if key.matches("enter") && !self.archive {
-            return match self.chosen(app) {
-                Some(Spot::Draft(id)) => Some(ListChoice::Draft(id)),
-                Some(Spot::Thread(id)) => Some(ListChoice::Open(id)),
-                Some(Spot::Project(key)) => Some(ListChoice::Resume(key)),
-                Some(Spot::Settled) => {
-                    self.settled_open = !self.settled_open;
-                    None
-                }
-                None => None,
-            };
+            let chosen = self.chosen(app);
+            if chosen == Some(Spot::Settled) {
+                self.settled_open = !self.settled_open;
+            }
+            return chosen.and_then(Spot::choice);
         }
         let (bindings, model) = (self.bindings.clone(), cx.model());
         let pressed = bindings.borrow().pressed(
@@ -1718,9 +1721,9 @@ impl List {
         self.cursor.filter(|_| self.fits(app, self.keys_least()) > 0)
     }
 
-    pub fn chosen_title(&self, app: &App) -> Option<String> {
+    pub fn title_of(&self, spot: Spot) -> Option<String> {
         let list = self.copy.read();
-        Some(match self.chosen(app)? {
+        Some(match spot {
             Spot::Project(key) => self.group(&list, key)?.title().to_owned(),
             Spot::Thread(id) => list.threads.get(&id)?.title.clone(),
             Spot::Draft(_) => "New thread".to_owned(),

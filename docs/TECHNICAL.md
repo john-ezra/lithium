@@ -368,6 +368,8 @@ Alt+T hides or shows all of the thread's terminals. Hide terminal in the pane me
 
 Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches thread titles on linked machines from the list already on hand. Message search stays on the current machine.
 
+Use Alt+PageUp and Alt+PageDown to cycle through open threads in the project, or add Ctrl to cycle through listed projects. Alt+- and Alt+= move back and forward through visits. The embedded terminal keeps those two history keys for the shell. The Navigation section of F1 shows all six bindings. In Alt+K, type `>cycle` and move the selection to see where each action goes. If the list changes the destination while search is open, choose again.
+
 Press Alt+K to search actions, projects, threads and messages. Start with `>` to search only actions. The palette shows the target of the selected action, its shortcut in the current view and any slash command. Actions without shortcuts work here too. When you search, unavailable actions appear below the results with a reason. F1 or Alt+/ shows the controls for this view followed by the full key guide, including conditions on custom shortcuts.
 
 Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits. In the message box, `/` opens conversation commands. Use `$` for the agent’s skills and `@` for files.
@@ -454,10 +456,10 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
-| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
 | Previous or next open thread in this project | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
-| Go back | `navigation.back` | Alt+- | The page and the list |
-| Go forward | `navigation.forward` | Alt+= | The page and the list |
+| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
+| Go back | `navigation.back` | Alt+- | The page, the list and panes except terminals |
+| Go forward | `navigation.forward` | Alt+= | The page, the list and panes except terminals |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
 | New thread | `chat.new` | N | The list |
 | New thread | `chat.newLocal` | Alt+N | A thread's page, and the panes beside it but the terminal |

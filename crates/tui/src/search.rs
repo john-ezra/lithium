@@ -115,8 +115,11 @@ fn keys_listed(from: &KeysOrigin, bindings: &Keys) -> Vec<Section> {
         words: Vec::new(),
     });
     let mut sections = vec![(from.heading, own.collect())];
+    let (navigation, other): (Vec<_>, Vec<_>) =
+        keys::COMMANDS.iter().partition(|entry| entry.name.starts_with("navigation."));
+    sections.push(("Navigation", navigation.into_iter().flat_map(listed).collect()));
     for (place, heading) in PLACES {
-        let commands = keys::COMMANDS.iter().filter(|entry| entry.place == place);
+        let commands = other.iter().copied().filter(|entry| entry.place == place);
         sections.push((heading, commands.flat_map(listed).collect()));
     }
     sections

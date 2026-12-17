@@ -8,11 +8,12 @@ struct Origin {
     thread: Option<ThreadAt>,
     draft: Option<Arc<NewThread>>,
     focus: Layer,
-    row: Option<crate::list::Spot>,
+    row: Option<Spot>,
 }
 
 pub(super) struct SearchTarget {
     origin: Origin,
+    destinations: HashMap<Command, Spot>,
     queued: Vec<ItemId>,
     turn: Option<ItemId>,
     child_turn: Option<ItemId>,
@@ -33,7 +34,10 @@ impl SearchTarget {
 impl Screen {
     pub(super) fn run_searched(&mut self, app: &App, command: Command) {
         let current = self.search_target(app);
-        if !self.searched.take().is_some_and(|before| before.still_applies(command, &current)) {
+        if !self.searched.take().is_some_and(|before| {
+            before.still_applies(command, &current)
+                && before.destinations.get(&command).copied() == self.destination(command)
+        }) {
             self.note("The search target changed. Choose the action again.".to_owned());
         } else if let Some(why) = self.action_reason(app, command) {
             self.note(why.to_owned());
@@ -63,7 +67,13 @@ impl Screen {
             .iter()
             .flat_map(|t| t.waiting.iter().filter(|item| t.users_waiting(item.id)).map(|item| item.id))
             .collect();
-        SearchTarget { origin, queued, turn: thread.and_then(|thread| thread.running_turn), child_turn }
+        SearchTarget {
+            origin,
+            destinations: HashMap::new(),
+            queued,
+            turn: thread.and_then(|thread| thread.running_turn),
+            child_turn,
+        }
     }
 
     fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
@@ -93,6 +103,8 @@ impl Screen {
         }
         Some(match command {
             Command::Back | Command::Forward => "No further history",
+            Command::PreviousThread | Command::NextThread => "No other open thread in this project",
+            Command::PreviousProject | Command::NextProject => "No other project to open",
             Command::Focus(_) => "No pane in that direction",
             Command::NextPane | Command::PreviousPane | Command::ZoomPane | Command::ResizePane(_) => {
                 "Open another pane"
@@ -147,17 +159,29 @@ impl Screen {
         })
     }
 
-    pub(super) fn palette_commands(&self, app: &App) -> Vec<search::OfferedCommand> {
+    pub(super) fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<search::OfferedCommand> {
         let thread = self
             .model()
             .thread_shown()
             .map(|thread| self.list.titled(self.on, &thread))
             .unwrap_or_else(|| "New thread".to_owned());
+        let jumps = self.jump_rows();
         let offered = keys::COMMANDS.iter().filter(|entry| entry.listed).map(|entry| {
             let command = entry.command;
             let unavailable = self.action_reason(app, command);
+            let destination = match command {
+                Command::Jump(row) => Spot::jump(&jumps, row),
+                _ => self.destination(command),
+            };
             let target = match self.instance(entry.owner, command, Seat::Keys) {
-                Some(Instance::List) if self.stack().place() == CommandPlace::List => self.list.chosen_title(app),
+                _ if let Some(spot) = destination => {
+                    search.destinations.insert(command, spot);
+                    self.list.title_of(spot)
+                }
+                _ if unavailable.is_some() => None,
+                Some(Instance::List) if self.stack().place() == CommandPlace::List => {
+                    search.origin.row.and_then(|spot| self.list.title_of(spot))
+                }
                 Some(Instance::Pane(opened)) => match opened.companion {
                     Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
                     _ => None,
