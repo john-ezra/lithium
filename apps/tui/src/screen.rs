@@ -3565,10 +3565,7 @@ impl Screen {
                 let id = ThreadAt::new(machine, id);
                 self.open_refused(app, id, reason);
             }
-            PendingRequest::Delete(id) => {
-                self.list.not_deleted(ThreadAt::new(machine, id));
-                self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
-            }
+            PendingRequest::Delete(id) => self.list.not_deleted(app, ThreadAt::new(machine, id), reason),
             PendingRequest::Heard { .. } | PendingRequest::Rewind { .. } => {}
         }
         self.list_changed(app);
