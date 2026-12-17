@@ -404,7 +404,7 @@ impl Screen {
         self.page.find.close();
         self.visited = None;
         self.arrived(app);
-        let changed = had_panes || !self.panes.companions().is_empty();
+        let changed = had_panes || self.panes.has_companions();
         if about || (changed && !self.stack().covered()) {
             self.reveal(app);
         } else {

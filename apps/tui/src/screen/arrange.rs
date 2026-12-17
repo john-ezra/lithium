@@ -201,7 +201,7 @@ impl Screen {
             rows.extend([Command::SplitRight, Command::SplitDown, Command::SplitLeft, Command::SplitUp].map(command));
             rows.push(("Open in…".into(), Choose));
         }
-        if !self.panes.companions().is_empty() {
+        if self.panes.has_companions() {
             rows.extend([("Move to edge…".into(), Move), ("Swap with…".into(), Swap)]);
             if self.works(app, Command::ResizePane(PaneDirection::Right)) {
                 rows.push(("Resize".into(), Resize));

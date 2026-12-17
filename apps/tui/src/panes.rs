@@ -316,6 +316,11 @@ impl<Child> Default for Panes<Child> {
 }
 
 impl<Child: Copy> Panes<Child> {
+    /// The thread is always present, and a split collapses when only one pane remains.
+    pub fn has_companions(&self) -> bool {
+        !matches!(self.tree, Node::Pane(Pane::Thread))
+    }
+
     pub fn companions(&self) -> Vec<Companion<Child>> {
         let companions = self.tree.panes().into_iter().filter_map(|pane| match pane {
             Pane::Companion(companion) => Some(companion),

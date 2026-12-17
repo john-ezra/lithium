@@ -54,6 +54,73 @@ impl Layout {
 }
 
 impl Screen {
+    /// Whether the thread shown has views to show beside it, whatever has the keys.
+    pub(super) fn has_views(&self) -> bool {
+        self.reachable() && matches!(*self.page.shown, PageContents::Thread(_))
+    }
+
+    pub(super) fn has_changes(&self) -> bool {
+        self.has_views() && !self.alone()
+    }
+
+    pub(super) fn pane_works(&self, app: &App, command: Command) -> bool {
+        let stack = self.stack();
+        match command {
+            Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
+                stack.panes_have_the_screen() && self.panes.has_companions()
+            }
+            Command::ChoosePane => self.has_views() && matches!(stack.companion(), Some(Companion::Launcher(_))),
+            Command::PaneMenu => stack.panes_have_the_screen() && (self.has_views() || self.panes.has_companions()),
+            Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown => {
+                stack.panes_have_the_screen() && self.has_views()
+            }
+            // In the terminal its key closes the shell, and the thread's pane is never closed.
+            Command::ClosePane => {
+                stack.companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_)))
+            }
+            // Only where the panes show side by side, zoomed or not.
+            Command::ResizePane(_) => {
+                let (middle, height) = self.panes_room(app);
+                let fits = frame::fits(self.panes.tree(), middle, height);
+                stack.panes_have_the_screen() && self.panes.has_companions() && fits
+            }
+            // A pane's own key closes it whether the daemon can be reached or not.
+            Command::Changes => stack.companion() == Some(Companion::Changes) || self.has_changes(),
+            Command::PullRequest => {
+                let in_one = matches!(stack.companion(), Some(Companion::PullRequest(_)));
+                in_one || (self.has_views() && self.current_pull_request().is_some())
+            }
+            Command::Terminal => stack.in_terminal() || self.has_views(),
+            Command::TerminalNew => stack.in_terminal() && self.reachable(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn run_pane(&mut self, app: &App, command: Command, had_keys: Option<Companion>) {
+        match command {
+            Command::NextPane | Command::PreviousPane => self.step_pane(app, command == Command::PreviousPane),
+            Command::ZoomPane => self.zoom_pane(app),
+            Command::ChoosePane => self.choose_contents(app),
+            Command::PaneMenu => self.pane_menu(app),
+            Command::SplitLeft => self.split(app, PaneDirection::Left),
+            Command::SplitUp => self.split(app, PaneDirection::Up),
+            Command::SplitRight => self.split(app, PaneDirection::Right),
+            Command::SplitDown => self.split(app, PaneDirection::Down),
+            Command::ClosePane => {
+                if let Some(companion) = self.stack().companion() {
+                    self.close_companion(app, companion);
+                }
+            }
+            Command::ResizePane(toward) => self.resize_pane(app, toward),
+            Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
+            Command::Changes => self.open_pane(app, Companion::Changes),
+            Command::PullRequest => self.toggle_pull_request(app, had_keys),
+            Command::Terminal => self.toggle_terminals(app),
+            Command::TerminalNew => self.new_terminal(app),
+            _ => {}
+        }
+    }
+
     pub(super) fn leave_panes(&mut self, app: &App) -> bool {
         self.reset_arrangement();
         let companions = self.panes.current.close_all();
@@ -68,13 +135,13 @@ impl Screen {
         self.controls.reset();
     }
 
-    pub(super) fn step_pane(&mut self, app: &App, back: bool) {
+    fn step_pane(&mut self, app: &App, back: bool) {
         if self.panes.current.step(back) {
             self.reveal(app);
         }
     }
 
-    pub(super) fn zoom_pane(&mut self, app: &App) {
+    fn zoom_pane(&mut self, app: &App) {
         self.panes.current.zoom();
         self.reveal(app);
     }
@@ -85,7 +152,7 @@ impl Screen {
         self.reveal(app);
     }
 
-    pub(super) fn resize_pane(&mut self, app: &App, toward: PaneDirection) {
+    fn resize_pane(&mut self, app: &App, toward: PaneDirection) {
         let (width, height) = self.panes_room(app);
         let before = self.panes.current.clone();
         if self.panes.current.resize(toward, RESIZE_STEP, width, height) {
@@ -155,7 +222,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn split(&mut self, app: &App, toward: PaneDirection) {
+    fn split(&mut self, app: &App, toward: PaneDirection) {
         let (middle, height) = self.panes_room(app);
         let before = self.panes.current.clone();
         let spare = self.share(app, false).details;
@@ -189,7 +256,7 @@ impl Screen {
     pub(super) fn open_pane(&mut self, app: &App, companion: Companion) {
         match companion {
             Companion::Changes => {
-                if self.shown_id().is_some() && self.reachable() {
+                if self.has_views() {
                     self.engage(app, Companion::Changes);
                     self.open_companion(app, Companion::Changes);
                 }
@@ -215,7 +282,7 @@ impl Screen {
         self.open_companion(app, companion);
     }
 
-    pub(super) fn toggle_pull_request(&mut self, app: &App, had_keys: Option<Companion>) {
+    fn toggle_pull_request(&mut self, app: &App, had_keys: Option<Companion>) {
         match had_keys {
             // The one that had the keys, which may not be the thread's latest.
             Some(pane @ Companion::PullRequest(_)) => self.close_companion(app, pane),
@@ -230,11 +297,11 @@ impl Screen {
         }
     }
 
-    pub(super) fn new_terminal(&mut self, app: &App) {
+    fn new_terminal(&mut self, app: &App) {
         self.open_terminal(app, self.next_terminal());
     }
 
-    pub(super) fn toggle_terminals(&mut self, app: &App) {
+    fn toggle_terminals(&mut self, app: &App) {
         if self.companions.terminals().is_empty() {
             self.show_terminals(app);
         } else {
@@ -270,7 +337,7 @@ impl Screen {
         if self.panes.shows(companion) {
             return self.keys_to(app, Pane::Companion(companion));
         }
-        if self.shown_id().is_some() && self.reachable() {
+        if self.has_views() {
             self.engage(app, companion);
             self.open_companion(app, companion);
         }
@@ -301,7 +368,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn current_pull_request(&self) -> Option<PullRequestId> {
+    fn current_pull_request(&self) -> Option<PullRequestId> {
         let PageContents::Thread(conversation) = &*self.page.shown else { return None };
         conversation.borrow().thread().current_pull_request().map(PullRequestId::of)
     }
@@ -459,7 +526,7 @@ impl Screen {
                 None => self.may_be_side_chat_of(id, here).then_some(StoredChild::SideChat { side_chat: id.id.0 }),
             })
         });
-        let kept = (!kept.companions().is_empty()).then_some(kept);
+        let kept = kept.has_companions().then_some(kept);
         drop(thread);
         drop(conversation);
         if self.controls.drag.is_none() {

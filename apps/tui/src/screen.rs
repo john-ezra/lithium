@@ -1294,15 +1294,6 @@ impl Screen {
         }
     }
 
-    /// Whether the thread shown has views to show beside it, whatever has the keys.
-    fn has_views(&self) -> bool {
-        self.reachable() && matches!(*self.page.shown, PageContents::Thread(_))
-    }
-
-    fn has_changes(&self) -> bool {
-        self.has_views() && !self.alone()
-    }
-
     /// Whether a command of the page gives the page the keys back before it runs from the list.
     fn leaves_the_list(&self, command: Command) -> bool {
         let either = keys::entry_of(command).place == CommandPlace::PageOrList;
@@ -1359,14 +1350,10 @@ impl Screen {
 
     /// The layout's, which is the shell's own.
     fn shell_works(&self, app: &App, command: Command) -> bool {
-        let in_terminal = self.stack().in_terminal();
         match command {
-            Command::Quit => !in_terminal,
+            Command::Quit => !self.stack().in_terminal(),
             Command::Palette => self.stack().dialog() != Some(DialogKind::Search),
             Command::Keys => self.stack().dialog() != Some(DialogKind::Keys),
-            Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
-                self.stack().panes_have_the_screen() && !self.panes.companions().is_empty()
-            }
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
                 self.columns.details > 0 && previous()
@@ -1379,33 +1366,8 @@ impl Screen {
             Command::Threads => self.stack().place() == CommandPlace::List || !self.starting(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Jump(row) => !self.starting() && self.can_jump(row),
-            Command::ChoosePane => self.has_views() && matches!(self.stack().companion(), Some(Companion::Launcher(_))),
-            Command::PaneMenu => {
-                self.stack().panes_have_the_screen() && (self.has_views() || !self.panes.companions().is_empty())
-            }
-            Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown => {
-                self.stack().panes_have_the_screen() && self.has_views()
-            }
-            // In the terminal its key closes the shell, and the thread's pane is never closed.
-            Command::ClosePane => {
-                self.stack().companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_)))
-            }
-            // Only where the panes show side by side, zoomed or not.
-            Command::ResizePane(_) => {
-                let (middle, height) = self.panes_room(app);
-                let fits = frame::fits(self.panes.tree(), middle, height);
-                self.stack().panes_have_the_screen() && !self.panes.companions().is_empty() && fits
-            }
             Command::Focus(toward) => self.focus_to(toward).is_some(),
-            // A pane's own key closes it whether the daemon can be reached or not.
-            Command::Changes => self.stack().companion() == Some(Companion::Changes) || self.has_changes(),
-            Command::PullRequest => {
-                let in_one = matches!(self.stack().companion(), Some(Companion::PullRequest(_)));
-                in_one || (self.has_views() && self.current_pull_request().is_some())
-            }
-            Command::Terminal => in_terminal || self.has_views(),
-            Command::TerminalNew => in_terminal && self.reachable(),
-            _ => false,
+            _ => self.pane_works(app, command),
         }
     }
 
@@ -1415,8 +1377,6 @@ impl Screen {
             Command::Quit => self.request_quit(app),
             Command::Palette => self.show_search(app, DialogKind::Search),
             Command::Keys => self.show_search(app, DialogKind::Keys),
-            Command::NextPane | Command::PreviousPane => self.step_pane(app, command == Command::PreviousPane),
-            Command::ZoomPane => self.zoom_pane(app),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.marks.all(app);
@@ -1446,18 +1406,6 @@ impl Screen {
                     }
                 }
             }
-            Command::ChoosePane => self.choose_contents(app),
-            Command::PaneMenu => self.pane_menu(app),
-            Command::SplitLeft => self.split(app, PaneDirection::Left),
-            Command::SplitUp => self.split(app, PaneDirection::Up),
-            Command::SplitRight => self.split(app, PaneDirection::Right),
-            Command::SplitDown => self.split(app, PaneDirection::Down),
-            Command::ClosePane => {
-                if let Some(companion) = self.stack().companion() {
-                    self.close_companion(app, companion);
-                }
-            }
-            Command::ResizePane(toward) => self.resize_pane(app, toward),
             Command::Focus(toward) => match self.focus_to(toward) {
                 Some(Focus::List) => self.show_list(app),
                 Some(Focus::Pane(pane)) => self.keys_to(app, pane),
@@ -1468,12 +1416,7 @@ impl Screen {
                 }
                 None => {}
             },
-            Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
-            Command::Changes => self.open_pane(app, Companion::Changes),
-            Command::PullRequest => self.toggle_pull_request(app, had_keys),
-            Command::Terminal => self.toggle_terminals(app),
-            Command::TerminalNew => self.new_terminal(app),
-            _ => {}
+            _ => self.run_pane(app, command, had_keys),
         }
     }
 
@@ -2490,7 +2433,7 @@ impl Screen {
     fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
         let (width, height) = app.size();
         let (columns, rows) = frame::least(self.panes.tree());
-        let together = !self.panes.companions().is_empty() && !zoomed && rows <= height;
+        let together = self.panes.has_companions() && !zoomed && rows <= height;
         let wants = frame::WantedColumns {
             threads: self.interface.shows(Column::Threads),
             details: self.interface.shows(Column::Details),
