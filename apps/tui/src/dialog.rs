@@ -1,6 +1,5 @@
-//! A dialog's panel is as tall as what it holds, so that it grows downward as rows come rather than moving about. A
-//! view draws in the [`Room`] the layer gives it, which holds its header, its rows, and its keys; the panel's own space
-//! around them is the layer's. A popup has no keys of its own: what it belongs to keeps the keyboard.
+//! A dialog draws its header, rows and keys in the [`Room`] the layer gives it. The layer leaves space around them.
+//! A popup leaves the keyboard with the view that opened it.
 
 use crate::click::{Click, Clicks};
 use crate::frame::Room;
@@ -40,6 +39,14 @@ pub fn fill(theme: &Theme, panel: &View) {
 
 pub fn popup(app: &App) -> View {
     panel(app).absolute().z_index(1).visible(false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Keep the top steady as more rows arrive.
+    Top,
+    Center,
+    FullScreen,
 }
 
 pub struct Layer {
@@ -88,23 +95,25 @@ impl Layer {
         self.panel.add(dialog);
     }
 
-    /// Fills the panel here so that its fill is in the theme in force, since it is fitted each time the screen is drawn
-    /// again. Where the dialog `fills`, its panel is the whole screen, with no space of its own around the view.
-    pub fn fit(&self, app: &App, width: u16, height: u16, fills: bool) {
+    pub fn fit(&self, app: &App, width: u16, height: u16, placement: Placement) {
         let theme = app.theme();
-        self.view.bg(theme.background.with_alpha(theme::SCRIM_ALPHA));
+        let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
+        let (above, justify) = match placement {
+            Placement::Top => (top, Justify::Start),
+            Placement::Center => (0, Justify::Center),
+            Placement::FullScreen => (0, Justify::Start),
+        };
+        self.view.bg(theme.background.with_alpha(theme::SCRIM_ALPHA)).padding_edge(Edge::Top, above).justify(justify);
         fill(&theme, &self.panel);
+        let fills = placement == Placement::FullScreen;
         self.fills.set(fills);
         if fills {
             self.panel.size(width, height).padding_x(0).padding_y(0);
-            self.view.padding_edge(Edge::Top, 0);
             self.room.set(width, height);
             return;
         }
         let panel = self.width.min(width.saturating_sub(2 * MARGIN));
-        let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
         self.panel.size(panel, Length::Auto).padding_x(SIDES).padding_y(1);
-        self.view.padding_edge(Edge::Top, top);
         self.room.set(panel.saturating_sub(2 * SIDES), height.saturating_sub(top + SPACING + CLEAR));
     }
 }

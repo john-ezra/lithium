@@ -2659,9 +2659,14 @@ impl Screen {
         self.list.set_column(beside);
         self.list.view.width(self.threads.width()).visible((beside || listing) && !welcome);
         self.main.visible((beside || !listing) && !welcome);
-        self.popup.fit(app, width, height, dialog.is_some_and(|kind| self.dialogs.borrow().get(kind).fills()));
+        let placement = match dialog {
+            Some(DialogKind::Keys) => dialog::Placement::Center,
+            Some(DialogKind::Large) => dialog::Placement::FullScreen,
+            _ => dialog::Placement::Top,
+        };
+        self.popup.fit(app, width, height, placement);
         self.popup.show(dialog.is_some());
-        self.list.popup.fit(app, width, height, false);
+        self.list.popup.fit(app, width, height, dialog::Placement::Top);
         // Every change to the panes is laid out here, so each is kept as it is made.
         self.keep_panes();
     }
