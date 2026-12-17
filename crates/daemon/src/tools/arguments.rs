@@ -3,7 +3,8 @@
 use super::mcp::Failure;
 use crate::delegation::mode_name;
 use lithium_protocol::{ItemId, RuntimeMode, ThreadId};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub(super) fn invalid(message: String) -> Failure {
@@ -76,6 +77,28 @@ pub(super) fn object(arguments: &Map<String, Value>, name: &str) -> Result<Map<S
         Some(Value::String(text)) => serde_json::from_str(text).map_err(|_| not_one()),
         Some(_) => Err(not_one()),
     }
+}
+
+/// What [`options`] reads.
+pub(super) fn options_input() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "description": "The model's options, such as its reasoning effort, by the ids `orchestrator_capabilities` \
+            lists, which vary by agent: {\"effort\": \"high\"}. Each replaces this thread's on the same model, and {} \
+            clears them. Leave it out to inherit this thread's on the same model, else the model's defaults.",
+    })
+}
+
+pub(super) fn options(arguments: &Map<String, Value>) -> Result<Option<BTreeMap<String, String>>, Failure> {
+    if matches!(arguments.get("options"), None | Some(Value::Null)) {
+        return Ok(None);
+    }
+    let each = object(arguments, "options")?.into_iter().map(|(id, value)| match value {
+        Value::String(value) => Ok((id, value)),
+        _ => Err(invalid(format!("`options` must give the value of `{id}` as a string."))),
+    });
+    each.collect::<Result<_, _>>().map(Some)
 }
 
 pub(super) fn timeout(arguments: &Map<String, Value>, default: Duration, most: Duration) -> Duration {

@@ -9,9 +9,9 @@ use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, Options, OrganizeAction, Project,
-    ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, OrganizeAction, Project, ProjectId,
+    ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::io;
 use std::sync::Arc;
@@ -295,12 +295,11 @@ pub(crate) async fn delegate(
         }
         (None, None) => matching(daemon, &parent, &mut far, &machine, &projects).await?,
     };
-    // The parent's options go with its model, which they were chosen for.
-    let (model, options) = match asked.model {
-        Some(id) => (Some(id), Options::new()),
-        None if agent == parent_agent => (held.model, held.options),
-        None => (None, Options::new()),
+    let list = match asked.model.needs_list() {
+        true => far.models(&agent).await.map_err(dropped)?,
+        false => daemon.agents().held_models(&agent),
     };
+    let (model, options) = asked.model.settle((agent == parent_agent).then_some(&held), list.as_ref())?;
     let selection = choosing.contains(&agent).then_some(Selection { model, mode, plan, options });
     let title = title(asked.title.as_deref(), &asked.task);
     let prompt = match asked.role.as_deref() {

@@ -1669,6 +1669,17 @@ impl ModelList {
         models.iter().find(|model| model.id == id).or_else(|| models.iter().find(stands_for))
     }
 
+    /// Whether both names are of one model, as a name of the provider's own and the id it stands for are. `None` names
+    /// the default.
+    pub fn one_model(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        let Self::Listed { default, resolved, .. } = self else { return a == b };
+        let ids = |name: Option<&str>| -> Vec<String> {
+            let Some(name) = name.or(default.as_deref()) else { return Vec::new() };
+            resolved.get(name).into_iter().flatten().cloned().chain([name.to_owned()]).collect()
+        };
+        a == b || ids(a).iter().any(|id| ids(b).contains(id))
+    }
+
     pub fn options_of(&self, model: Option<&str>) -> &[ModelOption] {
         let Self::Listed { options, default, resolved, .. } = self else { return &[] };
         let listed = match model {

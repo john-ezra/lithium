@@ -1406,7 +1406,7 @@ mod tests {
                 worktree: false,
                 role: None,
                 agent: None,
-                model: None,
+                model: Default::default(),
                 mode: None,
                 plan: None,
                 request: None,

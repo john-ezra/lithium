@@ -1,17 +1,17 @@
 use super::Caller;
 use super::arguments::text;
 use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
-use crate::delegation::{mode_name, remote};
-use lithium_protocol::{Model, ModelList, RuntimeMode};
+use crate::delegation::{mode_name, option_ids, remote};
+use lithium_protocol::{ModelList, ModelOption, RuntimeMode};
 use serde_json::{Map, Value, json};
 
 pub(super) const TOOL: Tool = Tool {
     name: "orchestrator_capabilities",
     title: "What this thread can delegate to",
-    description: "Says which agent this thread runs on, with its model and modes, which a delegated task inherits, and \
-                  lists every agent a delegated task could run on, with the models and modes Lithium can start a \
-                  task there on; with `environmentId`, every agent of that machine, which a task delegated there runs \
-                  on.",
+    description: "Says which agent this thread runs on, with its model, that model's options, and modes, which a \
+                  delegated task inherits, and lists every agent a delegated task could run on, with the models, \
+                  each with the options it takes, and modes Lithium can start a task there on; with \
+                  `environmentId`, every agent of that machine, which a task delegated there runs on.",
     input: || {
         json!({
             "type": "object",
@@ -30,7 +30,7 @@ const ON_ITS_DEFAULT: &str = "Lithium cannot choose this agent's model or modes 
                               agent's own default model and mode.";
 
 const UNLISTED: &str = "Lithium has not listed this agent's models yet: name one by its id, or leave it out for \
-                        the agent's own default.";
+                        the agent's own default. An option the model does not take is refused, naming those it does.";
 
 fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
@@ -45,6 +45,7 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             "thread": caller.thread.0,
             "agent": agent,
             "model": held.model,
+            "options": option_ids(&held.options),
             "runtimeMode": mode_name(held.mode),
             "interactionMode": if held.plan { "plan" } else { "default" },
         });
@@ -65,10 +66,7 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                         "runtimeModes": modes,
                         "interactionModes": ["default", "plan"],
                     });
-                    match models {
-                        Some(models) => said["models"] = json!(models.iter().map(listed).collect::<Vec<_>>()),
-                        None => said["note"] = json!(UNLISTED),
-                    }
+                    said_of(&mut said, models.as_ref());
                     said
                 }
             })
@@ -90,17 +88,32 @@ async fn there(caller: &Caller, machine: &str, modes: &[&str]) -> Result<Vec<Val
             continue;
         }
         let mut listed = json!({"agent": agent, "runtimeModes": modes, "interactionModes": ["default", "plan"]});
-        match far.models(&agent).await.map_err(dropped)? {
-            Some(ModelList::Listed { models, .. }) => {
-                listed["models"] = json!(models.iter().map(self::listed).collect::<Vec<_>>());
-            }
-            _ => listed["note"] = json!(UNLISTED),
-        }
+        said_of(&mut listed, far.models(&agent).await.map_err(dropped)?.as_ref());
         said.push(listed);
     }
     Ok(said)
 }
 
-fn listed(model: &Model) -> Value {
-    json!({"id": model.id, "name": model.name})
+/// Adds to what is said of an agent the models it lists, each with the options it takes, or that none are listed.
+fn said_of(agent: &mut Value, list: Option<&ModelList>) {
+    let Some(list @ ModelList::Listed { models, .. }) = list else {
+        agent["note"] = json!(UNLISTED);
+        return;
+    };
+    let models = models.iter().map(|model| {
+        let mut said = json!({"id": model.id, "name": model.name});
+        let options = list.options_of(Some(&model.id));
+        if !options.is_empty() {
+            said["options"] = options.iter().map(option).collect();
+        }
+        said
+    });
+    agent["models"] = models.collect();
+}
+
+/// By ids alone, which are all a call names them by.
+fn option(option: &ModelOption) -> Value {
+    let values: Vec<&str> = option.values.iter().map(|value| value.id.as_str()).collect();
+    let default = option.values.iter().find(|value| value.default).map(|value| &value.id);
+    json!({"id": option.id, "values": values, "default": default})
 }

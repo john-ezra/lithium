@@ -6,7 +6,7 @@ use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFutur
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
-use lithium_protocol::{CommandList, Model, ModelList};
+use lithium_protocol::{CommandList, ModelList};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -249,11 +249,8 @@ impl Agents {
         held_or_listed(agent, lister, live, launching, Arc::clone(&self.models))
     }
 
-    pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        match self.models.lock().expect("the models are consistent").get(agent) {
-            Some(ModelList::Listed { models, .. }) => Some(models.clone()),
-            _ => None,
-        }
+    pub(crate) fn held_models(&self, agent: &str) -> Option<ModelList> {
+        self.models.lock().expect("the models are consistent").get(agent).cloned()
     }
 
     /// A provider may report a dated id for an alias, as Claude does for `haiku`. The model listed under the alias is
