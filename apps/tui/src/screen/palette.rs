@@ -27,7 +27,7 @@ pub(super) struct SearchTarget {
     queued: Vec<ItemId>,
     turn: Option<ItemId>,
     child_turn: Option<ItemId>,
-    request: Option<(ThreadId, ItemId)>,
+    request: Option<conversation::ReviewTarget>,
 }
 
 impl SearchTarget {

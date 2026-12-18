@@ -173,6 +173,14 @@ pub struct Answer {
     pub answer: crate::Answer,
 }
 
+/// `None` declines. An empty value confirms a request that asks only for approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateReply {
+    pub thread: ThreadId,
+    pub request: crate::SendId,
+    pub value: Option<crate::SecretValue>,
+}
+
 /// Answered once the thread is gone from disk, while its agent and terminal are still being ended. Stored content no
 /// other thread refers to goes too, or at the daemon's next start if it cannot go then. The provider's own transcript
 /// is left alone. With `remove_worktree`, Git removes the worktree the daemon made for the thread, whatever it holds,

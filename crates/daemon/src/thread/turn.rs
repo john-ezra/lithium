@@ -34,6 +34,7 @@ pub(super) struct TurnState {
 /// What the record takes in, it hands over under the same lock, so the agent hears in the record's order, and hears
 /// nothing the record refused.
 struct LiveTurn {
+    private: super::private_prompt::Pending,
     to_agent: mpsc::UnboundedSender<FromUser>,
     /// `None` once the user has interrupted.
     interrupt: Option<oneshot::Sender<()>>,
@@ -44,6 +45,11 @@ struct LiveTurn {
 pub(super) type Begun = (ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>, Option<Selection>);
 
 impl TurnState {
+    pub(super) fn private(&mut self) -> Option<&mut super::private_prompt::Pending> {
+        let turn = self.live.as_mut()?;
+        (turn.interrupt.is_some() && turn.pending.is_none()).then_some(&mut turn.private)
+    }
+
     /// From when a message is to be handed to the agent, before the agent takes it up, until the turn ends.
     pub(super) fn running(&self) -> bool {
         self.live.is_some()
@@ -86,7 +92,7 @@ impl TurnState {
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending });
+        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private: Default::default() });
         Some((item, from_user, interrupted, chosen))
     }
 
@@ -200,9 +206,9 @@ impl TurnState {
         if hold && self.live.as_ref().is_some_and(|running| running.interrupt.is_some()) {
             self.hold(log);
         }
-        let Some(interrupt) = self.live.as_mut().and_then(|running| running.interrupt.take()) else {
-            return;
-        };
+        let Some(running) = self.live.as_mut() else { return };
+        let Some(interrupt) = running.interrupt.take() else { return };
+        running.private.clear(log);
         let open = |item: &&Item| item.kind.asks_the_user() && item.state == ItemState::Open;
         let asking: Vec<ItemId> = log.thread().items.iter().filter(open).map(|item| item.id).collect();
         for item in asking {

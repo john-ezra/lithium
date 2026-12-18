@@ -55,7 +55,7 @@ use folding::{Folding, Placement};
 use items::Items;
 use replies::Replies;
 use review::Review;
-pub(crate) use review::{Answers, DelegatedRequest, asking};
+pub(crate) use review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget, asking};
 
 /// What a key or a click did, carried out through the context at the conversation's edge.
 #[derive(Debug, PartialEq, Eq)]
@@ -1074,7 +1074,7 @@ impl Feature for Conversation {
                     };
                 }
             }
-            Command::Review => self.start_review(app),
+            Command::Review => self.start_review(app, cx),
             Command::Steps => self.choose_steps(app),
             Command::Find => {
                 self.leave_review();

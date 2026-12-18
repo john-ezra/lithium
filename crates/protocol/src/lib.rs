@@ -94,7 +94,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 117;
+pub const PROTOCOL_VERSION: u32 = 118;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +209,7 @@ requests! {
         Stop => (),
         Resume => (),
         Answer => (),
+        PrivateReply => (),
         Delete => Deleted,
         Rewind => (),
         Reply => (),
@@ -944,6 +945,10 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<u64>,
     },
+    /// Only the prompt travels on the thread stream. Replies go directly to the waiting operation.
+    PrivateRequest {
+        request: Option<Box<PrivateRequest>>,
+    },
     /// `None` where Git says nothing of it, as of a folder in no repository.
     HeadChanged {
         head: Option<Head>,
@@ -1339,6 +1344,29 @@ pub struct ThreadId(pub u64);
 #[serde(transparent)]
 pub struct ItemId(pub u64);
 
+/// A single use request. A stale reply cannot answer another, even across a restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateRequest {
+    pub id: SendId,
+    pub prompt: PrivatePrompt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivatePrompt {
+    pub title: String,
+    pub description: String,
+    pub secret: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SecretValue").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
     /// Names the thread only within one daemon's state, and is never given to another there, even once deleted.
@@ -1364,6 +1392,9 @@ pub struct Thread {
     pub waiting: Vec<WaitingMessage>,
     /// The user's message it answers, or the agent's [`ItemKind::Wake`].
     pub running_turn: Option<ItemId>,
+    /// Live only. Kept apart from the conversation, including its approvals and questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_request: Option<Box<PrivateRequest>>,
     /// As Git last said; the daemon asks when a client opens the thread or lists threads and when a turn ends. `None`
     /// before Git has said, and for a folder in no repository.
     pub head: Option<Head>,
@@ -2284,6 +2315,7 @@ impl Thread {
             items: Vec::new(),
             waiting: Vec::new(),
             running_turn: None,
+            private_request: None,
             head: None,
             worktree: false,
             terminals: Vec::new(),
@@ -2408,7 +2440,9 @@ impl Thread {
                 self.turns.push(*item);
                 self.items.push(Item::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at));
             }
+            ThreadEvent::PrivateRequest { request } => self.private_request.clone_from(request),
             ThreadEvent::TurnCompleted { at } => {
+                self.private_request = None;
                 if let (Some(turn), Some(at)) = (self.running_turn, *at) {
                     self.turn_ends.push(TurnEnd { turn, at });
                 }
@@ -2794,6 +2828,9 @@ impl Thread {
                 _ => ThreadState::Idle,
             };
         };
+        if self.private_request.is_some() {
+            return ThreadState::Asking;
+        }
         let (mut waits, mut works) = (false, false);
         let open =
             self.items.iter().rev().take_while(|item| item.id != turn).filter(|item| item.state == ItemState::Open);

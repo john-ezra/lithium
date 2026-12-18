@@ -147,3 +147,35 @@ fn a_request_about_no_call_shown_asks_by_itself_and_says_how_it_was_answered() {
         assert!(in_order(&answered, &order), "{answered}");
     }
 }
+
+#[test]
+fn a_secret_paste_stays_off_screen_and_out_of_the_message_draft() {
+    use lithium_protocol::{PrivatePrompt, PrivateRequest, SecretValue, SendId};
+
+    let (app, sent) = screen();
+    app.type_text("Keep this draft");
+    let id = SendId::new().unwrap();
+    let prompt =
+        PrivatePrompt { title: "Project key".to_owned(), description: "Store in .env".to_owned(), secret: true };
+    for message in [
+        waiting(2, "Set up the project"),
+        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+        event(ThreadEvent::PrivateRequest { request: Some(Box::new(PrivateRequest { id, prompt })) }),
+    ] {
+        app.proxy().send(message).unwrap();
+    }
+    settled(&app);
+    app.press("tab");
+    settled(&app);
+    let marker = "test-paste";
+    app.paste(marker);
+    assert!(!settled(&app).contains(marker));
+    app.press("enter");
+    app.press("enter");
+    let private = ClientMessage::PrivateReply(request::PrivateReply {
+        thread: THREAD,
+        request: id,
+        value: Some(SecretValue(marker.to_owned())),
+    });
+    assert_eq!(unnamed(&sent.borrow()), [private, send("Keep this draft")]);
+}

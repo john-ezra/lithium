@@ -46,6 +46,7 @@ pub(super) struct Log {
 /// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
 /// only while the daemon runs, or its source says it again.
 pub(super) enum Shown {
+    PrivateRequest(Option<Box<lithium_protocol::PrivateRequest>>),
     Head(Option<Head>),
     Terminal { number: TerminalNumber, running: bool, activity: Option<TerminalActivity> },
     Commands(Vec<BackgroundCommand>),
@@ -61,6 +62,7 @@ pub(super) enum Shown {
 impl From<Shown> for ThreadEvent {
     fn from(shown: Shown) -> Self {
         match shown {
+            Shown::PrivateRequest(request) => Self::PrivateRequest { request },
             Shown::Head(head) => Self::HeadChanged { head },
             Shown::Terminal { number, running, activity } => Self::Terminal { number, running, activity },
             Shown::Commands(commands) => Self::Commands { commands },

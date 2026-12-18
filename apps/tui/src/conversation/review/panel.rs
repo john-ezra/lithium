@@ -58,8 +58,7 @@ impl Review {
         usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
     }
 
-    fn summary(&self, app: &App, reachable: bool, request: &OpenRequest, room: usize) -> Vec<Span<'static>> {
-        let theme = theme::in_room(app.theme(), &self.room);
+    fn summary_title(&self, app: &App, request: &OpenRequest) -> String {
         let (kind, detail) = match &request.answering {
             RequestKind::Request(_) => ("Approval", request.shown.text.as_str()),
             RequestKind::Question(_) => (
@@ -70,17 +69,21 @@ impl Review {
             ),
         };
         let who = self.asker(request).map(|who| format!("{} · ", one_line(app, &who))).unwrap_or_default();
-        let title = format!("{who}{kind} waiting · {}", one_line(app, detail));
+        format!("{who}{kind} waiting · {}", one_line(app, detail))
+    }
+
+    fn summary(&self, app: &App, reachable: bool, title: &str, room: usize) -> Vec<Span<'static>> {
+        let theme = theme::in_room(app.theme(), &self.room);
         let action = if !reachable {
             "offline".to_owned()
-        } else if request.too_small == Some(self.room.size()) {
+        } else if self.asking.as_ref().is_some_and(|request| request.too_small == Some(self.room.size())) {
             "enlarge to review".to_owned()
         } else {
             self.review_hint.as_ref().map_or_else(|| "Review".to_owned(), ToString::to_string)
         };
         let action = cut_end(app, &action, room);
         let left = room.saturating_sub(columns(app, &action) + 3);
-        let title = if left == 0 { String::new() } else { format!("{} · ", cut_end(app, &title, left)) };
+        let title = if left == 0 { String::new() } else { format!("{} · ", cut_end(app, title, left)) };
         vec![title.fg(theme.foreground), action.fg(theme.warning).bold()]
     }
 
@@ -121,7 +124,8 @@ impl Review {
     ) -> Option<page::RequestRows> {
         self.review_hint = hint;
         if !self.reviewing() {
-            return self.asking.as_ref().map(|_| page::RequestRows { line: 1, ..Default::default() });
+            let pending = self.asking.is_some() || self.private(&requests.thread).is_some();
+            return pending.then_some(page::RequestRows { line: 1, ..Default::default() });
         }
         if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.asking
             && approval.width != self.panel_room()
@@ -192,23 +196,32 @@ impl Review {
     pub(super) fn draw_panel(&self, app: &App, requests: &Requests) {
         let theme = theme::in_room(app.theme(), &self.room);
         let (panel, theme, rows) = (&self.panel, &theme, self.given);
-        let Some((asking, item)) = self.current(requests).filter(|_| rows.line > 0) else {
+        if rows.line == 0 {
             panel.view.visible(false);
             return;
-        };
+        }
         let room = self.panel_room();
         panel.choices.clear();
         panel.own_label.clear();
         panel.rows.afresh();
-        if !asking.reviewing || rows.keys == 0 {
+        let current = self.current(requests);
+        let Some((asking, item)) = current.filter(|(asking, _)| asking.reviewing && rows.keys > 0) else {
             panel.named.show(Vec::new());
             panel.answers.visible(false);
             panel.lines.under.visible(false);
-            panel.lines.line.set_text(self.summary(app, requests.reachable, asking, room)).height(1);
+            let title = match (current, self.private(&requests.thread)) {
+                (Some((asking, _)), _) => self.summary_title(app, asking),
+                (_, Some((_, _, title))) => format!("Private request · {}", one_line(app, title)),
+                _ => {
+                    panel.view.visible(false);
+                    return;
+                }
+            };
+            panel.lines.line.set_text(self.summary(app, requests.reachable, &title, room)).height(1);
             panel.block.border_color(theme.warning).bg(theme.surface).padding_y(0);
             panel.view.visible(true);
             return;
-        }
+        };
         let (line, hints, padding) = match &asking.answering {
             RequestKind::Request(approval) => {
                 let line = self.led(app, asking, request_line(item));

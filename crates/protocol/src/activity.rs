@@ -88,7 +88,8 @@ impl Thread {
                 .find(|i| i.state == ItemState::Open && i.kind.asks_the_user())
                 .map(|i| {
                     if i.kind == ItemKind::PermissionRequest { InputNeeded::Permission } else { InputNeeded::Question }
-                });
+                })
+                .or_else(|| self.private_request.as_ref().map(|_| InputNeeded::Permission));
         }
         let awaited = self.commands.iter().filter(|c| c.awaited);
         let independent = self.commands.iter().filter(|c| !c.awaited);

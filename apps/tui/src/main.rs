@@ -51,6 +51,7 @@ mod page;
 mod panes;
 mod picture;
 mod preferences;
+mod private_prompt;
 mod program_status;
 mod projects;
 mod pull_request;

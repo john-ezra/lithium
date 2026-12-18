@@ -4,6 +4,7 @@ mod panel;
 use super::*;
 use crate::question::{Act, Call, Outcome};
 use lithium_client::daemons::Daemons;
+use lithium_client::data::SendId;
 use opentui::input::KeyEventKind;
 use panel::Panel;
 
@@ -45,6 +46,19 @@ pub struct DelegatedRequest {
     pub turn: Option<ItemId>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum ReviewTarget {
+    Item(ThreadId, ItemId),
+    Private(ThreadAt, SendId),
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct DelegatedPrivate {
+    pub thread: ThreadId,
+    pub id: SendId,
+    pub title: String,
+}
+
 /// The oldest still open; the others wait their turn.
 pub(crate) fn asking(thread: &Thread) -> Option<&Item> {
     thread.items.iter().find(|item| item.kind.asks_the_user() && item.state == ItemState::Open)
@@ -78,17 +92,26 @@ impl Conversation {
         Requests { thread: self.thread.read(), reachable: self.reachable }
     }
 
-    pub fn pending(&self) -> Option<(ThreadId, ItemId)> {
-        self.review.pending()
+    pub(crate) fn pending(&self) -> Option<ReviewTarget> {
+        if let Some((thread, item)) = self.review.pending() {
+            return Some(ReviewTarget::Item(thread, item));
+        }
+        let thread = self.thread.read();
+        let (owner, id, _) = self.review.private(&thread)?;
+        Some(ReviewTarget::Private(ThreadAt::new(self.review.machine, owner), id))
     }
 
     pub(super) fn can_review(&self) -> bool {
-        self.reachable && self.review.asking.is_some() && !self.review.reviewing() && self.ending().is_none()
+        self.reachable && self.pending().is_some() && !self.review.reviewing() && self.ending().is_none()
     }
 
-    pub(super) fn start_review(&mut self, app: &App) {
+    pub(super) fn start_review(&mut self, app: &App, cx: &mut dyn Context) {
         if self.can_review() {
-            self.review.start(app);
+            if let Some(ReviewTarget::Private(thread, id)) = self.pending() {
+                cx.queue(Ask::OpenDialog(DialogOpen::Private(thread, id)));
+            } else {
+                self.review.start(app);
+            }
         }
     }
 
@@ -166,10 +189,16 @@ impl Conversation {
     }
 
     /// Each is the first that asks in its thread. Says whether that changed anything.
-    pub fn set_delegated(&mut self, app: &App, delegated: Vec<DelegatedRequest>) -> bool {
-        let changed = self.review.delegated != delegated;
+    pub(crate) fn set_delegated(
+        &mut self,
+        app: &App,
+        delegated: Vec<DelegatedRequest>,
+        private: Option<DelegatedPrivate>,
+    ) -> bool {
+        let changed = self.review.delegated != delegated || self.review.delegated_private != private;
         if changed {
             self.review.delegated = delegated;
+            self.review.delegated_private = private;
             self.follow_asking(app);
         }
         changed
@@ -196,6 +225,7 @@ pub(super) struct Review {
     asking: Option<OpenRequest>,
     /// Includes what asks in the tasks' own tasks, at any depth.
     delegated: Vec<DelegatedRequest>,
+    delegated_private: Option<DelegatedPrivate>,
     machine: Machine,
     answers: Answers,
     review_hint: Option<Hint>,
@@ -210,6 +240,7 @@ impl Review {
             given: page::Rows::default(),
             asking: None,
             delegated: Vec::new(),
+            delegated_private: None,
             machine,
             answers,
             review_hint: None,
@@ -276,6 +307,14 @@ impl Review {
 
     fn pending(&self) -> Option<(ThreadId, ItemId)> {
         self.asking.as_ref().map(|r| (r.thread, r.item))
+    }
+
+    fn private<'a>(&'a self, thread: &'a Thread) -> Option<(ThreadId, SendId, &'a str)> {
+        if let Some(request) = &thread.private_request {
+            return Some((thread.id, request.id, &request.prompt.title));
+        }
+        let delegated = self.delegated_private.as_ref()?;
+        Some((delegated.thread, delegated.id, &delegated.title))
     }
 
     fn start(&mut self, app: &App) {

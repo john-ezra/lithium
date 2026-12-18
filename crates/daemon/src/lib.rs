@@ -72,6 +72,7 @@ pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
+pub(crate) use thread::private_prompt;
 pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
 pub use writer::{WriteFn, WriteFuture, WriteInput, claude as claude_writer, codex as codex_writer};
 

@@ -17,6 +17,7 @@ use crate::keys_line::KeysLine;
 use crate::large::{self, Large};
 use crate::list::List;
 use crate::machines_page::MachinesPage;
+use crate::private_prompt::PrivateDialog;
 use crate::projects::ProjectPicker;
 use crate::rewind::Rewind;
 use crate::schedules::Schedules;
@@ -28,7 +29,7 @@ use crate::usage::Usage;
 use crate::welcome::Welcome;
 use crate::writer::WriterPage;
 use lithium_client::daemons::{Daemons, WriterOffer};
-use lithium_client::data::{ItemId, Thread};
+use lithium_client::data::{ItemId, SendId, Thread};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use opentui::input::KeyEvent;
@@ -61,6 +62,7 @@ pub enum DialogKind {
     Setup,
     Machines,
     Settings,
+    Private,
     /// An image opened large.
     Large,
 }
@@ -87,7 +89,8 @@ impl DialogKind {
             Self::Writer => Some(Self::Setup),
             Self::Setup => Some(Self::Machines),
             Self::Machines => Some(Self::Settings),
-            Self::Settings => Some(Self::Large),
+            Self::Settings => Some(Self::Private),
+            Self::Private => Some(Self::Large),
             Self::Large => None,
         })
     }
@@ -97,6 +100,7 @@ impl DialogKind {
 pub enum DialogOpen {
     /// At the section.
     Settings(Section),
+    Private(ThreadAt, SendId),
     Large(large::Set),
 }
 
@@ -104,6 +108,7 @@ impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Settings(_) => DialogKind::Settings,
+            Self::Private(..) => DialogKind::Private,
             Self::Large(_) => DialogKind::Large,
         }
     }
@@ -234,6 +239,7 @@ pub struct Dialogs {
     pub setup: SetupPage,
     pub machines: MachinesPage,
     pub settings: Settings,
+    private: PrivateDialog,
     pub large: Large,
 }
 
@@ -273,6 +279,7 @@ impl Dialogs {
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
         let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
         let settings = mounted(layer, Settings::new(app, room, named(), clicks));
+        let private = mounted(layer, PrivateDialog::new(app, room, named()));
         let large = mounted(layer, Large::new(app, room, named(), clicks));
         Self {
             chooser,
@@ -294,6 +301,7 @@ impl Dialogs {
             setup,
             machines,
             settings,
+            private,
             large,
         }
     }
@@ -306,6 +314,7 @@ impl Dialogs {
                 self.settings.chose(chosen)
             }
             DialogOpen::Large(set) => self.large.open(set),
+            DialogOpen::Private(thread, id) => self.private.open(thread, id),
         }
     }
 
@@ -331,6 +340,7 @@ impl Dialogs {
             DialogKind::Machines => &self.machines,
             DialogKind::Settings => &self.settings,
             DialogKind::Large => &self.large,
+            DialogKind::Private => &self.private,
         }
     }
 
@@ -356,6 +366,7 @@ impl Dialogs {
             DialogKind::Machines => &mut self.machines,
             DialogKind::Settings => &mut self.settings,
             DialogKind::Large => &mut self.large,
+            DialogKind::Private => &mut self.private,
         }
     }
 }
