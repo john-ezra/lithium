@@ -65,7 +65,7 @@ pub(super) const LIST: Tool = Tool {
 pub(super) const READ: Tool = Tool {
     name: "read_issue",
     title: "Read issue",
-    description: "Read an issue by URL or key, including its parent, whether it has children, body, priority, \
+    description: "Read an issue by URL or key, including its parent, whether it has children in selected teams, body, priority, \
                   project, state, labels, assignees, recent comments and linked pull requests.",
     input: || object(target_properties(), &[]),
     access: Access::Reads,
@@ -422,8 +422,8 @@ fn resolve(linear: &Linear, context: &Context, arguments: &Map<String, Value>) -
             own.or_else(|| connected.bindings.iter().map(|binding| binding.project).find(|project| bound(*project)));
         let lender = own.or(preferred).or_else(|| connected.bindings.first().map(|binding| binding.project));
         let Some(project) = lender else { return Err(unsupported()) };
-        let issue =
-            issues::read(&linear.api(&connected.key), &key).map_err(|refusal| refused("resolveUrl", refusal))?;
+        let issue = issues::read(&linear.api(&connected.key), &key, connected.teams_of(project))
+            .map_err(|refusal| refused("resolveUrl", refusal))?;
         let canonical = issue["url"].as_str().and_then(issues::parse_url);
         if canonical.is_none_or(|(theirs, _, _)| theirs != workspace) {
             let detail = "This issue URL does not belong to the connected workspace.";
@@ -536,7 +536,8 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             Some(issue) => issue.clone(),
             None => {
                 let api = linear.api(&context.connected()?.key);
-                issues::read(&api, &target.key).map_err(|refusal| refused("detail", refusal))?
+                issues::read(&api, &target.key, context.connected()?.teams_of(target.project))
+                    .map_err(|refusal| refused("detail", refusal))?
             }
         };
         let mut said = target.identity();
@@ -719,7 +720,8 @@ fn link(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                 Some(issue) => issue.clone(),
                 None => {
                     let api = linear.api(&context.connected()?.key);
-                    issues::read(&api, &target.key).map_err(|refusal| refused("detail", refusal))?
+                    issues::read(&api, &target.key, context.connected()?.teams_of(target.project))
+                        .map_err(|refusal| refused("detail", refusal))?
                 }
             };
             Ok::<_, Failure>((target, issue))

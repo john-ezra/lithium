@@ -1443,6 +1443,11 @@ fn linear_answer(body: &Value) -> Value {
             };
             json!({"issues": {"nodes": [issue], "pageInfo": {"hasNextPage": false, "endCursor": null}}})
         }
+        "TopLevel" => {
+            let id = &variables["id"];
+            let nodes = if id == "issue-ops-8" { json!([]) } else { json!([{"id": id}]) };
+            json!({"issues": {"nodes": nodes}})
+        }
         "Issue" | "IssueComment" | "IssueId" => {
             let identifier = variables["id"].as_str().unwrap();
             let (team, number) = identifier.split_once('-').unwrap();
@@ -1882,7 +1887,12 @@ async fn changing_a_parent_requires_the_old_and_new_parents_teams() {
     bridge.initialize().await;
 
     let change = json!({"key":"OPS-2","parentKey":"OPS-1","priority":"high"});
-    for args in [change.clone(), json!({"key":"OPS-1","parentKey":"ENG-7","priority":"high"})] {
+    for args in [
+        change.clone(),
+        json!({"key":"OPS-1","parentKey":"ENG-7","priority":"high"}),
+        // OPS-8 has a parent Linear hides from this account.
+        json!({"key":"OPS-8","parentKey":"OPS-1","priority":"high"}),
+    ] {
         let call = json!({"name":"update_issue","arguments":args});
         assert_eq!(bridge.ask("tools/call", call).await["result"]["isError"], true);
     }

@@ -177,9 +177,9 @@ pub(crate) fn list(
     Ok(Page { issues, next })
 }
 
-pub(crate) fn read(api: &Api, key: &str) -> Result<Value, Refusal> {
+pub(crate) fn read(api: &Api, key: &str, teams: &[String]) -> Result<Value, Refusal> {
     let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
-    api.issue(&identifier, COMMENTS)?.ok_or_else(Refusal::not_found)
+    api.issue(&identifier, COMMENTS, teams)?.ok_or_else(Refusal::not_found)
 }
 
 /// The caller adds which project it was read through and where.
@@ -269,11 +269,19 @@ fn checked_id(api: &Api, team: &str, key: &str, parent_teams: Option<&[String]>)
     let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
     require_team(issue, team)?;
     // Replacing a parent also detaches the child from the old one.
-    if let Some(teams) = parent_teams
-        && !issue["parent"].is_null()
-        && !teams.iter().any(|team| issue["parent"]["team"]["key"] == *team)
-    {
-        return Err(Refusal::failed("The current parent belongs to a team outside this project."));
+    if let Some(teams) = parent_teams {
+        if issue["parent"].is_null() {
+            // Linear also returns null for a parent the account cannot see.
+            let query = "query TopLevel($id: ID!) {
+                issues(first: 1, filter: { id: { eq: $id }, parent: { null: true } }) { nodes { id } }
+            }";
+            let data = api.call(query, json!({"id":id}))?;
+            if data["issues"]["nodes"][0]["id"] != id {
+                return Err(Refusal::failed("Could not verify that this issue has no parent."));
+            }
+        } else if !teams.iter().any(|team| issue["parent"]["team"]["key"] == *team) {
+            return Err(Refusal::failed("The current parent belongs to a team outside this project."));
+        }
     }
     Ok(id.to_owned())
 }

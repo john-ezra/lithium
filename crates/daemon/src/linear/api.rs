@@ -113,15 +113,17 @@ impl Api<'_> {
     }
 
     /// `None` where Linear has no issue by it that the key can see.
-    pub(crate) fn issue(&self, identifier: &str, comments: u32) -> Result<Option<Value>, Refusal> {
+    pub(crate) fn issue(&self, identifier: &str, comments: u32, teams: &[String]) -> Result<Option<Value>, Refusal> {
         let query = format!(
-            "query Issue($id: String!, $comments: Int!) {{ issue(id: $id) {{ {ISSUE} description \
-             team {{ key states(first: 100) {{ nodes {{ {STATE} }} }} }} children(first: 1) {{ nodes {{ id }} }} \
+            "query Issue($id: String!, $comments: Int!, $children: IssueFilter!) {{ issue(id: $id) {{ {ISSUE} description \
+             team {{ key states(first: 100) {{ nodes {{ {STATE} }} }} }} \
+             children(first: 1, filter: $children, includeArchived: true) {{ nodes {{ id }} }} \
              comments(first: $comments, orderBy: createdAt) {{ nodes {{ id body createdAt user {{ {USER} }} \
              botActor {{ name userDisplayName }} }} pageInfo {{ hasNextPage endCursor }} }} \
              attachments(first: 50) {{ nodes {{ url title metadata }} }} }} }}"
         );
-        match self.call(&query, json!({"id": identifier, "comments": comments})) {
+        let children = json!({"team":{"key":{"in":teams}}});
+        match self.call(&query, json!({"id": identifier, "comments": comments, "children": children})) {
             Ok(mut data) => Ok(Some(data["issue"].take()).filter(|issue| issue.is_object())),
             // Linear answers an identifier it does not know with an error and no data.
             Err(refusal) if refusal.reason == Reason::Failed && refusal.detail.to_lowercase().contains("not found") => {

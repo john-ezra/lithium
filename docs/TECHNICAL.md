@@ -198,7 +198,7 @@ Use `comment_on_issue` to post a new comment. To edit one, call `read_issue` and
 
 Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.
 
-To file a sub-issue, give `create_issue` its `parentKey`, such as `ENG-3`. Use `update_issue` with `parentKey` to move it or `clearParent: true` to make it a top-level issue. The child and both the old and new parents must be in teams selected for the project. Lists and details show the parent. `read_issue` also reports whether the issue has children.
+To file a sub-issue, give `create_issue` its `parentKey`, such as `ENG-3`. Use `update_issue` with `parentKey` to move it or `clearParent: true` to make it a top-level issue. The child and both the old and new parents must be in teams selected for the project. Lists and details show the parent. `read_issue` also reports whether the issue has children in those teams, including archived children.
 
 Agents can inspect both directions of an issue link with `list_issue_relations`. Use `set_issue_relation` to add or remove a link. For example, when A must finish before B, use A as `key`, B as `otherKey` and `blocks` as the relation. Both teams must be selected for the Lithium project. Remove an existing link explicitly before changing its kind or direction.
 
