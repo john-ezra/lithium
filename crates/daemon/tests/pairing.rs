@@ -767,3 +767,61 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
         }
     }
 }
+
+#[tokio::test]
+async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_different_local_copy() {
+    use lithium_protocol::environment::{EnvironmentAction, SharedFiles};
+
+    let (group, source, target) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
+    let listen = "127.0.0.1:0";
+    let (hub, first, second) =
+        (Daemon::start(&group, listen), Daemon::start(&source, listen), Daemon::start(&target, listen));
+    for (name, joining) in [("Desk", &first), ("Laptop", &second)] {
+        let (code, address) = code_for(&hub, name);
+        assert_eq!(joining.ask(&MachinesRequest::Pair { name: "Hub".into(), address, code }), MachinesAnswer::Done);
+    }
+
+    let checkout = async |path: &SocketPath| {
+        let root = repository::repository(path, "atlas");
+        repository::git(&root, &["remote", "add", "origin", "https://example.test/org/atlas.git"]);
+        std::fs::write(root.join(".gitignore"), "shared.private\nconflict.private\n").unwrap();
+        let folder = repository::text(&root).to_owned();
+        let project = Client::join(&path.0).await.call(request::AddProject { folder }).await.unwrap();
+        (root, project)
+    };
+    let (excluded, other) = checkout(&group).await;
+    let (left, project) = checkout(&source).await;
+    let (right, there) = checkout(&target).await;
+    std::fs::write(left.join("shared.private"), "shared example data").unwrap();
+    std::fs::write(left.join("conflict.private"), "desk copy").unwrap();
+    std::fs::write(right.join("conflict.private"), "laptop copy").unwrap();
+
+    let environment = |daemon: &Daemon<'_>, project, action| {
+        let request = MachinesRequest::Environment { machine: None, project, action: Box::new(action) };
+        match daemon.ask(&request) {
+            MachinesAnswer::Environment { status } => *status,
+            MachinesAnswer::Refused { reason } => panic!("the daemon refused the project environment. {reason}"),
+            _ => panic!("unexpected response to the project environment request"),
+        }
+    };
+    let inspect = |daemon: &Daemon<'_>, project| environment(daemon, project, EnvironmentAction::Inspect);
+    until("all three checkouts registered", || inspect(&first, project).checkouts.len() == 3);
+    let here = inspect(&first, project);
+    let mut choices = here.choices.clone();
+    choices.shared = SharedFiles {
+        participants: [here.here, inspect(&second, there).here].into(),
+        files: ["shared.private".to_owned(), "conflict.private".to_owned()].into(),
+    };
+    environment(&first, project, EnvironmentAction::Save { expected: here.choices, choices });
+
+    until("the selected checkout received the shared file", || right.join("shared.private").is_file());
+    // Reconcile the existing copies too, including the checkout that was left out.
+    inspect(&first, project);
+    inspect(&second, there);
+    inspect(&hub, other);
+    assert!(std::fs::read(right.join("shared.private")).unwrap() == b"shared example data");
+    assert!(!excluded.join("shared.private").exists());
+    assert!(!excluded.join("conflict.private").exists());
+    assert!(std::fs::read(left.join("conflict.private")).unwrap() == b"desk copy");
+    assert!(std::fs::read(right.join("conflict.private")).unwrap() == b"laptop copy");
+}
