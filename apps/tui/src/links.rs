@@ -1,7 +1,8 @@
 //! The files and web addresses a reply names, found as T3 Code finds them: among the links its Markdown holds, and in
 //! its code spans that read as a path. Each is found in the spans a reply's Markdown draws, through its inline hook, so
 //! what is chosen is what shows; a file becomes a link the terminal itself can follow where it is on this machine, and
-//! one a click follows wherever it is.
+//! one a click follows wherever it is. A file's path is spelled whole there too, from the folder of the thread whose
+//! reply it is, so that nothing after pairs a path with a folder, which could be another thread's.
 
 use lithium_client::data::{ItemId, PullRequestAddress};
 use opentui::style::Style;
@@ -12,7 +13,8 @@ use std::rc::Weak;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// As the reply names it: absolute, under `~/`, or from the thread's folder.
+    /// By its path spelled whole, as [`named`] spells it from the folder of the thread that names it. Only what reads
+    /// a reply's own words, in here, holds one as the reply writes it.
     File { path: String, line: Option<u32> },
     /// A pull request's address, which shows in its own pane.
     PullRequest { url: String, at: PullRequestAddress },
@@ -108,7 +110,7 @@ pub fn linked(
     let mut before: Option<Target> = None;
     let mut linked = Vec::with_capacity(pieces.len());
     for mut piece in pieces {
-        let target = of(&piece);
+        let target = of(&piece, &linking.folder);
         // OpenTUI writes a Markdown link's text and its address apart, a space between them that holds no link.
         if target.is_none() && piece.span.content.trim().is_empty() {
             linked.push(piece);
@@ -124,7 +126,7 @@ pub fn linked(
             }
             piece.span.link = match target {
                 Target::Web(url) | Target::PullRequest { url, .. } => Some(url.clone().into()),
-                Target::File { path, .. } => linking.here.then(|| file_url(&linking.folder, path).into()),
+                Target::File { path, .. } => linking.here.then(|| file_url(path).into()),
             };
             piece.target = for_click(target);
             let place = LinkPlace { item, source: source.to_owned(), nth: links - 1 };
@@ -138,15 +140,20 @@ pub fn linked(
     linked
 }
 
-fn of(piece: &InlineSpan) -> Option<Target> {
-    match &piece.span.link {
+/// What the piece names, a file by its path spelled whole from `folder`.
+fn of(piece: &InlineSpan, folder: &str) -> Option<Target> {
+    let written = match &piece.span.link {
         Some(link) => destination(link),
         None if piece.code => code_path(piece.span.content.trim_matches('`')),
         None => None,
-    }
+    };
+    Some(match written? {
+        Target::File { path, line } => Target::File { path: named(folder, &path), line },
+        address => address,
+    })
 }
 
-/// A Markdown link's destination, as T3 Code's `parseMarkdownFileLink` reads one.
+/// A Markdown link's destination, as T3 Code's `parseMarkdownFileLink` reads one, a file's path as written.
 fn destination(link: &str) -> Option<Target> {
     let link = link.trim();
     if let Some(address) = address(link) {
@@ -252,7 +259,7 @@ fn other_scheme(link: &str) -> bool {
     schemed(link) && link.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//") || !position_only(rest))
 }
 
-/// A code span that reads as a path, as T3 Code's `inlineCodeFilePathCandidate` reads one.
+/// A code span that reads as a path, as T3 Code's `inlineCodeFilePathCandidate` reads one, its path as written.
 fn code_path(text: &str) -> Option<Target> {
     let text = text.trim();
     if text.is_empty() || text.contains(['`', '<', '>']) || (text.contains(char::is_whitespace) && !spaced(text)) {
@@ -483,9 +490,9 @@ fn decoded(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-/// A path on this machine, as the terminal's own links name one.
-fn file_url(folder: &str, path: &str) -> String {
-    let absolute = local(folder, path);
+/// A path [`named`], on this machine, as the terminal's own links name one.
+fn file_url(path: &str) -> String {
+    let absolute = local(path);
     let mut url = "file://".to_owned();
     for byte in absolute.to_string_lossy().bytes() {
         match byte {
@@ -496,9 +503,8 @@ fn file_url(folder: &str, path: &str) -> String {
     url
 }
 
-/// The file [`named`], on this machine, whose home folder `~/` is.
-pub fn local(folder: &str, path: &str) -> PathBuf {
-    let named = named(folder, path);
+/// The file at a path [`named`], on this machine, whose home folder `~/` is.
+pub fn local(named: &str) -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     match named.strip_prefix("~/") {
         Some(rest) => home().join(rest),
@@ -507,8 +513,15 @@ pub fn local(folder: &str, path: &str) -> PathBuf {
     }
 }
 
+/// How a path [`named`] reads beside its thread: from the thread's folder where it is inside it, and else whole.
+pub fn within<'a>(folder: &str, named: &'a str) -> &'a str {
+    let inside = named.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/'));
+    inside.filter(|_| !folder.is_empty()).unwrap_or(named)
+}
+
 /// One spelling for each file a thread names, whichever way the reply wrote it: absolute where it is from the thread's
-/// folder, with `.` and `..` taken away, and as written under `~/`, which only the daemon's machine reads.
+/// folder, with `.` and `..` taken away, and as written under `~/`, which only the daemon's machine reads. So spelled
+/// it names one file on the thread's machine, whichever thread there is asked for it.
 pub fn named(folder: &str, path: &str) -> String {
     if path == "~" || path.starts_with("~/") {
         return path.to_owned();

@@ -109,6 +109,38 @@ fn a_childs_request_asks_on_its_parents_page_and_is_answered_in_the_child() {
     assert!(!after.contains("Write notes.txt"), "{after}");
 }
 
+/// The quiet fault is another file of the same name: a child may work in another folder than its parent, and on
+/// another machine, so what it names is its own folder's, read through its own thread, however the link is followed.
+#[test]
+fn a_file_a_child_names_is_read_from_the_childs_folder_through_the_childs_thread() {
+    let (mut parent, child, list) = delegating();
+    parent.tasks[0].machine = Some("mini".to_owned());
+    let mut far = asked_in(5, "/Users/someone/notes", "Write the notes");
+    far.delegated_from = child.delegated_from;
+    far.items[1].text = "Wrote [Summary](./summary.md) from `src/main.rs:3`.".to_owned();
+    let (app, machines, sent) = among(200, 30, thread_page(parent), &["mini"], |_| Machine::HERE);
+    let mini = machines.named("mini").unwrap();
+    app.proxy().send(list).unwrap();
+    app.press("alt+a");
+    app.press("enter");
+    app.proxy().send(FromMachine { machine: mini, said: thread_given(far) }).unwrap();
+    settled(&app);
+    app.press("alt+u");
+    app.press("enter");
+    let beside = settled(&app);
+    let link = |(row, line): (usize, &str)| Some((row, line.split_once("Summary")?.0.chars().count()));
+    let (row, column) = beside.lines().enumerate().find_map(link).unwrap();
+    app.click(u16::try_from(column).unwrap(), u16::try_from(row).unwrap());
+
+    let read = |(machine, message): &(Machine, ClientMessage)| match message {
+        ClientMessage::File(request::File { thread, path }) => Some((*machine, *thread, path.clone())),
+        _ => None,
+    };
+    let read: Vec<_> = sent.borrow().iter().filter_map(read).collect();
+    let childs = |path: &str| (mini, ThreadId(5), format!("/Users/someone/notes/{path}"));
+    assert_eq!(read, [childs("src/main.rs"), childs("summary.md")]);
+}
+
 #[test]
 fn a_child_has_no_row_while_its_parent_is_held_archived_or_not_and_one_once_it_is_not() {
     const APP: &str = "/Users/someone/app";

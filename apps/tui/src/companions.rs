@@ -94,13 +94,10 @@ struct PaneAsks {
 }
 
 impl Context for PaneSurroundings<'_> {
-    /// Of the machine of the thread the pane shows: a side chat's own, and else the page's.
+    /// Of the machine of the thread the pane is of: one beside the thread shown, and else the page's.
     fn model(&self) -> Model<'_> {
         let by = self.asked.by.map(|by| by.companion);
-        let on = match by {
-            Some(Companion::Child(id)) => id.machine,
-            _ => self.on,
-        };
+        let on = by.and_then(Companion::beside).map_or(self.on, |thread| thread.machine);
         let alone = self.shown.alone(self.on, self.daemons, self.list);
         Model::new(self.daemons, on, self.shown_id(), by.is_some() && by == self.keys_in, alone, self.now)
     }
@@ -472,10 +469,10 @@ impl Companions {
         }
     }
 
-    /// Those showing the file at `path` in the thread shown's folder.
-    pub fn files_showing(&self, folder: &str, path: &Path) -> Vec<FileId> {
-        let showing = self.files.keys().filter(|id| crate::links::local(folder, &id.path()) == path);
-        showing.copied().collect()
+    /// Those showing the file at `path` on this machine, `shown` being the machine of the thread shown.
+    pub fn files_showing(&self, shown: Machine, path: &Path) -> Vec<FileId> {
+        let here = |id: &&FileId| id.machine(shown) == Machine::HERE && crate::links::local(&id.path()) == path;
+        self.files.keys().filter(here).copied().collect()
     }
 
     pub fn read_file(&mut self, app: &App, id: FileId, around: &mut PaneSurroundings) {

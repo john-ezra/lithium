@@ -8,8 +8,8 @@ use lithium_client::machine::ThreadAt;
 use serde::{Deserialize, Serialize};
 
 /// Each shows in one pane at most, as the daemon keeps one terminal of each number for a thread, so a pane is known by
-/// what it shows. `Child` names a thread beside the one shown: where it is on screen, or, as kept, as [`StoredChild`]
-/// says.
+/// what it shows. `Child` names a thread beside the one shown, whose pane it is or whose file one shows: where it is
+/// on screen, or, as kept, as [`StoredChild`] says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Companion<Child = ThreadAt> {
@@ -19,8 +19,8 @@ pub enum Companion<Child = ThreadAt> {
     Child(Child),
     /// One of the thread's pull requests.
     PullRequest(PullRequestId),
-    /// A file the thread names.
-    File(FileId),
+    /// A file the thread names, or one beside it does.
+    File(FileId<Child>),
     /// A new pane, which offers what it can show.
     #[serde(untagged)]
     Launcher(Slot),
@@ -42,8 +42,20 @@ impl<Child> Companion<Child> {
             Companion::Launcher(slot) => Companion::Launcher(slot),
             Companion::Child(child) => Companion::Child(name(child)?),
             Companion::PullRequest(id) => Companion::PullRequest(id),
-            Companion::File(id) => Companion::File(id),
+            Companion::File(id) => Companion::File(id.map_child(name)?),
         })
+    }
+}
+
+impl Companion {
+    /// The thread beside the one shown that the pane is of, and acts as: the one it shows, or the one its file is read
+    /// through. None where it is of the thread shown.
+    pub fn beside(self) -> Option<ThreadAt> {
+        match self {
+            Companion::Child(id) => Some(id),
+            Companion::File(id) => id.by(),
+            _ => None,
+        }
     }
 }
 

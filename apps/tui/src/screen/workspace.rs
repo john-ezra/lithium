@@ -888,10 +888,11 @@ impl Screen {
         let mut seen = std::collections::HashSet::new();
         for link in conversation.reply_links().into_iter().rev() {
             let Target::File { path, .. } = link.target else { continue };
-            let id = FileId::of(&links::named(&thread.folder, &path));
+            let id = FileId::of(&path);
             let companion = Companion::File(id);
             if seen.insert(id) && !self.panes.shows(companion) {
-                offers.push(Offer { companion, name: one_line(app, &path), aside: Aside::Kind("file") });
+                let name = one_line(app, links::within(&thread.folder, &path));
+                offers.push(Offer { companion, name, aside: Aside::Kind("file") });
             }
         }
     }

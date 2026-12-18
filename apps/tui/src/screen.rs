@@ -959,7 +959,7 @@ impl Screen {
                     self.run(app, command);
                 }
             }
-            Some(Click::Link(target)) => self.follow(app, target, false),
+            Some(Click::Link(target, beside)) => self.follow(app, target, false, beside),
             Some(Click::Row(row) | Click::Text(row)) => match self.point(app, row)? {
                 PointerAction::Press(key) => return Some(key),
                 PointerAction::Marked => {}
@@ -973,8 +973,8 @@ impl Screen {
 
     /// The link a left click without a modifier lands on in a pane, which follows it as T3 Code's click does. A
     /// click with one is the terminal's, which opens the link itself, and a terminal's program has its own clicks. An
-    /// address is read from the link the terminal has for the cell. A file is the reply's own to name, and only in the
-    /// thread's pane, where the keys choose one too and its folder and machine are the thread's.
+    /// address is read from the link the terminal has for the cell. A file is the reply's own to name, in the thread's
+    /// pane and in that of a thread beside it, where the keys choose one too.
     fn link_under(&self, app: &App, event: &MouseEvent) -> Option<Click> {
         let left =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left));
@@ -992,9 +992,14 @@ impl Screen {
         };
         let file = || match pane {
             Pane::Thread => self.page_conversation()?.borrow().file_at(event.x, event.y),
+            Pane::Companion(Companion::Child(id)) => self.child(id)?.borrow().file_at(event.x, event.y),
             Pane::Companion(_) => None,
         };
-        address().or_else(file).map(Click::Link)
+        let beside = match pane {
+            Pane::Thread => None,
+            Pane::Companion(companion) => companion.beside(),
+        };
+        address().or_else(file).map(|target| Click::Link(target, beside))
     }
 
     fn press(&mut self, app: &App, press: details::DetailsAction) {
@@ -1378,7 +1383,7 @@ impl Screen {
             Instance::Pane(opened) => {
                 self.companions.there(*opened)?;
                 let companion = opened.companion;
-                let on = if let Companion::Child(id) = companion { id.machine } else { self.on };
+                let on = companion.beside().map_or(self.on, |thread| thread.machine);
                 Some((on, self.panes.shows(companion).then_some(companion)))
             }
             Instance::List | Instance::MessageBox | Instance::Dialog(_) => Some((self.on, None)),
@@ -1517,7 +1522,7 @@ impl Screen {
                         self.show_thread(app, id.machine, thread);
                     }
                 }
-                Ask::Follow { target, elsewhere } => self.follow(app, target, elsewhere),
+                Ask::Follow { target, elsewhere } => self.follow(app, target, elsewhere, from.beside()),
                 Ask::Find => self.open_find(app, None, None),
                 Ask::Refer { thread, title } => {
                     self.daemons.refer_to_thread(self.page.draft_of(self.on), thread.id, title);
@@ -2331,11 +2336,14 @@ impl Screen {
         }
     }
 
-    /// A link chosen in the thread shown: a file to show beside it or to edit, a pull request to show beside it or to
-    /// browse, or another address for the browser, which opens only as the user chooses it, as T3 Code opens one.
-    fn follow(&mut self, app: &App, target: Target, elsewhere: bool) {
-        let PageContents::Thread(conversation) = &*self.page.shown else { return };
-        let folder = conversation.borrow().thread().folder.clone();
+    /// A link chosen in the thread shown, or in `beside`, a thread beside it: a file to show beside the thread shown
+    /// or to edit, a pull request to show beside it or to browse, or another address for the browser, which opens only
+    /// as the user chooses it, as T3 Code opens one. T3 Code opens what a side chat or a subagent beside a thread names
+    /// in that thread's panel too.
+    fn follow(&mut self, app: &App, target: Target, elsewhere: bool, beside: Option<ThreadAt>) {
+        if !matches!(*self.page.shown, PageContents::Thread(_)) {
+            return;
+        }
         match target {
             Target::PullRequest { at, .. } if !elsewhere => {
                 self.open_pull_request(app, PullRequestId::named(&at.host, &at.repository(), at.number));
@@ -2346,29 +2354,32 @@ impl Screen {
                     self.marks.page(app);
                 }
             }
-            Target::File { path, line } if elsewhere => {
-                self.edit(app, links::local(&folder, &path), line.unwrap_or(1));
+            Target::File { path, line } => {
+                // Its path is whole, so on the machine of the thread shown it is that thread's to read, whoever names
+                // it, and only another machine's is known by the thread that does.
+                let file = FileId::named_by(&path, beside.filter(|thread| thread.machine != self.on));
+                match elsewhere {
+                    true => self.edit(app, file, line.unwrap_or(1)),
+                    false => self.open_file(app, file, line),
+                }
             }
-            Target::File { path, line } => self.open_file(app, FileId::of(&links::named(&folder, &path)), line),
         }
     }
 
-    /// Only for a thread on this machine, whose files the editor here can reach. T3 Code reaches another machine's
-    /// through an editor's own remote opening, which Lithium does not have.
-    fn edit(&mut self, app: &App, path: std::path::PathBuf, line: u32) {
-        if self.on != Machine::HERE {
-            self.note("This thread's files are on another machine, so they open in an editor only there.".to_owned());
+    /// Only for a file on this machine, which the editor here can reach. T3 Code reaches another machine's through an
+    /// editor's own remote opening, which Lithium does not have.
+    fn edit(&mut self, app: &App, file: FileId, line: u32) {
+        if file.machine(self.on) != Machine::HERE {
+            self.note("This file is on another machine, so it opens in an editor only there.".to_owned());
             self.marks.page(app);
             return;
         }
-        opener::edit(app, path, line);
+        opener::edit(app, links::local(&file.path()), line);
     }
 
     /// Each pane showing the file the editor had reads it again, as `r` does.
     fn file_edited(&mut self, app: &App, path: &std::path::Path) {
-        let PageContents::Thread(conversation) = &*self.page.shown else { return };
-        let folder = conversation.borrow().thread().folder.clone();
-        for id in self.companions.files_showing(&folder, path) {
+        for id in self.companions.files_showing(self.on, path) {
             self.with_panes(app, |companions, around| companions.read_file(app, id, around));
             self.marks.pane(app, Companion::File(id));
         }

@@ -248,7 +248,8 @@ impl CompanionPane for ChildPane {
             (None, None) => String::new(),
         };
         let draft = self.draft(model);
-        let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
+        let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());
+        let hints = match conversation.as_deref().and_then(choosing) {
             Some(choosing) => choosing,
             None => {
                 let named = |command, word| drawing.hint(command, word);

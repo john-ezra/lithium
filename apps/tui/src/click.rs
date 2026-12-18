@@ -4,6 +4,7 @@
 
 use crate::keys::Command;
 use crate::links::Target;
+use lithium_client::machine::ThreadAt;
 use opentui::input::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::layout::Rect;
 use opentui::prelude::*;
@@ -17,8 +18,9 @@ pub enum Click {
     Row(RowClick),
     /// Text, which the left button selects to copy, so that only the right button clicks it.
     Text(RowClick),
-    /// The file or address a link drawn names, which the left button follows.
-    Link(Target),
+    /// The file or address a link drawn names, which the left button follows, and the thread beside the one shown
+    /// whose pane draws it, where one's does.
+    Link(Target, Option<ThreadAt>),
 }
 
 /// `at` counts from the first row drawn; `among` names the window's set of rows, so a press on a row of one set and a

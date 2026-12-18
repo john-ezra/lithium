@@ -6,7 +6,7 @@ use crate::conversation::Conversation;
 use crate::dialogs::DialogKind;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::ThreadId;
-use lithium_client::machine::Machine;
+use lithium_client::machine::{Machine, ThreadAt};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Weak;
@@ -81,4 +81,14 @@ pub enum Instance {
     List,
     MessageBox,
     Dialog(DialogKind),
+}
+
+impl Instance {
+    /// The thread beside the one shown that the feature acts as, where it is a pane of one.
+    pub fn beside(&self) -> Option<ThreadAt> {
+        match self {
+            Instance::Pane(opened) => opened.companion.beside(),
+            _ => None,
+        }
+    }
 }

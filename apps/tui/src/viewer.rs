@@ -9,16 +9,16 @@ use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
-use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
+use crate::fit::{broken, columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
 use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
-use crate::links::Target;
+use crate::links::{self, Target};
 use lithium_client::daemons::Ticket;
 use lithium_client::data::folded;
 use lithium_client::link::{DROPPED, UNREACHED};
-use lithium_client::machine::Machine;
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
@@ -33,41 +33,88 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// A file by its path, as [`crate::links::named`] spells it, since T3 Code keeps one view of each path. It is passed as
-/// cheaply as the other panes' names, by a handle to the path, and saved as the path.
+/// A file by its path, as [`crate::links::named`] spells it, since T3 Code keeps one view of each path. On the machine
+/// of the thread shown the path alone says which file, whichever thread there names it, and that thread reads it. A
+/// file named by a thread beside the one shown that is on another machine is that machine's, so it is known by that
+/// thread too, and read through it. It is passed as cheaply as the other panes' names, by a handle to the path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FileId(usize);
+pub struct FileId<Child = ThreadAt> {
+    path: usize,
+    by: Option<Child>,
+}
 
 thread_local! {
     /// Each path met, once, at its handle's place.
     static PATHS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-impl FileId {
+impl<Child> FileId<Child> {
+    /// The file at `path` on the machine of the thread shown.
     pub fn of(path: &str) -> Self {
-        PATHS.with_borrow_mut(|paths| match paths.iter().position(|met| met == path) {
-            Some(at) => Self(at),
+        Self::named_by(path, None)
+    }
+
+    /// The file at `path` on the machine of `by`, a thread beside the one shown, where one is given.
+    pub fn named_by(path: &str, by: Option<Child>) -> Self {
+        let path = PATHS.with_borrow_mut(|paths| match paths.iter().position(|met| met == path) {
+            Some(at) => at,
             None => {
                 paths.push(path.to_owned());
-                Self(paths.len() - 1)
+                paths.len() - 1
             }
-        })
+        });
+        Self { path, by }
     }
 
-    pub fn path(self) -> String {
-        PATHS.with_borrow(|paths| paths[self.0].clone())
+    pub fn path(&self) -> String {
+        PATHS.with_borrow(|paths| paths[self.path].clone())
+    }
+
+    pub fn map_child<Other>(self, name: impl FnOnce(Child) -> Option<Other>) -> Option<FileId<Other>> {
+        let by = match self.by {
+            Some(by) => Some(name(by)?),
+            None => None,
+        };
+        Some(FileId { path: self.path, by })
     }
 }
 
-impl Serialize for FileId {
+impl FileId {
+    /// The thread beside the one shown that it is read through, where it is on that thread's machine.
+    pub fn by(self) -> Option<ThreadAt> {
+        self.by
+    }
+
+    /// Whose file it is, `shown` being the machine of the thread shown.
+    pub fn machine(self, shown: Machine) -> Machine {
+        self.by.map_or(shown, |by| by.machine)
+    }
+}
+
+/// The thread's own file is kept as its path alone, as every file pane was before one could be another thread's.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Kept<Child> {
+    Own(String),
+    Named { path: String, by: Child },
+}
+
+impl<Child: Serialize> Serialize for FileId<Child> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.path().serialize(serializer)
+        let kept = match &self.by {
+            Some(by) => Kept::Named { path: self.path(), by },
+            None => Kept::Own(self.path()),
+        };
+        kept.serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for FileId {
+impl<'de, Child: Deserialize<'de>> Deserialize<'de> for FileId<Child> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(|path| Self::of(&path))
+        Kept::deserialize(deserializer).map(|kept| match kept {
+            Kept::Own(path) => Self::of(&path),
+            Kept::Named { path, by } => Self::named_by(&path, Some(by)),
+        })
     }
 }
 
@@ -547,24 +594,30 @@ impl FilePane {
         }
     }
 
-    /// `title` names the file; `status` stands in for what it says of the file, where its daemon cannot be reached.
-    /// `edits` says whether the editor's key works; `others` are the screen's keys for the projects, find, and the next
-    /// pane.
+    /// `heading` names the file, and its machine where that is another than the thread shown's, as the page's bar
+    /// names a thread's; `status` stands in for what it says of the file, where its daemon cannot be reached. `edits`
+    /// says whether the editor's key works; `others` are the screen's keys for the projects, find, and the next pane.
     pub fn draw(
         &mut self,
         app: &App,
-        title: &str,
+        heading: (&str, Option<&str>),
         status: Option<&str>,
         lit: bool,
         edits: bool,
         others: [Option<Hint>; 3],
     ) {
+        let (title, on) = heading;
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let width = usize::from(self.room.width());
         let inside = width.saturating_sub(2);
         self.bar.bg(fill);
         let status = status.map_or_else(|| self.status_word(), str::to_owned);
+        let status = match on {
+            Some(on) if status.is_empty() => format!("on {on}"),
+            Some(on) => format!("on {on} · {status}"),
+            None => status,
+        };
         let status = cut_end(app, &status, inside);
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.fg(words).set_text(crate::fit::cut_start(app, title, room));
@@ -812,14 +865,16 @@ impl CompanionPane for FilePane {
         FilePane::paste(self, app, text);
     }
 
-    /// Its bar names the file from the thread's folder where it is inside it.
+    /// Its bar names the file from its thread's folder where it is inside it.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
         let others = [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
         let path = self.id.path();
-        let folder = model.thread_shown().map(|thread| format!("{}/", thread.folder)).unwrap_or_default();
-        let title = path.strip_prefix(&folder).unwrap_or(&path).to_owned();
+        let thread = self.thread(model).and_then(|thread| model.thread(thread));
+        let title = thread.as_ref().map_or(path.as_str(), |thread| links::within(&thread.folder, &path));
+        let on = self.id.by().map(|by| one_line(app, &model.machine_name(by.machine)));
         let edits = model.on() == Machine::HERE;
-        FilePane::draw(self, app, &title, model.down(model.on()), model.has_keys(), edits, others);
+        let heading = (title, on.as_deref());
+        FilePane::draw(self, app, heading, model.down(model.on()), model.has_keys(), edits, others);
     }
 
     /// What it was reading is no longer waited on.
@@ -831,9 +886,15 @@ impl CompanionPane for FilePane {
 }
 
 impl FilePane {
+    /// The thread its file is read through, whose machine has it: the one beside the thread shown that it is known by,
+    /// and else the thread shown.
+    fn thread(&self, model: &Model) -> Option<ThreadAt> {
+        self.id.by().or(model.shown())
+    }
+
     pub fn read(&mut self, app: &App, cx: &mut dyn Context) {
         let model = cx.model();
-        let Some(thread) = model.shown() else { return };
+        let Some(thread) = self.thread(&model) else { return };
         let up = model.up(thread.machine);
         if let Some(replaced) = self.asked.take() {
             cx.stop_hearing(replaced);

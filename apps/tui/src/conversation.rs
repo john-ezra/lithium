@@ -659,7 +659,8 @@ impl Conversation {
         self.review_point(app, row)
     }
 
-    /// Only the keys that move through the conversation, none that answers what it asks.
+    /// Only the keys that move through the conversation and choose among what it shows, none that answers what it
+    /// asks.
     pub fn read(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
         self.did_read(app, key).is_some_and(|did| did.carried(cx))
     }
@@ -684,6 +685,9 @@ impl Conversation {
     }
 
     fn did_read(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
+        if let Some(did) = self.links_key(app, key) {
+            return Some(did);
+        }
         if self.scroll_key(key) {
             return Some(Did::Taken);
         }
@@ -1019,7 +1023,7 @@ impl Feature for Conversation {
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find => self.on_page(model),
-            Command::Links => self.on_page(model),
+            Command::Links => true,
             _ => false,
         }
     }
