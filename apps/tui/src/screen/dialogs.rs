@@ -324,6 +324,7 @@ impl Screen {
             | Act::Provider(..)
             | Act::RefreshProviders(_)
             | Act::Remove(_)
+            | Act::Environment(_)
             | Act::Home(_)
             | Act::MakeHome { .. } => {}
         }
