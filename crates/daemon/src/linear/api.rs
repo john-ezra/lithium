@@ -137,13 +137,20 @@ impl Api<'_> {
         self.call(&query, json!({}))
     }
 
-    pub(crate) fn issues(&self, filter: Value, first: u32, after: Option<&str>) -> Result<Value, Refusal> {
+    pub(crate) fn issues(
+        &self,
+        filter: Value,
+        first: u32,
+        after: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Value, Refusal> {
         let query = format!(
-            "query Issues($first: Int!, $after: String, $filter: IssueFilter!) {{ \
-             issues(first: $first, after: $after, filter: $filter, orderBy: updatedAt) {{ \
+            "query Issues($first: Int!, $after: String, $filter: IssueFilter!, $includeArchived: Boolean!) {{ \
+             issues(first: $first, after: $after, filter: $filter, includeArchived: $includeArchived, orderBy: updatedAt) {{ \
              nodes {{ {ISSUE} }} pageInfo {{ hasNextPage endCursor }} }} }}"
         );
-        let data = self.call(&query, json!({"first": first, "after": after, "filter": filter}))?;
+        let variables = json!({"first": first, "after": after, "filter": filter, "includeArchived": include_archived});
+        let data = self.call(&query, variables)?;
         Ok(data["issues"].clone())
     }
 

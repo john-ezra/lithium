@@ -188,7 +188,8 @@ pub(crate) fn list(api: &Api, team: &str, wanted: &Filter, limit: u32, cursor: O
         or.extend(number.map(|number| json!({"number": {"eq": number}})));
         filter["or"] = json!(or);
     }
-    let page = api.issues(filter, limit, cursor)?;
+    // Linear can automatically archive a finished child while its parent is still in progress.
+    let page = api.issues(filter, limit, cursor, wanted.parent_id.is_some())?;
     let issues = page["nodes"].as_array().cloned().unwrap_or_default();
     let next = match page["pageInfo"]["hasNextPage"] {
         Value::Bool(true) => page["pageInfo"]["endCursor"].as_str().map(str::to_owned),

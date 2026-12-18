@@ -1729,10 +1729,11 @@ async fn an_exact_workflow_state_combines_with_issue_filters_even_if_the_state_i
     let sent: Vec<_> = requests
         .iter()
         .filter(|(_, b)| b["query"].as_str().unwrap().contains("issues("))
-        .map(|(_, b)| &b["variables"]["filter"])
+        .map(|(_, b)| &b["variables"])
         .collect();
     assert_eq!(sent.len(), 1);
-    let filter = sent[0];
+    assert_eq!(sent[0]["includeArchived"], true);
+    let filter = &sent[0]["filter"];
     assert_eq!(filter["team"]["key"]["eq"], "ENG");
     assert_eq!(filter["state"], json!({"name":{"eq":"Done"}}));
     assert_eq!(filter["parent"]["id"]["eq"], "issue-ops-1");

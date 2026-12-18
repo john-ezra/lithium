@@ -53,7 +53,7 @@ pub(super) const LIST: Tool = Tool {
             "state": {"type": "string", "enum": ["all", "open", "closed"], "description": "Defaults to open, or all with stateName."},
             "stateName": {"type":"string","minLength":1,"description":"Exact workflow state name."},
             "linearProjectId": {"type":"string","minLength":1,"description":"Linear project UUID from list_linear_projects."},
-            "parentKey": {"type":"string","minLength":1,"description":"Direct children of this issue. Use state all to include closed children."},
+            "parentKey": {"type":"string","minLength":1,"description":"Direct children in selected teams, including archived matches. Use state all to include closed children."},
             "priority": {"type":"string","enum":PRIORITIES},
             "label": {"type":"string","minLength":1,"description":"Label name, ignoring case."},
             "assigneeId": {"type":"string","minLength":1,"description":"Member ID from list_linear_issue_fields."},
