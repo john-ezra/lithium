@@ -16,7 +16,7 @@ use crate::issues;
 use crate::keys::{self, Command, Hint};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
-use crate::list::{ThreadStanding, branch_shown, running_badge, standing_word};
+use crate::list::{ThreadStanding, branch_shown, running_badge};
 use crate::menu::{self, Then};
 use crate::message_box::{MessageBox, SendMode};
 use crate::recall::Direction;
@@ -27,8 +27,8 @@ use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
 use lithium_client::daemons::Daemons;
 use lithium_client::data::{
-    Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus,
-    Thread, ThreadId, ThreadState,
+    Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, Selection, TaskStatus, Thread, ThreadId,
+    ThreadState,
 };
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
@@ -697,10 +697,9 @@ impl Page {
                 let state = if rewinding { REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
                 let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                let badge = issues::badge(&thread.issues);
-                let pulls = thread.shown_pull_requests().iter().map(|link| pull_request_named(link, &theme));
-                let branch = [branch, one_line(app, &badge)].into_iter().chain(pulls);
-                let branch = branch.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                let badge = one_line(app, &issues::badge(&thread.issues));
+                let branch =
+                    [branch, badge].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 let queue = Queue {
                     editing: conversation.editing().is_some(),
@@ -1538,12 +1537,6 @@ fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: u
     }
     let whole = columns(app, title) <= room;
     (if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }, String::new())
-}
-
-fn pull_request_named(link: &PullRequestLink, theme: &Theme) -> String {
-    let stands = link.standing().map_or(String::new(), |standing| format!(" {}", standing_word(standing, theme).0));
-    let watched = if link.watching().is_some() { ", watched" } else { "" };
-    format!("PR #{}{stands}{watched}", link.number)
 }
 
 fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(String, String)> {
