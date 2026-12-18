@@ -117,10 +117,10 @@ impl Environment {
                 if path.trim().is_empty() {
                     return Err("Enter a relative file path.");
                 }
-                let files = if status.grouped { &mut self.choices.shared.files } else { &mut self.choices.local };
-                files.insert(path.clone());
-                let index = self.paths.iter().position(|p| p == path).unwrap_or_else(|| {
-                    self.paths.push(std::mem::take(path));
+                let path = std::mem::take(path);
+                self.include(path.clone());
+                let index = self.paths.iter().position(|p| p == &path).unwrap_or_else(|| {
+                    self.paths.push(path);
                     self.paths.len() - 1
                 });
                 *cursor = Some(Act::Environment(Edit::File(index)));
@@ -144,6 +144,7 @@ impl Environment {
                     return Err("Enter a single line for the value.");
                 }
                 let action = EnvironmentAction::Secret {
+                    checkout: status.here.clone(),
                     expected: status.choices.clone(),
                     file: std::mem::take(file),
                     name: std::mem::take(name),

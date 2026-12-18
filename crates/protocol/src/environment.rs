@@ -60,5 +60,5 @@ pub struct ProjectEnvironment {
 pub enum EnvironmentAction {
     Inspect,
     Save { expected: EnvironmentChoices, choices: EnvironmentChoices },
-    Secret { expected: EnvironmentChoices, file: String, name: String, value: SecretValue },
+    Secret { checkout: CheckoutId, expected: EnvironmentChoices, file: String, name: String, value: SecretValue },
 }

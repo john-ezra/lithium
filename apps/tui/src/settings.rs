@@ -587,7 +587,9 @@ impl Settings {
     pub fn key(&mut self, _: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat
-                && (self.asking.is_some() || self.page == Some(Section::Configuration) && key.matches("enter"))
+                && (self.asking.is_some()
+                    || self.page == Some(Section::Configuration) && key.matches("enter")
+                    || self.environment.is_some() && (key.matches("enter") || key.matches("ctrl+s")))
         {
             return None;
         }

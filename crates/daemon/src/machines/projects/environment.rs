@@ -274,7 +274,10 @@ impl Machines {
         match action {
             EnvironmentAction::Inspect => {}
             EnvironmentAction::Save { expected, choices } => self.select_files(&mut view, expected, choices).await?,
-            EnvironmentAction::Secret { expected, file, name, value } => {
+            EnvironmentAction::Secret { checkout, expected, file, name, value } => {
+                if checkout != view.here.id() {
+                    return Err(CHANGED.into());
+                }
                 self.set_secret(&mut view, expected, &file, &name, &value.0, None).await?;
             }
         }

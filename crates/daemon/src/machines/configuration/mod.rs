@@ -69,6 +69,13 @@ enum Saved {
 impl Machines {
     pub(super) async fn remote_configuration(&self, name: &str, request: &Request) -> Result<MachinesAnswer, String> {
         let (key, addresses) = self.settings_target(name)?;
+        // A local alias can be assigned to another member while the entry dialog is open.
+        if let Request::Environment { project, action } = request
+            && let lithium_protocol::environment::EnvironmentAction::Secret { checkout, .. } = &**action
+            && (checkout.member != key.member_id() || checkout.project != *project)
+        {
+            return Err("The checkout changed. Reopen its project environment.".into());
+        }
         match self.ask(&key, addresses, request).await {
             Ok(Answer::Environment { result }) => result.map(|status| MachinesAnswer::Environment { status }),
             Ok(Answer::Configuration { result }) => result.map(|status| MachinesAnswer::Configuration { status }),

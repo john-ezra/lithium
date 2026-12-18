@@ -218,6 +218,23 @@ impl Environment {
         }
     }
 
+    fn include(&mut self, path: String) {
+        let Some(status) = &self.status else { return };
+        if !status.grouped {
+            self.choices.local.insert(path);
+            return;
+        }
+        if self.choices.shared.participants.is_empty()
+            && status.checkouts.iter().any(|at| at.available && at.id == status.here)
+        {
+            self.choices.shared.participants.insert(status.here.clone());
+        }
+        if self.choices.shared.participants.contains(&status.here) {
+            self.choices.local.remove(&path);
+        }
+        self.choices.shared.files.insert(path);
+    }
+
     fn edit(&mut self, edit: Edit, cursor: &mut Option<Act>) -> Result<Option<EnvironmentAction>, &'static str> {
         if self.dirty() && matches!(edit, Edit::Checkout | Edit::Secret | Edit::Refresh) {
             return Err("Save the changes first, or press Esc to cancel.");
@@ -241,10 +258,13 @@ impl Environment {
                 }
             }
             Edit::File(i) | Edit::Local(i) => {
-                if let Some(path) = self.paths.get(i) {
+                if let Some(path) = self.paths.get(i).cloned() {
                     let local = matches!(edit, Edit::Local(_)) || !status.grouped;
-                    let files = if local { &mut self.choices.local } else { &mut self.choices.shared.files };
-                    toggle(files, path.clone());
+                    if local {
+                        toggle(&mut self.choices.local, path);
+                    } else if !self.choices.shared.files.remove(&path) {
+                        self.include(path);
+                    }
                 }
             }
             Edit::Add => self.input = Some(Input::Path(String::new())),

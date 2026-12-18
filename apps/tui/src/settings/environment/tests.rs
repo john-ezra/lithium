@@ -57,9 +57,10 @@ fn a_masked_value_goes_only_to_the_checkout_and_sharing_plan_that_were_shown() {
     let (_, MachinesRequest::Environment { machine, project, action }) = machine_requests().pop().unwrap() else {
         panic!()
     };
-    let EnvironmentAction::Secret { expected, file, name, value } = *action else { panic!() };
+    let EnvironmentAction::Secret { checkout, expected, file, name, value } = *action else { panic!() };
     assert_eq!(machine.as_deref(), Some("Studio"));
     assert_eq!(project, status.here.project);
+    assert_eq!(checkout, status.here);
     assert_eq!(expected, status.choices);
     assert!(file == ".env" && name == "COLOR" && value.0 == "cobalt-printed");
 }
