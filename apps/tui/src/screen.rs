@@ -3,6 +3,7 @@
 //! stays in the box.
 
 mod arrange;
+mod confirming;
 mod dialogs;
 mod navigation;
 mod palette;
@@ -172,6 +173,7 @@ pub fn build(
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
     let controls = arrange::Controls::new(app, &clicks);
+    let confirming = confirming::Confirming::new(app, named(), &clicks);
     let message = page.message_box.message.clone();
     let touched = now();
     let screen = Rc::new_cyclic(|this: &Weak<RefCell<Screen>>| {
@@ -193,6 +195,7 @@ pub fn build(
             daemons,
             list,
             controls,
+            confirming,
             panes,
             laid: frame::PaneLayout::default(),
             companions,
@@ -329,7 +332,7 @@ pub fn build(
         move |_, typed: &TerminalInput| {
             let screen = screen.borrow_mut();
             if screen.reachable()
-                && (typed.reply || !screen.controls.active())
+                && (typed.reply || !screen.held())
                 && screen.companions.terminals().get(&typed.number).is_some_and(|page| page.takes(typed))
             {
                 let _ = typed.send(&screen.daemons, screen.on);
@@ -407,7 +410,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
-            if screen.controls.active() {
+            if screen.held() {
                 return;
             }
             match screen.stack().keys() {
@@ -538,6 +541,7 @@ struct Screen {
     daemons: Daemons,
     list: List,
     controls: arrange::Controls,
+    confirming: confirming::Confirming,
     panes: workspace::Layout,
     laid: frame::PaneLayout,
     companions: Companions,
@@ -740,8 +744,8 @@ impl Screen {
         }
         self.touch(app);
         self.panes.clear_refusal();
-        if self.controls.confirming() {
-            self.control_key(app, key);
+        if self.confirming.asks() {
+            self.confirming_key(app, key);
             return true;
         }
         if (self.controls.active() || self.controls.drag.is_some())
@@ -858,6 +862,9 @@ impl Screen {
     /// text, which is the left button's to select. What it gives back is the key a click stands for.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
         self.touch(app);
+        if self.confirming.asks() {
+            return self.confirming_click(event);
+        }
         if self.control_mouse(app, event) {
             return None;
         }
@@ -1369,8 +1376,12 @@ impl Screen {
         }
     }
 
-    /// Whether the feature `instance` names has the keys, with nothing covering it.
+    /// Whether the feature `instance` names has the keys, with nothing covering it. None has while the screen asks a
+    /// question of its own, so that none takes the keyboard back from it: a terminal tells its programs each time.
     fn has_keys(&self, instance: &Instance) -> bool {
+        if self.confirming.asks() {
+            return false;
+        }
         let keys = self.stack().pane();
         match instance {
             Instance::Conversation(conversation) => {
@@ -1589,6 +1600,7 @@ impl Screen {
                 Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
                 Ask::NewHere => self.new_in_project(app),
                 Ask::ConfirmDiscardDraft => self.confirm_discard_draft(app),
+                Ask::Confirm(confirmation) => self.confirm_for(app, from, confirmation),
                 Ask::DiscardDraft => self.discard_draft(app),
                 Ask::Reopen => self.reopen(),
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
@@ -1732,10 +1744,7 @@ impl Screen {
             let Some(screen) = this.upgrade() else { return };
             let mut screen = screen.borrow_mut();
             let of = side.map_or_else(|| screen.page.draft_of(screen.on), DraftOf::Thread);
-            if screen.controls.active()
-                || side.and_then(|id| screen.companions.children().get(&id)).is_some_and(ChildPane::confirming)
-                || screen.paste(cx.app(), of, text)
-            {
+            if screen.held() || screen.paste(cx.app(), of, text) {
                 cx.prevent_default();
                 cx.stop_propagation();
             }
@@ -2449,6 +2458,12 @@ impl Screen {
         self.visited = ended;
     }
 
+    /// Whether the pane's controls or a question of the screen's own has the keys, so that nothing under them is typed
+    /// or pasted into.
+    fn held(&self) -> bool {
+        self.controls.active() || self.confirming.asks()
+    }
+
     fn answering(&self) -> bool {
         self.answers.pending()
             || self.page_conversation().is_some_and(|conversation| conversation.borrow().answering())
@@ -2772,6 +2787,7 @@ impl Screen {
         if self.controls.active() {
             self.draw_controls(app);
         }
+        self.confirming.draw(app);
         self.marks.all(app);
     }
 
@@ -2797,7 +2813,7 @@ impl Screen {
         if page {
             self.draw_page(app);
         }
-        if self.controls.confirming() {
+        if self.confirming.asks() {
             app.blur();
         }
     }

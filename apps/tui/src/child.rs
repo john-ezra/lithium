@@ -8,7 +8,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
-use crate::feature::{Answer, Ask, At, Context, Feature, Keyed, Model};
+use crate::feature::{Answer, Ask, At, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, entry_of};
@@ -47,15 +47,7 @@ pub struct ChildPane {
     tray: Tray,
     pub writing: Textarea,
     side_chat: bool,
-    /// Over the top of the conversation while it asks whether to delete the side chat, as a terminal's pane asks
-    /// whether to close.
-    asking: View,
-    question: Text,
-    deleting: Option<Confirm>,
 }
-
-/// T3 Code's words for it.
-const DELETE: &str = "Delete this side chat? This permanently clears its conversation history.";
 
 /// The most lines a side chat's message box grows to, as the page's does.
 const WRITING_LINES: u16 = 6;
@@ -73,13 +65,9 @@ impl ChildPane {
         let writing = Textarea::new(app).bind("shift+enter", EditorAction::Newline).unbind("alt+enter");
         let tray = Tray::new(app, clicks);
         let writing_box = theme::block(app).padding_y(1).child(&tray.view).child(&writing).visible(false);
-        let question = Text::new(app, DELETE).wrap(WrapMode::Word);
-        let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
-        let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
-        let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys);
-        let view = view.child(&asking).visible(false);
+        let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys).visible(false);
         let room = Room::new(0, 0);
-        let (conversation, side_chat, deleting) = (None, false, None);
+        let (conversation, side_chat) = (None, false);
         Self {
             view,
             id,
@@ -96,34 +84,7 @@ impl ChildPane {
             tray,
             writing,
             side_chat,
-            asking,
-            question,
-            deleting,
         }
-    }
-
-    pub fn ask_to_delete(&mut self, app: &App) {
-        if let Some(conversation) = self.conversation() {
-            conversation.borrow_mut().leave_review();
-        }
-        app.blur();
-        self.deleting = Some(Confirm::new("Keep", "Delete"));
-    }
-
-    /// `None` where nothing asks, and the key is the pane's.
-    pub fn answer(&mut self, key: &KeyEvent) -> Option<bool> {
-        let deletes = self.deleting.as_mut()?.key(key);
-        if deletes.is_some() {
-            self.deleting = None;
-        }
-        if deletes == Some(0) {
-            self.writing.focus();
-        }
-        Some(deletes == Some(1))
-    }
-
-    pub fn confirming(&self) -> bool {
-        self.deleting.is_some()
     }
 
     pub fn is_side_chat(&self) -> bool {
@@ -186,14 +147,7 @@ impl ChildPane {
         self.title.fg(words).set_text(cut_end(app, title, room));
         self.status.fg(words).set_text(status);
         self.said.fg(theme.muted);
-        self.asking.visible(self.deleting.is_some()).bg(theme.warning);
-        self.question.fg(theme::painted(&theme).background);
-        self.keys.fg(theme.muted).set_text(match &self.deleting {
-            Some(choice) => {
-                choice.draw_apart(app, &self.named, usize::from(width), usize::from(height.saturating_sub(2)))
-            }
-            None => self.named.row(app, hints, usize::from(width)),
-        });
+        self.keys.fg(theme.muted).set_text(self.named.row(app, hints, usize::from(width)));
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.keys.height(keys);
         let tray = Tray::rows_wanted(draft);
@@ -222,7 +176,7 @@ impl ChildPane {
                 conversation.borrow().keep_keyboard();
             }
         }
-        if writes && lit && self.deleting.is_none() && !self.writing.is_focused() {
+        if writes && lit && !self.writing.is_focused() {
             self.writing.focus();
         }
         self.tray.fit(app, draft, &self.writing, inside, rows.message, tray);
@@ -251,17 +205,9 @@ impl CompanionPane for ChildPane {
     }
 
     fn focus(&self, _app: &App) {
-        if self.side_chat && self.deleting.is_none() {
+        if self.side_chat {
             self.writing.focus();
         }
-    }
-
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
-        let Some(deletes) = ChildPane::answer(self, key) else { return false };
-        if deletes {
-            self.delete(around);
-        }
-        true
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
@@ -347,7 +293,7 @@ impl CompanionPane for ChildPane {
 impl Feature for ChildPane {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
-            Command::Review if !self.side_chat || self.confirming() => false,
+            Command::Review if !self.side_chat => false,
             Command::Image => self.side_chat && self.writing.is_focused(),
             Command::OpenImage => {
                 self.side_chat && self.writing_box.is_visible() && Tray::has_images(&self.draft(model))
@@ -383,10 +329,14 @@ impl Feature for ChildPane {
                 let draft = self.draft(&cx.model());
                 self.tray.enlarge(app, &draft, None, cx);
             }
-            // As T3 Code's side chat pane asks before it deletes one. One never used has nothing to lose, and closing its
-            // pane deletes it.
+            // As T3 Code's side chat pane asks before it deletes one, in its words. One never used has nothing to lose,
+            // and closing its pane deletes it.
             Command::DeleteSideChat if self.unused(&cx.model()) => cx.close(),
-            Command::DeleteSideChat => self.ask_to_delete(app),
+            Command::DeleteSideChat => cx.confirm(Confirmation {
+                question: "Delete this side chat?".to_owned(),
+                says: "This permanently clears its conversation history.",
+                choice: Confirm::new("Keep", "Delete"),
+            }),
             // As T3 Code's "Add to chat": the side chat goes on the thread's message box as a reference to read, after
             // what is typed, and once only.
             Command::AddToChat => {
@@ -405,6 +355,10 @@ impl Feature for ChildPane {
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let Some(conversation) = self.conversation().cloned() else { return false };
         conversation.borrow_mut().refresh(app, &mut At::new(cx, self.id.machine)) | self.tray.misfitted(app)
+    }
+
+    fn confirmed(&mut self, _app: &App, cx: &mut dyn Context) {
+        self.delete(cx);
     }
 
     /// What the pane hears its conversation asked: the pane's own deletion closes it, so is heard by none.

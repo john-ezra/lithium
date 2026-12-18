@@ -9,7 +9,7 @@ use crate::keys::{Hint, key_named};
 use crate::keys_line::{self, KeysLine, Line};
 use crate::theme::{mixed, painted};
 use opentui::input::{KeyEvent, KeyEventKind};
-use opentui::prelude::{App, Color, Style, Theme};
+use opentui::prelude::{App, Style, Theme};
 use opentui::style::Span;
 use std::cell::Cell;
 use std::ops::Range;
@@ -35,40 +35,32 @@ pub struct Confirm {
     visible: Cell<bool>,
 }
 
-/// The colors of buttons on one ground.
-#[derive(Clone, Copy)]
-pub struct Fills {
+/// The colors of buttons, the one Enter takes filled as the page's own button is.
+struct Fills {
     marked: Style,
     other: Style,
 }
 
 impl Fills {
-    /// `text` reads on `ground`, and `lit` fills the button Enter takes.
-    pub fn on(ground: Color, text: Color, lit: Color) -> Self {
-        Self { marked: Style::new().fg(ground).bg(lit), other: Style::new().fg(text).bg(mixed(ground, text, FILL)) }
-    }
-
-    /// On the page and its panels, where the button Enter takes is filled as the page's own button is.
-    pub fn of(theme: &Theme) -> Self {
-        Self::on(painted(theme).background, theme.foreground, theme.accent)
+    fn of(theme: &Theme) -> Self {
+        let (ground, text) = (painted(theme).background, theme.foreground);
+        Self {
+            marked: Style::new().fg(ground).bg(theme.accent),
+            other: Style::new().fg(text).bg(mixed(ground, text, FILL)),
+        }
     }
 }
 
 /// Buttons side by side, or the clear row between two such rows.
 #[derive(Default)]
-pub struct Row {
-    pub spans: Vec<Span<'static>>,
-    pub columns: usize,
+struct Row {
+    spans: Vec<Span<'static>>,
+    columns: usize,
     keys: Vec<(Range<usize>, KeyEvent)>,
 }
 
 impl Row {
-    /// The key a click on `column` of the row presses.
-    pub fn pressed(&self, column: usize) -> Option<KeyEvent> {
-        self.keys.iter().find(|(columns, _)| columns.contains(&column)).map(|(_, key)| *key)
-    }
-
-    pub fn clicks(&self) -> impl Iterator<Item = (Range<usize>, Click)> + '_ {
+    fn clicks(&self) -> impl Iterator<Item = (Range<usize>, Click)> + '_ {
         self.keys.iter().map(|(columns, key)| (columns.clone(), Click::Key(*key)))
     }
 }
@@ -110,7 +102,8 @@ impl Confirm {
 
     /// Each row starts `lead` columns in and ends within `width`, wherever a button alone does. A clear row parts
     /// two rows, whose fills would otherwise run together.
-    pub fn buttons(&self, app: &App, fills: &Fills, lead: usize, width: usize) -> Vec<Row> {
+    fn buttons(&self, app: &App, lead: usize, width: usize) -> Vec<Row> {
+        let fills = Fills::of(&app.theme());
         let mut rows: Vec<Row> = vec![Row::default()];
         for (index, label) in self.labels().iter().enumerate() {
             let button = format!("{:PADDING$}{label}{:PADDING$}", "", "");
@@ -129,15 +122,10 @@ impl Confirm {
         rows
     }
 
-    /// Every button on one row, however wide.
-    pub fn row(&self, app: &App, fills: &Fills) -> Row {
-        self.buttons(app, fills, 0, usize::MAX).pop().expect("a confirmation has choices")
-    }
-
     /// The rows above the keys that work the buttons: the buttons and a clear row under them, and a clear row over
     /// them where they are `apart`.
     fn above_keys(&self, app: &App, width: usize, apart: bool) -> Vec<Row> {
-        let buttons = self.buttons(app, &Fills::of(&app.theme()), MARGIN, width.saturating_sub(MARGIN));
+        let buttons = self.buttons(app, MARGIN, width.saturating_sub(MARGIN));
         apart.then(Row::default).into_iter().chain(buttons).chain([Row::default()]).collect()
     }
 

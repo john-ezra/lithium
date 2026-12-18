@@ -1,11 +1,8 @@
 //! Temporary controls for the focused pane. A layout change never reopens a
 //! running terminal or a conversation. Undo only restores geometry.
 use super::*;
-use crate::confirm::{self, Confirm, Fills};
-use crate::keys_line;
 use crate::panes::Divider;
 use opentui::input::KeyCode;
-use opentui::style::Span;
 use std::time::Instant;
 use workspace::Adjustment;
 
@@ -43,12 +40,6 @@ enum Mode {
         mark: usize,
     },
     Resize,
-    Confirm(Confirm, Decision),
-}
-
-enum Decision {
-    Replace(Companion, Companion),
-    Quit(Option<AnyWidget>),
 }
 
 pub(super) struct Controls {
@@ -56,8 +47,6 @@ pub(super) struct Controls {
     mode: Mode,
     visible: Vec<Action>,
     area: Area,
-    /// A confirmation's rows of buttons, and how many lines are above them.
-    choices: (u16, Vec<confirm::Row>),
     pub(super) drag: Option<Divider>,
     click: Option<(Instant, (u16, u16))>,
 }
@@ -66,19 +55,7 @@ impl Controls {
     pub(super) fn new(app: &App, clicks: &Clicks) -> Self {
         let popup = dialog::AnchoredPopup::new(app, clicks);
         app.root().add(&popup.view);
-        Self {
-            popup,
-            mode: Mode::Off,
-            visible: Vec::new(),
-            area: Area::default(),
-            choices: (0, Vec::new()),
-            drag: None,
-            click: None,
-        }
-    }
-
-    pub(super) fn confirming(&self) -> bool {
-        matches!(self.mode, Mode::Confirm(..))
+        Self { popup, mode: Mode::Off, visible: Vec::new(), area: Area::default(), drag: None, click: None }
     }
 
     pub(super) fn active(&self) -> bool {
@@ -100,34 +77,14 @@ impl Controls {
     fn draw(&mut self, app: &App, anchor: Area) {
         let theme = app.theme();
         let (width, height) = app.size();
-        let confirming = self.confirming();
-        let shade = if confirming { crate::theme::SCRIM_ALPHA } else { 0 };
-        self.popup.view.bg(theme.background.with_alpha(shade));
         let panel = &self.popup.panel;
         panel.clear().padding_y(0).bg(theme.surface);
         self.visible.clear();
-        self.choices = (0, Vec::new());
         let mut lines = Vec::new();
         let mut selected = None;
         match &mut self.mode {
             Mode::Off => return,
             Mode::Resize => lines.push("Resize   ← ↑ ↓ →   shift ×5   enter done   esc cancel".to_owned()),
-            Mode::Confirm(choice, decision) => {
-                let title = match decision {
-                    Decision::Replace(old, _) => {
-                        format!("End {} and discard its history?", name(Pane::Companion(*old)))
-                    }
-                    Decision::Quit(_) => "Discard all unsent work and quit?".to_owned(),
-                };
-                let room = usize::from(width.min(WIDEST)).saturating_sub(SIDES);
-                lines.extend(crate::fit::wrapped(app, &title, room));
-                lines.push(String::new());
-                let buttons = choice.buttons(app, &Fills::of(&theme), 0, room);
-                self.choices = (lines.len() as u16, buttons);
-                lines.extend(self.choices.1.iter().map(|row| keys_line::plain(&row.spans)));
-                lines.push(String::new());
-                lines.push(keys_line::naming(&confirm::KEYS.iter().collect::<Vec<_>>(), "").0);
-            }
             Mode::List { title, rows, filter, mark } => {
                 lines.push(if filter.is_empty() {
                     format!("{title}   ·   type to filter")
@@ -153,31 +110,16 @@ impl Controls {
         let widest = lines.iter().map(|l| crate::fit::columns(app, l) + SIDES).max().unwrap_or(0);
         let w = width.min(widest.clamp(32, usize::from(WIDEST)) as u16);
         let h = height.min(lines.len() as u16);
-        let (above, buttons) = &self.choices;
-        if let Mode::Confirm(choice, _) = &self.mode {
-            choice.visible(
-                h >= above + buttons.len() as u16 && buttons.iter().all(|row| row.columns + SIDES <= usize::from(w)),
-            );
-        }
-        let (x, y) = if confirming {
-            ((width - w) / 2, (height - h) / 3)
-        } else {
-            (anchor.x.min(width - w), anchor.y.min(height - h))
-        };
+        let (x, y) = (anchor.x.min(width - w), anchor.y.min(height - h));
         self.area = Area { x, y, width: w, height: h };
         for (index, line) in lines.iter().take(usize::from(h)).enumerate() {
-            let highlighted = selected == Some(index);
-            let (bg, fg) = if highlighted {
-                (theme.highlight_bg, theme.highlight_fg)
-            } else {
-                let muted = if confirming { index + 1 == lines.len() } else { index == 0 };
-                (theme.surface, if muted { theme.muted } else { theme.foreground })
+            let (bg, fg) = match (selected == Some(index), index) {
+                (true, _) => (theme.highlight_bg, theme.highlight_fg),
+                (false, 0) => (theme.surface, theme.muted),
+                (false, _) => (theme.surface, theme.foreground),
             };
             let drawn = Text::new(app, "").height(1).width(w).bg(bg).fg(fg).wrap(WrapMode::None);
-            match index.checked_sub(usize::from(*above)).and_then(|row| buttons.get(row)) {
-                Some(row) => drawn.set_text(Vec::from_iter([Span::from("  ")].into_iter().chain(row.spans.clone()))),
-                None => drawn.set_text(cut_end(app, &format!("  {line}"), usize::from(w))),
-            };
+            drawn.set_text(cut_end(app, &format!("  {line}"), usize::from(w)));
             panel.add(&drawn);
         }
         self.popup.place(x, y, w, h);
@@ -186,7 +128,7 @@ impl Controls {
     }
 }
 
-fn name(pane: Pane) -> String {
+pub(super) fn name(pane: Pane) -> String {
     match pane {
         Pane::Thread => "Conversation".into(),
         Pane::Companion(companion) => match companion {
@@ -327,10 +269,7 @@ impl Screen {
                     vec![("Keep running".into(), Keep(old, new)), ("End terminal…".into(), End(old, new))],
                 );
             }
-            End(old, new) => {
-                self.controls.mode = Mode::Confirm(Confirm::new("Cancel", "End terminal"), Decision::Replace(old, new));
-                self.draw_controls(app);
-            }
+            End(old, new) => self.confirm_replace(app, old, new),
             Replace(old, new) | Keep(old, new) => self.replace_view(app, old, new, false),
             Hide(old) => self.close_companion(app, old),
             Arrange(change) => self.arrange_panes(app, change),
@@ -343,44 +282,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn confirm_quit(&mut self, app: &App) {
-        if self.controls.drag.is_some() {
-            self.cancel_drag(app);
-        }
-        self.controls.mode =
-            Mode::Confirm(Confirm::new("Keep working", "Discard and quit"), Decision::Quit(app.focused()));
-        self.draw_controls(app);
-    }
-
     pub(super) fn control_key(&mut self, app: &App, key: &KeyEvent) {
-        if let Mode::Confirm(choice, decision) = &mut self.controls.mode {
-            let Some(answer) = choice.key(key) else {
-                self.draw_controls(app);
-                return;
-            };
-            match decision {
-                Decision::Quit(_) if answer != 0 => app.quit(),
-                Decision::Quit(focused) => {
-                    let focused = focused.take();
-                    self.controls.dismiss();
-                    if let Some(focused) = focused {
-                        app.focus(&focused);
-                    } else if !self.stack().covered() {
-                        self.give_keys(app);
-                    }
-                }
-                Decision::Replace(old, new) => {
-                    let (old, new) = (*old, *new);
-                    self.controls.dismiss();
-                    self.give_keys(app);
-                    if answer != 0 {
-                        self.replace_view(app, old, new, true);
-                    }
-                }
-            }
-            return;
-        }
-
         if key.matches("escape")
             || self.pressed(key, |cmd| (cmd == Command::PaneMenu).then_some(true))
                 == KeyResolution::Runs(Command::PaneMenu)
@@ -417,7 +319,6 @@ impl Screen {
                     self.marks.page(app);
                 }
             }
-            Mode::Confirm(..) => unreachable!(),
             Mode::List { rows, filter, mark, .. } => {
                 let query = filter.to_lowercase();
                 let mut found = rows.iter().filter(|(s, _)| s.to_lowercase().contains(&query));
@@ -460,23 +361,7 @@ impl Screen {
         if self.controls.active() {
             let area = self.controls.area;
             let inside = (area.x..area.x + area.width).contains(&event.x);
-            if let Mode::Confirm(..) = &self.controls.mode {
-                let (above, buttons) = &self.controls.choices;
-                let row = event.y.checked_sub(area.y + above).and_then(|row| buttons.get(usize::from(row)));
-                // The two columns before a row of buttons.
-                let column = event.x.checked_sub(area.x + 2).map(usize::from);
-                let clicked = row.zip(column).filter(|_| inside).and_then(|(row, column)| row.pressed(column));
-                // A click anywhere else backs out.
-                let key = clicked.or_else(|| keys::key_named("escape")).unwrap();
-                let press = (MouseButton::Left, Some(Click::Key(key)), (event.x, event.y));
-                match event.kind {
-                    MouseEventKind::Down(MouseButton::Left) => self.pressed = Some(press),
-                    MouseEventKind::Up(MouseButton::Left) if self.pressed.take() == Some(press) => {
-                        self.control_key(app, &key)
-                    }
-                    _ => {}
-                }
-            } else if event.kind == MouseEventKind::Up(MouseButton::Left) {
+            if event.kind == MouseEventKind::Up(MouseButton::Left) {
                 let row = event.y.checked_sub(area.y + 1).map(usize::from);
                 if inside && let Some(action) = row.and_then(|i| self.controls.visible.get(i)).copied() {
                     self.pane_action(app, action);

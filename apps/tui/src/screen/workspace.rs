@@ -79,17 +79,6 @@ impl Layout {
 impl Screen {
     /// The pane is drawn again only where the key changed it, since a running terminal leaves its keys to its emulator.
     pub(super) fn pane_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
-        let (answered, _) = self.lend_panes(app, |companions, around| {
-            companions.lend(companion, around, |pane, around| pane.answer(app, key, around))
-        });
-        match answered {
-            None => return false,
-            Some(true) => {
-                self.marks.pane(app, companion);
-                return true;
-            }
-            Some(false) => {}
-        }
         let Some(pane) = self.companions.get(companion) else { return false };
         let reaches = Reaches::of(pane);
         let pressed = self.pressed(key, |command| reaches.pane(command).then(|| self.works(app, command)));
@@ -245,9 +234,11 @@ impl Screen {
         !companions.is_empty()
     }
 
+    /// A question of the screen's own goes unanswered with the arrangement it was asked over, whatever it asked.
     pub(super) fn reset_arrangement(&mut self) {
         self.panes.undo = None;
         self.controls.reset();
+        self.confirming.withdraw();
     }
 
     fn step_pane(&mut self, app: &App, back: bool) {

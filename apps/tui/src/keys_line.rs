@@ -49,11 +49,6 @@ impl Line {
         Self { clicks }
     }
 
-    pub fn with(mut self, clicks: impl IntoIterator<Item = (Range<usize>, Click)>) -> Self {
-        self.clicks.extend(clicks);
-        self
-    }
-
     pub fn naming(app: &App, from: usize, hints: &[&Hint], wide: usize) -> Self {
         let named: Vec<(String, Option<KeyEvent>)> =
             hints.iter().map(|hint| (hint.to_string(), hint.pressed())).collect();

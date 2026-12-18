@@ -9,6 +9,7 @@
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
+use crate::confirm::Confirm;
 use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
@@ -98,6 +99,9 @@ pub trait Feature {
 
     /// An answer to what the feature asked under `ticket`, of the daemon on `machine`.
     fn heard(&mut self, _app: &App, _ticket: Ticket, _machine: Machine, _answer: Answer, _cx: &mut dyn Context) {}
+
+    /// The user chose to go on with what the feature asked them to confirm.
+    fn confirmed(&mut self, _app: &App, _cx: &mut dyn Context) {}
 
     /// Asked of every feature there is, whether or not it shows, each time the screen draws, so that it draws again what
     /// moved of what it draws from, however it moved and whatever else did. Nothing tells a feature what changed, and
@@ -418,6 +422,14 @@ impl Keyed {
     }
 }
 
+/// What a feature asks the user before it does what cannot be taken back.
+pub struct Confirmation {
+    pub question: String,
+    /// What going on costs, under the question.
+    pub says: &'static str,
+    pub choice: Confirm,
+}
+
 /// What a feature wants of the shell, carried out in the order asked once the feature has returned.
 pub enum Ask {
     Directive {
@@ -491,6 +503,9 @@ pub enum Ask {
     NewHere,
     ConfirmDiscardDraft,
     DiscardDraft,
+    /// Asked in a dialog box over everything, as T3 Code asks in its confirm dialog. [`Feature::confirmed`] hears of it
+    /// where the user goes on, and nothing does where they back out.
+    Confirm(Confirmation),
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),
@@ -567,6 +582,10 @@ pub trait Context {
         let ticket = self.model().daemons.remove_project(project)?;
         self.queue(Ask::Hear(ticket, Some(project.machine)));
         Some(ticket)
+    }
+
+    fn confirm(&mut self, confirmation: Confirmation) {
+        self.queue(Ask::Confirm(confirmation));
     }
 
     fn close(&mut self) {

@@ -31,7 +31,7 @@ impl Screen {
             Some(DialogKind::Settings) => !self.dialogs.borrow().settings.shows_updates(),
             dialog => dialog.is_some(),
         };
-        if !covered && !self.list.asks_the_user() && !self.answering() && !self.controls.confirming() {
+        if !covered && !self.list.asks_the_user() && !self.answering() && !self.confirming.asks() {
             self.reopening = Reopening::Looking;
             let _ = app.proxy().send(Wanted);
         }

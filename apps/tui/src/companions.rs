@@ -51,11 +51,6 @@ pub trait CompanionPane: Feature {
     /// Once it has the keys, the keyboard having been taken from whatever had it.
     fn focus(&self, _app: &App) {}
 
-    /// A question the pane asks takes its keys before any command does: whether one took the key.
-    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &mut PaneSurroundings) -> bool {
-        false
-    }
-
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed;
 
     fn point(&mut self, _app: &App, _row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {

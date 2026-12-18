@@ -4,8 +4,8 @@
 
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::confirm::{self, Confirm, Fills};
-use crate::feature::{Answer, Context, Feature, Keyed, Model};
+use crate::confirm::Confirm;
+use crate::feature::{Answer, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
@@ -100,9 +100,6 @@ const FOCUS_REPORTS: [&[u8]; 2] = [b"\x1b[I", b"\x1b[O"];
 
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
-/// Between the bar's buttons and the keys named after them.
-const AFTER_BUTTONS: &str = "  ";
-
 pub struct TerminalPage {
     pub view: View,
     number: TerminalNumber,
@@ -112,10 +109,6 @@ pub struct TerminalPage {
     named: NamedKeys,
     area: View,
     said: Text,
-    /// Over the top of the terminal while the bar asks whether to close, as a pull request pane puts its question on a
-    /// row of its own, since the bar cannot hold the question and its keys at a pane's least width.
-    asking: View,
-    question: Text,
     room: Room,
     proxy: AppProxy,
     shown: Option<TerminalSession>,
@@ -132,8 +125,6 @@ struct TerminalSession {
     emulator: Option<TerminalView>,
     stage: Stage,
     room: TerminalSize,
-    /// Some while the bar asks whether to close.
-    closing: Option<Confirm>,
 }
 
 impl TerminalSession {
@@ -186,12 +177,8 @@ impl TerminalPage {
         let bar =
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
-        let question = Text::new(app, "").wrap(WrapMode::Word);
-        // Below the bar.
-        let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
-        let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
         let area = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&area).child(&asking).visible(false);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&area).visible(false);
         Self {
             view,
             number,
@@ -201,8 +188,6 @@ impl TerminalPage {
             named,
             area,
             said,
-            asking,
-            question,
             proxy: app.proxy(),
             shown: None,
             room: Room::new(0, 0),
@@ -249,8 +234,7 @@ impl TerminalPage {
             Some(_) => Stage::Opening(PendingInput::default()),
             None => Stage::Failed(OPENING_DROPPED.to_owned()),
         };
-        self.shown =
-            Some(TerminalSession { thread, following, terminal: None, emulator: None, stage, room, closing: None });
+        self.shown = Some(TerminalSession { thread, following, terminal: None, emulator: None, stage, room });
         self.area.clear();
         self.area.add(&self.said);
     }
@@ -272,25 +256,6 @@ impl TerminalPage {
 
     pub fn may_run(&self) -> bool {
         self.shown.as_ref().is_some_and(TerminalSession::may_run)
-    }
-
-    pub fn ask_to_close(&mut self, app: &App) {
-        let Some(shown) = self.shown.as_mut().filter(|shown| shown.may_run()) else { return };
-        app.blur();
-        shown.closing = Some(Confirm::new("Keep", "End"));
-    }
-
-    /// `None` where nothing asks, and the key is the terminal's.
-    pub fn answer(&mut self, key: &KeyEvent) -> Option<bool> {
-        let shown = self.shown.as_mut()?;
-        let closes = shown.closing.as_mut()?.key(key);
-        if closes.is_some() {
-            shown.closing = None;
-        }
-        if closes == Some(0) {
-            self.focus();
-        }
-        Some(closes == Some(1))
     }
 
     /// Call only once the daemon on `on` has said that `thread` is the thread it holds. Follows the terminal it named
@@ -315,7 +280,6 @@ impl TerminalPage {
 
     fn disconnected(&mut self) {
         let Some(shown) = &mut self.shown else { return };
-        shown.closing = None;
         if matches!(shown.stage, Stage::Opening(_)) {
             shown.stage = Stage::Failed(OPENING_DROPPED.to_owned());
         }
@@ -330,9 +294,6 @@ impl TerminalPage {
 
     /// Once the terminal runs, a paste goes to the emulator instead.
     pub fn paste(&mut self, text: &str) {
-        if self.shown.as_ref().is_some_and(|s| s.closing.is_some()) {
-            return;
-        }
         if let Some(TerminalSession { stage: Stage::Opening(held), .. }) = &mut self.shown {
             held.keep(Typing::Paste(text.to_owned()), text.chars().count());
         }
@@ -341,9 +302,7 @@ impl TerminalPage {
     pub fn takes(&self, typed: &TerminalInput) -> bool {
         let running = |shown: &TerminalSession| matches!(shown.stage, Stage::Running | Stage::Following);
         let own = typed.number == self.number;
-        own && self.shown.as_ref().is_some_and(|shown| {
-            shown.thread == typed.thread && running(shown) && (typed.reply || shown.closing.is_none())
-        })
+        own && self.shown.as_ref().is_some_and(|shown| shown.thread == typed.thread && running(shown))
     }
 
     pub fn resized(&mut self) -> Option<TerminalSize> {
@@ -402,7 +361,6 @@ impl TerminalPage {
             TerminalResponse::Ended => {
                 let unseen = matches!(shown.stage, Stage::Following);
                 shown.stage = Stage::Ended { unseen };
-                shown.closing = None;
                 // So keys go to the app, ctrl+c among them, and none to a shell that is gone.
                 if let Some(emulator) = &shown.emulator {
                     emulator.focusable(false);
@@ -410,7 +368,6 @@ impl TerminalPage {
             }
             TerminalResponse::Failed(reason) => {
                 shown.stage = Stage::Failed(reason);
-                shown.closing = None;
                 shown.emulator = None;
                 self.area.clear();
                 self.area.add(&self.said);
@@ -442,9 +399,6 @@ impl TerminalPage {
 
     /// Focusing what has focus already tells the programs nothing.
     pub fn focus(&self) {
-        if self.shown.as_ref().is_some_and(|s| s.closing.is_some()) {
-            return;
-        }
         if let Some(emulator) = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref()) {
             emulator.focus();
         }
@@ -468,7 +422,6 @@ impl TerminalPage {
         let theme = app.theme();
         // `None` while its pane waits for room or for the daemon to open it.
         let shown = self.shown.as_ref();
-        let closing = shown.is_some_and(|shown| shown.closing.is_some());
         let asking = thread.state() == ThreadState::Asking && down.is_none();
         let word = match (shown.map(|shown| &shown.stage), down) {
             (_, Some(down)) => down.to_owned(),
@@ -499,50 +452,30 @@ impl TerminalPage {
         let width = usize::from(self.room.width());
         // The 4 is the bar's margins and a gap.
         let plain = Some(named(true)).filter(|parts| columns(app, &said(parts)) + columns(app, &name) + 4 <= width);
-        let (background, foreground) = match (asking || closing, lit) {
+        let (background, foreground) = match (asking, lit) {
             (true, _) => (theme.warning, crate::theme::painted(&theme).background),
             (false, true) => (theme.highlight_bg, theme.highlight_fg),
             (false, false) => (theme.surface, theme.muted),
         };
-        let choice = shown.and_then(|shown| shown.closing.as_ref());
-        let buttons = choice.map(|choice| choice.row(app, &Fills::on(background, foreground, foreground)));
-        let parts = match &buttons {
-            Some(_) => confirm::KEYS.iter().map(|hint| (hint.to_string(), None)).collect(),
-            None => plain.unwrap_or_else(|| named(false)),
-        };
+        let parts = plain.unwrap_or_else(|| named(false));
         let said = said(&parts);
         let (mut keys, mut at) = (Vec::new(), 0);
         for (part, key) in &parts {
             keys.extend(key.filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
             at += part.len() + " · ".len();
         }
-        let before = buttons.as_ref().map_or(0, |row| row.columns + AFTER_BUTTONS.len());
         // The bar's margins.
-        let status = cut_end(app, &said, width.saturating_sub(2 + before));
-        let wide = before + columns(app, &status);
+        let status = cut_end(app, &said, width.saturating_sub(2));
+        let wide = columns(app, &status);
         let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.and_then(|key| key_named(key))));
-        let line = match (choice, &buttons) {
-            (Some(choice), Some(row)) => {
-                choice.visible(row.columns + 2 <= width);
-                Line::naming(app, before, &confirm::KEYS.iter().collect::<Vec<_>>(), wide).with(row.clicks())
-            }
-            _ => Line::of(app, 0, pressed, wide),
-        };
-        self.named.show(vec![line]);
+        self.named.show(vec![Line::of(app, 0, pressed, wide)]);
         // Keys are not lit on the warning's fill, where only one color reads.
-        let (quiet, lit) = match asking || closing {
+        let (quiet, lit) = match asking {
             true => (foreground, vec![Span::from(status.clone())]),
             false => (theme.muted, keys_line::lit_in(&status, &said, &keys, foreground)),
         };
-        let lit: Vec<Span> = match buttons {
-            Some(row) => row.spans.into_iter().chain([Span::from(AFTER_BUTTONS)]).chain(lit).collect(),
-            None => lit,
-        };
         let room = width.saturating_sub(4 + wide);
         let folder = one_line(app, folder);
-        let question = format!("Close {name}? This stops what runs in it and clears its history.");
-        self.asking.visible(closing).bg(background);
-        self.question.fg(foreground).set_text(question);
         // `2..`: a column of the folder and the ellipsis that marks the cut.
         let title = match room.checked_sub(columns(app, &name) + columns(app, " · ")) {
             Some(left @ 2..) => format!("{name} · {}", cut_start(app, &folder, left)),
@@ -627,15 +560,6 @@ impl CompanionPane for TerminalPage {
         TerminalPage::focus(self);
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
-        let Some(closes) = TerminalPage::answer(self, key) else { return false };
-        let close = self.at(around.model().on()).filter(|_| closes);
-        if close.is_some_and(|close| around.daemons().close_terminal(close).is_ok()) {
-            around.close();
-        }
-        true
-    }
-
     /// The terminal's escape is its shell's.
     fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> Keyed {
         Keyed::of(TerminalPage::key(self, key))
@@ -693,7 +617,7 @@ impl Feature for TerminalPage {
         }
     }
 
-    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
+    fn run(&mut self, _app: &App, command: Command, cx: &mut dyn Context) {
         match command {
             Command::TerminalClose => {
                 let model = cx.model();
@@ -706,11 +630,23 @@ impl Feature for TerminalPage {
                     }
                     cx.close();
                 } else if reachable {
-                    self.ask_to_close(app);
+                    cx.confirm(Confirmation {
+                        question: format!("Close {}?", self.name()),
+                        says: "This stops what runs in it and clears its history.",
+                        choice: Confirm::new("Keep", "End"),
+                    });
                 }
             }
             Command::TerminalScroll(scroll) => self.scroll(scroll),
             _ => {}
+        }
+    }
+
+    /// Its pane closes once the daemon is told, which it cannot be while the link is down.
+    fn confirmed(&mut self, _app: &App, cx: &mut dyn Context) {
+        let close = self.at(cx.model().on());
+        if close.is_some_and(|close| cx.daemons().close_terminal(close).is_ok()) {
+            cx.close();
         }
     }
 
