@@ -93,6 +93,7 @@ const TOOLS: &[Tool] = &[
 const LINEAR_TOOLS: &[Tool] = &[
     issues::LIST,
     issues::READ,
+    issues::CHOICES,
     issues::PROJECTS,
     issues::planning::STATUSES,
     issues::planning::READ_PROJECT,

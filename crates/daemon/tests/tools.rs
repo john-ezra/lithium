@@ -1443,7 +1443,7 @@ fn linear_answer(body: &Value) -> Value {
             };
             json!({"issues": {"nodes": [issue], "pageInfo": {"hasNextPage": false, "endCursor": null}}})
         }
-        "Issue" | "IssueComment" => {
+        "Issue" | "IssueComment" | "IssueId" => {
             let identifier = variables["id"].as_str().unwrap();
             let (team, number) = identifier.split_once('-').unwrap();
             let mut issue = linear_issue(team, number.parse().unwrap(), "2026-11-03T00:00:00.000Z");
@@ -1486,12 +1486,22 @@ fn linear_answer(body: &Value) -> Value {
         }
         "InitiativeLink" => json!({"initiativeToProjectCreate":{"success":true}}),
         "InitiativeUnlink" => json!({"initiativeToProjectDelete":{"success":true}}),
-        "Team" => json!({
-            "teams": {"nodes": [{"id": format!("team-{}", variables["key"].as_str().unwrap().to_lowercase()),
-                "key": variables["key"], "name": "A team", "states": {"nodes": []},
-                "labels": {"nodes": [{"id": "label-bug", "name": "Bug"}]}, "members": {"nodes": []}}]},
-            "issueLabels": {"nodes": []},
-        }),
+        "Team" => {
+            let more = variables["membersAfter"].is_null();
+            let members = if more {
+                json!([{"id":"user-1","displayName":"ada"}])
+            } else {
+                json!([{"id":"user-2","displayName":"sam"}])
+            };
+            json!({
+                "teams": {"nodes": [{"id": format!("team-{}", variables["key"].as_str().unwrap().to_lowercase()),
+                    "key": variables["key"], "name": "A team",
+                    "states": {"nodes": [{"id":"state-done","name":"Done","type":"completed"}], "pageInfo":{"hasNextPage":false}},
+                    "labels": {"nodes": [{"id":"label-bug","name":"Bug"}], "pageInfo":{"hasNextPage":false}},
+                    "members": {"nodes": members, "pageInfo":{"hasNextPage":more,"endCursor":"more-members"}}}]},
+                "issueLabels": {"nodes": [{"id":"label-audit","name":"Audit"}], "pageInfo":{"hasNextPage":false}},
+            })
+        }
         "TeamProjects" => {
             let mut nodes = vec![json!({"id":"atlas-id", "name":"Atlas"})];
             if let Some(id) = variables["filter"]["id"]["eq"].as_str() {
@@ -1698,6 +1708,64 @@ async fn planning_tools_keep_team_projects_and_workspace_initiatives_distinct_an
             json!({"id":"link"}),
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exact_workflow_state_combines_with_issue_filters_even_if_the_state_is_closed() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, thread) = sent(&path.0, HOLD).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let teams = vec!["OPS".into(), "ENG".into()];
+    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams }).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let filters = json!({"scope":"ENG", "stateName":"Done", "parentKey":"OPS-1", "linearProjectId":"atlas-id",
+        "priority":"high", "assigneeId":"user-2", "label":"Audit", "query":"timeout"});
+    issue_tool(&mut bridge, "list_issues", filters).await;
+    let requests = asked.lock().unwrap();
+    let sent: Vec<_> = requests
+        .iter()
+        .filter(|(_, b)| b["query"].as_str().unwrap().contains("issues("))
+        .map(|(_, b)| &b["variables"]["filter"])
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let filter = sent[0];
+    assert_eq!(filter["team"]["key"]["eq"], "ENG");
+    assert_eq!(filter["state"], json!({"name":{"eq":"Done"}}));
+    assert_eq!(filter["parent"]["id"]["eq"], "issue-ops-1");
+    assert_eq!(filter["project"]["id"]["eq"], "atlas-id");
+    assert_eq!(filter["priority"]["eq"], 2);
+    assert_eq!(filter["assignee"]["id"]["eq"], "user-2");
+    assert_eq!(filter["labels"]["name"]["eqIgnoreCase"], "Audit");
+    let alternatives = filter["or"].as_array().unwrap();
+    assert!(alternatives.contains(&json!({"title":{"containsIgnoreCase":"timeout"}})));
+    assert!(alternatives.contains(&json!({"description":{"containsIgnoreCase":"timeout"}})));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_label_and_a_member_on_a_later_page_can_be_used_together_in_an_edit() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams: vec!["OPS".into()] }).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let choices = issue_tool(&mut bridge, "list_linear_issue_fields", json!({})).await;
+    let label = choices["labels"].as_array().unwrap().iter().find(|name| **name == "Audit").unwrap();
+    let member = choices["members"].as_array().unwrap().iter().find(|user| user["displayName"] == "sam").unwrap();
+    let edit = json!({"key":"OPS-1","labels":[label],"assignees":[member["id"]]});
+    issue_tool(&mut bridge, "update_issue", edit).await;
+    let requests = asked.lock().unwrap();
+    let (_, update) = requests.iter().find(|(_, b)| b["query"].as_str().unwrap().contains("issueUpdate(")).unwrap();
+    assert_eq!(update["variables"]["input"]["labelIds"], json!(["label-audit"]));
+    assert_eq!(update["variables"]["input"]["assigneeId"], "user-2");
 }
 
 #[tokio::test(flavor = "multi_thread")]
