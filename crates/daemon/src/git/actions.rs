@@ -294,8 +294,12 @@ impl Git {
     }
 
     pub(crate) async fn repository(&self, folder: &Path) -> Option<String> {
+        repository_of(&self.primary_url(folder).await?)
+    }
+
+    pub(super) async fn primary_url(&self, folder: &Path) -> Option<String> {
         let remote = self.primary_remote(folder).await?;
-        repository_of(&self.setting(folder, &format!("remote.{remote}.url")).await?)
+        self.setting(folder, &format!("remote.{remote}.url")).await
     }
 
     pub(crate) async fn default_branch(&self, folder: &Path, remote: &str) -> Option<String> {
@@ -566,7 +570,7 @@ fn numstat(listed: &str) -> Vec<ChangedFile> {
 
 /// As `host/path` in lowercase, without the user, a trailing `.git`, or slashes at either end. An address that is a
 /// path on this machine names none, since one such path names unrelated repositories on two machines.
-fn repository_of(url: &str) -> Option<String> {
+pub(super) fn repository_of(url: &str) -> Option<String> {
     let url = url.trim();
     let (host, path) = match url.split_once("://") {
         Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => return None,

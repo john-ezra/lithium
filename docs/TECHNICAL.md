@@ -663,9 +663,12 @@ Each machine reports its kind and listening addresses to the group. Changing kin
 A project belongs to the group. Its name, defaults and actions, including the [setup command](#a-projects-setup-command), apply across its checkouts. Each checkout is a folder on one machine. Git and the local files determine what is in it. You can share [selected private files](#project-environments) across checkouts. All other files stay where you put them.
 
 - **Add a checkout.** Press Alt+L, then A, and choose the machine and folder. Lithium groups clones by the primary Git remote. Folders without a matching remote stay separate. Add a local project while the hub is offline and you can use it immediately. It registers automatically when the hub returns.
+- **Ask an agent to set up a checkout.** With full access outside plan mode, an agent can use `project_checkout` to find this project's checkouts on a linked worker or a machine set to Both. With a folder, it registers a matching Git checkout or clones into a new or empty folder. It leaves existing changes in place. The folder can be an absolute path or start with `~/` for that machine's home directory. The agent can delegate work using the returned project ID.
 - **Choose a default.** In **Settings > Projects**, choose **Preferred machine** for new threads. It must be set to **Both**. Changing the preference or other shared project settings requires the hub. Existing threads stay on their original machines.
 - **Choose for one thread.** Press Alt+H in a new thread to see eligible checkouts and their branches. If the preferred machine is unavailable, Lithium offers other reachable checkouts. Choosing one leaves the preference unchanged.
 - **Remove a checkout.** In **Settings > Projects**, select the folder and review the confirmation from its machine. Removing the entry also deletes its threads from Lithium. Files on disk and provider sessions stay in place.
+
+For an agent's checkout request, Lithium sends the primary Git remote address without credentials and any chosen path directly to the destination over the encrypted link. The agent receives matching folder paths and project IDs. Git on the destination fetches from the remote using its own settings and sign-in. Use an HTTPS or SSH remote such as `git@example.org:team/project.git`. Local paths and remote helpers cannot identify a project to clone on another machine.
 
 ### How a machine can be reached
 

@@ -53,6 +53,7 @@ pub(super) struct Failure {
 const TOOLS: &[Tool] = &[
     capabilities::TOOL,
     environments::TOOL,
+    environments::CHECKOUT,
     project_environment::ENVIRONMENT,
     project_environment::SECRET,
     delegate::DELEGATE,

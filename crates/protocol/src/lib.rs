@@ -95,7 +95,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 117;
+pub const PROTOCOL_VERSION: u32 = 118;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +222,7 @@ requests! {
         StopSubagent => (),
         Linear => LinearAnswer,
         AddProject => ProjectId,
+        ProjectCheckout => Vec<ProjectFolder>,
         NoProject => ProjectId,
         ProjectFromThread => (),
         EditProject => (),
@@ -571,6 +572,13 @@ pub struct ProjectRepository {
     pub project: ProjectId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+}
+
+/// A matching checkout on the machine asked, with that machine's local id and absolute path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFolder {
+    pub project: ProjectId,
+    pub folder: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

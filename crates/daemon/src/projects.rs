@@ -2,11 +2,12 @@
 //! settings overlay its local record. Detaching from the group restores that record unchanged.
 
 use crate::git::Git;
+use crate::git::checkout::Remote;
 use crate::machines::Standing;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, ListSender};
-use lithium_protocol::request::ProjectChange;
-use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId, ProjectRepository};
+use lithium_protocol::request::{ProjectChange, ProjectCheckout};
+use lithium_protocol::{Defaults, Project, ProjectAction, ProjectFolder, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -229,10 +230,42 @@ impl Projects {
         self.off("adding the project", move |projects| {
             projects.standing.borrow().require_work()?;
             let folder = made_folder(&folder)?;
-            let found = projects.of_folders([folder.as_str()]);
-            found
-                .map(|(found, listed)| (found[0].id, listed))
-                .map_err(|error| format!("the daemon cannot keep the project: {error}"))
+            projects.register(&folder)
+        })
+        .await
+    }
+
+    fn register(&self, folder: &str) -> Result<(ProjectId, u64), String> {
+        self.of_folders([folder])
+            .map(|(found, listed)| (found[0].id, listed))
+            .map_err(|error| format!("the daemon cannot keep the project: {error}"))
+    }
+
+    pub(crate) async fn checkout(
+        self: &Arc<Self>,
+        git: &Git,
+        asked: ProjectCheckout,
+    ) -> Result<(Vec<ProjectFolder>, u64), String> {
+        self.standing.borrow().require_work()?;
+        let remote = Remote::parse(&asked.remote)
+            .filter(|remote| remote.url == asked.remote)
+            .ok_or("This project needs a supported Git remote.")?;
+        let Some(folder) = asked.folder else {
+            let matches = self.repositories(git).await.into_iter().filter_map(|entry| {
+                if entry.repository.as_ref() != Some(&remote.repository) {
+                    return None;
+                }
+                let folder = self.get(entry.project)?.folder;
+                Some(ProjectFolder { project: entry.project, folder })
+            });
+            return Ok((matches.collect(), self.list.count()));
+        };
+        let folder = self.off("opening the folder", move |_| made_folder(&folder)).await?;
+        git.checkout(&folder, &remote).await?;
+        self.off("registering the checkout", move |projects| {
+            projects.standing.borrow().require_work()?;
+            let (project, at) = projects.register(&folder)?;
+            Ok((vec![ProjectFolder { project, folder }], at))
         })
         .await
     }

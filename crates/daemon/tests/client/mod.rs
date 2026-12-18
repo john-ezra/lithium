@@ -87,7 +87,11 @@ pub fn start_daemon_with(path: &SocketPath, agents: Agents, git: Git) {
 }
 
 pub fn start_daemon_listening(path: &SocketPath, agents: Agents, listen: SocketAddr) {
-    let run = Run::start_serving(path, agents, isolated_git(), vec![listen.into()]);
+    start_daemon_listening_with(path, agents, listen, isolated_git());
+}
+
+pub fn start_daemon_listening_with(path: &SocketPath, agents: Agents, listen: SocketAddr, git: Git) {
+    let run = Run::start_serving(path, agents, git, vec![listen.into()]);
     path.1.lock().unwrap().push(run);
 }
 

@@ -10,8 +10,9 @@ use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, MemberId, ModelList, OrganizeAction, Project,
-    ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    ProjectFolder, ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription,
+    Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode,
+    request,
 };
 use std::io;
 use std::sync::Arc;
@@ -268,6 +269,30 @@ pub(crate) async fn read(
     }
 }
 
+pub(crate) async fn project_checkout(
+    daemon: &Daemon,
+    parent: &Thread,
+    machine: &str,
+    folder: Option<String>,
+) -> Result<Vec<ProjectFolder>, Refusal> {
+    let mut far = reach(&daemon.machines, machine).await.map_err(ReachFailure::refusal)?;
+    let project =
+        daemon.project(parent.project()).ok_or_else(|| Refusal::new("target_required", "Choose a project."))?;
+    let Some(remote) = daemon.git().checkout_remote(std::path::Path::new(&project.folder)).await else {
+        return Err(Refusal::new("target_required", "This project needs a Git remote such as HTTPS or SSH."));
+    };
+    let asked = request::ProjectCheckout { remote: remote.url, folder };
+    far.call(asked, None)
+        .await
+        .map_err(|_| {
+            Refusal::new(
+                "orchestration_error",
+                format!("The link to {machine} dropped. Check the project there again."),
+            )
+        })?
+        .map_err(|why| Refusal::new("invalid_request", why.message))
+}
+
 /// A call made again with the same `request` is answered with the task it started.
 pub(crate) async fn delegate(
     daemon: &Arc<Daemon>,
@@ -430,7 +455,8 @@ async fn matching(
         [project] => Ok(project.folder.clone()),
         [] => {
             let message = format!(
-                "No project on {machine} has this repository ({repository}). Pass target.projectId; its projects: {}.",
+                "No project on {machine} has this repository. Use project_checkout with environmentId and folder to \
+                 clone or register it, or pass target.projectId for another project. Its projects: {}.",
                 named(projects)
             );
             Err(Refusal::new("invalid_request", message))
