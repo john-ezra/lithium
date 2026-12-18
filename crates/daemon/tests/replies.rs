@@ -29,7 +29,7 @@ fn kind(asked: &ClientMessage) -> usize {
         M::StopSubagent(_) => 10,
         M::Resume(_) => 11,
         M::Answer(_) => 12,
-        M::PrivateReply(_) => 65,
+        M::PrivateReply(_) => 66,
         M::Delete(_) => 13,
         M::Rewind(_) => 14,
         M::Worktree(_) => 15,
@@ -85,7 +85,7 @@ fn kind(asked: &ClientMessage) -> usize {
     }
 }
 
-const KINDS: usize = 66;
+const KINDS: usize = 67;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
