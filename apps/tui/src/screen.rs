@@ -1015,6 +1015,7 @@ impl Screen {
             }
             details::DetailsAction::Skill(id) => self.open_file(app, id, None),
             details::DetailsAction::PullRequest(id) => self.open_pull_request(app, id),
+            details::DetailsAction::Issue(target) => self.follow(app, (*target).clone(), true, None),
             details::DetailsAction::PreviousAgents => self.run(app, Command::PreviousAgents),
             details::DetailsAction::MoreAgents(group) => {
                 self.cover(app, DialogKind::Agents);

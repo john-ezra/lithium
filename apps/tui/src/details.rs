@@ -1,10 +1,9 @@
 //! It says what the session row says, in the row's words: where it says all of that, the page leaves the row out, and
 //! where it has too few rows for all of it, it leaves all of it to the row, so that nothing is said twice. A click on a
 //! row does what a key does elsewhere: one on a pane's row runs its command, one on a pull request or an agent opens it
-//! beside the thread, as the "New pane" chooser and the agents' view do, one on the previous agents' row opens or
-//! closes them, as their command does, and one on the row that counts the agents left out opens the agents' view on all
-//! of them, since the column has no room to. While the column has the keys, a mark is on one of those rows, and Enter
-//! does what a click on it does.
+//! beside the thread, and one on an issue opens it in the browser. The previous agents' row opens or closes them,
+//! and the row that counts the agents left out opens the agents' view on all of them. While the column has the keys,
+//! a mark is on one of those rows, and Enter does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
 use crate::amounts::dollars;
@@ -13,6 +12,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
+use crate::links;
 use crate::list::{ThreadStanding, standing_word};
 use crate::pull_request::{PullRequestId, line_counts};
 use crate::todos;
@@ -54,10 +54,12 @@ pub struct PaneEntry {
 }
 
 /// What a click on a row does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetailsAction {
     Run(Command),
     PullRequest(PullRequestId),
+    /// A new link can move the marked issue to another row.
+    Issue(Rc<links::Target>),
     Skill(FileId),
     PreviousAgents,
     /// The agents' view, with every agent of the group the column left some out of.
@@ -76,7 +78,7 @@ pub struct Details {
     /// What a click on each row drawn does.
     presses: Rc<RefCell<Vec<Option<DetailsAction>>>>,
     /// What the row the mark is on does. `None` unless the column has the keys.
-    marked: Cell<Option<DetailsAction>>,
+    marked: RefCell<Option<DetailsAction>>,
     spins: Cell<bool>,
 }
 
@@ -91,7 +93,7 @@ const TITLE_ROWS: usize = 2;
 const MODEL_ROWS: usize = 2;
 
 /// More than T3 Code's one, since T3 Code opens the rest by a button, which the column has no key for.
-const PULL_REQUESTS_MOST: usize = 3;
+const LINKS_MOST: usize = 3;
 
 const COMMANDS_MOST: usize = 4;
 
@@ -133,48 +135,44 @@ impl Details {
         let drawn = presses.clone();
         clicks.within(&text, move |rect, _, y| {
             let at = usize::try_from(i64::from(y) - rect.screen_y as i64).ok()?;
-            drawn.borrow().get(at).copied().flatten().map(|_| Click::Row(RowClick { among, at }))
+            matches!(drawn.borrow().get(at), Some(Some(_))).then_some(Click::Row(RowClick { among, at }))
         });
-        Self { view, text, room: room.clone(), among, presses, marked: Cell::new(None), spins: Cell::new(false) }
-    }
-
-    /// What each row drawn does, once for the rows that do the same, in the order drawn.
-    fn pressable(&self) -> Vec<DetailsAction> {
-        let mut pressable: Vec<DetailsAction> = self.presses.borrow().iter().flatten().copied().collect();
-        pressable.dedup();
-        pressable
+        Self { view, text, room: room.clone(), among, presses, marked: RefCell::new(None), spins: Cell::new(false) }
     }
 
     /// Whether a row drawn does something, for the mark to go on.
     pub fn takes_keys(&self) -> bool {
-        !self.pressable().is_empty()
+        self.presses.borrow().iter().any(Option::is_some)
     }
 
     /// On the first row that does something.
     pub fn mark(&self) {
-        self.marked.set(self.pressable().first().copied());
+        *self.marked.borrow_mut() = self.presses.borrow().iter().flatten().next().cloned();
     }
 
     pub fn unmark(&self) {
-        self.marked.set(None);
+        self.marked.take();
     }
 
     /// What Enter does. `None` once no row drawn does anything.
     pub fn marked(&self) -> Option<DetailsAction> {
-        self.marked.get()
+        self.marked.borrow().clone()
     }
 
     /// The mark stays at either end.
     pub fn step(&self, back: bool) {
-        let pressable = self.pressable();
-        let Some(at) = pressable.iter().position(|press| Some(*press) == self.marked.get()) else { return };
+        let presses = self.presses.borrow();
+        let mut pressable: Vec<_> = presses.iter().flatten().collect();
+        pressable.dedup();
+        let mut marked = self.marked.borrow_mut();
+        let Some(at) = pressable.iter().position(|press| Some(*press) == marked.as_ref()) else { return };
         let to = if back { at.saturating_sub(1) } else { (at + 1).min(pressable.len() - 1) };
-        self.marked.set(Some(pressable[to]));
+        *marked = Some(pressable[to].clone());
     }
 
     /// What a click on the row does.
     pub fn pointed(&self, row: RowClick) -> Option<DetailsAction> {
-        (row.among == self.among).then(|| self.presses.borrow().get(row.at).copied().flatten()).flatten()
+        (row.among == self.among).then(|| self.presses.borrow().get(row.at).cloned().flatten()).flatten()
     }
 
     /// Whether what was drawn lists an agent whose mark turns.
@@ -203,12 +201,12 @@ impl Details {
         let (lines, presses): (Vec<Line>, Vec<Option<DetailsAction>>) = lines.into_iter().unzip();
         *self.presses.borrow_mut() = presses;
         // A mark whose row is gone goes on the first row that does something.
-        let pressable = self.pressable();
-        let kept = |marked| if pressable.contains(&marked) { Some(marked) } else { pressable.first().copied() };
-        let marked = self.marked.get().and_then(kept);
-        self.marked.set(marked);
         let presses = self.presses.borrow();
-        let on = |press: &Option<DetailsAction>| marked.is_some() && *press == marked;
+        let mut marked = self.marked.borrow_mut();
+        if marked.is_some() && !presses.contains(&marked) {
+            *marked = presses.iter().flatten().next().cloned();
+        }
+        let on = |press: &Option<DetailsAction>| marked.is_some() && *press == *marked;
         let first = presses.iter().position(on);
         let rows = lines.into_iter().zip(presses.iter()).enumerate();
         let lines: Vec<Line> =
@@ -255,7 +253,7 @@ impl Section {
     /// None if it cannot show in `room` rows. Each row comes with what a click on it does.
     fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<DetailsAction>)>> {
         let room = room.checked_sub(self.head.len())?;
-        let mut lines: Vec<_> = self.head.iter().cloned().map(|line| (line, self.head_press)).collect();
+        let mut lines: Vec<_> = self.head.iter().cloned().map(|line| (line, self.head_press.clone())).collect();
         if self.entries.is_empty() {
             return Some(lines);
         }
@@ -264,13 +262,14 @@ impl Section {
             rows + usize::from(*shown < self.entries.len()) <= room
         };
         let most = self.entries.len().min(self.most);
-        let shown = (1..=most).rev().find(fits).or(self.head_press.map(|_| 0))?;
+        let shown = (1..=most).rev().find(fits).or(self.head_press.as_ref().map(|_| 0))?;
         for (at, entry) in self.entries[..shown].iter().enumerate() {
-            lines.extend(entry.iter().cloned().map(|line| (line, self.presses.get(at).copied().flatten())));
+            lines.extend(entry.iter().cloned().map(|line| (line, self.presses.get(at).cloned().flatten())));
         }
         let rest = self.entries.len() - shown;
         if rest > 0 && fits(&shown) {
-            lines.push((pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)), self.more_press));
+            let more = format!("{:indent$}{rest} more", "", indent = self.indent);
+            lines.push((pen.muted(&more), self.more_press.clone()));
         }
         Some(lines)
     }
@@ -304,6 +303,7 @@ impl Pen<'_> {
         let before = [
             Some(self.title(thread)),
             self.panes(&said.panes),
+            thread.and_then(|thread| self.issues(thread)),
             thread.filter(|_| said.current).and_then(|thread| self.commands(thread)),
             thread.filter(|_| said.current).and_then(|thread| self.terminals(thread)),
             said.runs_on.as_ref().and_then(|(model, mode)| self.runs_on(model, mode)),
@@ -479,7 +479,31 @@ impl Pen<'_> {
         let entries: Vec<Vec<Line>> = shown.iter().map(entry).collect();
         let presses = shown.iter().map(|link| Some(DetailsAction::PullRequest(PullRequestId::of(link)))).collect();
         let head = vec![self.heading("Pull requests", None)];
-        (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, PULL_REQUESTS_MOST) })
+        (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, LINKS_MOST) })
+    }
+
+    fn issues(&self, thread: &Thread) -> Option<Section> {
+        if thread.issues.is_empty() {
+            return None;
+        }
+        let head = vec![self.heading("Linear issues", None)];
+        let (entries, presses) = thread
+            .issues
+            .iter()
+            .rev()
+            .map(|link| {
+                let key = one_line(self.app, &link.display_key);
+                let title = one_line(self.app, &link.title);
+                let mut rows = vec![self.spread(key.fg(self.theme.foreground), None)];
+                if !title.is_empty() {
+                    let lines = wrapped_within(self.app, &title, self.inside, TITLE_ROWS);
+                    rows.extend(lines.into_iter().map(|line| vec![line.fg(self.theme.muted)]));
+                }
+                let press = links::address(&link.url).map(|target| DetailsAction::Issue(Rc::new(target)));
+                (rows, press)
+            })
+            .unzip();
+        Some(Section { presses, ..Section::listed(head, entries, LINKS_MOST) })
     }
 
     /// The ended agents list under their row only while it is open, as T3 Code's "Previous agents" group does.
