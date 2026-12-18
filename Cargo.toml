@@ -51,7 +51,9 @@ tree-sitter-yaml = "0.7.2"
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 unicode-normalization = "0.1.26"
 unicode-segmentation = "1.13.3"
-vt100 = "=0.18.1"
+# Without the default `std` feature, the emulator's parser keeps a string yet to end, such as a window's title, in a
+# buffer of fixed size. With it that buffer grows with all a terminal writes until the string ends, and is never freed.
+vt100 = { version = "=0.18.1", default-features = false }
 
 # The build of an install, which bin/package makes, kept apart from target/release, whose programs find their parts in
 # the repository.
