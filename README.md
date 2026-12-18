@@ -105,7 +105,7 @@ Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboa
 
 Use `Alt+PageUp` and `Alt+PageDown` to step through the threads in the list, from one project into the next. Add `Ctrl` to switch projects. Use `Alt+-` to go back and `Alt+=` to go forward outside the embedded terminal. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
 
-Press `Alt+K` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. `F1` or `Alt+/` shows [the keys for the current view](docs/TECHNICAL.md#keys).
+Press `Alt+K` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. Press `Alt+,` for Settings and type to find a setting. `F1` or `Alt+/` shows [the keys for the current view](docs/TECHNICAL.md#keys).
 
 On a Mac laptop, `Fn+↑` and `Fn+↓` give you Page Up and Page Down. In Terminal, enable **Use Option as Meta key** in the profile’s Keyboard settings. If a shortcut is hard to reach, try `>cycle` in search or [change the binding](docs/TECHNICAL.md#keys).
 

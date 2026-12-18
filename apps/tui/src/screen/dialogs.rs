@@ -11,6 +11,7 @@ pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
     let dialogs = screen.borrow().dialogs.clone();
     dialogs.borrow().branches.on_typed(redrawn(screen, |dialogs| dialogs.branches.typed()));
     dialogs.borrow().projects.on_typed(redrawn(screen, |dialogs| dialogs.projects.typed()));
+    dialogs.borrow().settings.on_typed(redrawn(screen, |dialogs| dialogs.settings.typed()));
 }
 
 /// What is typed in a dialog's filter is taken, and what shows drawn again.
