@@ -45,12 +45,8 @@ pub(super) struct Layout {
 impl Layout {
     pub(super) fn fit(app: &App, room: &Room, warning: Warning, choice: &Confirm) -> Option<Self> {
         let width = usize::from(room.width());
-        let keys = choice.hints();
-        let shown = keys_line::lines(app, &keys, width, usize::MAX);
-        let named =
-            keys.iter().take(choice.labels().len()).all(|key| shown.iter().any(|line| line.contains(&key.to_string())));
         let remaining = usize::from(room.height()).checked_sub(warning.question.len() + warning.says.len())?;
-        (named && shown.len() <= remaining).then_some(Self { warning, width, remaining })
+        (choice.rows(app, width)? <= remaining).then_some(Self { warning, width, remaining })
     }
 }
 

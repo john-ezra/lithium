@@ -4,7 +4,7 @@
 
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::confirm::Confirm;
+use crate::confirm::{self, Confirm, Fills};
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
@@ -99,6 +99,9 @@ const RESET: &[u8] = b"\x1bc";
 const FOCUS_REPORTS: [&[u8]; 2] = [b"\x1b[I", b"\x1b[O"];
 
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
+
+/// Between the bar's buttons and the keys named after them.
+const AFTER_BUTTONS: &str = "  ";
 
 pub struct TerminalPage {
     pub view: View,
@@ -496,10 +499,15 @@ impl TerminalPage {
         let width = usize::from(self.room.width());
         // The 4 is the bar's margins and a gap.
         let plain = Some(named(true)).filter(|parts| columns(app, &said(parts)) + columns(app, &name) + 4 <= width);
+        let (background, foreground) = match (asking || closing, lit) {
+            (true, _) => (theme.warning, crate::theme::painted(&theme).background),
+            (false, true) => (theme.highlight_bg, theme.highlight_fg),
+            (false, false) => (theme.surface, theme.muted),
+        };
         let choice = shown.and_then(|shown| shown.closing.as_ref());
-        let hints = choice.map(Confirm::hints);
-        let parts = match &hints {
-            Some(hints) => hints.iter().map(|hint| (hint.to_string(), None)).collect(),
+        let buttons = choice.map(|choice| choice.row(app, &Fills::on(background, foreground, foreground)));
+        let parts = match &buttons {
+            Some(_) => confirm::KEYS.iter().map(|hint| (hint.to_string(), None)).collect(),
             None => plain.unwrap_or_else(|| named(false)),
         };
         let said = said(&parts);
@@ -508,23 +516,17 @@ impl TerminalPage {
             keys.extend(key.filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
             at += part.len() + " · ".len();
         }
-        let (background, foreground) = match (asking || closing, lit) {
-            (true, _) => (theme.warning, crate::theme::painted(&theme).background),
-            (false, true) => (theme.highlight_bg, theme.highlight_fg),
-            (false, false) => (theme.surface, theme.muted),
-        };
+        let before = buttons.as_ref().map_or(0, |row| row.columns + AFTER_BUTTONS.len());
         // The bar's margins.
-        let status = cut_end(app, &said, width.saturating_sub(2));
+        let status = cut_end(app, &said, width.saturating_sub(2 + before));
+        let wide = before + columns(app, &status);
         let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.and_then(|key| key_named(key))));
-        let line = if let (Some(choice), Some(hints)) = (choice, &hints) {
-            let choices = &parts[..choice.labels().len()];
-            choice.visible(
-                columns(app, &choices.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(" · ")) + 2
-                    <= width,
-            );
-            Line::naming(app, 0, &hints.iter().collect::<Vec<_>>(), columns(app, &status))
-        } else {
-            Line::of(app, 0, pressed, columns(app, &status))
+        let line = match (choice, &buttons) {
+            (Some(choice), Some(row)) => {
+                choice.visible(row.columns + 2 <= width);
+                Line::naming(app, before, &confirm::KEYS.iter().collect::<Vec<_>>(), wide).with(row.clicks())
+            }
+            _ => Line::of(app, 0, pressed, wide),
         };
         self.named.show(vec![line]);
         // Keys are not lit on the warning's fill, where only one color reads.
@@ -532,7 +534,11 @@ impl TerminalPage {
             true => (foreground, vec![Span::from(status.clone())]),
             false => (theme.muted, keys_line::lit_in(&status, &said, &keys, foreground)),
         };
-        let room = width.saturating_sub(4 + columns(app, &status));
+        let lit: Vec<Span> = match buttons {
+            Some(row) => row.spans.into_iter().chain([Span::from(AFTER_BUTTONS)]).chain(lit).collect(),
+            None => lit,
+        };
+        let room = width.saturating_sub(4 + wide);
         let folder = one_line(app, folder);
         let question = format!("Close {name}? This stops what runs in it and clears its history.");
         self.asking.visible(closing).bg(background);

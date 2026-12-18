@@ -535,17 +535,6 @@ impl Hint {
         Self { key: Cow::Borrowed(key), does, command: None, click: None }
     }
 
-    pub fn choice(selected: usize, index: usize, label: &'static str) -> Self {
-        let click = match index.cmp(&selected) {
-            std::cmp::Ordering::Equal => "enter",
-            std::cmp::Ordering::Less if index == 0 => "home",
-            std::cmp::Ordering::Greater if index == 2 => "end",
-            std::cmp::Ordering::Less => "left",
-            std::cmp::Ordering::Greater => "right",
-        };
-        Self { click: Some(click), ..Self::own(if selected == index { "›" } else { " " }, label) }
-    }
-
     pub fn pressed(&self) -> Option<KeyEvent> {
         key_named(self.click.unwrap_or(&self.key))
     }

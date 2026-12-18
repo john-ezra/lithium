@@ -1,7 +1,7 @@
 //! What the daemon sends is from outside, so each path and each reason is made one line before it shows.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::confirm::Confirm;
+use crate::confirm::{self, Confirm};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature, Model};
@@ -575,7 +575,7 @@ impl Actions {
             .into_iter()
             .flatten()
             .collect(),
-            Stage::Confirm(pending) => pending.choice.hints(),
+            Stage::Confirm(_) => confirm::KEYS.to_vec(),
         }
     }
 }

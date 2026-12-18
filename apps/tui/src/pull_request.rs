@@ -785,15 +785,18 @@ impl PullRequestPane {
             self.draw_body(app, theme, width, now, lines);
         }
         let keys = match (self.face, &self.asking) {
-            (_, Some(PullRequestPrompt::Merge { choice: Some(choice), methods, .. })) => choice.draw(
+            (_, Some(PullRequestPrompt::Merge { choice: Some(choice), methods, .. })) => choice.draw_apart(
                 app,
                 &self.named,
                 usize::from(width),
                 usize::from(self.room.height()).saturating_sub(3 + methods.len()),
             ),
-            (_, Some(PullRequestPrompt::Close(choice))) => {
-                choice.draw(app, &self.named, usize::from(width), usize::from(self.room.height()).saturating_sub(3))
-            }
+            (_, Some(PullRequestPrompt::Close(choice))) => choice.draw_apart(
+                app,
+                &self.named,
+                usize::from(width),
+                usize::from(self.room.height()).saturating_sub(3),
+            ),
             (_, Some(PullRequestPrompt::Merge { methods, .. })) => {
                 let hints = [
                     Some(Hint::own("enter", "review")),

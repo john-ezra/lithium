@@ -189,7 +189,9 @@ impl ChildPane {
         self.asking.visible(self.deleting.is_some()).bg(theme.warning);
         self.question.fg(theme::painted(&theme).background);
         self.keys.fg(theme.muted).set_text(match &self.deleting {
-            Some(choice) => choice.draw(app, &self.named, usize::from(width), usize::from(height.saturating_sub(2))),
+            Some(choice) => {
+                choice.draw_apart(app, &self.named, usize::from(width), usize::from(height.saturating_sub(2)))
+            }
             None => self.named.row(app, hints, usize::from(width)),
         });
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);

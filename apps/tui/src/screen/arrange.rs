@@ -1,11 +1,18 @@
 //! Temporary controls for the focused pane. A layout change never reopens a
 //! running terminal or a conversation. Undo only restores geometry.
 use super::*;
-use crate::confirm::Confirm;
+use crate::confirm::{self, Confirm, Fills};
+use crate::keys_line;
 use crate::panes::Divider;
 use opentui::input::KeyCode;
+use opentui::style::Span;
 use std::time::Instant;
 use workspace::Adjustment;
+
+const WIDEST: u16 = 70;
+
+/// The two columns either side of a line.
+const SIDES: usize = 4;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -49,7 +56,8 @@ pub(super) struct Controls {
     mode: Mode,
     visible: Vec<Action>,
     area: Area,
-    choices_start: u16,
+    /// A confirmation's rows of buttons, and how many lines are above them.
+    choices: (u16, Vec<confirm::Row>),
     pub(super) drag: Option<Divider>,
     click: Option<(Instant, (u16, u16))>,
 }
@@ -63,7 +71,7 @@ impl Controls {
             mode: Mode::Off,
             visible: Vec::new(),
             area: Area::default(),
-            choices_start: 0,
+            choices: (0, Vec::new()),
             drag: None,
             click: None,
         }
@@ -98,6 +106,7 @@ impl Controls {
         let panel = &self.popup.panel;
         panel.clear().padding_y(0).bg(theme.surface);
         self.visible.clear();
+        self.choices = (0, Vec::new());
         let mut lines = Vec::new();
         let mut selected = None;
         match &mut self.mode {
@@ -110,15 +119,14 @@ impl Controls {
                     }
                     Decision::Quit(_) => "Discard all unsent work and quit?".to_owned(),
                 };
-                lines.extend(crate::fit::wrapped(app, &title, usize::from(width.saturating_sub(4))));
+                let room = usize::from(width.min(WIDEST)).saturating_sub(SIDES);
+                lines.extend(crate::fit::wrapped(app, &title, room));
                 lines.push(String::new());
-                self.choices_start = lines.len() as u16;
-                selected = Some(choice.selected() + lines.len());
-                for (index, label) in choice.labels().iter().enumerate() {
-                    lines.push(format!("{} {label}", if choice.selected() == index { "›" } else { " " }));
-                }
+                let buttons = choice.buttons(app, &Fills::of(&theme), 0, room);
+                self.choices = (lines.len() as u16, buttons);
+                lines.extend(self.choices.1.iter().map(|row| keys_line::plain(&row.spans)));
                 lines.push(String::new());
-                lines.push("↑↓ move · enter choose · esc back".to_owned());
+                lines.push(keys_line::naming(&confirm::KEYS.iter().collect::<Vec<_>>(), "").0);
             }
             Mode::List { title, rows, filter, mark } => {
                 lines.push(if filter.is_empty() {
@@ -142,13 +150,13 @@ impl Controls {
                 }
             }
         }
-        let w =
-            width.min(lines.iter().map(|l| crate::fit::columns(app, l) + 4).max().unwrap_or(0).clamp(32, 70) as u16);
+        let widest = lines.iter().map(|l| crate::fit::columns(app, l) + SIDES).max().unwrap_or(0);
+        let w = width.min(widest.clamp(32, usize::from(WIDEST)) as u16);
         let h = height.min(lines.len() as u16);
+        let (above, buttons) = &self.choices;
         if let Mode::Confirm(choice, _) = &self.mode {
             choice.visible(
-                h >= self.choices_start + choice.labels().len() as u16
-                    && choice.labels().iter().all(|label| crate::fit::columns(app, label) + 4 <= usize::from(w)),
+                h >= above + buttons.len() as u16 && buttons.iter().all(|row| row.columns + SIDES <= usize::from(w)),
             );
         }
         let (x, y) = if confirming {
@@ -165,8 +173,12 @@ impl Controls {
                 let muted = if confirming { index + 1 == lines.len() } else { index == 0 };
                 (theme.surface, if muted { theme.muted } else { theme.foreground })
             };
-            let line = cut_end(app, &format!("  {line}"), usize::from(w));
-            panel.add(&Text::new(app, line).height(1).width(w).bg(bg).fg(fg).wrap(WrapMode::None));
+            let drawn = Text::new(app, "").height(1).width(w).bg(bg).fg(fg).wrap(WrapMode::None);
+            match index.checked_sub(usize::from(*above)).and_then(|row| buttons.get(row)) {
+                Some(row) => drawn.set_text(Vec::from_iter([Span::from("  ")].into_iter().chain(row.spans.clone()))),
+                None => drawn.set_text(cut_end(app, &format!("  {line}"), usize::from(w))),
+            };
+            panel.add(&drawn);
         }
         self.popup.place(x, y, w, h);
         self.popup.view.visible(true);
@@ -448,16 +460,14 @@ impl Screen {
         if self.controls.active() {
             let area = self.controls.area;
             let inside = (area.x..area.x + area.width).contains(&event.x);
-            if let Mode::Confirm(choice, _) = &self.controls.mode {
-                let row = event.y.checked_sub(area.y + self.controls.choices_start).map(usize::from);
-                let clicked = row.filter(|i| inside && *i < choice.labels().len());
-                let key = match clicked {
-                    Some(i) if i == choice.selected() => "enter",
-                    Some(0) => "home",
-                    Some(_) => "end",
-                    None => "escape",
-                };
-                let key = keys::key_named(key).unwrap();
+            if let Mode::Confirm(..) = &self.controls.mode {
+                let (above, buttons) = &self.controls.choices;
+                let row = event.y.checked_sub(area.y + above).and_then(|row| buttons.get(usize::from(row)));
+                // The two columns before a row of buttons.
+                let column = event.x.checked_sub(area.x + 2).map(usize::from);
+                let clicked = row.zip(column).filter(|_| inside).and_then(|(row, column)| row.pressed(column));
+                // A click anywhere else backs out.
+                let key = clicked.or_else(|| keys::key_named("escape")).unwrap();
                 let press = (MouseButton::Left, Some(Click::Key(key)), (event.x, event.y));
                 match event.kind {
                     MouseEventKind::Down(MouseButton::Left) => self.pressed = Some(press),
