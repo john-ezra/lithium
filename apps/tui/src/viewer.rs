@@ -239,6 +239,35 @@ struct Top {
     row: usize,
 }
 
+/// OpenTUI anchors a drag to one widget and remembers the selected cells when its styles change.
+/// Keep that widget for as long as those cells address the same part of the file.
+struct SourceWindow {
+    area: SourceArea,
+    gutter: Text,
+    text: Text,
+    mark: View,
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceArea {
+    read: Option<Ticket>,
+    top: Top,
+    width: usize,
+    rows: usize,
+}
+
+impl SourceWindow {
+    fn new(app: &App, parent: &View, area: SourceArea, digits: usize) -> Self {
+        let gutter = Text::new(app, "").selectable(false).width(digits + 1).wrap(WrapMode::None);
+        let text = Text::new(app, "").width(area.width).wrap(WrapMode::Char);
+        let mark = View::new(app).absolute().z_index(-1).position(Edge::Left, 0).position(Edge::Right, 0);
+        parent
+            .clear()
+            .add(&View::new(app).row().padding_x(1).height(area.rows).child(&mark).child(&gutter).child(&text));
+        Self { area, gutter, text, mark }
+    }
+}
+
 /// Matches never overlap, each found after the one before it ends, as find finds them in a conversation.
 struct Finding {
     query: String,
@@ -256,6 +285,7 @@ pub struct FilePane {
     title: Text,
     status: Text,
     rows: View,
+    window: Option<SourceWindow>,
     preview: Option<Preview>,
     source: bool,
     finding_line: Text,
@@ -305,6 +335,7 @@ impl FilePane {
             title,
             status,
             rows,
+            window: None,
             preview,
             source: false,
             finding_line,
@@ -692,7 +723,6 @@ impl FilePane {
     }
 
     fn draw_rows(&mut self, app: &App, theme: &Theme) {
-        self.rows.clear();
         let wheeled = self.wheeled.replace(0);
         if wheeled != 0 {
             self.scroll(app, wheeled);
@@ -705,6 +735,8 @@ impl FilePane {
             State::Read(_) => None,
         };
         if let Some((said, color)) = said {
+            self.window = None;
+            self.rows.clear();
             for line in wrapped(app, &said, inside).into_iter().take(rows) {
                 self.rows.add(&Text::new(app, line).fg(color).padding_x(1).wrap(WrapMode::None));
             }
@@ -720,32 +752,47 @@ impl FilePane {
         let (width, digits) = (self.width(), digits(read.count()));
         let marked = self.line.map(|line| (line as usize).saturating_sub(1));
         let look = FindStyles::new(theme);
+        let mut numbers = Vec::new();
+        let mut text = Vec::new();
+        let mut mark = None;
         let (mut number, mut skip, mut left) = (self.top.line, self.top.row, rows);
         while left > 0 && number < read.count() {
-            let line = read.line(number);
-            let spans = self.marked_spans(&look, read, number);
-            let mut start = 0;
-            for (row, piece) in broken(app, &line, width).into_iter().enumerate() {
-                let range = start..start + piece.len();
-                start = range.end;
-                if row < skip || left == 0 {
-                    continue;
-                }
-                let gutter = if row == 0 { format!("{:>digits$} ", number + 1) } else { " ".repeat(digits + 1) };
-                let here = marked == Some(number);
-                let gutter = Text::new(app, gutter).fg(if here { theme.foreground } else { theme.muted }).shrink(0.0);
-                let text = Text::new(app, within(&spans, range)).fg(theme.foreground).wrap(WrapMode::None).grow(1.0);
-                let shown =
-                    View::new(app).row().padding_x(1).height(1).overflow(Overflow::Hidden).child(&gutter).child(&text);
-                if here {
-                    shown.bg(theme.surface);
-                }
-                self.rows.add(&shown);
-                left -= 1;
+            let pieces = broken(app, &read.line(number), width);
+            // Widening the pane can leave the first line with fewer rows than were scrolled past.
+            if skip >= pieces.len() {
+                skip = pieces.len() - 1;
+                self.top.row = skip;
             }
+            let count = (pieces.len() - skip).min(left);
+            let here = marked == Some(number);
+            if here {
+                mark = Some((rows - left, count));
+            }
+            let mut label = if skip == 0 { format!("{:>digits$}", number + 1) } else { String::new() };
+            label.push_str(&"\n".repeat(count));
+            let color = if here { theme.foreground } else { theme.muted };
+            numbers.push(Span::styled(label, Style::new().fg(color)));
+
+            // Let the widget wrap the visible text. Only real line breaks belong in a copy.
+            if left < rows {
+                text.push(Span::raw("\n"));
+            }
+            let start = pieces[..skip].iter().map(String::len).sum::<usize>();
+            let end = start + pieces[skip..skip + count].iter().map(String::len).sum::<usize>();
+            text.extend(within(&self.marked_spans(&look, read, number), start..end));
+            left -= count;
             (skip, number) = (0, number + 1);
         }
         self.shown = self.top.line..number;
+        let area = SourceArea { read: self.read, top: self.top, width, rows };
+        self.window.take_if(|window| window.area != area);
+        let window = self.window.get_or_insert_with(|| SourceWindow::new(app, &self.rows, area, digits));
+        window.gutter.set_text(numbers);
+        window.text.fg(theme.foreground).set_text(text);
+        window.mark.visible(mark.is_some());
+        if let Some((top, height)) = mark {
+            window.mark.bg(theme.surface).position(Edge::Top, top).height(height);
+        }
     }
 
     fn marked_spans(&self, look: &FindStyles, read: &LoadedFile, number: usize) -> Vec<Span<'static>> {
@@ -914,6 +961,46 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::ClientMessage;
     use lithium_protocol::request;
+
+    #[test]
+    fn dragging_in_an_unfocused_source_pane_copies_the_files_line_breaks() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut thread = earlier();
+        thread.items[1].text = "Read [Notes](./notes.md).".to_owned();
+        let (app, _) = showing(160, 24, thread);
+        app.press("alt+u");
+        app.press("enter");
+        let passage = format!("**Start**\n\n{}\nEnd!", "long paragraph ".repeat(12));
+        let file = format!("# Notes\nBefore {passage} after");
+        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::File(_)), Ok(file))).unwrap();
+        settled(&app);
+        app.press("p");
+        app.press("alt+o");
+        let frame = settled(&app);
+        let at = |word: &str| {
+            frame
+                .lines()
+                .enumerate()
+                .find_map(|(y, line)| {
+                    let (before, _) = line.split_once(word)?;
+                    Some((crate::fit::columns(&app, before) as u16, y as u16))
+                })
+                .unwrap()
+        };
+        let copied = Rc::new(Cell::new(String::new()));
+        app.on_selection({
+            let copied = copied.clone();
+            move |cx, text| {
+                cx.prevent_default();
+                copied.set(text.to_owned());
+            }
+        });
+        app.drag(at("**Start**"), at("! after"));
+
+        assert_eq!(copied.take(), passage);
+    }
 
     /// The same path may name a file on each machine, and only the thread's own is the one it meant.
     #[test]

@@ -2,6 +2,7 @@
 
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
+use unicode_segmentation::UnicodeSegmentation;
 
 pub fn columns(app: &App, text: &str) -> usize {
     let measured = app.session().context().text_width(text, app.width_method());
@@ -212,11 +213,8 @@ pub fn broken(app: &App, line: &str, room: usize) -> Vec<String> {
         return if pieces.is_empty() { vec![String::new()] } else { pieces };
     }
     let (mut pieces, mut piece, mut taken) = (Vec::new(), String::new(), 0);
-    let starts = cuts(app, line).chain([line.len()]);
-    let mut from = 0;
-    for to in starts {
-        let character = &line[from..to];
-        from = to;
+    // Measure joined characters together so the row count agrees with OpenTUI's character wrapping.
+    for character in line.graphemes(true) {
         let wide = columns(app, character);
         if taken + wide > room && !piece.is_empty() {
             pieces.push(std::mem::take(&mut piece));

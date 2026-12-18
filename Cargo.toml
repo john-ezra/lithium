@@ -50,6 +50,7 @@ tree-sitter-yaml = "0.7.2"
 # Reads the colors of Omarchy's current theme, which Omarchy keeps as TOML.
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13.3"
 vt100 = "=0.18.1"
 
 # The build of an install, which bin/package makes, kept apart from target/release, whose programs find their parts in
