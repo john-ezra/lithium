@@ -202,7 +202,13 @@ Agents can use `list_linear_projects` to find projects for a team. Pass a Linear
 
 Agents can inspect both directions of an issue link with `list_issue_relations`. Use `set_issue_relation` to add or remove a link. For example, when A must finish before B, use A as `key`, B as `otherKey` and `blocks` as the relation. Both teams must be selected for the Lithium project. Remove an existing link explicitly before changing its kind or direction.
 
+To mark A as a duplicate of B, call `set_issue_relation` with A as `key`, B as `otherKey`, `duplicate` as the relation and `add` as the action. From B the same link reads `duplicatedBy`. Linear closes A and can move its attachments, customer requests, synced Slack threads and links to related issues to B. Use `remove` with the same keys and relation to undo the link and restore A’s previous status.
+
 Use `list_linear_project_statuses` before setting a team project’s `statusId`. Agents can read, create and update Linear projects with `read_linear_project`, `create_linear_project` and `update_linear_project`. The matching initiative tools (`list_linear_initiatives`, `read_linear_initiative`, `create_linear_initiative` and `update_linear_initiative`) work across the connected workspace. For either record, `description` is the summary and `content` is the Markdown overview. Use `set_linear_project_initiative` to add or remove a single membership. These tools use the group’s Linear connection directly and need no Linear CLI.
+
+`list_linear_issue_fields` returns the project's selected team keys and the first team's workflow states, label names and members. Pass a team key as `scope` to see that team's choices. Both team and workspace labels are available. When filing or editing an issue, use label names in `labels` and a member ID in `assignees`.
+
+`list_issues` searches open issues across the selected teams by default. Combine `scope`, `linearProjectId`, `parentKey`, `priority`, `label`, `assigneeId` and an exact workflow `stateName` with a title, description or issue number search in `query`. An exact state name includes closed issues unless you also specify `state`. To list all direct children in the selected teams, including archived issues, pass the parent’s key as `parentKey` and set `state` to `all`. To continue, repeat the filters and pass `nextCursors` as `cursors`.
 
 Each paired machine stores the key privately and calls Linear directly, even while the hub is offline. The key and team changes reach members through the hub over encrypted group connections. Press `x` in Issues to disconnect the group and clear its teams. Offline members catch up when they reconnect. Removing a machine cannot revoke a copy it already has. Revoke the key in Linear if that machine should lose access.
 

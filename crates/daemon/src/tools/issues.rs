@@ -4,8 +4,8 @@ use super::Caller;
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::daemon::Daemon;
 use crate::linear::issues::{self, HOST, TRACKER};
-use crate::linear::{Linear, LinearConnection, Reason, Refusal};
-use lithium_protocol::{IssueLink, IssueLinkSource, ProjectId, ProjectRepository, ThreadId};
+use crate::linear::{Api, Linear, LinearConnection, Reason, Refusal};
+use lithium_protocol::{IssueLink, IssueLinkSource, IssueListState, ProjectId, ProjectRepository, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -44,14 +44,21 @@ fn object(properties: Map<String, Value>, required: &[&str]) -> Value {
 pub(super) const LIST: Tool = Tool {
     name: "list_issues",
     title: "List issues",
-    description: "List issues in a project's tracker, newest updated first. Pass the returned nextCursors as cursors \
-                  for the next page.",
+    description: "List issues, newest updated first. All supplied filters must match. Repeat the filters with \
+                  nextCursors as cursors for the next page. Use list_linear_issue_fields for team choices.",
     input: || {
         let properties = json!({
             "projectId": {"type": "integer", "minimum": 0, "description": "Defaults to this thread's project."},
-            "state": {"type": "string", "enum": ["all", "open", "closed"], "description": "Defaults to open."},
+            "scope": {"type":"string","minLength":1,"description":"A selected team key. Defaults to all selected teams."},
+            "state": {"type": "string", "enum": ["all", "open", "closed"], "description": "Defaults to open, or all with stateName."},
+            "stateName": {"type":"string","minLength":1,"description":"Exact workflow state name."},
+            "linearProjectId": {"type":"string","minLength":1,"description":"Linear project UUID from list_linear_projects."},
+            "parentKey": {"type":"string","minLength":1,"description":"Direct children in selected teams, including archived matches. Use state all to include closed children."},
+            "priority": {"type":"string","enum":PRIORITIES},
+            "label": {"type":"string","minLength":1,"description":"Label name, ignoring case."},
+            "assigneeId": {"type":"string","minLength":1,"description":"Member ID from list_linear_issue_fields."},
             "query": {"type": "string", "minLength": 1, "maxLength": QUERY_LIMIT,
-                "description": "Free text the tracker matches itself."},
+                "description": "Text in the title or description, or an issue number or key."},
             "limit": {"type": "integer", "minimum": 1, "maximum": LONGEST_LIST},
             "cursors": {"type": "object", "additionalProperties": {"type": "string"}},
         });
@@ -83,8 +90,8 @@ fn issue_fields() -> Map<String, Value> {
     json!({
         "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
         "body":{"type":"string","maxLength":BODY_LIMIT,"description":"Full Markdown description. An empty string clears it."},
-        "labels":{"type":"array","items":{"type":"string","minLength":1},"maxItems":LABELS_LIMIT,"description":"Replacement list. An empty array clears labels."},
-        "assignees":{"type":"array","items":{"type":"string","minLength":1},"maxItems":ASSIGNEES_LIMIT,"description":"One team member or an empty array to unassign."},
+        "labels":{"type":"array","items":{"type":"string","minLength":1},"maxItems":LABELS_LIMIT,"description":"Replacement names from list_linear_issue_fields. An empty array clears labels."},
+        "assignees":{"type":"array","items":{"type":"string","minLength":1},"maxItems":ASSIGNEES_LIMIT,"description":"One team member ID from list_linear_issue_fields or an empty array to unassign."},
         "priority":{"type":"string","enum":PRIORITIES},
         "linearProjectId":{"type":"string","minLength":1,"description":"Linear project UUID from list_linear_projects, distinct from the local projectId."},
     }).as_object().unwrap().clone()
@@ -96,6 +103,26 @@ fn scoped() -> Map<String, Value> {
         "scope":{"type":"string","minLength":1,"description":"Bound team key. Defaults to the project's first team."},
     }).as_object().unwrap().clone()
 }
+
+pub(super) const CHOICES: Tool = Tool {
+    name: "list_linear_issue_fields",
+    title: "List Linear issue fields",
+    description: "List the project's selected team keys and one team's workflow states, label names and members. \
+                  Use a member ID for assigneeId or in assignees.",
+    input: || object(scoped(), &[]),
+    access: Access::Reads,
+    open_world: true,
+    call: |caller, arguments| {
+        calling(caller, arguments, |linear, context, args| {
+            let scope = trimmed(args, "scope", usize::MAX)?;
+            let (project, team) = context.scope(scope.as_deref(), None)?;
+            let connected = context.connected()?;
+            let mut choices = issues::choices(&linear.api(&connected.key), &team).map_err(|r| refused("fields", r))?;
+            choices["teams"] = json!(connected.teams_of(project));
+            Ok(choices)
+        })
+    },
+};
 
 pub(super) const PROJECTS: Tool = Tool {
     name: "list_linear_projects",
@@ -195,7 +222,7 @@ pub(super) const UPDATE_COMMENT: Tool = Tool {
 pub(super) const SET_STATE: Tool = Tool {
     name: "set_issue_state",
     title: "Set issue state",
-    description: "Move an issue to one of its states. read_issue lists them under states.",
+    description: "Move an issue to a state from read_issue. Use set_issue_relation to mark a duplicate.",
     input: || {
         let mut properties = target_properties();
         let state = json!({"type": "string", "minLength": 1, "description": "A state name from read_issue's states."});
@@ -482,16 +509,29 @@ fn calling(
     })
 }
 
+fn filter(args: &Map<String, Value>, context: &Context, api: &Api) -> Result<issues::Filter, Failure> {
+    let state_name = trimmed(args, "stateName", TITLE_LIMIT)?;
+    let state = match args.get("state") {
+        None | Some(Value::Null) if state_name.is_some() => IssueListState::All,
+        None | Some(Value::Null) => IssueListState::Open,
+        Some(value) => {
+            serde_json::from_value(value.clone()).map_err(|_| invalid("`state` must be one of all, open, closed."))?
+        }
+    };
+    Ok(issues::Filter {
+        state,
+        state_name,
+        query: trimmed(args, "query", QUERY_LIMIT)?,
+        priority: priority(args)?,
+        project_id: trimmed(args, "linearProjectId", 128)?,
+        assignee_id: trimmed(args, "assigneeId", 128)?,
+        label: trimmed(args, "label", TITLE_LIMIT)?,
+        parent_id: trimmed(args, "parentKey", 128)?.map(|key| parent_id(context, api, &key)).transpose()?,
+    })
+}
+
 fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
-        let state = match arguments.get("state") {
-            None | Some(Value::Null) => "open",
-            Some(given) => match given.as_str() {
-                Some(state @ ("all" | "open" | "closed")) => state,
-                _ => return Err(invalid("`state` must be one of all, open, closed.")),
-            },
-        };
-        let query = trimmed(arguments, "query", QUERY_LIMIT)?;
         let limit = number(arguments, "limit")?.unwrap_or(LIST_LIMIT);
         if !(1..=LONGEST_LIST).contains(&limit) {
             return Err(invalid(format!("`limit` must be from 1 to {LONGEST_LIST}.")));
@@ -503,11 +543,14 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                     .map_err(|_| invalid("`cursors` must be the nextCursors a listing returned."))?,
             ),
         };
-        let (project, _) = context.scope(None, None)?;
+        let scope = trimmed(arguments, "scope", usize::MAX)?;
+        let (project, selected) = context.scope(scope.as_deref(), None)?;
         let connected = context.connected()?;
         let api = linear.api(&connected.key);
+        let filter = filter(arguments, context, &api)?;
         let (mut entries, mut next, mut errors) = (Vec::new(), Map::new(), Vec::new());
-        for team in connected.teams_of(project) {
+        let teams = if scope.is_some() { std::slice::from_ref(&selected) } else { connected.teams_of(project) };
+        for team in teams {
             let cursor_key = format!("{HOST} {}", team.to_lowercase());
             // A continuation names the teams it wants; one not named has nothing to add.
             let cursor = match &cursors {
@@ -517,7 +560,7 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                 },
                 None => None,
             };
-            match issues::list(&api, team, state, query.as_deref(), limit as u32, cursor) {
+            match issues::list(&api, team, &filter, limit as u32, cursor) {
                 Ok(page) => {
                     for issue in &page.issues {
                         let mut entry = issues::entry(issue);
@@ -578,6 +621,12 @@ fn priority(arguments: &Map<String, Value>) -> Result<Option<u8>, Failure> {
                 .ok_or_else(|| invalid("Use none, urgent, high, medium or low for priority."))
         })
         .transpose()
+}
+
+fn parent_id(context: &Context, api: &Api, key: &str) -> Result<String, Failure> {
+    let (team, _) = key.split_once('-').ok_or_else(|| invalid("Pass a Linear issue key for parentKey."))?;
+    let (_, team) = context.scope(Some(team), None)?;
+    issues::issue_id(api, &team, key).map_err(|r| refused("parent", r))
 }
 
 fn fields(args: &Map<String, Value>) -> Result<issues::Fields, Failure> {
