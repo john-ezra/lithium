@@ -1,7 +1,9 @@
 mod configuration;
+mod environment;
 mod index;
 mod updates;
 use configuration::{Action as ConfigAction, AgentSettings};
+use environment::{Edit, Environment};
 
 use crate::accounts::provider_name;
 use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
@@ -98,7 +100,7 @@ impl Section {
             Section::Providers => "Providers by machine, launch options and text generation",
             Section::Threads => "Permissions, and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
-            Section::Projects => "Each project's defaults, setup, and checkouts",
+            Section::Projects => "Defaults, setup, private files, secrets and checkouts",
             Section::SourceControl => "Linear",
             Section::Environments => "Machines in your group and their availability",
             Section::Archive => "Archived threads",
@@ -160,9 +162,19 @@ impl Section {
                 "limits",
             ],
             Section::ScheduledTasks => &["schedule", "scheduled", "tasks", "workflows"],
-            Section::Projects => {
-                &["defaults", "project settings", "model", "new thread", "setup", "script", "worktree", "command"]
-            }
+            Section::Projects => &[
+                "defaults",
+                "project settings",
+                "model",
+                "new thread",
+                "setup",
+                "script",
+                "worktree",
+                "command",
+                "environment",
+                "secrets",
+                ".env",
+            ],
             Section::SourceControl => &["linear", "issues", "tracker", "api key", "teams"],
             Section::Environments => &[
                 "machines",
@@ -239,6 +251,7 @@ pub enum Act {
     AgentsStartFast(bool),
     Project(ProjectAt),
     Setup(ProjectAt),
+    Environment(Edit),
     /// Choose the preferred checkout for new threads.
     Home(ProjectAt),
     /// Chosen only once its question is answered.
@@ -289,6 +302,7 @@ impl Act {
             | Act::Mode(_)
             | Act::AgentsStartFast(_) => "choose",
             Act::ResetPreference(_) => "reset",
+            Act::Environment(_) => "open",
             Act::Connect(_) => "connect",
             Act::Provider(..) => "toggle",
             Act::RefreshProviders(_) => "refresh",
@@ -432,6 +446,7 @@ pub struct Settings {
     pub named: KeysLine,
     pub updates: Updates,
     pub configuration: AgentSettings,
+    environment: Option<Environment>,
     page: Option<Section>,
     /// The row marked while no page shows, the first row where none is.
     at: Option<Mark>,
@@ -481,6 +496,7 @@ impl Settings {
             named,
             updates: Updates::default(),
             configuration: AgentSettings::default(),
+            environment: None,
             page: None,
             at: None,
             cursor: None,
@@ -507,6 +523,7 @@ impl Settings {
         self.refreshed.clear();
         self.pending_project = None;
         self.configuration = AgentSettings::default();
+        self.environment = None;
         (self.page, self.at, self.cursor, self.asking, self.homing) = (None, Some(Mark::Section(at)), None, None, None);
         self.group_defaults = false;
         self.said = None;
@@ -576,6 +593,17 @@ impl Settings {
         }
         self.said = None;
         self.pending_project = None;
+        if let Some(editor) = &mut self.environment {
+            if let Some(edit) = editor.key(key, back, self.cursor) {
+                return Some(SettingsChoice::Act(Act::Environment(edit)));
+            }
+            if editor.typing() {
+                if key.matches("up") || key.matches("down") {
+                    self.window.scroll(if key.matches("up") { -1 } else { 1 });
+                }
+                return None;
+            }
+        }
         if self.configuration.input.is_some() {
             return self.configuration.typed(key, back);
         }
@@ -794,6 +822,7 @@ impl Settings {
             self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
         let title = match self.page {
             None => "Settings".to_owned(),
+            Some(_) if let Some(editor) = &self.environment => editor.title(app, held),
             Some(_) if homing.is_some() => format!("Preferred machine for {}", homing.map_or("", |held| &held.name)),
             Some(Section::Configuration) => self.configuration.title(app),
             Some(section) => match &held.machine {
@@ -821,6 +850,9 @@ impl Settings {
                 usize::from(width),
                 usize::from(height).saturating_sub(1 + notice_rows),
             ),
+            None if let Some(editor) = &self.environment => {
+                self.named.row(app, editor.hints(self.cursor), usize::from(width))
+            }
             None if self.configuration.input.is_some() => self.named.row(
                 app,
                 vec![Hint::own("enter", "confirm"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
@@ -859,6 +891,9 @@ impl Settings {
             let query = fold_search_query(&self.input.value());
             return if query.is_empty() { sections() } else { self.found(app, held, inside, &query) };
         };
+        if let Some(editor) = &self.environment {
+            return editor.lines(app, held, inside, self.cursor);
+        }
         self.page_lines(app, held, inside, page)
     }
 
@@ -1096,6 +1131,14 @@ impl Settings {
                             project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
                         lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
                     }
+                    if let Some(at) = project.chosen_by().or_else(|| checkouts.first().map(|checkout| checkout.at)) {
+                        lines.push(choice(
+                            Act::Environment(Edit::Open(at)),
+                            "Environment",
+                            "Private files and secrets".into(),
+                            false,
+                        ));
+                    }
                     if let Some(of) = project.chosen_by().filter(|_| !homes.is_empty()) {
                         let on: Vec<&str> =
                             homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
@@ -1164,7 +1207,11 @@ fn starts_on(app: &App, held: &SettingsValues, machine: Machine, defaults: &Defa
 
 impl Dialog for Settings {
     fn has_input(&self) -> bool {
-        self.configuration.input.is_some()
+        self.configuration.input.is_some() || self.environment.as_ref().is_some_and(Environment::editing)
+    }
+
+    fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        self.close_environment(around);
     }
 
     fn view(&self) -> &View {
@@ -1213,6 +1260,10 @@ impl Dialog for Settings {
             return DialogOutcome::Took;
         }
         match choice {
+            Some(SettingsChoice::Act(Act::Environment(edit))) => {
+                self.edit_environment(edit, around);
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::EditGroup(group))) => {
                 self.group_defaults = group;
                 DialogOutcome::Took
@@ -1237,14 +1288,16 @@ impl Dialog for Settings {
     }
 
     fn paste(&mut self, _app: &App, text: &str) -> DialogOutcome {
-        if let Some(input) = &mut self.configuration.input {
+        if let Some(editor) = &mut self.environment {
+            editor.paste(text);
+        } else if let Some(input) = &mut self.configuration.input {
             input.path.extend(text.chars().filter(|c| !c.is_control()));
         }
         DialogOutcome::Took
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        if self.asking.is_some() {
+        if self.asking.is_some() || self.environment.as_ref().is_some_and(Environment::typing) {
             return None;
         }
         let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
@@ -1331,6 +1384,11 @@ impl Feature for Settings {
     /// program to list them: the writer's agent on the page's machine, and each project's default agent. It draws
     /// from more than any one part, so the screen draws it again whenever anything moved.
     fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        if let Some(editor) = &mut self.environment
+            && editor.lost_connection(cx)
+        {
+            self.tell("Connection lost. Reopen this checkout after reconnecting.");
+        }
         if !cx.model().has_keys() {
             return false;
         }
@@ -1362,7 +1420,7 @@ impl Feature for Settings {
             if let Some(writer) = cx.model().offered(on).and_then(|offered| offered.writer) {
                 cx.daemons().ask_models(on, writer.writer.agent);
             }
-        } else if self.page == Some(Section::Projects) {
+        } else if self.page == Some(Section::Projects) && self.environment.is_none() {
             let list = cx.daemons().thread_list().read();
             for (at, project) in &list.projects {
                 if list.listed.contains(&at.machine)
@@ -1400,6 +1458,12 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if let Some(editor) = &mut self.environment
+            && editor.waiting_for(ticket)
+        {
+            self.said = editor.heard(app, answer);
+            return;
+        }
         if self.preference_request == Some(ticket) {
             self.preference_request = None;
             match answer {
