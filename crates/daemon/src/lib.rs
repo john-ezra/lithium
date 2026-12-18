@@ -66,6 +66,7 @@ pub use claude::{Claude, ClaudeAgent, adapter as claude_adapter, takes_up as cla
 pub use codex::{Codex, CodexAgent};
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
+use git::private_files;
 pub use machines::{ListenAddress, listen_addresses};
 pub use service::{COMMAND as SERVICE_COMMAND, LOGIN, command as service, take_login_environment};
 pub use socket::LocalSocket;
