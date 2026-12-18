@@ -12,7 +12,7 @@ use crate::diff_view::DiffView;
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, Reach};
+use crate::keys::{Command, Hint, Reach, key_named};
 use crate::keys_line::KeysLine;
 use crate::limits::duration;
 use crate::list::standing_word;
@@ -166,7 +166,8 @@ pub struct PullRequestPane {
     drafts: HashMap<Option<String>, String>,
     /// The review threads drawn, in the order drawn.
     threads: Vec<(String, View)>,
-    /// Clicks on the review threads, and on the ways of merging.
+    /// Clicks on how much it changes, on the review threads, and on the ways of merging.
+    size: Window,
     discussions: Window<String>,
     choices: Window<usize>,
     /// Why the last read gave nothing, in words for the user.
@@ -328,6 +329,7 @@ impl PullRequestPane {
             all: false,
             drafts: HashMap::new(),
             threads: Vec::new(),
+            size: Window::new(clicks),
             discussions: Window::new(clicks),
             choices: Window::new(clicks),
             failed,
@@ -722,7 +724,8 @@ impl PullRequestPane {
         }
     }
 
-    /// A review thread clicked is marked; a way of merging clicked is chosen, as Enter chooses it.
+    /// How much it changes clicked shows the changes, as C does; a review thread clicked is marked; a way of merging
+    /// clicked is chosen, as Enter chooses it.
     pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
         if let Some(PullRequestPrompt::Merge { at, choice, .. }) = &mut self.asking
             && let Some(chosen) = self.choices.pointed(row)
@@ -732,6 +735,10 @@ impl PullRequestPane {
             return Some(PointerAction::enter());
         }
         match self.face {
+            // The key is the pane's only while it asks nothing: a box being written in would take it as text.
+            Face::Summary if self.size.pointed(row).is_some() => {
+                key_named("c").filter(|_| self.asking.is_none()).map(PointerAction::Press)
+            }
             Face::Summary => {
                 self.marked = Some(self.discussions.pointed(row)?);
                 Some(PointerAction::Marked)
@@ -867,9 +874,11 @@ impl PullRequestPane {
         }
         let built = BuildInputs { read, failed: self.failed.clone(), all: self.all, width, theme, minute: now / 60 };
         if self.built.as_ref() != Some(&built) {
-            let pen = Pen { app, theme: &theme, inside: usize::from(width).saturating_sub(3), now };
+            let inside = usize::from(width).saturating_sub(3);
+            let pen = Pen { app, theme: &theme, inside, now, size: &self.size };
             self.column.clear();
             self.threads.clear();
+            self.size.afresh();
             for widget in pen.body(&built, &mut self.threads) {
                 self.column.add(&widget);
             }
@@ -1043,6 +1052,8 @@ struct Pen<'a> {
     /// Columns the body has inside its margins.
     inside: usize,
     now: u64,
+    /// Takes the clicks on how much it changes.
+    size: &'a Window,
 }
 
 type Line = Vec<Span<'static>>;
@@ -1062,7 +1073,7 @@ impl Pen<'_> {
             return vec![failed.unwrap_or_else(|| self.lines(reading))];
         };
         let mut body: Vec<View> = failed.into_iter().collect();
-        body.push(self.lines(self.head(read)));
+        body.push(self.head(read));
         body.push(self.lines(self.facts(read)));
         body.push(self.section("Description", None, vec![self.markdown(&read.body, NO_DESCRIPTION)]));
         body.push(self.section("Checks", None, vec![self.lines(self.checks(&read.checks))]));
@@ -1070,8 +1081,9 @@ impl Pen<'_> {
         body
     }
 
-    /// Its standing, who opened it, when it last changed, where it merges, and how much it changes.
-    fn head(&self, read: &PullRequestDetail) -> Vec<Line> {
+    /// Its standing, who opened it, when it last changed, where it merges, and how much it changes. A click on that
+    /// last shows the changes, which T3 Code's panel has a tab to click for.
+    fn head(&self, read: &PullRequestDetail) -> View {
         let theme = self.theme;
         let (word, color) = standing_word(read.standing(), theme);
         let mut first: Line = vec![capitalized(word).fg(color).bold()];
@@ -1085,7 +1097,12 @@ impl Pen<'_> {
         let files = if read.changed_files == 1 { "1 file".to_owned() } else { format!("{} files", read.changed_files) };
         let mut size = vec![format!("{files}  ").fg(theme.muted)];
         size.extend(line_counts(read.additions, read.deletions, theme));
-        vec![first, vec![cut_end(self.app, &branches, self.inside).fg(theme.muted)], size]
+        let said = self.lines(vec![first, vec![cut_end(self.app, &branches, self.inside).fg(theme.muted)]]);
+        let size = Text::new(self.app, "").wrap(WrapMode::Word).set_text(size);
+        self.size.row(&size, ());
+        // In a row it is only as wide as what it says, so that a click on the empty cells beside it is not one on it.
+        let sized = View::new(self.app).row().child(&size);
+        View::new(self.app).column().child(&said).child(&sized)
     }
 
     /// The checks as one, the reviewers, and the labels, as T3 Code's summary lists them under its head.
