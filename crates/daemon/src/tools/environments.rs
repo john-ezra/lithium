@@ -1,7 +1,9 @@
 use super::Caller;
+use super::arguments::{invalid, text};
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::remote;
 use crate::machines::agent_work;
+use crate::setup::AskedBy;
 use lithium_protocol::machines::MachineKind;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
@@ -17,6 +19,49 @@ pub(super) const TOOL: Tool = Tool {
     open_world: false,
     call,
 };
+
+pub(super) const CHECKOUT: Tool = Tool {
+    name: "project_checkout",
+    title: "Find or add a checkout on another machine",
+    description: "Lists this project's checkouts on a linked machine. Give a folder to register a matching checkout \
+                  there or clone this project's Git remote into a new or empty folder. Requires full access outside \
+                  plan mode. Pass a returned projectId to delegate_task as target.projectId on that machine.",
+    input: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "environmentId": {"type": "string", "description": "A machine environment_links lists."},
+                "folder": {"type": "string", "description": "An absolute path or ~/path on that machine. Omit to list."},
+            },
+            "required": ["environmentId"],
+            "additionalProperties": false,
+        })
+    },
+    access: Access::Acts,
+    open_world: true,
+    call: checkout,
+};
+
+fn checkout(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
+    Box::pin(async move {
+        if !AskedBy::agent(&caller.held()?).runs_setup() {
+            return Err(Failure {
+                code: "capability_denied",
+                message: "Project checkout requires full access outside plan mode.".into(),
+            });
+        }
+        let machine = text(&arguments, "environmentId", usize::MAX)?
+            .ok_or_else(|| invalid("Choose an environmentId from environment_links.".into()))?;
+        let folder = text(&arguments, "folder", usize::MAX)?;
+        let parent = caller.thread(caller.thread)?;
+        let found = remote::project_checkout(&caller.daemon, &parent, &machine, folder)
+            .await
+            .map_err(|why| Failure { code: why.code, message: why.message })?;
+        let checkouts: Vec<_> =
+            found.into_iter().map(|entry| json!({"projectId": entry.project.0, "folder": entry.folder})).collect();
+        Ok(json!({"environmentId": machine, "checkouts": checkouts}))
+    })
+}
 
 const NOT_LISTED: &str = "Not listed: a controller, which takes no work from another machine, and a machine that is \
                           not in this machine's group yet, which the user adds with `lithium pair`.";

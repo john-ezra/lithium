@@ -64,6 +64,14 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
                 Replying::run(reply, async move { listed(projects.add(asked.folder).await) })
             }
+            ClientMessage::ProjectCheckout(asked) => {
+                let reply = asked.replier(request);
+                if !self.linked {
+                    return Ok(Replying::Now(reply.reply(listed(Err("Choose a linked machine.".into())))));
+                }
+                let daemon = daemon.clone();
+                Replying::run(reply, async move { listed(daemon.projects().checkout(daemon.git(), asked).await) })
+            }
             ClientMessage::NoProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {

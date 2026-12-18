@@ -661,6 +661,54 @@ async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
     .await
 }
 
+async fn checkout(path: &SocketPath, source: &Path, folder: &Path) -> Value {
+    let (mut client, thread) = Client::with_thread(&path.0, "claude", text(source)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(path).await);
+    bridge.initialize().await;
+    let arguments = json!({"environmentId": "Mac mini", "folder": folder});
+    bridge.ask("tools/call", json!({"name":"project_checkout","arguments": arguments})).await["result"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_checkout_keeps_the_source_machines_sign_in_out_of_the_clone() {
+    let (home, far) = (SocketPath::new(), SocketPath::new());
+    let source = repository(&home, "source");
+    let remote = "https://example.test/org/project.git";
+    let with_user = "https://someone@example.test/org/project.git";
+    git(&source, &["remote", "add", "origin", with_user]);
+    let settings = far.0.with_file_name("gitconfig");
+    // Both spellings resolve locally, even if the user was wrongly carried over.
+    let config = format!("[url \"{}\"]\n insteadOf = {remote}\n insteadOf = {with_user}\n", text(&source));
+    std::fs::write(&settings, config).unwrap();
+    let _claude = start_daemon(&home);
+    let (worker, _worker) = agents(&far, Duration::from_millis(5));
+    let listening = "127.0.0.1:0".parse().unwrap();
+    client::start_daemon_listening_with(&far, worker, listening, lithiumd::Git::with_settings(settings));
+    let (code, address) = code_from(&far, "Framework").await;
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    assert_eq!(Client::ask_machines(&home.0, &pair).await, MachinesAnswer::Done);
+    let folder = far.0.with_file_name("clone");
+
+    let made = checkout(&home, &source, &folder).await;
+    assert_eq!(made["isError"], false, "{made}");
+    assert_eq!(git(&folder, &["config", "--get", "remote.origin.url"]), remote);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_checkout_cannot_register_another_repository_as_this_project() {
+    let (home, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, mut there, _) = reaching(&home, &far).await;
+    let source = repository(&home, "source");
+    let target = repository(&far, "other");
+    git(&source, &["remote", "add", "origin", "git@example.test:org/project.git"]);
+    git(&target, &["remote", "add", "origin", "git@example.test:org/other.git"]);
+
+    let refused = checkout(&home, &source, &target).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(!there.workspace().await.projects.iter().any(|p| p.folder == text(&target)));
+}
+
 /// The kinds of two machines alone decide where an agent works: a machine that waited on something switched on would
 /// take none of the work it is in the group for, and an agent that reached out of a worker or into a controller would
 /// work where the user set that none does.

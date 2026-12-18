@@ -4,6 +4,7 @@
 
 pub(crate) mod actions;
 mod branches;
+pub(crate) mod checkout;
 mod checkpoint;
 pub(crate) mod diff;
 mod upstream;

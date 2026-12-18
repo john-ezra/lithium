@@ -51,6 +51,7 @@ fn kind(asked: &ClientMessage) -> usize {
         M::TerminalInput(_) => 32,
         M::ResizeTerminal(_) => 33,
         M::AddProject(_) => 34,
+        M::ProjectCheckout(_) => 65,
         M::Browse(_) => 35,
         M::EditProject(_) => 36,
         M::RemoveProject(_) => 37,
@@ -83,7 +84,7 @@ fn kind(asked: &ClientMessage) -> usize {
     }
 }
 
-const KINDS: usize = 65;
+const KINDS: usize = 66;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -172,6 +173,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::TerminalInput { thread, number, bytes: Bytes(b"x".to_vec()), reply: false }.into(),
         request::ResizeTerminal { thread, number, size }.into(),
         request::AddProject { folder: folder() }.into(),
+        request::ProjectCheckout { remote: "https://example.org/team/project.git".into(), folder: None }.into(),
         request::Browse { path: folder(), from: None }.into(),
         request::EditProject { machine: None, project, change: request::ProjectChange::Rename("Renamed".to_owned()) }
             .into(),

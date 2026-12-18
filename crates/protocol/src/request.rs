@@ -433,6 +433,14 @@ pub struct AddProject {
     pub folder: String,
 }
 
+/// From a linked daemon. Lists the registered checkouts of the calling project's remote. With a folder
+/// (as for [`AddProject`]), ensures only that checkout and returns it. The address carries no credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCheckout {
+    pub remote: String,
+    pub folder: Option<String>,
+}
+
 /// `~` names the home directory on the daemon's machine, a path from `.` or `..` starts from `from`, and any other is
 /// absolute. A path ending in `/`, or `~` alone, lists that folder; any other lists the names in its parent that begin
 /// with its last part, ignoring case. Names beginning with a dot appear only where the path ends in `/` or its last

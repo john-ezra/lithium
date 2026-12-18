@@ -105,7 +105,8 @@ const ORCHESTRATION: [&str; 2] = [
      - Given a thread id, `thread_read` it before you answer about it.\n\
      - Another machine: `environment_links` lists linked ones. Pass its `environmentId` to \
      `orchestrator_capabilities`, to `delegate_task` as `target.environmentId`, and with that machine's `threadId` to \
-     `thread_read`.\n\
+     `thread_read`. For setup, use `project_checkout` with that `environmentId` to find this project there. Add a \
+     `folder` to clone or register it. Pass the returned `projectId` as `target.projectId` to `delegate_task`.\n\
      - Unlinked (\"delegate this to my vps\"): say the user pairs it with `lithium pair`, never ask for a pairing \
      code in chat.\n\
      - Asked only to schedule: `schedule_task` without running its prompt.\n\
