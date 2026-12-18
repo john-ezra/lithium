@@ -1443,10 +1443,13 @@ fn linear_answer(body: &Value) -> Value {
             };
             json!({"issues": {"nodes": [issue], "pageInfo": {"hasNextPage": false, "endCursor": null}}})
         }
-        "Issue" | "IssueComment" => {
+        "Issue" | "IssueComment" | "IssueId" => {
             let identifier = variables["id"].as_str().unwrap();
             let (team, number) = identifier.split_once('-').unwrap();
             let mut issue = linear_issue(team, number.parse().unwrap(), "2026-11-03T00:00:00.000Z");
+            if identifier == "OPS-2" {
+                issue["parent"] = json!({"key":"ENG-7", "team":{"key":"ENG"}});
+            }
             if operation == "IssueComment" {
                 return json!({"data":{"issue":issue,"comment":{"issue":{"id":"issue-eng-7"}}}});
             }
@@ -1862,6 +1865,36 @@ async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_te
     assert_eq!(connected(&mut there).await.unwrap()[0].teams, ["OPS"]);
     Client::ask_machines(&away.0, &switch(true)).await;
     until("cleared the old binding", async || connected(&mut there).await.filter(Vec::is_empty)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_a_parent_requires_the_old_and_new_parents_teams() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let bind = |teams| LinearAsk::Bind { project: thread.project, teams };
+    linear_ask(&mut client, bind(vec!["OPS".into()])).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let change = json!({"key":"OPS-2","parentKey":"OPS-1","priority":"high"});
+    for args in [change.clone(), json!({"key":"OPS-1","parentKey":"ENG-7","priority":"high"})] {
+        let call = json!({"name":"update_issue","arguments":args});
+        assert_eq!(bridge.ask("tools/call", call).await["result"]["isError"], true);
+    }
+    linear_ask(&mut client, bind(vec!["OPS".into(), "ENG".into()])).await;
+    issue_tool(&mut bridge, "update_issue", change).await;
+    let requests = asked.lock().unwrap();
+    let updates: Vec<_> = requests
+        .iter()
+        .filter(|(_, body)| body["query"].as_str().unwrap().contains("issueUpdate("))
+        .map(|(_, body)| &body["variables"])
+        .collect();
+    assert_eq!(updates, [&json!({"id":"issue-ops-2","input":{"parentId":"issue-ops-1","priority":2}})]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

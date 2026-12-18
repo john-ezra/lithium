@@ -45,7 +45,8 @@ pub(crate) struct Api<'a> {
 
 const USER: &str = "id name displayName email";
 const STATE: &str = "id name type position";
-const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } createdAt updatedAt completedAt canceledAt \
+const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } parent { key: identifier title url } \
+                     createdAt updatedAt completedAt canceledAt \
                      state { id name type position } team { key } creator { id name displayName email } \
                      botActor { name userDisplayName } assignee { id name displayName email } labels { nodes { name } }";
 
@@ -115,7 +116,7 @@ impl Api<'_> {
     pub(crate) fn issue(&self, identifier: &str, comments: u32) -> Result<Option<Value>, Refusal> {
         let query = format!(
             "query Issue($id: String!, $comments: Int!) {{ issue(id: $id) {{ {ISSUE} description \
-             team {{ key states(first: 100) {{ nodes {{ {STATE} }} }} }} \
+             team {{ key states(first: 100) {{ nodes {{ {STATE} }} }} }} children(first: 1) {{ nodes {{ id }} }} \
              comments(first: $comments, orderBy: createdAt) {{ nodes {{ id body createdAt user {{ {USER} }} \
              botActor {{ name userDisplayName }} }} pageInfo {{ hasNextPage endCursor }} }} \
              attachments(first: 50) {{ nodes {{ url title metadata }} }} }} }}"

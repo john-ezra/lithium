@@ -99,6 +99,7 @@ pub(crate) fn entry(issue: &Value) -> Value {
         "title": issue["title"],
         "priority": issue["priorityLabel"],
         "linearProject": issue["project"],
+        "parent": issue["parent"],
         "state": state(&issue["state"]),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
@@ -225,6 +226,8 @@ pub(crate) fn detail(issue: &Value) -> Value {
         "title": issue["title"],
         "priority": issue["priorityLabel"],
         "linearProject": issue["project"],
+        "parent": issue["parent"],
+        "hasChildren": issue["children"]["nodes"].as_array().map(|children| !children.is_empty()),
         "state": state(&issue["state"]),
         "capabilities": capabilities(),
         "states": states.into_iter().map(state).collect::<Vec<_>>(),
@@ -251,14 +254,28 @@ fn team(api: &Api, team: &str) -> Result<(Value, Vec<Value>), Refusal> {
     api.team(&key)?.ok_or_else(|| Refusal::failed(format!("No Linear team has the key \"{team}\".")))
 }
 
-/// Refused unless it is in the team `team`, since an identifier of another team, or of an issue that moved away, still
-/// resolves in Linear.
-fn team_issue(api: &Api, team: &str, key: &str) -> Result<Value, Refusal> {
-    let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
-    // One comment, not none: Linear refuses a page of none.
-    let issue = api.issue(&identifier, 1)?.ok_or_else(Refusal::not_found)?;
-    require_team(&issue, team)?;
-    Ok(issue)
+/// Old keys still resolve after a move. Check the current team before using the stable ID.
+pub(crate) fn issue_id(api: &Api, team: &str, key: &str) -> Result<String, Refusal> {
+    checked_id(api, team, key, None)
+}
+
+fn checked_id(api: &Api, team: &str, key: &str, parent_teams: Option<&[String]>) -> Result<String, Refusal> {
+    let key = identifier(key).ok_or_else(Refusal::not_found)?;
+    let query = "query IssueId($id: String!, $checkParent: Boolean!) {
+        issue(id: $id) { id identifier team { key } parent @include(if: $checkParent) { team { key } } }
+    }";
+    let data = api.call(query, json!({"id":key, "checkParent":parent_teams.is_some()}))?;
+    let issue = &data["issue"];
+    let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
+    require_team(issue, team)?;
+    // Replacing a parent also detaches the child from the old one.
+    if let Some(teams) = parent_teams
+        && !issue["parent"].is_null()
+        && !teams.iter().any(|team| issue["parent"]["team"]["key"] == *team)
+    {
+        return Err(Refusal::failed("The current parent belongs to a team outside this project."));
+    }
+    Ok(id.to_owned())
 }
 
 fn require_team(issue: &Value, team: &str) -> Result<(), Refusal> {
@@ -276,10 +293,11 @@ pub(crate) struct Fields {
     pub labels: Option<Vec<String>>,
     pub assignees: Option<Vec<String>>,
     pub priority: Option<u8>,
-    pub project: Option<ProjectChange>,
+    pub project: Option<Assignment>,
+    pub parent: Option<Assignment>,
 }
 
-pub(crate) enum ProjectChange {
+pub(crate) enum Assignment {
     Assign(String),
     Clear,
 }
@@ -296,14 +314,16 @@ impl Fields {
         if let Some(priority) = self.priority {
             input["priority"] = json!(priority);
         }
-        if let Some(change) = self.project {
-            input["projectId"] = match change {
-                ProjectChange::Assign(id) => {
-                    super::projects::require(api, team_key, &id)?;
-                    json!(id)
-                }
-                ProjectChange::Clear => Value::Null,
-            };
+        if let Some(Assignment::Assign(id)) = &self.project {
+            super::projects::require(api, team_key, id)?;
+        }
+        for (field, change) in [("projectId", self.project), ("parentId", self.parent)] {
+            if let Some(change) = change {
+                input[field] = match change {
+                    Assignment::Assign(id) => json!(id),
+                    Assignment::Clear => Value::Null,
+                };
+            }
         }
         if creating || self.labels.is_some() || self.assignees.is_some() {
             let (team, workspace_labels) = team(api, team_key)?;
@@ -352,19 +372,20 @@ pub(crate) fn create(api: &Api, team: &str, fields: Fields) -> Result<(String, S
     api.create(fields.input(api, team, true)?)
 }
 
-pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields) -> Result<(), Refusal> {
-    let issue = team_issue(api, team, key)?;
-    let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
+pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields, teams: &[String]) -> Result<(), Refusal> {
+    let id = checked_id(api, team, key, fields.parent.is_some().then_some(teams))?;
+    if matches!(&fields.parent, Some(Assignment::Assign(parent)) if *parent == id) {
+        return Err(Refusal::failed("An issue cannot be its own parent."));
+    }
     let input = fields.input(api, team, false)?;
     if input == json!({}) {
         return Err(Refusal::failed("Choose at least one issue field to change."));
     }
-    api.update(id, input)
+    api.update(&id, input)
 }
 
 pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str) -> Result<(), Refusal> {
-    let issue = team_issue(api, team, key)?;
-    api.comment(issue["id"].as_str().unwrap_or_default(), body)
+    api.comment(&issue_id(api, team, key)?, body)
 }
 
 pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, body: &str) -> Result<(), Refusal> {
@@ -389,11 +410,11 @@ pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, bo
 }
 
 pub(crate) fn set_state(api: &Api, team_key: &str, key: &str, state: &str) -> Result<(), Refusal> {
-    let issue = team_issue(api, team_key, key)?;
+    let id = issue_id(api, team_key, key)?;
     let (team, _) = team(api, team_key)?;
     let states = team["states"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let Some(wanted) = states.iter().find(|held| held["name"] == state) else {
         return Err(Refusal::failed(format!("This team's workflow has no \"{state}\" state.")));
     };
-    api.update(issue["identifier"].as_str().unwrap_or_default(), json!({"stateId": wanted["id"]}))
+    api.update(&id, json!({"stateId": wanted["id"]}))
 }

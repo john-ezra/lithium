@@ -1,4 +1,4 @@
-use super::{Api, Refusal, team_issue};
+use super::{Api, Refusal, issue_id};
 use crate::linear::api::applied;
 use serde_json::{Value, json};
 
@@ -52,12 +52,8 @@ pub(crate) fn change(
     relation: &str,
     add: bool,
 ) -> Result<bool, Refusal> {
-    let resolve = |(team, key)| {
-        let issue = team_issue(api, team, key)?;
-        issue["id"].as_str().map(str::to_owned).ok_or_else(Refusal::not_found)
-    };
-    let source = resolve(source)?;
-    let target = resolve(target)?;
+    let source = issue_id(api, source.0, source.1)?;
+    let target = issue_id(api, target.0, target.1)?;
     if source == target {
         return Err(Refusal::failed("Choose two different issues."));
     }
