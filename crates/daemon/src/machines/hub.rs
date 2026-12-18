@@ -26,6 +26,7 @@ pub(super) struct Authority {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Change {
+    Environment(Box<super::projects::environment::Change>),
     Project { owner: PublicKey, project: lithium_protocol::ProjectId, change: lithium_protocol::request::ProjectChange },
     Preferences { target: PublicKey, action: lithium_protocol::preferences::PreferenceAction },
     Admit { key: PublicKey, name: String, address: Option<SocketAddr>, device: Option<String> },
@@ -75,7 +76,7 @@ impl Roster {
         Ok(())
     }
 
-    fn accept_change(&mut self, own: PublicKey, change: Change) -> Result<(), String> {
+    fn accept_change(&mut self, own: PublicKey, caller: PublicKey, change: Change) -> Result<(), String> {
         if let Change::Preferences { target, .. } = &change
             && *target != own
             && !self.is_member(target)
@@ -85,6 +86,7 @@ impl Roster {
         let members = self.member_keys();
         let authority = self.authority_mut(own)?;
         match change {
+            Change::Environment(change) => authority.projects.change_environment(caller, *change)?,
             Change::Preferences { target, action } => {
                 authority.preferences.publish(target, action, |key| key == own || members.contains(&key))?
             }
@@ -241,7 +243,7 @@ impl Machines {
             } else {
                 None
             };
-            roster.accept_change(own, change)?;
+            roster.accept_change(own, caller, change)?;
             Ok(removed)
         })?;
         if let Some((key, at)) = taken.value {

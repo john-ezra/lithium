@@ -27,6 +27,7 @@ mod browse;
 mod choice;
 pub mod configuration;
 mod diff;
+pub mod environment;
 mod frame;
 mod git;
 mod hex;

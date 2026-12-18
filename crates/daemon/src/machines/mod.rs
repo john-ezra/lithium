@@ -68,6 +68,7 @@ pub(crate) struct Machines {
     // Keep the launch link before an upgrade moves it away from the running binary.
     launcher: Result<PathBuf, String>,
     updates: release::Updates,
+    environments: projects::environment::Environments,
     project_view: std::sync::OnceLock<std::sync::Weak<crate::projects::Projects>>,
     list: ListSender,
     lifetime: Duration,
@@ -151,6 +152,7 @@ impl Machines {
             directory: store.machines().to_owned(),
             launcher: crate::service::launcher(),
             updates: release::Updates::default(),
+            environments: projects::environment::Environments::default(),
             project_view: std::sync::OnceLock::new(),
             list,
             lifetime: CODE_LIFETIME,
@@ -179,6 +181,11 @@ impl Machines {
         machines
     }
 
+    pub(crate) fn with_git(mut self, git: crate::git::Git) -> Self {
+        self.environments.git = git;
+        self
+    }
+
     pub(crate) fn with_threads(mut self, threads: &Arc<crate::daemon::ThreadTable>) -> Self {
         self.updates.threads = Arc::downgrade(threads);
         self
@@ -203,6 +210,13 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::Environment { machine: None, project, action } => self
+                .environment(project, *action)
+                .await
+                .map(|status| MachinesAnswer::Environment { status: Box::new(status) }),
+            MachinesRequest::Environment { machine: Some(name), project, action } => {
+                self.remote_configuration(&name, &exchange::Request::Environment { project, action }).await
+            }
             MachinesRequest::Preferences { machine, action } => self.preferences(machine, action).await,
             MachinesRequest::Hub { action } => self.hub(action).await,
             MachinesRequest::PersonalSkills { machine: None } => {

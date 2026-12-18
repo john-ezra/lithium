@@ -139,6 +139,7 @@ On the laptop, press `Alt+L` and open the project. Its threads stay on the machi
 - Run multiple terminals per thread. See what a shell or program reports even while its pane is hidden.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.
 - Connect [Linear](docs/TECHNICAL.md#linear) once for the group to manage issues and projects.
+- Ask an agent to set up a project on another machine. Review the [private files to share](docs/TECHNICAL.md#project-environments) and enter missing keys in a masked dialog. Adjust the choices under **Settings > Projects**.
 - Schedule agents to run recurring tasks.
 - Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.
 - [Update Lithium](docs/TECHNICAL.md#upgrading) and choose which reachable machines start Lithium at login, from any member of the group.

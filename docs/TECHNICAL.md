@@ -148,6 +148,22 @@ lithiumd service (install | restart | uninstall)
 - The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages. Both commands clean plain text for terminal display. Pipes, files and `--json` preserve the original message text.
 
+### Project environments
+
+Ask a full access agent outside plan mode to set up the project on a linked machine and verify it. It can use `project_environment` to see ignored file names and propose the files and checkouts to include. For first-time sharing, the agent can name just the machine to propose common environment files. The tool returns status for both checkouts. Review the whole list in the thread before approving. The agent can check the result on the other machine and run the project's installation and verification steps within its permissions. Lithium does not install project dependencies on its own.
+
+Open **Settings > Projects > Environment** to inspect or change the choices. Include the checkouts that should share the same files. A new checkout joins only when you include it. A local override keeps a file private to the chosen checkout and its new worktrees, even when the group shares that path. Turning sharing off leaves existing copies in place.
+
+Lithium suggests up to 200 ignored files, with environment files first. You can name a relative path yourself. Each file must be a regular file of at most 1 MiB that Git ignores and does not track in each participating checkout. Links and paths through nested repositories are refused. For worktrees, commit the ignore rule so it applies on the new branch. When a worktree is eligible for [setup](#a-projects-setup-command), Lithium copies the selected files into it before setup or the first message. An unavailable file stops creation with an explanation. Existing worktrees keep their own copies.
+
+The hub publishes the chosen paths, participating checkout IDs and a random revision identifier for each shared file. A checkout keeps its local choices and a digest of its last copy in `userdata/machines/environment-<project>.json`. File contents travel directly between participating machines over encrypted links. A machine needs a route to a participating checkout that has the current version. Keep using local copies while offline. On reconnect, independent edits to different files can sync. If two checkouts edited the same file, Lithium preserves both versions and reports the conflict. Choose a local override to keep them separate or reconcile the files yourself. Deleting a local copy leaves the others intact and a shared copy can be restored on the next sync.
+
+#### Adding a secret
+
+Use **Add secret** in the project environment or review an agent's `request_secret` in the thread. Check the variable name, file and recipients before entering a value. An agent asking for a key that already has a value gets its presence alone unless it explicitly requests a replacement. Lithium writes or replaces that variable in an ignored `.env`, `.env.*` or `.dev.vars` file, using a single line it can quote literally. It also updates the requesting worktree when the thread runs there. A new file stays local unless its path is already shared. Remote entry goes over the encrypted link to the checkout's daemon.
+
+The private reply goes straight to the operation that requested it. The agent gets the outcome. Lithium keeps the value out of the conversation, settings and tool result. **Commands and agents with file access can read the saved value.** Avoid printing it, including in setup output. If you need to revoke access after sharing, rotate the key at its provider.
+
 ### A project's setup command
 
 A project can have a setup command, set under Settings > Projects. Each time the daemon makes a worktree for a thread of that project, it runs the command there in your login shell, with `LITHIUM_PROJECT_ROOT` set to the project's folder and `LITHIUM_WORKTREE_PATH` to the worktree. `NO_COLOR=1` and `FORCE_COLOR=0` are set too, since what it prints is shown as text. It has no input, so a command that asks a question gets no answer.
@@ -644,7 +660,7 @@ Each machine reports its kind and listening addresses to the group. Changing kin
 
 ### Where a project lives
 
-A project belongs to the group. Its name, defaults and actions, including the [setup command](#a-projects-setup-command), apply across its checkouts. Each checkout is a folder on one machine. Git and the local files determine what is in it. Lithium does not copy your files between checkouts.
+A project belongs to the group. Its name, defaults and actions, including the [setup command](#a-projects-setup-command), apply across its checkouts. Each checkout is a folder on one machine. Git and the local files determine what is in it. You can share [selected private files](#project-environments) across checkouts. All other files stay where you put them.
 
 - **Add a checkout.** Press Alt+L, then A, and choose the machine and folder. Lithium groups clones by the primary Git remote. Folders without a matching remote stay separate. Add a local project while the hub is offline and you can use it immediately. It registers automatically when the hub returns.
 - **Choose a default.** In **Settings > Projects**, choose **Preferred machine** for new threads. It must be set to **Both**. Changing the preference or other shared project settings requires the hub. Existing threads stay on their original machines.

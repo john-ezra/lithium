@@ -9,6 +9,9 @@ pub use lithium_protocol::configuration::{
     NativeSkills, PeerPlan, PeerUpdates, PersonalSkill, PersonalSkills, Resolution, ResolutionChoice, Resolve,
     SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
 };
+pub use lithium_protocol::environment::{
+    CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, SharedFiles,
+};
 pub use lithium_protocol::machines::{
     Availability, Channel, HubAction, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus,
     TailnetDevice, UnusedCode,

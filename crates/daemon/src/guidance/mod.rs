@@ -108,6 +108,9 @@ const ORCHESTRATION: [&str; 2] = [
      `thread_read`.\n\
      - Unlinked (\"delegate this to my vps\"): say the user pairs it with `lithium pair`, never ask for a pairing \
      code in chat.\n\
+     - For project setup, inspect project_environment for ignored file names and shared choices. Propose the \
+     needed files and checkout together, then verify setup there. Use request_secret for a missing project key. \
+     Never ask for its value in chat or include it in tool arguments or output.\n\
      - Asked only to schedule: `schedule_task` without running its prompt.\n\
      - Lithium tools may load late. Try the name once before you call it absent.",
 ];

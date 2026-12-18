@@ -3,8 +3,8 @@
 //! [`NOT_ACTIVE`] unless its thread runs a turn as it starts.
 
 use super::{
-    Caller, background, capabilities, delegate, environments, issues, launch, links, pull_requests, queue, schedule,
-    send, threads, watching,
+    Caller, background, capabilities, delegate, environments, issues, launch, links, project_environment,
+    pull_requests, queue, schedule, send, threads, watching,
 };
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,8 @@ pub(super) struct Failure {
 const TOOLS: &[Tool] = &[
     capabilities::TOOL,
     environments::TOOL,
+    project_environment::ENVIRONMENT,
+    project_environment::SECRET,
     delegate::DELEGATE,
     delegate::STATUS,
     delegate::CANCEL,

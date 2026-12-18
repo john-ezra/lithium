@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-pub(crate) use dotenv::validate_secret;
+pub(crate) use dotenv::{has_secret, validate_secret};
 
 const LIMIT: usize = 1024 * 1024;
 const TOO_LARGE: &str = "A private project file can be at most 1 MiB.";
@@ -73,6 +73,10 @@ fn parent<'a>(root: &File, path: &'a str, create: bool) -> io::Result<(File, &'a
     Ok((here, name))
 }
 
+pub(crate) fn suggested(path: &str) -> bool {
+    dotenv::destination(path) || path.rsplit('/').next() == Some(".envrc")
+}
+
 pub(crate) async fn candidates(git: &Git, root: &Path) -> Result<Vec<String>, String> {
     let _reading = git.reading.acquire().await.expect("the reads are never closed");
     let args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"];
@@ -89,7 +93,7 @@ pub(crate) async fn candidates(git: &Git, root: &Path) -> Result<Vec<String>, St
             .split_inclusive(|b| *b == 0)
             .filter_map(|record| std::str::from_utf8(record.strip_suffix(&[0])?).ok())
             .filter(|path| !path.ends_with('/'));
-        let common = |path: &&str| dotenv::destination(path) || path.rsplit('/').next() == Some(".envrc");
+        let common = |path: &&str| suggested(path);
         Ok(paths
             .clone()
             .filter(common)
@@ -137,6 +141,20 @@ async fn access<T: Send + 'static>(
     let root = root.to_owned();
     let path = path.to_owned();
     blocking(move || work(&directory(&root)?, &path)).await
+}
+
+pub(crate) fn stamps(root: &Path, paths: &[String]) -> Vec<Option<(u64, i64, i64)>> {
+    let root = directory(root).ok();
+    paths
+        .iter()
+        .map(|path| {
+            validate(path).ok()?;
+            let (parent, name) = parent(root.as_ref()?, path, false).ok()?;
+            let file = File::from(openat(parent, name, OPEN, Mode::empty()).ok()?);
+            let info = file.metadata().ok()?;
+            Some((info.ino(), info.ctime(), info.ctime_nsec()))
+        })
+        .collect()
 }
 
 fn contents(folder: &File, name: &str) -> io::Result<Option<Vec<u8>>> {

@@ -1852,3 +1852,43 @@ async fn editing_an_issue_changes_only_the_requested_fields_and_keeps_the_linear
     assert_eq!(created[0]["priority"], 2);
     assert_eq!(inputs("issueUpdate("), [json!({"description":"    code","priority":0,"projectId":null})]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_reply_reaches_the_project_without_reaching_the_agent_or_history() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let folder = repository(&path, "project");
+    std::fs::write(folder.join(".gitignore"), ".env\n").unwrap();
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
+    send(&mut client, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let value = "private-test-marker";
+    let request = json!({"name": "request_secret", "arguments": {"name": "COLOR", "reason": "Preview a color."}});
+    let answer = async {
+        client.follow_until(&mut thread, |t| t.private_request.is_some()).await;
+        let mut reconnected = Client::join(&path.0).await;
+        let reopened = reconnected.open(thread.id).await;
+        let prompt = reopened.private_request.unwrap();
+        assert!(prompt.prompt.secret);
+        reconnected
+            .send(request::PrivateReply {
+                thread: thread.id,
+                request: prompt.id,
+                value: Some(lithium_protocol::SecretValue(value.into())),
+            })
+            .await;
+        client.follow_until(&mut thread, |t| t.private_request.is_none()).await;
+    };
+    let (result, ()) = tokio::join!(bridge.ask("tools/call", request), answer);
+    assert_eq!(result["result"]["structuredContent"]["saved"], true);
+    assert!(std::fs::read_to_string(folder.join(".env")).unwrap().contains(value));
+    assert!(!result.to_string().contains(value));
+    interrupt(&mut client, &mut thread).await;
+    assert!(!serde_json::to_string(&thread).unwrap().contains(value));
+    for file in files_under(&path.state()) {
+        let bytes = std::fs::read(file).unwrap();
+        assert!(!bytes.windows(value.len()).any(|w| w == value.as_bytes()));
+    }
+}

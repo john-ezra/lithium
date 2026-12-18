@@ -72,10 +72,10 @@ fn field(value: &str) -> io::Result<&str> {
     Ok(text)
 }
 
-pub(super) fn set(bytes: &[u8], name: &str, quoted: &str) -> io::Result<Vec<u8>> {
+fn assignment(bytes: &[u8], name: &str) -> io::Result<Option<std::ops::Range<usize>>> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let mut changed = String::new();
-    let mut found = false;
+    let mut offset = 0;
+    let mut found = None;
     for record in text.split_inclusive('\n') {
         let line = record.strip_suffix('\n').unwrap_or(record);
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -95,20 +95,32 @@ pub(super) fn set(bytes: &[u8], name: &str, quoted: &str) -> io::Result<Vec<u8>>
             let value = right.trim_start_matches([' ', '\t']);
             let old = field(value)?;
             if key == name {
-                if found || (!old.starts_with(['\'', '"', '`']) && old.contains([' ', '\t', '&', '<', '>', '(', ')'])) {
+                if found.is_some()
+                    || (!old.starts_with(['\'', '"', '`']) && old.contains([' ', '\t', '&', '<', '>', '(', ')']))
+                {
                     return Err(invalid());
                 }
-                found = true;
-                let at = line.len() - if old.is_empty() { right.len() } else { value.len() };
-                changed.push_str(&record[..at]);
-                changed.push_str(quoted);
-                changed.push_str(&record[at + old.len()..]);
-                continue;
+                let at = offset + line.len() - if old.is_empty() { right.len() } else { value.len() };
+                found = Some(at..at + old.len());
             }
         }
-        changed.push_str(record);
+        offset += record.len();
     }
-    if !found {
+    Ok(found)
+}
+
+pub(crate) fn has_secret(bytes: &[u8], name: &str) -> Result<bool, String> {
+    let Some(range) = assignment(bytes, name).map_err(|error| error.to_string())? else { return Ok(false) };
+    let old = &bytes[range];
+    Ok(!matches!(old, b"" | b"''" | b"\"\"" | b"``"))
+}
+
+pub(super) fn set(bytes: &[u8], name: &str, quoted: &str) -> io::Result<Vec<u8>> {
+    let mut changed = std::str::from_utf8(bytes).map_err(|_| invalid())?.to_owned();
+    if let Some(range) = assignment(bytes, name)? {
+        changed.replace_range(range, quoted);
+    } else {
+        let text = &changed;
         let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
         if !text.is_empty() && !text.ends_with('\n') {
             changed.push_str(ending);

@@ -86,7 +86,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 14;
+pub const MACHINES_VERSION: u32 = 15;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +125,11 @@ pub enum HubAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    Environment {
+        machine: Option<String>,
+        project: crate::ProjectId,
+        action: Box<crate::environment::EnvironmentAction>,
+    },
     Preferences {
         machine: Option<String>,
         action: crate::preferences::PreferenceAction,
@@ -217,6 +222,9 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Environment {
+        status: Box<crate::environment::ProjectEnvironment>,
+    },
     Preferences {
         status: Box<crate::preferences::PreferenceStatus>,
     },

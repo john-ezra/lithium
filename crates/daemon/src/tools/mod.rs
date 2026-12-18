@@ -13,6 +13,7 @@ mod issues;
 mod launch;
 mod links;
 mod mcp;
+mod project_environment;
 mod pull_requests;
 mod queue;
 mod schedule;

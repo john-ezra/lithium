@@ -110,6 +110,7 @@ pub async fn serve(
     listening.spawn(daemon.machines.keep_exchanging());
     listening.spawn(daemon.machines.clone().watch_catalogue(Arc::downgrade(&daemon)));
     let mut watching = tokio::task::JoinSet::new();
+    watching.spawn(daemon.machines.clone().watch_environments());
     watching.spawn(daemon.machines.clone().watch_native_skills());
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));

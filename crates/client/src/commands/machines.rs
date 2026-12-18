@@ -13,6 +13,15 @@ use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
+    pub fn project_environment(
+        &self,
+        machine: Option<String>,
+        project: crate::data::ProjectId,
+        action: crate::data::EnvironmentAction,
+    ) -> Ticket {
+        self.ask_group(MachinesRequest::Environment { machine, project, action: Box::new(action) })
+    }
+
     pub fn preferences(&self, machine: Option<String>, action: crate::data::PreferenceAction) -> Ticket {
         self.ask_group(MachinesRequest::Preferences { machine, action })
     }

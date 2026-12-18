@@ -29,6 +29,13 @@ const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
+    Environment {
+        project: lithium_protocol::ProjectId,
+        action: Box<lithium_protocol::environment::EnvironmentAction>,
+    },
+    PrivateFile {
+        request: Box<super::projects::environment::Transfer>,
+    },
     Hub {
         operation: Box<super::hub::Operation>,
     },
@@ -64,6 +71,12 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
+    Environment {
+        result: Result<Box<lithium_protocol::environment::ProjectEnvironment>, String>,
+    },
+    PrivateFile {
+        bytes: Option<lithium_protocol::Bytes>,
+    },
     Hub {
         result: Result<super::hub::Outcome, String>,
     },
@@ -600,6 +613,8 @@ impl Machines {
                     Request::Release { .. }
                         | Request::Startup { .. }
                         | Request::SetKind { .. }
+                        | Request::Environment { .. }
+                        | Request::PrivateFile { .. }
                         | Request::Configure { .. }
                         | Request::PersonalSkills
                 )
@@ -623,6 +638,12 @@ impl Machines {
                 }
                 Some(Request::PersonalSkills) => {
                     Ok(Answer::PersonalSkills { result: personal_skills::preview().await })
+                }
+                Some(Request::Environment { project, action }) => {
+                    Ok(Answer::Environment { result: self.environment(project, *action).await.map(Box::new) })
+                }
+                Some(Request::PrivateFile { request }) => {
+                    Ok(Answer::PrivateFile { bytes: self.private_file(caller, *request).await.ok() })
                 }
                 Some(Request::Configure { action }) => {
                     Ok(Answer::Configuration { result: self.configure(action).await })

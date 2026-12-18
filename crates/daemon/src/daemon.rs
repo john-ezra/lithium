@@ -249,7 +249,8 @@ impl Daemon {
         let mut threads = table.lock().expect("the thread table is consistent");
         let list = ListSender::new(LIST_BACKLOG);
         let endpoint = agents.linear_endpoint().unwrap_or(linear::ENDPOINT);
-        let machines = Arc::new(Machines::new(&store, list.clone(), endpoint).with_threads(&table));
+        let machines =
+            Arc::new(Machines::new(&store, list.clone(), endpoint).with_git(git.clone()).with_threads(&table));
         let agents = Arc::new(agents);
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
@@ -493,7 +494,7 @@ impl Daemon {
             false => (self.project_of(folder.clone()).await?, folder, worktree),
         };
         let own = alone.then(|| folder.clone());
-        let (path, mut origin, made) = self.place(folder, worktree).await?;
+        let (path, mut origin, made) = self.place(folder, worktree, project, asked_by).await?;
         origin.project = Some(project);
         let (store, name) = (self.store.clone(), agent.to_owned());
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
@@ -548,7 +549,7 @@ impl Daemon {
         let source = self.thread(thread).ok_or_else(|| no_such_thread(thread))?;
         let mut point = source.fork().point(at)?;
         self.agents.require(&point.agent)?;
-        let (folder, mut origin, _) = self.place(point.folder.clone(), None).await?;
+        let (folder, mut origin, _) = self.place(point.folder.clone(), None, point.project, AskedBy::User).await?;
         origin.project = Some(point.project);
         let seating = seating(&self.agents, &self.accounts, &folder);
         let seated = seating(&point.agent, point.conversation(&point.agent));
@@ -653,9 +654,9 @@ impl Daemon {
         self.machines.standing().require_work()?;
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
-        let (folder, mut origin, made) = self.place(parent.folder(), worktree).await?;
-        origin.project = Some(parent.project());
         let asked_by = AskedBy::agent(&parent.selection().unwrap_or_default());
+        let (folder, mut origin, made) = self.place(parent.folder(), worktree, parent.project(), asked_by).await?;
+        origin.project = Some(parent.project());
         let setup = self.setup_of(parent.project(), made.is_some(), asked_by);
         if parent.tasks().disposed(task.id) {
             self.unplaced(made, String::new()).await;
@@ -706,6 +707,8 @@ impl Daemon {
         &self,
         folder: String,
         worktree: Option<&NewWorktree>,
+        project: ProjectId,
+        asked_by: AskedBy,
     ) -> Result<(String, Origin, Option<CreatedWorktree>), String> {
         let Some(NewWorktree { branch, base }) = worktree else {
             let started_at = self.git.commit(Path::new(&folder)).await;
@@ -713,6 +716,11 @@ impl Daemon {
         };
         let (worktrees, folder) = (self.store.home().worktrees(), Path::new(&folder));
         let made = self.git.make_worktree(folder, branch.as_deref(), base.as_deref(), &worktrees).await?;
+        if asked_by.runs_setup()
+            && let Err(why) = self.machines.prepare_worktree(project, Path::new(&made.folder)).await
+        {
+            return Err(self.git.undone(&made, why).await);
+        }
         let (worktree, started_at) = (Some(made.worktree.clone()), Some(made.commit().to_owned()));
         let origin = Origin { worktree, started_at, project: None };
         Ok((made.folder.clone(), origin, Some(made)))

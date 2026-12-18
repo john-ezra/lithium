@@ -1,6 +1,8 @@
 //! An owner's initial reports seed a project, including edits made before it learned
 //! registration succeeded. Once shared or edited at the hub, owner reports change only folders.
 
+pub(super) mod environment;
+
 use super::hub::Change;
 use super::noise::PublicKey;
 use super::roster::Roster;
@@ -29,6 +31,8 @@ struct Definition {
     // before the machine that holds the settings.
     accepting_initial_settings: bool,
     settings: ProjectSettings,
+    #[serde(default, skip_serializing_if = "environment::Sharing::empty")]
+    environment: environment::Sharing,
 }
 
 impl Definitions {
@@ -39,6 +43,7 @@ impl Definitions {
     fn retain(&mut self, keep: impl Fn(&Checkout) -> bool) {
         self.0.retain_mut(|definition| {
             definition.folders.retain(&keep);
+            definition.environment.retain(&definition.folders);
             if definition.preferred.as_ref().is_some_and(|at| !keep(at)) {
                 definition.preferred = None;
                 definition.accepting_initial_settings = false;
@@ -64,6 +69,9 @@ impl Definitions {
                 if repository.is_none() || matching == Some(current) || (matching.is_none() && held.folders.len() == 1)
                 {
                     if let Some(repo) = repository {
+                        if held.repository.as_deref() != Some(repo) {
+                            held.environment = environment::Sharing::default();
+                        }
                         held.repository = Some(repo.to_owned());
                     }
                     held.adopt(at, project);
@@ -83,6 +91,7 @@ impl Definitions {
                     preferred: (!project.checkout).then_some(at),
                     accepting_initial_settings: true,
                     settings: ProjectSettings::from_project(project),
+                    environment: environment::Sharing::default(),
                 });
             }
         }
@@ -145,6 +154,7 @@ impl Machines {
             }
         }
         projects.apply(shared);
+        self.environments.changed.notify_one();
     }
 
     pub(super) fn projected_projects(roster: &Roster, owner: PublicKey, projects: &mut [Project]) {

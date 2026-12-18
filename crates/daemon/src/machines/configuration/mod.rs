@@ -70,6 +70,7 @@ impl Machines {
     pub(super) async fn remote_configuration(&self, name: &str, request: &Request) -> Result<MachinesAnswer, String> {
         let (key, addresses) = self.settings_target(name)?;
         match self.ask(&key, addresses, request).await {
+            Ok(Answer::Environment { result }) => result.map(|status| MachinesAnswer::Environment { status }),
             Ok(Answer::Configuration { result }) => result.map(|status| MachinesAnswer::Configuration { status }),
             Ok(Answer::PersonalSkills { result }) => {
                 result.map(|inventory| MachinesAnswer::PersonalSkills { inventory })

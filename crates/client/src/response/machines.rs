@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MachinesResponse {
+    Environment(Box<crate::data::ProjectEnvironment>),
     Preferences(Box<crate::data::PreferenceStatus>),
     Hub(String),
     PersonalSkills(Box<crate::data::PersonalSkills>),
@@ -67,6 +68,7 @@ pub enum MachinesResponse {
 /// `Err` is why the connection the command was asked on gave no answer.
 pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
     let answered = match answer {
+        Ok(MachinesAnswer::Environment { status }) => MachinesResponse::Environment(status),
         Ok(MachinesAnswer::Preferences { status }) => MachinesResponse::Preferences(status),
         Ok(MachinesAnswer::Hub { summary }) => MachinesResponse::Hub(summary),
         Ok(MachinesAnswer::PersonalSkills { inventory }) => MachinesResponse::PersonalSkills(Box::new(inventory)),
