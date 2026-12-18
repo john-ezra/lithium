@@ -1456,17 +1456,28 @@ fn linear_answer(body: &Value) -> Value {
                 issue["parent"] = json!({"key":"ENG-7", "team":{"key":"ENG"}});
             }
             if operation == "IssueComment" {
-                return json!({"data":{"issue":issue,"comment":{"issue":{"id":"issue-eng-7"}}}});
+                let comment = match variables["commentId"].as_str() {
+                    Some("eng-comment") => json!({"issue":{"id":"issue-eng-7"},"parentId":"root-1"}),
+                    Some("inline") => json!({"documentContent":{"id":"description","issue":{"id":"issue-eng-7"}}}),
+                    _ => Value::Null,
+                };
+                return json!({"data":{"issue":issue,"comment":comment}});
             }
             issue["description"] = json!("What is wrong.");
             issue["team"]["states"] = json!({"nodes": [
                 {"id": "state-done", "name": "Done", "type": "completed", "position": 0},
                 {"id": "state-todo", "name": "Todo", "type": "unstarted", "position": 1},
             ]});
-            issue["comments"] = json!({"nodes": [{"id": "comment-1", "body": "Seen it.", "createdAt": "2026-11-02T00:00:00.000Z",
-                "user": {"id": "user-1", "name": "Ada", "displayName": "ada"}, "botActor": null}],
-                "pageInfo": {"hasNextPage": false, "endCursor": null}});
-            issue["attachments"] = json!({"nodes": []});
+            issue["comments"] = if variables["after"] == "older" {
+                json!({"nodes":[{"id":"eng-comment", "parentId":"root-1", "body":"Earlier reply."},
+                    {"id":"root-1", "parentId":null, "body":"First post."}],
+                    "pageInfo":{"hasNextPage":false,"endCursor":"end"}})
+            } else {
+                json!({"nodes": [{"id": "comment-1", "parentId": null, "body": "Seen it.", "createdAt": "2026-11-02T00:00:00.000Z",
+                    "user": {"id": "user-1", "name": "Ada", "displayName": "ada"}, "botActor": null}],
+                    "pageInfo": {"hasNextPage": true, "endCursor": "older"}})
+            };
+            issue["attachments"] = json!({"nodes":[{"url":"https://github.com/example/project/pull/1","metadata":{}}]});
             json!({"issue": issue})
         }
         "ProjectStatuses" => {
@@ -1542,7 +1553,7 @@ fn linear_answer(body: &Value) -> Value {
         "IssueRelationCreate" => json!({"issueRelationCreate":{"success":true}}),
         "IssueRelationDelete" => json!({"issueRelationDelete":{"success":true}}),
         "CommentUpdate" => json!({"commentUpdate": {"success": true}}),
-        "CommentCreate" => json!({"commentCreate": {"success": true}}),
+        "CommentCreate" => json!({"commentCreate": {"success": true, "comment":{"id":"posted"}}}),
         other => panic!("the stand-in for Linear was asked {other}"),
     };
     json!({"data": data})
@@ -1590,6 +1601,32 @@ async fn a_program_is_told_of_linears_tools_only_once_its_threads_project_has_a_
     let notice: Value = serde_json::from_str(&bridge.line().await.expect("the bridge ended")).unwrap();
     assert_eq!(notice["method"], "notifications/tools/list_changed", "{notice}");
     assert!(told_of(&mut bridge, "create_issue").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replying_to_an_older_reply_keeps_the_discussion_on_its_issue_and_in_its_thread() {
+    let path = SocketPath::new();
+    let (mut bridge, asked) = linear_tools(&path).await;
+    let first = issue_tool(&mut bridge, "read_issue", json!({"key":"ENG-7"})).await;
+    let next = json!({"url":first["url"],"commentsCursor":first["nextCommentsCursor"]});
+    let older = issue_tool(&mut bridge, "read_issue", next).await;
+    let reply = &older["comments"][0];
+    assert_eq!(reply["parentId"], "root-1");
+    assert!(older["nextCommentsCursor"].is_null());
+    let args = |key| json!({"key":key,"replyToCommentId":reply["id"],"body":"Agreed."});
+    let wrong = json!({"name":"comment_on_issue","arguments":args("OPS-1")});
+    assert_eq!(bridge.ask("tools/call", wrong).await["result"]["isError"], true);
+    let posted = issue_tool(&mut bridge, "comment_on_issue", args("ENG-7")).await;
+    assert_eq!(posted["commentId"], "posted");
+    let inline = json!({"key":"ENG-7","replyToCommentId":"inline","body":"Here."});
+    issue_tool(&mut bridge, "comment_on_issue", inline).await;
+    assert_eq!(
+        linear_writes(&asked),
+        [
+            json!({"input":{"issueId":"issue-eng-7","parentId":"root-1","body":"Agreed."}}),
+            json!({"input":{"documentContentId":"description","parentId":"inline","body":"Here."}}),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1837,6 +1874,10 @@ async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_w
         json!([{"category": "open", "name": "Todo"}, {"category": "closed", "name": "Done", "closeReason": "completed"}])
     );
     assert_eq!(read["comments"][0]["author"], "ada", "{read}");
+    assert!(listed["issues"][0]["commentCount"].is_null());
+    let pull = &read["linkedPullRequests"][0];
+    assert_eq!(pull["url"], "https://github.com/example/project/pull/1");
+    assert!(pull["state"].is_null() && pull["closesIssue"].is_null());
     assert_eq!((&created["key"], &created["scope"]), (&json!("OPS-2"), &json!("OPS")), "{created}");
     assert_eq!((&commented["key"], &commented["scope"]), (&json!("ENG-7"), &json!("ENG")), "{commented}");
     assert_eq!(linked["alreadyLinked"], false, "{linked}");

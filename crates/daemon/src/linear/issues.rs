@@ -7,16 +7,14 @@ pub(crate) const HOST: &str = "linear.app";
 
 pub(crate) mod relations;
 
-const COMMENTS: u32 = 50;
-
 const CLOSED: [&str; 3] = ["completed", "canceled", "duplicate"];
 /// The order Linear lists a workflow in; within a type, its own position decides.
 const WORKFLOW: [&str; 7] = ["triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"];
 
-pub(crate) fn capabilities() -> Value {
+fn capabilities(selected: bool, writable: bool) -> Value {
     json!({
-        "create": true, "edit": true, "comment": true, "labels": true, "assignees": true, "reactions": true,
-        "templates": true, "linkedPullRequests": true, "events": true, "search": true,
+        "create": selected, "edit": writable, "comment": writable, "labels": writable, "assignees": writable,
+        "reactions": false, "templates": false, "linkedPullRequests": true, "events": false, "search": selected,
     })
 }
 
@@ -106,8 +104,9 @@ pub(crate) fn entry(issue: &Value) -> Value {
         "assigneeId": issue["assignee"]["id"],
         "labels": labels(issue),
         "updatedAt": issue["updatedAt"],
-        // Linear's connections report no totals, so a listing counts no comments.
-        "commentCount": 0,
+        "archivedAt": issue["archivedAt"],
+        // Linear's comment connection has no total.
+        "commentCount": null,
     })
 }
 
@@ -199,9 +198,16 @@ pub(crate) fn list(api: &Api, team: &str, wanted: &Filter, limit: u32, cursor: O
     Ok(Page { issues, next })
 }
 
-pub(crate) fn read(api: &Api, key: &str, teams: &[String]) -> Result<Value, Refusal> {
+pub(crate) fn read(api: &Api, key: &str, teams: &[String], after: Option<&str>) -> Result<Value, Refusal> {
     let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
-    api.issue(&identifier, COMMENTS, teams)?.ok_or_else(Refusal::not_found)
+    let issue = api.issue(&identifier, teams, after)?.ok_or_else(Refusal::not_found)?;
+    let page = &issue["comments"]["pageInfo"];
+    if page["hasNextPage"] == true
+        && page["endCursor"].as_str().is_none_or(|next| next.is_empty() || Some(next) == after)
+    {
+        return Err(Refusal::failed("Linear did not return a cursor for the next page of comments."));
+    }
+    Ok(issue)
 }
 
 fn workflow_states(nodes: &[Value]) -> Vec<Value> {
@@ -216,9 +222,11 @@ fn workflow_states(nodes: &[Value]) -> Vec<Value> {
 }
 
 /// The caller adds which project it was read through and where.
-pub(crate) fn detail(issue: &Value) -> Value {
+pub(crate) fn detail(issue: &Value, selected: bool) -> Value {
+    let writable = selected && issue["archivedAt"].is_null();
     let states = issue["team"]["states"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let comments = issue["comments"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let page = &issue["comments"]["pageInfo"];
     let attachments = issue["attachments"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut seen = Vec::new();
     let pull_requests: Vec<Value> = attachments
@@ -232,18 +240,15 @@ pub(crate) fn detail(issue: &Value) -> Value {
             pull && first
         })
         .map(|attachment| {
-            let status = attachment["metadata"]["status"].as_str();
-            let state = match status {
-                Some("merged") => "merged",
-                Some("closed") => "closed",
-                _ => "open",
-            };
+            let state = attachment["metadata"]["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "open" | "closed" | "merged"));
             let title = attachment["title"].as_str().map(str::trim).filter(|title| !title.is_empty());
             json!({
                 "url": attachment["url"],
                 "title": title.map_or(attachment["url"].clone(), |title| json!(title)),
                 "state": state,
-                "closesIssue": false,
+                "closesIssue": null,
             })
         })
         .collect();
@@ -255,7 +260,8 @@ pub(crate) fn detail(issue: &Value) -> Value {
         "parent": issue["parent"],
         "hasChildren": issue["children"]["nodes"].as_array().map(|children| !children.is_empty()),
         "state": state(&issue["state"]),
-        "capabilities": capabilities(),
+        "writable": writable,
+        "capabilities": capabilities(selected, writable),
         "states": workflow_states(states),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
@@ -263,15 +269,19 @@ pub(crate) fn detail(issue: &Value) -> Value {
         "labels": labels(issue),
         "createdAt": issue["createdAt"],
         "updatedAt": issue["updatedAt"],
+        "archivedAt": issue["archivedAt"],
         "closedAt": if issue["completedAt"].is_string() { &issue["completedAt"] } else { &issue["canceledAt"] },
         "body": issue["description"].as_str().unwrap_or_default(),
         "comments": comments.iter().map(|comment| json!({
             "id": comment["id"],
+            "parentId": comment["parentId"],
             "author": actor(&comment["user"], &comment["botActor"]),
             "body": comment["body"],
+            "quotedText": comment["quotedText"],
             "createdAt": comment["createdAt"],
         })).collect::<Vec<_>>(),
-        "commentsTruncated": issue["comments"]["pageInfo"]["hasNextPage"] == true,
+        "commentsTruncated": page["hasNextPage"],
+        "nextCommentsCursor": (page["hasNextPage"] == true).then_some(&page["endCursor"]),
         "linkedPullRequests": pull_requests,
     })
 }
@@ -431,24 +441,42 @@ pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields, teams: &[
     api.update(&id, input)
 }
 
-pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str) -> Result<(), Refusal> {
-    api.comment(&issue_id(api, team, key)?, body)
-}
-
-pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, body: &str) -> Result<(), Refusal> {
+/// Linear requires the root comment and its original resource, which can be the issue's description.
+fn comment_thread(api: &Api, team: &str, key: &str, comment: &str) -> Result<Value, Refusal> {
     let key = identifier(key).ok_or_else(Refusal::not_found)?;
     // Comment IDs are global, and a comment may have fallen off the first page since it was read.
     let query = "query IssueComment($id: String!, $commentId: String!) {
         issue(id: $id) { id identifier team { key } }
-        comment(id: $commentId) { issue { id } }
+        comment(id: $commentId) { issue { id } documentContent { id issue { id } } parentId }
     }";
     let data = api.call(query, json!({"id": key, "commentId": comment}))?;
     let issue = &data["issue"];
     let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
     require_team(issue, team)?;
-    if data["comment"]["issue"]["id"] != id {
-        return Err(Refusal::failed("This comment does not belong to the requested issue."));
+    let thread = &data["comment"];
+    let root = thread["parentId"].as_str().unwrap_or(comment);
+    let content = &thread["documentContent"];
+    if content.is_null() && thread["issue"]["id"] == id {
+        return Ok(json!({"issueId": id, "parentId": root}));
     }
+    if content["issue"]["id"] == id && content["id"].is_string() {
+        return Ok(json!({"documentContentId": content["id"], "parentId": root}));
+    }
+    Err(Refusal::failed("This comment does not belong to the requested issue."))
+}
+
+pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str, reply_to: Option<&str>) -> Result<String, Refusal> {
+    let mut input = if let Some(comment) = reply_to {
+        comment_thread(api, team, key, comment)?
+    } else {
+        json!({"issueId": issue_id(api, team, key)?})
+    };
+    input["body"] = json!(body);
+    api.comment(input)
+}
+
+pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, body: &str) -> Result<(), Refusal> {
+    comment_thread(api, team, key, comment)?;
     let query = "mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
         commentUpdate(id: $id, input: $input) { success }
     }";

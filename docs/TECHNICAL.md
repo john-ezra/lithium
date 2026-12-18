@@ -194,7 +194,9 @@ In Settings, open **Source control & issues** to connect Linear with a personal 
 
 Agents are offered the issue and Linear tools only in a project with a team chosen. A thread already open gets them at once if its agent's program follows changes to its tool list, as Claude Code does, and otherwise when Lithium next starts that program, as in a new thread.
 
-Use `comment_on_issue` to post a new comment. To edit one, call `read_issue` and pass the same issue key or URL, the comment’s `id` as `commentId` and the full replacement Markdown as `body` to `update_issue_comment`. The issue must belong to a team selected for the project. Linear decides whether the connected account can edit the comment.
+`read_issue` returns up to 50 comments and replies, newest first. Pass `nextCommentsCursor` as `commentsCursor` on the same issue to read older comments until the cursor is null. A reply's `parentId` identifies the first comment in its discussion. An inline comment's `quotedText` shows which passage it refers to. Archived issues have an `archivedAt` date and are read-only. A null `commentCount` in `list_issues`, pull request state or `closesIssue` means unknown.
+
+Use `comment_on_issue` to start a discussion or pass a comment's `id` as `replyToCommentId` to reply in its thread, including discussions on highlighted text in the description. Both return the new `commentId`. To edit a comment or reply, read it first and pass the same issue key or URL, its `id` as `commentId` and the full replacement Markdown as `body` to `update_issue_comment`. The issue must belong to a team selected for the project. Linear decides whether the connected account can edit the comment.
 
 Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.
 
