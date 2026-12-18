@@ -1,5 +1,5 @@
-use super::{Api, Refusal};
-use lithium_protocol::IssueRow;
+use super::{Api, Refusal, api::TeamFields};
+use lithium_protocol::{IssueListState, IssueRow};
 use serde_json::{Value, json};
 
 pub(crate) const TRACKER: &str = "linear";
@@ -103,6 +103,7 @@ pub(crate) fn entry(issue: &Value) -> Value {
         "state": state(&issue["state"]),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
+        "assigneeId": issue["assignee"]["id"],
         "labels": labels(issue),
         "updatedAt": issue["updatedAt"],
         // Linear's connections report no totals, so a listing counts no comments.
@@ -134,23 +135,43 @@ pub(crate) struct Page {
     pub next: Option<String>,
 }
 
-/// `state` is `all`, `open`, or `closed`.
-pub(crate) fn list(
-    api: &Api,
-    team: &str,
-    state: &str,
-    query: Option<&str>,
-    limit: u32,
-    cursor: Option<&str>,
-) -> Result<Page, Refusal> {
+#[derive(Default)]
+pub(crate) struct Filter {
+    pub state: IssueListState,
+    pub state_name: Option<String>,
+    pub query: Option<String>,
+    pub project_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub priority: Option<u8>,
+    pub label: Option<String>,
+    pub assignee_id: Option<String>,
+}
+
+pub(crate) fn list(api: &Api, team: &str, wanted: &Filter, limit: u32, cursor: Option<&str>) -> Result<Page, Refusal> {
     let team = team.trim().to_uppercase();
     let mut filter = json!({"team": {"key": {"eq": team}}});
-    match state {
-        "closed" => filter["state"] = json!({"type": {"in": CLOSED}}),
-        "open" => filter["state"] = json!({"type": {"nin": CLOSED}}),
-        _ => {}
+    match wanted.state {
+        IssueListState::Closed => filter["state"] = json!({"type": {"in": CLOSED}}),
+        IssueListState::Open => filter["state"] = json!({"type": {"nin": CLOSED}}),
+        IssueListState::All => {}
     }
-    if let Some(query) = query {
+    if let Some(name) = &wanted.state_name {
+        filter["state"]["name"] = json!({"eq":name});
+    }
+    if let Some(priority) = wanted.priority {
+        filter["priority"] = json!({"eq":priority});
+    }
+    if let Some(label) = &wanted.label {
+        filter["labels"] = json!({"name":{"eqIgnoreCase":label}});
+    }
+    for (field, id) in
+        [("project", &wanted.project_id), ("parent", &wanted.parent_id), ("assignee", &wanted.assignee_id)]
+    {
+        if let Some(id) = id {
+            filter[field] = json!({"id":{"eq":id}});
+        }
+    }
+    if let Some(query) = &wanted.query {
         // A number, alone or after this team's key or `#`, also matches the issue of that number.
         let reference = query.trim();
         let digits = reference
@@ -168,7 +189,8 @@ pub(crate) fn list(
         or.extend(number.map(|number| json!({"number": {"eq": number}})));
         filter["or"] = json!(or);
     }
-    let page = api.issues(filter, limit, cursor)?;
+    // Linear can automatically archive a finished child while its parent is still in progress.
+    let page = api.issues(filter, limit, cursor, wanted.parent_id.is_some())?;
     let issues = page["nodes"].as_array().cloned().unwrap_or_default();
     let next = match page["pageInfo"]["hasNextPage"] {
         Value::Bool(true) => page["pageInfo"]["endCursor"].as_str().map(str::to_owned),
@@ -182,16 +204,20 @@ pub(crate) fn read(api: &Api, key: &str, teams: &[String]) -> Result<Value, Refu
     api.issue(&identifier, COMMENTS, teams)?.ok_or_else(Refusal::not_found)
 }
 
-/// The caller adds which project it was read through and where.
-pub(crate) fn detail(issue: &Value) -> Value {
-    let mut states: Vec<&Value> =
-        issue["team"]["states"]["nodes"].as_array().map(|states| states.iter().collect()).unwrap_or_default();
+fn workflow_states(nodes: &[Value]) -> Vec<Value> {
+    let mut states: Vec<_> = nodes.iter().collect();
     let rank = |state: &Value| WORKFLOW.iter().position(|kind| state["type"] == *kind).unwrap_or(WORKFLOW.len());
     states.sort_by(|a, b| {
         rank(a)
             .cmp(&rank(b))
             .then(a["position"].as_f64().unwrap_or(0.0).total_cmp(&b["position"].as_f64().unwrap_or(0.0)))
     });
+    states.into_iter().map(state).collect()
+}
+
+/// The caller adds which project it was read through and where.
+pub(crate) fn detail(issue: &Value) -> Value {
+    let states = issue["team"]["states"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let comments = issue["comments"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let attachments = issue["attachments"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut seen = Vec::new();
@@ -230,9 +256,10 @@ pub(crate) fn detail(issue: &Value) -> Value {
         "hasChildren": issue["children"]["nodes"].as_array().map(|children| !children.is_empty()),
         "state": state(&issue["state"]),
         "capabilities": capabilities(),
-        "states": states.into_iter().map(state).collect::<Vec<_>>(),
+        "states": workflow_states(states),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
+        "assigneeId": issue["assignee"]["id"],
         "labels": labels(issue),
         "createdAt": issue["createdAt"],
         "updatedAt": issue["updatedAt"],
@@ -249,9 +276,17 @@ pub(crate) fn detail(issue: &Value) -> Value {
     })
 }
 
-fn team(api: &Api, team: &str) -> Result<(Value, Vec<Value>), Refusal> {
-    let key = team.trim().to_uppercase();
-    api.team(&key)?.ok_or_else(|| Refusal::failed(format!("No Linear team has the key \"{team}\".")))
+pub(crate) fn choices(api: &Api, key: &str) -> Result<Value, Refusal> {
+    let fields = TeamFields { states: true, labels: true, members: true, email: false };
+    let team = api.team(key, fields)?;
+    let mut labels: Vec<_> = team.labels.iter().filter_map(|label| label["name"].as_str()).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let members: Vec<_> =
+        team.members.iter().map(|member| json!({"id":member["id"],"displayName":member["displayName"]})).collect();
+    Ok(
+        json!({"scope":key, "name":team.name, "states":workflow_states(&team.states), "labels":labels, "members":members}),
+    )
 }
 
 /// Old keys still resolve after a move. Check the current team before using the stable ID.
@@ -334,15 +369,20 @@ impl Fields {
             }
         }
         if creating || self.labels.is_some() || self.assignees.is_some() {
-            let (team, workspace_labels) = team(api, team_key)?;
+            let fields = TeamFields {
+                labels: self.labels.as_ref().is_some_and(|labels| !labels.is_empty()),
+                members: self.assignees.as_ref().is_some_and(|members| !members.is_empty()),
+                email: self.assignees.as_ref().is_some_and(|members| members.iter().any(|name| name.contains('@'))),
+                ..Default::default()
+            };
+            let team = api.team(team_key, fields)?;
             if creating {
-                input["teamId"] = team["id"].clone();
+                input["teamId"] = json!(team.id);
             }
             if let Some(labels) = self.labels {
-                let team_labels = team["labels"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let mut ids = Vec::new();
                 for name in labels {
-                    let found = team_labels.iter().chain(&workspace_labels).find(|label| {
+                    let found = team.labels.iter().find(|label| {
                         label["name"].as_str().is_some_and(|label| label.to_lowercase() == name.to_lowercase())
                     });
                     let Some(found) = found else {
@@ -356,11 +396,10 @@ impl Fields {
                 match assignees.as_slice() {
                     [] => input["assigneeId"] = Value::Null,
                     [first] => {
-                        let members = team["members"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
                         let same = |field: &Value| {
                             field.as_str().is_some_and(|said| said.to_lowercase() == first.to_lowercase())
                         };
-                        let member = members.iter().find(|user| {
+                        let member = team.members.iter().find(|user| {
                             user["id"] == first.as_str() || same(&user["email"]) || same(&user["displayName"])
                         });
                         let Some(member) = member else {
@@ -419,9 +458,8 @@ pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, bo
 
 pub(crate) fn set_state(api: &Api, team_key: &str, key: &str, state: &str) -> Result<(), Refusal> {
     let id = issue_id(api, team_key, key)?;
-    let (team, _) = team(api, team_key)?;
-    let states = team["states"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let Some(wanted) = states.iter().find(|held| held["name"] == state) else {
+    let team = api.team(team_key, TeamFields { states: true, ..Default::default() })?;
+    let Some(wanted) = team.states.iter().find(|held| held["name"] == state) else {
         return Err(Refusal::failed(format!("This team's workflow has no \"{state}\" state.")));
     };
     if wanted["type"] == "duplicate" {

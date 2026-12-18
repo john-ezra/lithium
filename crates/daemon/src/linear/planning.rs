@@ -87,9 +87,8 @@ const UPDATE_INITIATIVE: &str = "mutation InitiativeUpdate($id: String!, $input:
 pub(crate) fn save(api: &Api, team: Option<&str>, id: Option<&str>, mut input: Value) -> Result<Value, Refusal> {
     let (query, mutation, field) = match (team, id) {
         (Some(team), None) => {
-            let (team, _) = api.team(team)?.ok_or_else(missing)?;
-            let team_id = team["id"].as_str().ok_or_else(missing)?;
-            input["teamIds"] = json!([team_id]);
+            let team = api.team(team, Default::default())?;
+            input["teamIds"] = json!([team.id]);
             (CREATE_PROJECT, "projectCreate", "project")
         }
         (Some(team), Some(id)) => {
