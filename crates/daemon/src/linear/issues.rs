@@ -424,5 +424,8 @@ pub(crate) fn set_state(api: &Api, team_key: &str, key: &str, state: &str) -> Re
     let Some(wanted) = states.iter().find(|held| held["name"] == state) else {
         return Err(Refusal::failed(format!("This team's workflow has no \"{state}\" state.")));
     };
+    if wanted["type"] == "duplicate" {
+        return Err(Refusal::failed("Use set_issue_relation with duplicate and the original issue as otherKey."));
+    }
     api.update(&id, json!({"stateId": wanted["id"]}))
 }
