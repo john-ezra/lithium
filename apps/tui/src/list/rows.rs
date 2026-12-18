@@ -532,6 +532,25 @@ impl List {
         threads
     }
 
+    /// The thread listed after the page's row or before it, whichever project's it is, and round from the other end.
+    /// The page's row is `here`'s, or else that of the new thread it drafts: one to step from, and never one to open,
+    /// since a draft opened moves to the top of its project's, and stepping on would turn between two of them.
+    pub fn adjacent_thread(&self, here: Option<ThreadAt>, previous: bool) -> Option<ThreadAt> {
+        let rows = self.jump_rows(here);
+        let shown = row_shown(&self.copy.read(), &self.family(), here);
+        let open = shown.map_or(Spot::Draft(self.rows.current), Spot::Thread);
+        let at = rows.iter().position(|row| *row == open);
+        let (before, after) = at.map_or((&rows[..], &rows[..0]), |at| (&rows[..at], &rows[at + 1..]));
+        let thread = |row: &Spot| match row {
+            Spot::Thread(thread) => Some(*thread),
+            _ => None,
+        };
+        match previous {
+            true => before.iter().rev().chain(after.iter().rev()).find_map(thread),
+            false => after.iter().chain(before).find_map(thread),
+        }
+    }
+
     pub(super) fn first_open(&self, among: &[ThreadAt]) -> Option<ThreadAt> {
         let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
         let list = self.copy.read();

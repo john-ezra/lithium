@@ -235,7 +235,7 @@ impl Screen {
         }
         Some(match command {
             Command::Back | Command::Forward => "No further history",
-            Command::PreviousThread | Command::NextThread => "No other open thread in this project",
+            Command::PreviousThread | Command::NextThread => "No other thread to open",
             Command::PreviousProject | Command::NextProject => "No other project to open",
             Command::Focus(_) => "No pane in that direction",
             Command::NextPane | Command::PreviousPane | Command::ZoomPane | Command::ResizePane(_) => {

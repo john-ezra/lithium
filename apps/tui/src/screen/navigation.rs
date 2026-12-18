@@ -126,10 +126,7 @@ impl Screen {
                 self.list.adjacent_project(self.current_group(), command == Command::PreviousProject).map(Spot::Project)
             }
             Command::NextThread | Command::PreviousThread => {
-                let threads = self.list.project_threads(self.current_group()?);
-                let index = threads.iter().position(|(id, _)| Some(*id) == self.shown_id());
-                let next = crate::list::cycle(threads.len(), index, command == Command::PreviousThread)?;
-                Some(Spot::Thread(threads[next].0))
+                self.list.adjacent_thread(self.shown_id(), command == Command::PreviousThread).map(Spot::Thread)
             }
             Command::Back | Command::Forward => {
                 self.navigation.history.destination(self.shown_id(), command == Command::Back).map(Spot::Thread)

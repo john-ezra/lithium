@@ -212,7 +212,7 @@ fn search_does_not_open_a_different_thread_after_the_list_moves() {
     app.press("alt+k");
     app.type_text(">next thread");
     settled(&app);
-    app.proxy().send(listed(summary(5, PROJECT, "Another task", ThreadState::Idle))).unwrap();
+    app.proxy().send(listed(summary(5, "/srv/site", "Another task", ThreadState::Idle))).unwrap();
     settled(&app);
     let before = sent.borrow().len();
     app.press("enter");
