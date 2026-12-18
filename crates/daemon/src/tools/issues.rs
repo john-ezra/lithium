@@ -184,7 +184,7 @@ pub(super) const UPDATE_COMMENT: Tool = Tool {
 pub(super) const SET_STATE: Tool = Tool {
     name: "set_issue_state",
     title: "Set issue state",
-    description: "Move an issue to one of its states. read_issue lists them under states.",
+    description: "Move an issue to a state from read_issue. Use set_issue_relation to mark a duplicate.",
     input: || {
         let mut properties = target_properties();
         let state = json!({"type": "string", "minLength": 1, "description": "A state name from read_issue's states."});
