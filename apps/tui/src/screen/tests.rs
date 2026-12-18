@@ -20,6 +20,7 @@ mod drafts;
 mod machines;
 mod navigation;
 mod notifications;
+mod panes;
 mod projects;
 mod reconnect;
 mod review;

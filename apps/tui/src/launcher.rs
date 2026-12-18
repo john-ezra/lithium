@@ -8,6 +8,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
 use crate::panes::Companion;
 use crate::window::Window;
+use lithium_client::revision::Revision;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -53,6 +54,8 @@ pub struct Launcher {
     offered: Vec<(Companion, Aside)>,
     mark: usize,
     window: Window<usize>,
+    /// The library as it stood when what was offered was last drawn.
+    drawn: Revision,
 }
 
 impl Launcher {
@@ -62,7 +65,8 @@ impl Launcher {
         let list = View::new(app).column().grow(1.0).justify(Justify::Center).align_items(Align::Center);
         let window = Window::over(clicks, &list);
         let view = View::new(app).column().child(&bar).child(&list).visible(false);
-        Self { view, bar, title, list, room: room.clone(), offered: Vec::new(), mark: 0, window }
+        let (offered, drawn) = (Vec::new(), Revision::default());
+        Self { view, bar, title, list, room: room.clone(), offered, mark: 0, window, drawn }
     }
 
     pub fn draw(&mut self, app: &App, offers: Vec<Offer>, lit: bool, search: Option<String>) {
@@ -163,4 +167,12 @@ impl CompanionPane for Launcher {
     }
 }
 
-impl crate::feature::Feature for Launcher {}
+impl crate::feature::Feature for Launcher {
+    /// What it offers comes of more than any one part of the library with a revision of its own, the thread's
+    /// terminals, pull requests and tasks and the list's side chats among them, so it draws again whenever anything is
+    /// heard.
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        let heard = cx.daemons().revision();
+        std::mem::replace(&mut self.drawn, heard) != heard
+    }
+}
