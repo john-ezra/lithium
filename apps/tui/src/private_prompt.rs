@@ -1,6 +1,7 @@
 //! Only the mask reaches a widget. In particular, the editor's undo, selection and clipboard never see a value.
 
 use crate::click::{PointerAction, RowClick};
+use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::Feature;
@@ -86,6 +87,7 @@ pub(crate) struct PrivateDialog {
     room: Room,
     target: Option<(ThreadAt, SendId)>,
     input: SecretInput,
+    choice: Confirm,
     accepts_secret: bool,
     lines: Vec<String>,
     wrapped_at: usize,
@@ -111,6 +113,7 @@ impl PrivateDialog {
             room: room.clone(),
             target: None,
             input: SecretInput::default(),
+            choice: Confirm::new("Decline", "Approve"),
             accepts_secret: false,
             lines: Vec::new(),
             wrapped_at: 0,
@@ -123,6 +126,7 @@ impl PrivateDialog {
         self.target = Some((thread, id));
         self.lines.clear();
         self.input.clear();
+        self.choice.reset();
         self.accepts_secret = false;
         self.offset = 0;
         self.view.visible(true);
@@ -183,8 +187,14 @@ impl Dialog for PrivateDialog {
             return if decline { DialogOutcome::Close } else { DialogOutcome::Took };
         };
         let secret = request.prompt.secret;
-        let approve = if secret { key.matches("enter") && !self.input.is_empty() } else { key.matches("ctrl+y") };
-        if decline || (approve && key.kind == KeyEventKind::Press) {
+        let answer = if !secret {
+            self.choice.key(key).map(|choice| choice == 1)
+        } else if decline {
+            Some(false)
+        } else {
+            (key.kind == KeyEventKind::Press && key.matches("enter") && !self.input.is_empty()).then_some(true)
+        };
+        if let Some(approve) = answer {
             let value = approve.then(|| self.input.take());
             if around.daemons().reply_privately(at, id, value).is_err() {
                 around.note("The connection closed before the reply could be sent.".to_owned());
@@ -192,8 +202,8 @@ impl Dialog for PrivateDialog {
             return DialogOutcome::Close;
         }
         match key.code {
-            KeyCode::Up => self.offset = self.offset.saturating_sub(1),
-            KeyCode::Down => self.offset += 1,
+            KeyCode::Up if secret => self.offset = self.offset.saturating_sub(1),
+            KeyCode::Down if secret => self.offset += 1,
             KeyCode::PageUp => self.offset = self.offset.saturating_sub(self.rows),
             KeyCode::PageDown => self.offset += self.rows,
             _ if secret => self.input.key(key),
@@ -212,6 +222,7 @@ impl Dialog for PrivateDialog {
         let Some(request) = current.as_ref().and_then(|t| t.private_request.as_ref()) else {
             // Stay modal while the user may still be typing, even if another client has answered.
             self.input.clear();
+            self.choice.reset();
             self.accepts_secret = false;
             self.title.set_text("Private request");
             self.details.set_text("This request has ended or the machine is offline.").fg(theme.muted);
@@ -222,24 +233,29 @@ impl Dialog for PrivateDialog {
         };
         let prompt = &request.prompt;
         self.accepts_secret = prompt.secret;
-        let submit = if prompt.secret { Hint::own("enter", "save") } else { Hint::own("ctrl+y", "approve") };
-        let mut hints = vec![submit, Hint::own("esc", "decline")];
         if self.lines.is_empty() || self.wrapped_at != inside {
             self.lines =
                 printable(&prompt.description).split('\n').flat_map(|line| pre_wrapped(app, line, inside)).collect();
             self.wrapped_at = inside;
         }
         let lines = &self.lines;
-        self.keys.set_text(self.named.row(app, hints.clone(), width));
         let rows = height.saturating_sub(1 + if prompt.secret { 2 } else { 0 });
+        if prompt.secret {
+            let mut hints = vec![Hint::own("enter", "save"), Hint::own("esc", "decline")];
+            self.keys.set_text(self.named.row(app, hints.clone(), width));
+            if lines.len() > rows.saturating_sub(self.named.rows()) {
+                hints.push(Hint::own("↑↓", "scroll"));
+                self.keys.set_text(self.named.row(app, hints, width));
+            }
+        } else {
+            self.keys.set_text(self.choice.draw(app, &self.named, width, rows.saturating_sub(1)));
+        }
         self.rows = rows.saturating_sub(self.named.rows()).max(1);
         let mut position = String::new();
         if lines.len() > self.rows {
-            hints.push(Hint::own("↑↓", "scroll"));
-            self.keys.set_text(self.named.row(app, hints, width));
-            self.rows = rows.saturating_sub(self.named.rows()).max(1);
             self.offset = self.offset.min(lines.len() - self.rows);
-            position = format!("{}–{} of {}", self.offset + 1, self.offset + self.rows, lines.len());
+            let scroll = if prompt.secret { "" } else { "PgUp/PgDn · " };
+            position = format!("{scroll}{}–{} of {}", self.offset + 1, self.offset + self.rows, lines.len());
         } else {
             self.offset = 0;
         }
