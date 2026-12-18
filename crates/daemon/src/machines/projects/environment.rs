@@ -34,7 +34,7 @@ impl Environments {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Sharing {
+pub(in crate::machines) struct Sharing {
     plan: SharedFiles,
     versions: BTreeMap<String, Revision>,
 }
@@ -281,7 +281,8 @@ impl Machines {
                 self.set_secret(&mut view, expected, &file, &name, &value.0, None).await?;
             }
         }
-        let status = self.reconcile(&mut view).await;
+        let paths = view.choices().files(&view.here.id());
+        let status = self.reconcile(&mut view, paths).await;
         let roster = self.roster()?;
         let fresh = self.environment_view(project, &roster)?;
         let candidates = private_files::candidates(git, Path::new(&fresh.folder)).await?;
@@ -299,29 +300,62 @@ impl Machines {
     pub(crate) async fn destination_status(
         &self,
         target: &EnvironmentCheckout,
-        expected: &SharedFiles,
+        source: &ProjectEnvironment,
     ) -> Result<BTreeMap<String, String>, String> {
         use crate::machines::exchange::{Answer, Request};
         let machine = target.machine.as_deref().ok_or(CHANGED)?;
         let (key, addresses) = self.settings_target(machine)?;
-        if key.member_id() != target.id.member || !expected.participants.contains(&target.id) {
+        let expected = self.environment_view(source.here.project, &self.roster()?)?.sharing;
+        if key.member_id() != target.id.member
+            || expected.plan != source.choices.shared
+            || !expected.plan.participants.contains(&target.id)
+        {
             return Err(CHANGED.into());
         }
-        let request = Request::Environment { project: target.id.project, action: Box::new(EnvironmentAction::Inspect) };
-        let Ok(Answer::Environment { result }) = self.ask(&key, addresses, &request).await else {
+        let request = Request::EnvironmentStatus { project: target.id.project, expected: Box::new(expected) };
+        let Ok(Answer::EnvironmentStatus { result }) = self.ask(&key, addresses, &request).await else {
             return Err("No reply from that checkout. Check again before running setup.".into());
         };
-        let mut response = result?;
-        if response.here != target.id || &response.choices.shared != expected {
+        result
+    }
+
+    pub(in crate::machines) async fn shared_status(
+        &self,
+        project: ProjectId,
+        expected: &Sharing,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let _guard = self.environments.editing(project).await;
+        let mut view = self.environment_view(project, &self.roster()?)?;
+        if &view.sharing != expected || !expected.plan.participants.contains(&view.here.id()) {
             return Err("That checkout is still waiting for the hub. Check again before running setup.".into());
         }
-        response.status.retain(|file, _| expected.files.contains(file));
-        Ok(response.status)
+        view.verify(&self.environments.git).await?;
+        let status = self.reconcile(&mut view, expected.plan.files.clone()).await;
+        if &view.sharing != expected {
+            return Err("That checkout published a new revision. Check again before running setup.".into());
+        }
+        Ok(status)
+    }
+
+    pub(crate) async fn forget_environment(&self, project: ProjectId) -> Result<(), String> {
+        let _guard = self.environments.editing(project).await;
+        lock(&self.environments.writing).remove(&project);
+        self.environments.changed.notify_one();
+        if let Err(error) = std::fs::remove_file(self.directory.join(Local::filename(project)))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("Project removed. Could not remove its local environment settings. {error}"));
+        }
+        Ok(())
     }
 
     pub(crate) async fn prepare_worktree(&self, project: ProjectId, target: &Path) -> Result<(), String> {
         let _guard = self.environments.editing(project).await;
-        let view = self.environment_view(project, &self.roster()?)?;
+        let roster = self.roster()?;
+        if roster.authority.is_none() && Local::read(&self.directory, project)?.paths.is_empty() {
+            return Ok(());
+        }
+        let view = self.environment_view(project, &roster)?;
         let paths = view.choices().files(&view.here.id());
         if paths.is_empty() {
             return Ok(());
@@ -353,7 +387,12 @@ impl Machines {
         let _guard = self.environments.editing(project).await;
         let mut view = self.environment_view(project, &self.roster()?)?;
         view.verify(&self.environments.git).await?;
-        self.set_secret(&mut view, expected, file, name, value, worktree).await
+        self.set_secret(&mut view, expected, file, name, value, worktree).await?;
+        if view.shares(file) {
+            // Saving succeeds offline. The watcher retries a publication the hub cannot accept yet.
+            let _ = self.reconcile_file(&mut view, file, &mut BTreeSet::new()).await;
+        }
+        Ok(())
     }
 
     async fn set_secret(

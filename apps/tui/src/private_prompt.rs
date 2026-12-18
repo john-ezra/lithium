@@ -48,11 +48,7 @@ impl SecretInput {
             KeyCode::Backspace => {
                 self.value.pop();
             }
-            KeyCode::Char(c)
-                if !c.is_control()
-                    && !key.modifiers.contains(Modifiers::CTRL)
-                    && !key.modifiers.contains(Modifiers::ALT) =>
-            {
+            KeyCode::Char(c) if !c.is_control() && (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => {
                 self.value.push(c);
             }
             _ => return,
@@ -158,6 +154,10 @@ impl Dialog for PrivateDialog {
 
     fn about_the_thread(&self) -> bool {
         true
+    }
+
+    fn shown_again(&mut self, _: &App) {
+        self.choice.reset();
     }
 
     fn hide(&mut self) {

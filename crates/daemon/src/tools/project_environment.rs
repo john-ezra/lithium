@@ -118,7 +118,7 @@ async fn with_destination(
         });
     }
     if let Some(at) = destination {
-        match caller.daemon.machines.destination_status(at, &view.choices.shared).await {
+        match caller.daemon.machines.destination_status(at, view).await {
             Ok(status) => result["statusThere"] = json!(status),
             Err(why) => result["pending"] = json!(why),
         }

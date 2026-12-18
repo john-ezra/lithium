@@ -851,6 +851,7 @@ impl Daemon {
             }
         }
         let gone = self.projects.remove(id).await?;
+        self.machines.forget_environment(id).await?;
         Ok(at.and(At::of(Source::Workspace, gone)))
     }
 

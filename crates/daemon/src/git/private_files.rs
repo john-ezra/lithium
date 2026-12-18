@@ -143,16 +143,19 @@ async fn access<T: Send + 'static>(
     blocking(move || work(&directory(&root)?, &path)).await
 }
 
-pub(crate) fn stamps(root: &Path, paths: &[String]) -> Vec<Option<(u64, i64, i64)>> {
+pub(crate) type Stamp = (u64, i64, u32);
+
+fn stamp(info: rustix::fs::Stat) -> Stamp {
+    (info.st_ino, info.st_ctime, info.st_ctime_nsec as u32)
+}
+
+pub(crate) fn stamps<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> Vec<Option<Stamp>> {
     let root = directory(root).ok();
     paths
-        .iter()
         .map(|path| {
             validate(path).ok()?;
             let (parent, name) = parent(root.as_ref()?, path, false).ok()?;
-            let file = File::from(openat(parent, name, OPEN, Mode::empty()).ok()?);
-            let info = file.metadata().ok()?;
-            Some((info.ino(), info.ctime(), info.ctime_nsec()))
+            statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok().map(stamp)
         })
         .collect()
 }
@@ -194,7 +197,7 @@ pub(crate) async fn write(
     path: &str,
     previous: Option<&[u8]>,
     bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<Stamp, String> {
     if bytes.len() > LIMIT || previous.is_some_and(|old| old.len() > LIMIT) {
         return Err(TOO_LARGE.into());
     }
@@ -213,7 +216,7 @@ pub(crate) async fn save_secret(git: &Git, root: &Path, path: &str, name: &str, 
     validate_secret(path, name)?;
     let quoted = dotenv::quote(value)?;
     let name = name.to_owned();
-    change(git, root, path, move |current| dotenv::set(current.unwrap_or_default(), &name, &quoted)).await
+    change(git, root, path, move |current| dotenv::set(current.unwrap_or_default(), &name, &quoted)).await.map(drop)
 }
 
 async fn change(
@@ -221,7 +224,7 @@ async fn change(
     root: &Path,
     path: &str,
     update: impl FnOnce(Option<&[u8]>) -> io::Result<Vec<u8>> + Send + 'static,
-) -> Result<(), String> {
+) -> Result<Stamp, String> {
     access(git, root, path, move |root, path| {
         let (folder, name) = parent(root, path, true)?;
         let before = contents(&folder, name)?;
@@ -234,14 +237,15 @@ async fn change(
     .await
 }
 
-fn create(folder: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+fn create(folder: &File, name: &str, bytes: &[u8]) -> io::Result<File> {
     let flags = OFlags::CLOEXEC | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
     let mut file = File::from(openat(folder, name, flags, Mode::RUSR | Mode::WUSR)?);
     file.write_all(bytes)?;
-    file.sync_all()
+    file.sync_all()?;
+    Ok(file)
 }
 
-fn install(folder: &File, name: &str, before: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
+fn install(folder: &File, name: &str, before: Option<&[u8]>, bytes: &[u8]) -> io::Result<Stamp> {
     // The temporary copy must be ignored too, including during a checkpoint or if a save is interrupted.
     let temporary = format!("{STAGING}{:016x}", RandomState::new().build_hasher().finish());
     mkdirat(folder, temporary.as_str(), Mode::RWXU)?;
@@ -249,7 +253,7 @@ fn install(folder: &File, name: &str, before: Option<&[u8]>, bytes: &[u8]) -> io
     let mut keep = false;
     let result = (|| {
         create(&stage, ".gitignore", b"*\n")?;
-        create(&stage, "file", bytes)?;
+        let installed = create(&stage, "file", bytes)?;
         let flags = if before.is_some() { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
         renameat_with(&stage, "file", folder, name, flags)?;
         // Compare the displaced file too. An editor can have saved after our read.
@@ -261,7 +265,8 @@ fn install(folder: &File, name: &str, before: Option<&[u8]>, bytes: &[u8]) -> io
             keep = false;
             return Err(io::Error::other(CHANGED));
         }
-        Ok(())
+        // A replacement by an editor must still look new to the watcher.
+        Ok(stamp(rustix::fs::fstat(&installed)?))
     })();
     if !keep && matches!(unlinkat(&stage, "file", AtFlags::empty()), Ok(()) | Err(Errno::NOENT)) {
         let _ = unlinkat(&stage, ".gitignore", AtFlags::empty());

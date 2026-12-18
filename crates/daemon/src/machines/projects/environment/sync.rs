@@ -134,122 +134,148 @@ impl Machines {
     ) -> Result<(), String> {
         let project = view.here.project;
         let token = random_id().map_err(said)?;
-        let copy = view.local.copies.entry(file.into()).or_default();
-        if copy.pending.as_ref().is_some_and(|mark| Some(mark.token) == expected) {
-            copy.base = copy.pending.take();
-        }
-        copy.pending = Some(Mark { token, digest });
+        view.local.copies.entry(file.into()).or_default().pending = Some(Mark { token, digest });
         view.local.save(&self.directory, project)?;
         let change = Change::Publish { project, file: file.to_owned(), token, expected };
         self.administer(hub::Change::Environment(Box::new(change))).await?;
+        view.sharing.versions.insert(file.into(), Revision { token, writer: view.here.id() });
         let copy = view.local.copies.get_mut(file).unwrap();
         copy.base = copy.pending.take();
         view.local.save(&self.directory, project)
     }
 
-    async fn reconcile_file(
+    pub(super) async fn reconcile_file(
         &self,
         view: &mut View,
         file: &str,
         offline: &mut BTreeSet<PublicKey>,
-    ) -> Result<&'static str, String> {
+    ) -> Result<(&'static str, Option<private_files::Stamp>), String> {
         let git = &self.environments.git;
         let root = Path::new(&view.folder);
         let bytes = private_files::read(git, root, file).await?;
         if !view.shares(file) {
-            return bytes.is_some().then_some("Local only").ok_or_else(|| "Missing local file".into());
+            return bytes.is_some().then_some(("Local only", None)).ok_or_else(|| "Missing local file".into());
         }
         self.standing().require_work()?;
         let revision = view.sharing.versions.get(file);
+        let token = revision.map(|r| r.token);
+        // A matching hub revision also confirms a publish whose reply was lost.
+        if let Some(copy) = view.local.copies.get_mut(file)
+            && copy.pending.as_ref().is_some_and(|mark| Some(mark.token) == token)
+        {
+            copy.base = copy.pending.take();
+            view.local.save(&self.directory, view.here.project)?;
+        }
         let copy = view.local.copies.get(file);
         let local = bytes.as_deref().map(digest);
         let known = revision.and_then(|r| copy?.at(r.token));
         if let Some(hash) = local {
             if known.is_some_and(|mark| mark.digest == hash) {
-                return Ok("Current");
+                return Ok(("Current", None));
             }
             if revision.is_none() || known.is_some() {
-                self.publish_file(view, file, hash, revision.map(|r| r.token)).await?;
-                return Ok("Published");
+                self.publish_file(view, file, hash, token).await?;
+                return Ok(("Published", None));
             }
         }
         let revision = revision.ok_or("Missing. Waiting for the first copy.")?;
         let incoming = self.fetch_private(view, file, revision, offline).await?;
+        let mut written = None;
         if bytes.as_ref() != Some(&incoming) {
             if local.is_some_and(|hash| copy.and_then(|held| held.base.as_ref()).is_none_or(|base| base.digest != hash))
             {
-                return Ok("Conflict. Local changes preserved. Keep local or reconcile the copies.");
+                return Ok(("Conflict. Local changes preserved. Keep local or reconcile the copies.", None));
             }
             view.verify(git).await?;
-            private_files::write(git, root, file, bytes.as_deref(), &incoming).await?;
+            written = Some(private_files::write(git, root, file, bytes.as_deref(), &incoming).await?);
         }
         let base = Mark { token: revision.token, digest: digest(&incoming) };
         view.local.copies.insert(file.into(), Copy { base: Some(base), pending: None });
         view.local.save(&self.directory, view.here.project)?;
-        Ok("Current")
+        Ok(("Current", written))
     }
 
-    pub(super) async fn reconcile(&self, view: &mut View) -> BTreeMap<String, String> {
+    pub(super) async fn reconcile(&self, view: &mut View, paths: BTreeSet<String>) -> BTreeMap<String, String> {
         let mut offline = BTreeSet::new();
         let mut status = BTreeMap::new();
-        for file in view.choices().files(&view.here.id()) {
+        for file in paths {
             let result = self.reconcile_file(view, &file, &mut offline).await;
-            status.insert(file, result.map(str::to_owned).unwrap_or_else(|reason| reason));
+            status.insert(file, result.map(|(state, _)| state.to_owned()).unwrap_or_else(|reason| reason));
         }
         status
     }
 
-    fn participating(&self) -> Result<Vec<ProjectId>, String> {
-        let roster = self.roster()?;
-        let Some(group) = roster.authority else { return Ok(Vec::new()) };
-        let Some(key) = files::read_key(&self.directory).map_err(said)? else { return Ok(Vec::new()) };
+    fn participating(&self) -> Result<BTreeMap<ProjectId, Arc<Watch>>, String> {
+        let mut watches = BTreeMap::new();
+        let Some(group) = self.roster()?.authority else { return Ok(watches) };
+        let Some(key) = files::read_key(&self.directory).map_err(said)? else { return Ok(watches) };
+        let projects = self.project_view.get().and_then(std::sync::Weak::upgrade).ok_or(CHANGED)?;
         let own = key.public().member_id();
-        Ok(group
-            .projects
-            .0
-            .iter()
-            .filter(|d| !d.environment.plan.files.is_empty())
-            .flat_map(|d| &d.environment.plan.participants)
-            .filter(|at| at.member == own)
-            .map(|at| at.project)
-            .collect())
+        for definition in group.projects.0 {
+            let sharing = definition.environment;
+            if sharing.plan.files.is_empty() {
+                continue;
+            }
+            for at in &sharing.plan.participants {
+                if at.member != own {
+                    continue;
+                }
+                let Some(project) = projects.get(at.project) else { continue };
+                let local = super::Local::read(&self.directory, at.project)?;
+                let paths: BTreeMap<_, _> = sharing
+                    .plan
+                    .files
+                    .difference(&local.paths)
+                    .map(|file| (file.clone(), sharing.versions.get(file).map(|r| r.token)))
+                    .collect();
+                if !paths.is_empty() {
+                    watches.insert(at.project, Arc::new(Watch { folder: project.folder, paths }));
+                }
+            }
+        }
+        Ok(watches)
     }
 
     pub(crate) async fn watch_environments(self: Arc<Self>) {
-        let mut watching = BTreeMap::new();
+        let mut watches = BTreeMap::new();
+        let mut observed = BTreeMap::new();
+        let mut reload = true;
         loop {
-            if let Ok(ids) = self.participating() {
-                watching.retain(|id, _| ids.contains(id));
-                for id in ids {
-                    let _ = self.sync_changes(id, watching.entry(id).or_default()).await;
+            if reload {
+                let daemon = self.clone();
+                if let Ok(Ok(next)) = tokio::task::spawn_blocking(move || daemon.participating()).await {
+                    watches = next;
+                    observed.retain(|id, _| watches.contains_key(id));
+                    reload = false;
                 }
             }
+            for (&id, watch) in &watches {
+                let _ = self.sync_changes(id, watch.clone(), observed.entry(id).or_default()).await;
+            }
             tokio::select! {
-                _ = self.environments.changed.notified() => {},
-                _ = tokio::time::sleep(Duration::from_secs(3)), if !watching.is_empty() => {}
+                _ = self.environments.changed.notified() => reload = true,
+                _ = tokio::time::sleep(Duration::from_secs(3)), if reload || !watches.is_empty() => {}
             }
         }
     }
 
-    // Never run Git or contact another machine for a file whose local metadata and published revision are unchanged.
-    async fn sync_changes(&self, id: ProjectId, before: &mut BTreeMap<String, Observed>) -> Result<(), String> {
-        let view = self.environment_view(id, &self.roster()?)?;
-        let paths = view.sharing.plan.files.difference(&view.local.paths).cloned().collect::<Vec<_>>();
-        before.retain(|path, _| view.shares(path));
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let folder = view.folder;
-        let (paths, stamps) = tokio::task::spawn_blocking(move || {
-            let stamps = private_files::stamps(Path::new(&folder), &paths);
-            (paths, stamps)
+    // The idle pass checks metadata only. Recheck the current sharing choices under the project lock before I/O.
+    async fn sync_changes(
+        &self,
+        id: ProjectId,
+        watch: Arc<Watch>,
+        before: &mut BTreeMap<String, Observed>,
+    ) -> Result<(), String> {
+        before.retain(|path, _| watch.paths.contains_key(path));
+        let (watch, stamps) = tokio::task::spawn_blocking(move || {
+            let stamps = private_files::stamps(Path::new(&watch.folder), watch.paths.keys());
+            (watch, stamps)
         })
         .await
         .map_err(|_| CHANGED)?;
         let mut dirty = Vec::new();
-        for (file, stamp) in paths.into_iter().zip(stamps) {
-            let token = view.sharing.versions.get(&file).map(|rev| rev.token);
-            if before.get(&file).is_none_or(|old| {
+        for ((file, &token), stamp) in watch.paths.iter().zip(stamps) {
+            if before.get(file).is_none_or(|old| {
                 old.token != token || old.stamp != stamp || old.retry.is_some_and(|due| due <= Instant::now())
             }) {
                 dirty.push((file, Observed { token, stamp, retry: None }));
@@ -263,20 +289,28 @@ impl Machines {
         let verified = view.verify(&self.environments.git).await.is_ok();
         let mut offline = BTreeSet::new();
         for (file, mut observed) in dirty {
-            if !view.shares(&file) {
+            if !view.shares(file) {
                 continue;
             }
-            if !verified || self.reconcile_file(&mut view, &file, &mut offline).await.is_err() {
+            if verified && let Ok((_, written)) = self.reconcile_file(&mut view, file, &mut offline).await {
+                observed.token = view.sharing.versions.get(file).map(|r| r.token);
+                observed.stamp = written.or(observed.stamp);
+            } else {
                 observed.retry = Some(Instant::now() + Duration::from_secs(30));
             }
-            before.insert(file, observed);
+            before.insert(file.clone(), observed);
         }
         Ok(())
     }
 }
 
+struct Watch {
+    folder: String,
+    paths: BTreeMap<String, Option<[u8; 16]>>,
+}
+
 struct Observed {
-    stamp: Option<(u64, i64, i64)>,
+    stamp: Option<private_files::Stamp>,
     token: Option<[u8; 16]>,
     retry: Option<Instant>,
 }
