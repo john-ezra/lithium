@@ -163,9 +163,11 @@ fn a_request_that_comes_while_a_question_asks_waits_its_turn_behind_it() {
     app.press("enter");
     app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
     settled(&app);
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
     app.press("tab");
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
 
     assert_eq!(answering(&waits)[1], "Which library?", "{waits}");
     assert!(in_order(&waits, &["? Which library? · asking", "? Run ls · waits its turn"]), "{waits}");
@@ -201,7 +203,8 @@ fn questions_behind_a_request_wait_their_turn_and_ask_once_it_is_answered() {
     let (app, sent) = asked();
     app.proxy().send(event(ThreadEvent::Questioned { item: ItemId(5), questions: vec![library()], at: None })).unwrap();
     let waits = settled(&app);
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
     app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None })).unwrap();
     settled(&app);
     app.press("tab");

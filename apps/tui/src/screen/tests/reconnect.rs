@@ -6,7 +6,7 @@ fn while_the_link_is_down_the_page_says_why_and_that_it_reconnects_and_a_message
     app.proxy().send(dropped()).unwrap();
 
     app.type_text("Are you there?");
-    for key in ["enter", "escape", "ctrl+y", "ctrl+n"] {
+    for key in ["right", "enter", "escape"] {
         app.press(key);
     }
     let frame = settled(&app);
@@ -102,7 +102,6 @@ fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_hap
     assert_eq!(shown.matches("Asked meanwhile").count(), 1, "{shown}");
     assert!(!shown.contains("No link"), "{shown}");
     assert_eq!(rows(&other)[0], "Write the notes · test idle", "{other}");
-    assert!(!other.contains("ctrl+y"), "the request that ended meanwhile still asks:\n{other}");
 }
 
 fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
@@ -190,6 +189,7 @@ fn questions_replied_to_while_the_link_was_down_show_the_next_once_caught_up_wit
 #[test]
 fn reconnecting_requires_review_again_before_answering() {
     let (app, sent) = asked();
+    app.press("right");
     let mut thread = earlier();
     let asking = [
         waiting(2, "Take notes"),
@@ -207,17 +207,18 @@ fn reconnecting_requires_review_again_before_answering() {
     app.proxy().send(Reconnected).unwrap();
     settled(&app);
     app.type_text("Too soon");
-    for key in ["enter", "escape", "ctrl+y"] {
+    for key in ["right", "enter", "escape"] {
         app.press(key);
     }
     let catching_up = settled(&app);
     let sent_catching_up = thread_requests(&sent.borrow());
     app.proxy().send(thread_given(thread)).unwrap();
     settled(&app);
-    app.press("ctrl+y");
-    let sent_at_once = thread_requests(&sent.borrow());
     app.press("tab");
-    app.press("ctrl+y");
+    app.press("enter");
+    let sent_at_once = thread_requests(&sent.borrow());
+    app.press("right");
+    app.press("enter");
     app.press("enter");
 
     let open = ClientMessage::Open(request::Open { thread: THREAD });

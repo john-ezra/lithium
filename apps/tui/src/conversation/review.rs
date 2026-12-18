@@ -2,6 +2,7 @@
 mod panel;
 
 use super::*;
+use crate::confirm;
 use crate::question::{Act, Call, Outcome};
 use lithium_client::daemons::Daemons;
 use lithium_client::data::SendId;
@@ -123,6 +124,11 @@ impl Conversation {
         self.review.answering()
     }
 
+    /// Composer hints are drawn before this frame gives Review its rows.
+    pub fn reviewing_approval(&self) -> bool {
+        matches!(&self.review.asking, Some(OpenRequest { reviewing: true, answering: RequestKind::Request(_), .. }))
+    }
+
     pub fn holds_keys(&self) -> bool {
         self.review.holds_keys(self.reachable)
     }
@@ -135,8 +141,8 @@ impl Conversation {
         self.review.wants(app, &self.requests(), &self.contents, hint)
     }
 
-    pub fn answer_hints(&self, app: &App) -> Vec<Hint> {
-        self.review.answer_hints(app, &self.requests())
+    pub fn answer_hints(&self) -> Vec<Hint> {
+        self.review.answer_hints(&self.requests())
     }
 
     pub fn review_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
@@ -406,10 +412,7 @@ impl Review {
         }
         let Some(request) = self.validated(requests) else { return Did::Taken };
         let did = match &request.answering {
-            RequestKind::Request(approval) => {
-                let whole = self.whole_approval(app, request, approval);
-                self.request_key(app, requests, key, whole, contents)
-            }
+            RequestKind::Request(_) => self.request_key(app, requests, key, contents),
             RequestKind::Question(call) => {
                 if !call.writing() && key.matches("ctrl+x") {
                     let thread = request.thread;
@@ -434,12 +437,12 @@ impl Review {
         app: &App,
         requests: &Requests,
         key: &KeyEvent,
-        whole: bool,
         contents: &mut HashMap<ContentHash, FetchState>,
     ) -> Did {
-        if (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"))
-            && let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &mut self.asking
-        {
+        let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &mut self.asking else {
+            return Did::Taken;
+        };
+        if key.matches("ctrl+pageup") || key.matches("ctrl+pagedown") {
             let forward = key.matches("ctrl+pagedown");
             if forward && let Some((hash, _)) = &approval.preview {
                 let hash = *hash;
@@ -455,21 +458,30 @@ impl Review {
             self.draw_panel(app, requests);
             return Did::Taken;
         }
-        let Some(OpenRequest { thread, item, shown, answering: RequestKind::Request(approval), .. }) = &mut self.asking
-        else {
+        if key.matches("enter") {
+            return self.confirm_approval();
+        }
+        if approval.writing {
+            return Did::Passed;
+        }
+        if let Some(at) = confirm::moved(key, approval.selected, approval.choices.len()) {
+            approval.selected = Some(at);
+        }
+        Did::Taken
+    }
+
+    fn confirm_approval(&mut self) -> Did {
+        let Some(OpenRequest { thread, item, answering: RequestKind::Request(approval), .. }) = &mut self.asking else {
             return Did::Taken;
         };
         let answer = if approval.writing {
-            if !key.matches("enter") {
-                return Did::Passed;
-            }
             let words = self.panel.own_line.value();
             if words.trim().is_empty() {
                 return Did::Taken;
             }
             Answer::DenyWith(words)
         } else {
-            match approval.choose(key, shown, whole) {
+            match approval.selected.and_then(|at| approval.choices.get(at)) {
                 None => return Did::Taken,
                 Some(Decision::Once) => Answer::Allow,
                 Some(Decision::Deny) => Answer::Deny,
@@ -518,36 +530,51 @@ impl Review {
 
     fn point(&mut self, app: &App, requests: &Requests, row: RowClick) -> Option<Did> {
         let at = self.panel.rows.pointed(row)?;
-        if !self.holds_keys(requests.reachable) {
+        if !self.holds_keys(requests.reachable) || self.validated(requests).is_none() {
             return Some(Did::Taken);
         }
-        let Some(OpenRequest { answering: RequestKind::Question(call), .. }) = self.validated(requests) else {
-            return Some(Did::Taken);
+        let did = match &mut self.asking.as_mut()?.answering {
+            RequestKind::Request(approval) => {
+                if approval.selected != Some(at) {
+                    approval.selected = Some(at);
+                    return Some(Did::Taken);
+                }
+                self.confirm_approval()
+            }
+            RequestKind::Question(call) => {
+                let act = if call.mark() == Some(at) { Act::Select(at) } else { Act::Mark(at) };
+                self.question_act(app, requests, act)
+            }
         };
-        let act = if call.mark() == Some(at) { Act::Select(at) } else { Act::Mark(at) };
-        let did = self.question_act(app, requests, act);
-        if matches!(did, Did::Replies { .. }) {
+        if matches!(did, Did::Answers { .. } | Did::Replies { .. }) {
             self.leave();
         }
         Some(did)
     }
 }
 
+const LINE_ROWS: usize = 3;
+
 #[derive(Default)]
 struct Approval {
-    selected: Option<Decision>,
+    choices: Vec<Decision>,
+    selected: Option<usize>,
     writing: bool,
     width: usize,
+    heading: Vec<String>,
     lines: Vec<String>,
     preview: Option<(ContentHash, String)>,
     page: usize,
 }
 
 impl Approval {
-    fn new(app: &App, attachments: &[Attachment], contents: &HashMap<ContentHash, FetchState>, width: usize) -> Self {
+    fn new(app: &App, item: &Item, title: &str, contents: &HashMap<ContentHash, FetchState>, width: usize) -> Self {
         let room = width.saturating_sub(GLANCE_INDENT.into());
-        let mut details = Self { width, ..Self::default() };
-        for attachment in attachments {
+        // Keep the start in sight and page through the rest alongside the tool input.
+        let mut heading = wrapped(app, title, room);
+        let lines = heading.split_off(heading.len().min(LINE_ROWS));
+        let mut details = Self { width, heading, lines, choices: Decision::choices(item), ..Self::default() };
+        for attachment in &item.attachments {
             let text = match attachment {
                 Attachment::Stored { sha256, preview: Some(preview), .. } => match contents.get(sha256) {
                     Some(FetchState::Read(text)) => printable(text),
@@ -600,7 +627,7 @@ impl Approval {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Decision {
     Once,
     Session,
@@ -622,15 +649,6 @@ impl Decision {
         .collect()
     }
 
-    fn key(self) -> &'static str {
-        match self {
-            Self::Once => "a",
-            Self::Session => "s",
-            Self::Deny => "d",
-            Self::Feedback => "f",
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::Once => "Allow once",
@@ -639,62 +657,28 @@ impl Decision {
             Self::Feedback => "Deny with feedback",
         }
     }
-
-    fn shortcut(self) -> Option<&'static str> {
-        match self {
-            Self::Once => Some("ctrl+y"),
-            Self::Session => Some("ctrl+s"),
-            Self::Deny => Some("ctrl+n"),
-            Self::Feedback => None,
-        }
-    }
 }
 
 impl Approval {
-    fn hints(&self, item: &Item) -> Vec<Hint> {
-        let mut hints = Vec::new();
+    fn buttons(&self, app: &App, room: usize) -> Vec<confirm::Row> {
         if self.writing {
-            hints.push(Hint::own("enter", "deny with feedback"));
-        } else {
-            for choice in Decision::choices(item) {
-                let selected = self.selected == Some(choice);
-                let mut hint = Hint::own(choice.key(), choice.label());
-                if selected {
-                    hint.key = format!("› {}", choice.key()).into();
-                    hint.click = Some("enter");
-                }
-                hints.push(hint);
-            }
-            hints.extend([Hint::own("←→", "select"), Hint::own("enter", "confirm")]);
+            return Vec::new();
         }
-        hints.push(Hint::own("esc", "back"));
+        let labels = self.choices.iter().map(|choice| choice.label());
+        confirm::buttons(app, labels, self.selected, room, 0, true)
+    }
+
+    fn hints(&self) -> Vec<Hint> {
+        let mut hints = if self.writing {
+            vec![Hint::own("enter", "send denial"), Hint::own("esc", "back")]
+        } else {
+            confirm::KEYS.to_vec()
+        };
         if self.preview.is_some() {
             hints.push(Hint::own("ctrl+pagedown", "load"));
         } else if self.more() {
             hints.extend([Hint::own("ctrl+pageup", "back"), Hint::own("ctrl+pagedown", "more")]);
         }
         hints
-    }
-
-    fn choose(&mut self, key: &KeyEvent, item: &Item, whole: bool) -> Option<Decision> {
-        let choices = Decision::choices(item);
-        if key.matches("enter") {
-            return self.selected;
-        }
-        if whole
-            && let Some(choice) =
-                choices.iter().find(|choice| choice.shortcut().is_some_and(|shortcut| key.matches(shortcut)))
-        {
-            return Some(*choice);
-        }
-        let index = choices.iter().position(|choice| Some(*choice) == self.selected);
-        if key.matches("right") || key.matches("down") {
-            self.selected = choices.get(index.map_or(0, |at| (at + 1) % choices.len())).copied();
-        } else if key.matches("left") || key.matches("up") {
-            self.selected = choices.get(index.unwrap_or(0).checked_sub(1).unwrap_or(choices.len() - 1)).copied();
-        } else if let Some(choice) = choices.iter().find(|choice| key.matches(choice.key())) {
-            self.selected = Some(*choice);
-        }
-        None
     }
 }

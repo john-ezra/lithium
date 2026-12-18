@@ -47,9 +47,14 @@ impl<T: Clone + PartialEq> Window<T> {
     }
 
     pub fn row(&self, widget: &impl Widget, mark: T) {
+        self.clicks.on(widget, self.click(mark));
+    }
+
+    pub fn click(&self, mark: T) -> Click {
         let mut drawn = self.drawn.borrow_mut();
-        self.clicks.on(widget, Click::Row(RowClick { among: self.among, at: drawn.len() }));
+        let at = drawn.len();
         drawn.push(mark);
+        Click::Row(RowClick { among: self.among, at })
     }
 
     /// Text standing for `marks`, of which `pick` chooses by the screen row clicked.

@@ -53,7 +53,7 @@ impl Screen {
         self.flush(app);
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (offered, from) = match which {
-            DialogKind::Keys => (Vec::new(), Some(self.keys_here(app))),
+            DialogKind::Keys => (Vec::new(), Some(self.keys_here())),
             _ => {
                 let mut target = self.search_target(app);
                 let commands = self.palette_commands(app, &mut target);
@@ -85,7 +85,7 @@ impl Screen {
         self.marks.over(app);
     }
 
-    fn keys_here(&self, app: &App) -> KeysOrigin {
+    fn keys_here(&self) -> KeysOrigin {
         let (heading, hints) = match self.stack().keys() {
             Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
             Layer::Column(Column::Threads) => ("Here, in the projects list", self.list.named.all()),
@@ -94,11 +94,11 @@ impl Screen {
                 if let Some(child) = self.child(id)
                     && child.borrow().holds_keys() =>
             {
-                ("Here, in review", child.borrow().answer_hints(app))
+                ("Here, in review", child.borrow().answer_hints())
             }
             Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
             Layer::Page(PageLayer::Review) if let Some(page) = self.page_conversation() => {
-                ("Here, in review", page.borrow().answer_hints(app))
+                ("Here, in review", page.borrow().answer_hints())
             }
             _ => ("Here, on the page", self.page.named.all()),
         };

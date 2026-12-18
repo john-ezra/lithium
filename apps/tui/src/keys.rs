@@ -512,7 +512,7 @@ impl Keys {
 
     pub fn hint(&self, command: Command, does: &'static str, works: impl Fn(Command) -> bool) -> Option<Hint> {
         let key = self.key_of(command, works)?;
-        Some(Hint { key: key.into(), does, command: Some(command), click: None })
+        Some(Hint { key: key.into(), does, command: Some(command) })
     }
 }
 
@@ -527,16 +527,15 @@ pub struct Hint {
     pub key: Cow<'static, str>,
     pub does: &'static str,
     pub command: Option<Command>,
-    pub click: Option<&'static str>,
 }
 
 impl Hint {
     pub const fn own(key: &'static str, does: &'static str) -> Self {
-        Self { key: Cow::Borrowed(key), does, command: None, click: None }
+        Self { key: Cow::Borrowed(key), does, command: None }
     }
 
     pub fn pressed(&self) -> Option<KeyEvent> {
-        key_named(self.click.unwrap_or(&self.key))
+        key_named(&self.key)
     }
 }
 

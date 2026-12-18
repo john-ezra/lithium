@@ -296,7 +296,7 @@ impl PageFacts {
     }
 
     fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
-        Some(Hint { key: self.key(command)?.into(), does, command: Some(command), click: None })
+        Some(Hint { key: self.key(command)?.into(), does, command: Some(command) })
     }
 }
 
@@ -1123,7 +1123,7 @@ impl Page {
             refusal: rows(about.len()),
             notice,
             goal,
-            cue,
+            cue: cue && !conversation.is_some_and(|shown| shown.borrow().reviewing_approval()),
             choice: match conversation {
                 None => u16::from(self.wants_worktree(unsent) && model.offers_worktree()),
                 Some(_) if self.find.is_open() => find::ROWS,

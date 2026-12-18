@@ -184,8 +184,7 @@ pub fn naming(named: &[&Hint], margin: &str) -> (String, Vec<Range<usize>>) {
             line.push_str(" · ");
         }
         let text = hint.to_string();
-        let lit = if hint.click == Some("enter") { text.len() } else { hint.key.len() };
-        keys.push(line.len()..line.len() + lit);
+        keys.push(line.len()..line.len() + hint.key.len());
         line.push_str(&text);
     }
     line.push_str(margin);

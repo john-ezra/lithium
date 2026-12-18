@@ -96,7 +96,8 @@ fn a_childs_request_asks_on_its_parents_page_and_is_answered_in_the_child() {
     settled(&app);
     app.press("tab");
     let asking = settled(&app);
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
     let answered = unnamed(&sent.borrow());
     let answer = ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None };
     app.proxy().send(event_of(ThreadId(5), answer)).unwrap();

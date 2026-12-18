@@ -23,10 +23,12 @@ fn ctrl_t_chooses_the_thread_that_asks_and_enter_opens_it_once_the_daemon_has() 
     let sent_asking = unnamed(&sent.borrow());
     app.proxy().send(thread_given(notes(5))).unwrap();
     let opened = settled(&app);
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
     let sent_at_once = besides_leaving(&sent.borrow()).len();
     app.press("tab");
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
 
     assert_eq!(sent_asking, [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
     assert!(lists(&asked), "the list went before the thread was opened:\n{asked}");
@@ -54,10 +56,12 @@ fn a_request_that_arrives_behind_the_list_requires_review_after_it_closes() {
     app.press("tab");
     app.press("escape");
     settled(&app);
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
     let sent_early = unnamed(&sent.borrow());
     app.press("tab");
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
 
     assert_eq!(sent_early, [], "a request never seen was answered");
     let allow = ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow });
@@ -81,10 +85,12 @@ fn leaving_for_the_list_ends_review_whichever_way_the_user_returns() {
         };
         app.press("alt+l");
         app.press(back);
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
         let sent_early = answers();
         app.press("tab");
-        app.press("ctrl+y");
+        app.press("right");
+        app.press("enter");
 
         assert_eq!(sent_early, [], "{back} back from the list left the keys acting");
         let allow = ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow });
@@ -141,18 +147,17 @@ fn asked_long(height: u16, notice: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessa
 fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them() {
     let (app, sent) = asked_long(7, false);
     settled(&app);
-    app.press("ctrl+n");
-    app.press("ctrl+y");
+    app.press("right");
+    app.press("enter");
     let sent_short = unnamed(&sent.borrow());
     app.resize(30, 24);
     settled(&app);
-    app.press("ctrl+n");
+    app.press("right");
+    app.press("enter");
     let sent_at_once = unnamed(&sent.borrow());
     app.press("tab");
     settled(&app);
-    app.press("ctrl+n");
-    assert!(unnamed(&sent.borrow()).is_empty());
-    app.press("d");
+    app.press("left");
     app.press("enter");
 
     assert_eq!(sent_short, [], "a key acted that the screen had no room for");
@@ -208,7 +213,7 @@ fn accepting_feedback_cannot_erase_the_same_words_in_the_draft() {
         app.proxy().send(message).unwrap();
     }
     settled(&app);
-    for key in ["tab", "f", "enter"] {
+    for key in ["tab", "left", "enter"] {
         app.press(key);
     }
     app.type_text(words);
@@ -246,7 +251,7 @@ fn a_childs_partial_answer_survives_a_parent_approval() {
         app.proxy().send(message).unwrap();
     }
     settled(&app);
-    app.press("ctrl+y");
+    app.press("enter");
     assert!(!sent.borrow().iter().any(|msg| matches!(msg, ClientMessage::Answer(_) | ClientMessage::Reply(_))));
     app.proxy().send(event(ThreadEvent::Answered { item: ItemId(3), answer: Answer::Allow, at: None })).unwrap();
     settled(&app);

@@ -53,15 +53,68 @@ impl Fills {
 
 /// Buttons side by side, or the clear row between two such rows.
 #[derive(Default)]
-struct Row {
+pub struct Row {
     spans: Vec<Span<'static>>,
     columns: usize,
-    keys: Vec<(Range<usize>, KeyEvent)>,
+    buttons: Vec<(Range<usize>, usize)>,
 }
 
 impl Row {
-    fn clicks(&self) -> impl Iterator<Item = (Range<usize>, Click)> + '_ {
-        self.keys.iter().map(|(columns, key)| (columns.clone(), Click::Key(*key)))
+    pub fn fits(&self, width: usize) -> bool {
+        self.columns <= width
+    }
+
+    pub fn line(self, click: impl Fn(usize) -> Click) -> (Vec<Span<'static>>, Line) {
+        let clicks = self.buttons.into_iter().map(|(columns, index)| (columns, click(index)));
+        (self.spans, Line::clickable(clicks.collect()))
+    }
+}
+
+/// A clear row separates the fills from the keys below and, in a pane, the details above.
+pub fn buttons(
+    app: &App,
+    labels: impl IntoIterator<Item = &'static str>,
+    selected: Option<usize>,
+    width: usize,
+    margin: usize,
+    apart: bool,
+) -> Vec<Row> {
+    let fills = Fills::of(&app.theme());
+    let mut rows = vec![Row::default()];
+    if apart {
+        rows.push(Row::default());
+    }
+    for (index, label) in labels.into_iter().enumerate() {
+        let button = format!("{:PADDING$}{label}{:PADDING$}", "", "");
+        let wide = columns(app, &button);
+        if rows.last().is_some_and(|row| !row.buttons.is_empty() && row.columns + GAP + wide + margin > width) {
+            rows.extend([Row::default(), Row::default()]);
+        }
+        let row = rows.last_mut().expect("a row was begun");
+        let space = if row.buttons.is_empty() { margin } else { GAP };
+        let from = row.columns + space;
+        let fill = if selected == Some(index) { fills.marked } else { fills.other };
+        row.spans.extend([Span::from(" ".repeat(space)), Span::styled(button, fill)]);
+        row.buttons.push((from..from + wide, index));
+        row.columns = from + wide;
+    }
+    rows.push(Row::default());
+    rows
+}
+
+/// A review has no selection until the first move.
+pub fn moved(key: &KeyEvent, at: Option<usize>, count: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    if key.matches("left") || key.matches("up") {
+        Some(at.map_or(last, |at| at.saturating_sub(1)))
+    } else if key.matches("right") || key.matches("down") {
+        Some(at.map_or(0, |at| (at + 1).min(last)))
+    } else if key.matches("home") {
+        Some(0)
+    } else if key.matches("end") {
+        Some(last)
+    } else {
+        None
     }
 }
 
@@ -100,47 +153,20 @@ impl Confirm {
         key_named(key).expect("the keys that move the mark are keys")
     }
 
-    /// Each row starts `lead` columns in and ends within `width`, wherever a button alone does. A clear row parts
-    /// two rows, whose fills would otherwise run together.
-    fn buttons(&self, app: &App, lead: usize, width: usize) -> Vec<Row> {
-        let fills = Fills::of(&app.theme());
-        let mut rows: Vec<Row> = vec![Row::default()];
-        for (index, label) in self.labels().iter().enumerate() {
-            let button = format!("{:PADDING$}{label}{:PADDING$}", "", "");
-            let wide = columns(app, &button);
-            if rows.last().is_some_and(|row| !row.keys.is_empty() && row.columns + GAP + wide > width) {
-                rows.extend([Row::default(), Row::default()]);
-            }
-            let row = rows.last_mut().expect("a row was begun");
-            let space = if row.keys.is_empty() { lead } else { GAP };
-            let from = row.columns + space;
-            let fill = if index == self.at { fills.marked } else { fills.other };
-            row.spans.extend([Span::from(" ".repeat(space)), Span::styled(button, fill)]);
-            row.keys.push((from..from + wide, self.click(index)));
-            row.columns = from + wide;
-        }
-        rows
-    }
-
-    /// The rows above the keys that work the buttons: the buttons and a clear row under them, and a clear row over
-    /// them where they are `apart`.
     fn above_keys(&self, app: &App, width: usize, apart: bool) -> Vec<Row> {
-        let buttons = self.buttons(app, MARGIN, width.saturating_sub(MARGIN));
-        apart.then(Row::default).into_iter().chain(buttons).chain([Row::default()]).collect()
+        buttons(app, self.labels().iter().copied(), Some(self.at), width, MARGIN, apart)
     }
 
     fn needs(&self, app: &App, width: usize, apart: bool) -> Option<usize> {
         let above = self.above_keys(app, width, apart);
-        let whole = above.iter().all(|row| row.columns + MARGIN <= width);
+        let whole = above.iter().all(|row| row.fits(width.saturating_sub(MARGIN)));
         whole.then(|| above.len() + keys_line::lines(app, &KEYS, width, usize::MAX).len())
     }
 
     fn drawn(&self, app: &App, line: &KeysLine, width: usize, rows: usize, apart: bool) -> Vec<Span<'static>> {
         self.visible(self.needs(app, width, apart).is_some_and(|needed| needed <= rows));
-        let above = self.above_keys(app, width, apart).into_iter().map(|row| {
-            let clicks = Line::clickable(row.clicks().collect());
-            (row.spans, clicks)
-        });
+        let above =
+            self.above_keys(app, width, apart).into_iter().map(|row| row.line(|index| Click::Key(self.click(index))));
         line.under(app, above.collect(), &KEYS, width)
     }
 
@@ -173,15 +199,8 @@ impl Confirm {
         if key.matches("enter") {
             return Some(self.at);
         }
-        let last = self.labels().len() - 1;
-        if key.matches("left") || key.matches("up") {
-            self.at = self.at.saturating_sub(1);
-        } else if key.matches("right") || key.matches("down") {
-            self.at = (self.at + 1).min(last);
-        } else if key.matches("home") {
-            self.at = 0;
-        } else if key.matches("end") {
-            self.at = last;
+        if let Some(at) = moved(key, Some(self.at), self.labels().len()) {
+            self.at = at;
         }
         None
     }

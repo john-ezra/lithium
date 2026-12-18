@@ -343,7 +343,7 @@ fn converse_with_claude(
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.lithium.userdata(), &[others]);
-    for (turn, answer) in [(1, b"a\r"), (2, b"d\r")] {
+    for (turn, answer) in [(1, b"\x1b[C\r".as_slice()), (2, b"\x1b[C\x1b[C\r")] {
         send(&mut terminal, CALL_A_TOOL)?;
         file.wait_until("a request for permission", |thread| answered(thread) == turn - 1 && asks(thread))?;
         terminal.wait_for("tab review", WAIT)?;

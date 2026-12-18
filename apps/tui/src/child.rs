@@ -266,11 +266,13 @@ impl CompanionPane for ChildPane {
                 let running = conversation.as_ref().is_some_and(|shown| shown.thread().running_turn.is_some());
                 let opens = conversation.is_some() && !side_chat;
                 // Review names its own keys.
-                let held = conversation.as_ref().is_some_and(|conversation| conversation.holds_keys());
+                let held = conversation
+                    .as_ref()
+                    .is_some_and(|conversation| conversation.reviewing_approval() || conversation.holds_keys());
                 let hints = [
                     opens.then(|| Hint::own("enter", "open thread")),
                     (side_chat && !held).then(|| Hint::own("enter", if running { "steer" } else { "send" })),
-                    Tray::unattaches(&draft, &self.writing).then(|| Hint::own("backspace", "unattach")),
+                    (!held && Tray::unattaches(&draft, &self.writing)).then(|| Hint::own("backspace", "unattach")),
                     (!held).then(|| Hint::own("esc", "close")),
                     stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),

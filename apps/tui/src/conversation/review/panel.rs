@@ -1,4 +1,4 @@
-//! The same wrapping and choices determine the room requested, the visible rows and the shortcuts safe to offer.
+//! The same wrapping and choices determine the room requested, the visible rows and their click targets.
 use super::*;
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::question::{self, Row};
@@ -21,8 +21,6 @@ pub(super) struct Panel {
     keys: Text,
     named: NamedKeys,
 }
-
-const LINE_ROWS: usize = 3;
 
 impl Panel {
     pub(super) fn new(app: &App, clicks: &Clicks) -> Self {
@@ -47,10 +45,6 @@ impl Panel {
         let rows = Window::new(clicks);
         Self { view, block, lines, answers, choices, own, own_label, own_line, rows, keys, named }
     }
-}
-
-fn request_line(request: &Item) -> String {
-    format!("? {}", printable(&request.text))
 }
 
 impl Review {
@@ -87,28 +81,10 @@ impl Review {
         vec![title.fg(theme.foreground), action.fg(theme.warning).bold()]
     }
 
-    pub(super) fn whole_approval(&self, app: &App, asking: &OpenRequest, approval: &Approval) -> bool {
-        !approval.writing
-            && !approval.more()
-            && approval.lines.len() <= usize::from(self.given.glance)
-            && wrapped(app, &self.led(app, asking, request_line(&asking.shown)), self.panel_room()).len()
-                <= usize::from(self.given.line)
-    }
-
-    pub(super) fn answer_hints(&self, app: &App, requests: &Requests) -> Vec<Hint> {
+    pub(super) fn answer_hints(&self, requests: &Requests) -> Vec<Hint> {
         let Some((asking, item)) = self.current(requests) else { return Vec::new() };
         match &asking.answering {
-            RequestKind::Request(approval) => {
-                let mut hints = approval.hints(item);
-                if self.whole_approval(app, asking, approval) {
-                    hints.extend(
-                        Decision::choices(item)
-                            .into_iter()
-                            .filter_map(|choice| Some(Hint::own(choice.shortcut()?, choice.label()))),
-                    );
-                }
-                hints
-            }
+            RequestKind::Request(approval) => approval.hints(),
             RequestKind::Question(call) => {
                 unanswered(item).map(|(_, questions)| question_hints(call, questions)).unwrap_or_default()
             }
@@ -138,11 +114,13 @@ impl Review {
         let request = match &asking.answering {
             RequestKind::Request(approval) => {
                 let glanced = approval.lines.len().min(GLANCE_LINES) + usize::from(approval.more());
-                let line = wrapped(app, &self.led(app, asking, request_line(item)), room).len().min(LINE_ROWS);
-                let named = approval.hints(item);
-                let whole = named.iter().all(|hint| hint.to_string().chars().count() <= room);
+                let line = approval.heading.len();
+                let buttons = approval.buttons(app, room);
+                let named = approval.hints();
+                let whole = buttons.iter().all(|row| row.fits(room))
+                    && named.iter().all(|hint| hint.to_string().chars().count() <= room);
                 let keys = if requests.reachable && whole {
-                    hint_rows(&named, room).len() + usize::from(approval.writing)
+                    buttons.len() + hint_rows(&named, room).len() + usize::from(approval.writing)
                 } else {
                     0
                 };
@@ -172,19 +150,18 @@ impl Review {
 
     pub(super) fn wrap_approval(&mut self, app: &App, contents: &HashMap<ContentHash, FetchState>) {
         let room = self.panel_room();
+        let Some(asking) = &self.asking else { return };
+        let asker = self.asker(asking);
         let Some(OpenRequest { answering: RequestKind::Request(approval), shown, .. }) = &mut self.asking else {
             return;
         };
-        let mut details = Approval::new(app, &shown.attachments, contents, room);
+        let title = match asker {
+            Some(asker) => format!("{}: {}", one_line(app, &asker), shown.text),
+            None => shown.text.clone(),
+        };
+        let mut details = Approval::new(app, shown, &title, contents, room);
         details.writing = approval.writing;
         *approval = details;
-    }
-
-    fn led(&self, app: &App, asking: &OpenRequest, line: String) -> String {
-        match (self.asker(asking), line.strip_prefix("? ")) {
-            (Some(asker), Some(rest)) => format!("? {}: {rest}", one_line(app, &asker)),
-            _ => line,
-        }
     }
 
     /// The task's title where what asks is a task's.
@@ -222,17 +199,15 @@ impl Review {
             panel.view.visible(true);
             return;
         };
-        let (line, hints, padding) = match &asking.answering {
+        let (line, buttons, hints, padding) = match &asking.answering {
             RequestKind::Request(approval) => {
-                let line = self.led(app, asking, request_line(item));
-                let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
-                let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
-                let line = vec!["?".fg(theme.warning).bold(), rest.fg(theme.foreground)];
+                let title = approval.heading.join("\n  ");
+                let line = vec!["? ".fg(theme.warning).bold(), title.fg(theme.foreground)];
                 panel.own.visible(approval.writing);
                 panel.own_line.in_theme(theme).placeholder("Why deny this request?").visible(approval.writing);
                 let detail = approval.shown(rows.glance);
                 panel.lines.under.set_text(detail.fg(theme.muted));
-                (line, approval.hints(item), 0)
+                (line, approval.buttons(app, room), approval.hints(), 0)
             }
             RequestKind::Question(call) => {
                 let Some((_, questions)) = unanswered(item) else {
@@ -260,21 +235,18 @@ impl Review {
                     None => _ = panel.own.visible(false),
                 }
                 let padding = if answers { QUESTION_PADDING } else { 0 };
-                (line, question_hints(call, questions), padding)
+                (line, Vec::new(), question_hints(call, questions), padding)
             }
         };
+        let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click(at)));
         let named = hint_rows(&hints, room);
-        let keys = keys_line::stacked(
-            named
-                .iter()
-                .map(|row| {
-                    let (line, keys) = keys_line::naming(row, "");
-                    keys_line::lit(&line, &line, &keys, theme)
-                })
-                .collect(),
-        );
-        let lines = named.iter().map(|row| Line::naming(app, 0, row, room));
-        panel.named.show(lines.collect());
+        let hints = named.iter().map(|row| {
+            let (line, keys) = keys_line::naming(row, "");
+            (keys_line::lit(&line, &line, &keys, theme), Line::naming(app, 0, row, room))
+        });
+        let (spans, lines) = buttons.chain(hints).unzip();
+        let keys = keys_line::stacked(spans);
+        panel.named.show(lines);
         panel.lines.line.set_text(line).height(rows.line);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
         panel.block.border_color(theme.warning).bg(theme.surface).padding_y(padding);
