@@ -263,6 +263,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             },
         ],
         running_turn: Some(ItemId(0)),
+        private_request: None,
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
         terminals: vec![TerminalNumber(1), TerminalNumber(4)],

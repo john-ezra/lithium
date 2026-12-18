@@ -28,6 +28,7 @@ mod commands;
 mod fork;
 mod links;
 mod log;
+pub(crate) mod private_prompt;
 mod seats;
 mod setup;
 mod tasks;
@@ -1917,6 +1918,43 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_waiting_operation_receives_a_private_reply() {
+        use crate::private_prompt::{PrivatePrompt, ask};
+        use lithium_protocol::SecretValue;
+
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let agent = Listening { heard: heard.clone(), fails_when_interrupted: false };
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
+        let (_, mut events) = thread.subscribe().unwrap();
+        thread.send(SentMessage::typed("Set up")).unwrap();
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::Asked { .. }) {}
+
+        let marker = "private-test-value";
+        let prompt = PrivatePrompt { title: "Key".into(), description: "Store in .env".into(), secret: true };
+        let answer = async {
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::PrivateRequest { request: Some(_) }) {}
+            let request = thread.subscribe().unwrap().0.private_request.unwrap();
+            thread.reply_privately(request.id, Some(SecretValue(marker.to_owned())));
+        };
+        let (result, ()) = tokio::join!(ask(&thread, prompt), answer);
+        assert_eq!(result.unwrap().as_deref(), Some(marker));
+        thread.interrupt_running();
+        loop {
+            let event = events.recv().await.unwrap();
+            assert!(!serde_json::to_string(&event).unwrap().contains(marker));
+            if matches!(event, ThreadEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        assert_eq!(*heard.lock().unwrap(), [FromUser::Interrupt]);
+        assert!(thread.stop().await && store.close());
+        assert!(!directory.changes(thread.id().0).iter().any(|line| line.contains(marker)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

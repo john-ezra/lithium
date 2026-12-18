@@ -244,6 +244,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let request::Answer { thread, item, answer } = asked;
                 Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.answer(item, answer)))))
             }
+            ClientMessage::PrivateReply(asked) => {
+                let reply = asked.replier(request);
+                let request::PrivateReply { thread, request, value } = asked;
+                let replied = self.with_thread(thread, |thread| thread.reply_privately(request, value));
+                Replying::Now(reply.reply(done_at(replied)))
+            }
             ClientMessage::Reply(asked) => {
                 let reply = asked.replier(request);
                 let request::Reply { thread, item, first, replies } = asked;

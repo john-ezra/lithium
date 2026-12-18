@@ -65,6 +65,7 @@ impl ThreadChange {
             | ThreadEvent::ItemStarted { .. }
             | ThreadEvent::Asked { .. }
             | ThreadEvent::Questioned { .. }
+            | ThreadEvent::PrivateRequest { .. }
             | ThreadEvent::HeadChanged { .. }
             | ThreadEvent::Terminal { .. }
             | ThreadEvent::SettingsChanged { .. }

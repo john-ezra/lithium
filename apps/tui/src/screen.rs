@@ -1701,6 +1701,7 @@ impl Screen {
         let conversation = conversation.clone();
         let Some(shown) = self.shown_id() else { return };
         let mut delegated = Vec::new();
+        let mut private = None;
         for id in self.daemons.delegated(shown) {
             let at = ThreadAt::new(shown.machine, id);
             if !self.daemons.follows(at) {
@@ -1710,9 +1711,14 @@ impl Screen {
             if let Some(item) = conversation::asking(&child) {
                 let title = child.title().into_owned();
                 delegated.push(DelegatedRequest { thread: id, title, item: item.clone(), turn: child.running_turn });
+            } else if private.is_none()
+                && let Some(request) = &child.private_request
+            {
+                let title = format!("{} · {}", child.title(), request.prompt.title);
+                private = Some(conversation::DelegatedPrivate { thread: id, id: request.id, title });
             }
         }
-        conversation.borrow_mut().set_delegated(app, delegated);
+        conversation.borrow_mut().set_delegated(app, delegated, private);
     }
 
     /// Each box on screen shows what the library holds of its draft where that moved since the screen last looked:

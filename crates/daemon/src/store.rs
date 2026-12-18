@@ -1025,6 +1025,7 @@ pub(crate) mod tests {
             ],
             waiting: Vec::new(),
             running_turn: None,
+            private_request: None,
             head: None,
             worktree: false,
             terminals: Vec::new(),
