@@ -1450,6 +1450,7 @@ fn linear_answer(body: &Value) -> Value {
             if operation == "IssueComment" {
                 let comment = match variables["commentId"].as_str() {
                     Some("eng-comment") => json!({"issue":{"id":"issue-eng-7"},"parentId":"root-1"}),
+                    Some("inline") => json!({"documentContent":{"id":"description","issue":{"id":"issue-eng-7"}}}),
                     _ => Value::Null,
                 };
                 return json!({"data":{"issue":issue,"comment":comment}});
@@ -1601,13 +1602,21 @@ async fn replying_to_an_older_reply_keeps_the_discussion_on_its_issue_and_in_its
     assert_eq!(bridge.ask("tools/call", wrong).await["result"]["isError"], true);
     let posted = issue_tool(&mut bridge, "comment_on_issue", args("ENG-7")).await;
     assert_eq!(posted["commentId"], "posted");
+    let inline = json!({"key":"ENG-7","replyToCommentId":"inline","body":"Here."});
+    issue_tool(&mut bridge, "comment_on_issue", inline).await;
     let requests = asked.lock().unwrap();
     let writes: Vec<_> = requests
         .iter()
         .filter(|(_, b)| b["query"].as_str().unwrap().starts_with("mutation"))
         .map(|(_, b)| &b["variables"]["input"])
         .collect();
-    assert_eq!(writes, [&json!({"issueId":"issue-eng-7","parentId":"root-1","body":"Agreed."})]);
+    assert_eq!(
+        writes,
+        [
+            &json!({"issueId":"issue-eng-7","parentId":"root-1","body":"Agreed."}),
+            &json!({"documentContentId":"description","parentId":"inline","body":"Here."}),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

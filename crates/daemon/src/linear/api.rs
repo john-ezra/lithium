@@ -45,7 +45,7 @@ pub(crate) struct Api<'a> {
 
 const USER: &str = "id name displayName email";
 const STATE: &str = "id name type position";
-const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } createdAt updatedAt completedAt canceledAt \
+const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } createdAt updatedAt completedAt canceledAt archivedAt \
                      state { id name type position } team { key } creator { id name displayName email } \
                      botActor { name userDisplayName } assignee { id name displayName email } labels { nodes { name } }";
 

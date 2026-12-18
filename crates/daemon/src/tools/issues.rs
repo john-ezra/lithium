@@ -564,7 +564,6 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             said[field] = value.clone();
         }
         said["url"] = target.url.as_deref().map_or_else(|| issue["url"].clone(), |url| json!(url));
-        said["writable"] = json!(target.writable);
         Ok(said)
     })
 }

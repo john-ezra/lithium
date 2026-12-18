@@ -13,10 +13,10 @@ const CLOSED: [&str; 3] = ["completed", "canceled", "duplicate"];
 /// The order Linear lists a workflow in; within a type, its own position decides.
 const WORKFLOW: [&str; 7] = ["triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"];
 
-fn capabilities(writable: bool) -> Value {
+fn capabilities(selected: bool, writable: bool) -> Value {
     json!({
-        "create": writable, "edit": writable, "comment": writable, "labels": writable, "assignees": writable,
-        "reactions": false, "templates": false, "linkedPullRequests": true, "events": false, "search": true,
+        "create": selected, "edit": writable, "comment": writable, "labels": writable, "assignees": writable,
+        "reactions": false, "templates": false, "linkedPullRequests": true, "events": false, "search": selected,
     })
 }
 
@@ -104,6 +104,7 @@ pub(crate) fn entry(issue: &Value) -> Value {
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
         "labels": labels(issue),
         "updatedAt": issue["updatedAt"],
+        "archivedAt": issue["archivedAt"],
         // Linear's comment connection has no total.
         "commentCount": null,
     })
@@ -189,7 +190,8 @@ pub(crate) fn read(api: &Api, key: &str, after: Option<&str>) -> Result<Value, R
 }
 
 /// The caller adds which project it was read through and where.
-pub(crate) fn detail(issue: &Value, writable: bool) -> Value {
+pub(crate) fn detail(issue: &Value, selected: bool) -> Value {
+    let writable = selected && issue["archivedAt"].is_null();
     let mut states: Vec<&Value> =
         issue["team"]["states"]["nodes"].as_array().map(|states| states.iter().collect()).unwrap_or_default();
     let rank = |state: &Value| WORKFLOW.iter().position(|kind| state["type"] == *kind).unwrap_or(WORKFLOW.len());
@@ -231,13 +233,15 @@ pub(crate) fn detail(issue: &Value, writable: bool) -> Value {
         "priority": issue["priorityLabel"],
         "linearProject": issue["project"],
         "state": state(&issue["state"]),
-        "capabilities": capabilities(writable),
+        "writable": writable,
+        "capabilities": capabilities(selected, writable),
         "states": states.into_iter().map(state).collect::<Vec<_>>(),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
         "labels": labels(issue),
         "createdAt": issue["createdAt"],
         "updatedAt": issue["updatedAt"],
+        "archivedAt": issue["archivedAt"],
         "closedAt": if issue["completedAt"].is_string() { &issue["completedAt"] } else { &issue["canceledAt"] },
         "body": issue["description"].as_str().unwrap_or_default(),
         "comments": comments.iter().map(|comment| json!({
@@ -370,33 +374,38 @@ pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields) -> Result
     api.update(id, input)
 }
 
-/// Returns the issue and the root of the discussion. Linear attaches every reply to the root.
-fn comment_thread(api: &Api, team: &str, key: &str, comment: &str) -> Result<(String, String), Refusal> {
+/// Linear requires the root comment and its original resource, which can be the issue's description.
+fn comment_thread(api: &Api, team: &str, key: &str, comment: &str) -> Result<Value, Refusal> {
     let key = identifier(key).ok_or_else(Refusal::not_found)?;
     // Comment IDs are global, and a comment may have fallen off the first page since it was read.
     let query = "query IssueComment($id: String!, $commentId: String!) {
         issue(id: $id) { id identifier team { key } }
-        comment(id: $commentId) { issue { id } parentId }
+        comment(id: $commentId) { issue { id } documentContent { id issue { id } } parentId }
     }";
     let data = api.call(query, json!({"id": key, "commentId": comment}))?;
     let issue = &data["issue"];
     let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
     require_team(issue, team)?;
-    if data["comment"]["issue"]["id"] != id {
-        return Err(Refusal::failed("This comment does not belong to the requested issue."));
+    let thread = &data["comment"];
+    let root = thread["parentId"].as_str().unwrap_or(comment);
+    let content = &thread["documentContent"];
+    if content.is_null() && thread["issue"]["id"] == id {
+        return Ok(json!({"issueId": id, "parentId": root}));
     }
-    let root = data["comment"]["parentId"].as_str().unwrap_or(comment);
-    Ok((id.to_owned(), root.to_owned()))
+    if content["issue"]["id"] == id && content["id"].is_string() {
+        return Ok(json!({"documentContentId": content["id"], "parentId": root}));
+    }
+    Err(Refusal::failed("This comment does not belong to the requested issue."))
 }
 
 pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str, reply_to: Option<&str>) -> Result<String, Refusal> {
-    let input = if let Some(comment) = reply_to {
-        let (issue, root) = comment_thread(api, team, key, comment)?;
-        json!({"issueId": issue, "parentId": root, "body": body})
+    let mut input = if let Some(comment) = reply_to {
+        comment_thread(api, team, key, comment)?
     } else {
         let issue = team_issue(api, team, key)?;
-        json!({"issueId": issue["id"].as_str().ok_or_else(Refusal::not_found)?, "body": body})
+        json!({"issueId": issue["id"].as_str().ok_or_else(Refusal::not_found)?})
     };
+    input["body"] = json!(body);
     api.comment(input)
 }
 
