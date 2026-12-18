@@ -176,6 +176,8 @@ Use `pull_request_read` with `"include":["diff"]` to confirm `baseBranch` and re
 
 In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
 
+Agents are offered the issue and Linear tools only in a project with a team chosen. A thread already open gets them at once if its agent's program follows changes to its tool list, as Claude Code does, and otherwise when Lithium next starts that program, as in a new thread.
+
 Use `comment_on_issue` to post a new comment. To edit one, call `read_issue` and pass the same issue key or URL, the comment’s `id` as `commentId` and the full replacement Markdown as `body` to `update_issue_comment`. The issue must belong to a team selected for the project. Linear decides whether the connected account can edit the comment.
 
 Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.

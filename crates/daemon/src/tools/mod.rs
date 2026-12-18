@@ -159,11 +159,25 @@ where
     let child = daemon.thread(thread).is_some_and(|thread| thread.delegated_from().is_some());
     // Each call answered once it is done, so that one that waits holds up no other.
     let mut calls: JoinSet<Value> = JoinSet::new();
+    // Whether the program was last told of Linear's tools, once it has asked for the list. One that asks again when
+    // told the list changed follows its project's teams; one that does not keeps the list it started with until the
+    // thread's agent next starts it.
+    let mut told: Option<bool> = None;
+    // Linear's changes are among the group's, the rest of which change nothing here.
+    let mut changes = daemon.machines.follow();
     loop {
         tokio::select! {
             Some(answered) = calls.join_next() => {
                 if let Ok(answer) = answered {
                     writer.send(&answer).await?;
+                }
+            }
+            Ok(()) = changes.changed() => {
+                if let Some(before) = told
+                    && issues::tracked(&caller).await != before
+                {
+                    told = Some(!before);
+                    writer.send(&mcp::list_changed()).await?;
                 }
             }
             line = lines.next_line() => {
@@ -173,6 +187,11 @@ where
                 }
                 match mcp::read(&line, child) {
                     mcp::Incoming::Answer(answer) => writer.send(&answer).await?,
+                    mcp::Incoming::List(id) => {
+                        let linear = issues::tracked(&caller).await;
+                        told = Some(linear);
+                        writer.send(&mcp::list(&id, child, linear)).await?;
+                    }
                     mcp::Incoming::Call { id, tool, arguments } => {
                         calls.spawn(mcp::call(caller.clone(), id, tool, arguments));
                     }

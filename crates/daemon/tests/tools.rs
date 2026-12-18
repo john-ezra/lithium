@@ -310,14 +310,15 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
     let delegation = ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"];
     assert!(delegation.iter().all(|name| names.contains(&&json!(name))), "{listed}");
-    // What Claude Code runs unasked whatever the mode is what the daemon tells every program only reads.
+    // What Claude Code runs unasked whatever the mode is what the daemon tells every program only reads. Linear's
+    // tools are allowed so before a thread is told of them, as this one, whose project has no team, is not.
+    let allowed = options["allowedTools"].as_array().unwrap();
+    let runs_unasked = |name: &str| allowed.contains(&json!(format!("mcp__lithium__{name}")));
     let tools = listed["result"]["tools"].as_array().unwrap().iter();
-    let reading = tools.filter(|tool| tool["annotations"]["readOnlyHint"] == true);
-    let reading: Vec<_> =
-        reading.map(|tool| json!(format!("mcp__lithium__{}", tool["name"].as_str().unwrap()))).collect();
-    assert_eq!(options["allowedTools"], json!(reading), "{options}");
-    assert!(reading.contains(&json!("mcp__lithium__thread_read")), "{options}");
-    assert!(!reading.contains(&json!("mcp__lithium__pull_request_merge")), "{options}");
+    let reads = |tool: &Value| tool["annotations"]["readOnlyHint"] == true;
+    assert!(tools.clone().all(|tool| runs_unasked(tool["name"].as_str().unwrap()) == reads(tool)), "{options}");
+    assert!(runs_unasked("thread_read") && runs_unasked("read_issue"), "{options}");
+    assert!(!runs_unasked("pull_request_merge") && !runs_unasked("create_issue"), "{options}");
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
@@ -1491,6 +1492,32 @@ async fn issue_tool(bridge: &mut Bridged, name: &str, arguments: Value) -> Value
     let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
     assert_eq!(answer["result"]["isError"], false, "{name}: {answer}");
     answer["result"]["structuredContent"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_told_of_linears_tools_only_once_its_threads_project_has_a_team() {
+    let (url, _) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let told_of = async |bridge: &mut Bridged, name: &str| {
+        let listed = bridge.ask("tools/list", json!({})).await;
+        listed["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name)
+    };
+    assert!(!told_of(&mut bridge, "create_issue").await);
+    assert!(told_of(&mut bridge, "thread_read").await);
+
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams: vec!["OPS".into()] }).await;
+
+    // Unasked, so that a program already running asks for the list again.
+    let notice: Value = serde_json::from_str(&bridge.line().await.expect("the bridge ended")).unwrap();
+    assert_eq!(notice["method"], "notifications/tools/list_changed", "{notice}");
+    assert!(told_of(&mut bridge, "create_issue").await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2,9 +2,10 @@
 
 use super::Caller;
 use super::mcp::{Access, CallFuture, Failure, Tool};
+use crate::daemon::Daemon;
 use crate::linear::issues::{self, HOST, TRACKER};
 use crate::linear::{Linear, LinearConnection, Reason, Refusal};
-use lithium_protocol::{IssueLink, IssueLinkSource, ProjectId, ThreadId};
+use lithium_protocol::{IssueLink, IssueLinkSource, ProjectId, ProjectRepository, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -303,6 +304,21 @@ fn number(arguments: &Map<String, Value>, name: &str) -> Result<Option<u64>, Fai
     }
 }
 
+/// With the repository its teams are chosen by.
+async fn with_repository(daemon: &Daemon, project: Option<ProjectId>) -> Option<ProjectRepository> {
+    let held = daemon.project(project?)?;
+    let repository = daemon.git().repository(std::path::Path::new(&held.folder)).await;
+    Some(ProjectRepository { project: held.id, repository })
+}
+
+/// Whether the thread's project has a team in Linear.
+pub(super) async fn tracked(caller: &Caller) -> bool {
+    let daemon = &caller.daemon;
+    let project = daemon.thread(caller.thread).map(|thread| thread.project());
+    let Some(project) = with_repository(daemon, project).await else { return false };
+    daemon.linear().connected(&[project]).is_ok_and(|connected| !connected.bindings.is_empty())
+}
+
 struct Context {
     connected: Option<LinearConnection>,
     project: Option<ProjectId>,
@@ -315,11 +331,8 @@ impl Context {
         let daemon = &caller.daemon;
         let projects = if arguments.contains_key("url") {
             daemon.projects().repositories(daemon.git()).await
-        } else if let Some(held) = project.and_then(|id| daemon.project(id)) {
-            let repository = daemon.git().repository(std::path::Path::new(&held.folder)).await;
-            vec![lithium_protocol::ProjectRepository { project: held.id, repository }]
         } else {
-            Vec::new()
+            Vec::from_iter(with_repository(daemon, project).await)
         };
         let connected = match daemon.linear().connected(&projects) {
             Ok(connected) => Some(connected),

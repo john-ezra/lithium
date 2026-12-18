@@ -68,9 +68,9 @@ const PULL_REQUEST_LINKING: &str = "<pull_request_linking>\n\
     PRs, and ci_logs and ci_rerun for their checks. pull_request_create links for you. When working in another checkout or \
     worktree, pass its root as `folder` to pull_request_create and pull_request_list. For later calls, pass the \
     returned `repository` and `number`.\n\
-    Use Lithium's built-in issue and Linear tools for all supported operations. Use the Linear CLI only when the \
-    user requests it or Lithium lacks the operation. If available, call link_issue for each issue you take on or \
-    file, even via CLI. Skip issues you only read.\n\
+    When Lithium's issue and Linear tools are listed, use them for all supported operations, and the Linear CLI only \
+    when the user requests it or Lithium lacks the operation. If available, call link_issue for each issue you take \
+    on or file, even via CLI. Skip issues you only read.\n\
     </pull_request_linking>";
 
 /// Codex cuts short, unsaid, an entry of its context of more than 4,000 bytes, so each section stays whole under that.
