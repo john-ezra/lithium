@@ -1,6 +1,7 @@
 //! The files and web addresses a reply names, found as T3 Code finds them: among the links its Markdown holds, and in
 //! its code spans that read as a path. Each is found in the spans a reply's Markdown draws, through its inline hook, so
-//! what is chosen is what shows; a file becomes a link the terminal itself can follow where it is on this machine.
+//! what is chosen is what shows; a file becomes a link the terminal itself can follow where it is on this machine, and
+//! one a click follows wherever it is.
 
 use lithium_client::data::{ItemId, PullRequestAddress};
 use opentui::style::Style;
@@ -125,6 +126,7 @@ pub fn linked(
                 Target::Web(url) | Target::PullRequest { url, .. } => Some(url.clone().into()),
                 Target::File { path, .. } => linking.here.then(|| file_url(&linking.folder, path).into()),
             };
+            piece.target = for_click(target);
             let place = LinkPlace { item, source: source.to_owned(), nth: links - 1 };
             if linking.chosen.as_ref() == Some(&place) {
                 piece.span.style = piece.span.style.patch(linking.look);
@@ -164,7 +166,22 @@ fn destination(link: &str) -> Option<Target> {
     (!elided(&path) && looks_like_file(&path, &authored)).then_some(Target::File { path, line })
 }
 
-/// An `http` or `https` address, which is all a click on a link drawn follows.
+/// What a file's span carries for a click to read, since the terminal's link cannot say it: that names no line, and a
+/// thread on another machine has none. The line comes first, nought where none is named, as a path may hold anything.
+fn for_click(target: &Target) -> Option<String> {
+    match target {
+        Target::File { path, line } => Some(format!("{}:{path}", line.unwrap_or(0))),
+        Target::PullRequest { .. } | Target::Web(_) => None,
+    }
+}
+
+/// The file a span carries [`for_click`].
+pub fn from_click(span: &str) -> Option<Target> {
+    let (line, path) = span.split_once(':')?;
+    Some(Target::File { path: path.to_owned(), line: line.parse().ok().filter(|line| *line > 0) })
+}
+
+/// An `http` or `https` address, which a click reads from the link the terminal is given.
 pub fn address(url: &str) -> Option<Target> {
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {

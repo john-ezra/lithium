@@ -78,6 +78,12 @@ impl Conversation {
         found
     }
 
+    /// The file a reply names at a cell of the screen, as the last frame drew it.
+    pub fn file_at(&self, x: u16, y: u16) -> Option<Target> {
+        let span = self.items.replies().find_map(|reply| reply.target_at(x, y))?;
+        links::from_click(&span)
+    }
+
     /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
     /// whether it begins, which it does not where no reply names any.
     pub fn choose_links(&mut self, app: &App) -> bool {

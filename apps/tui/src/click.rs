@@ -17,7 +17,7 @@ pub enum Click {
     Row(RowClick),
     /// Text, which the left button selects to copy, so that only the right button clicks it.
     Text(RowClick),
-    /// The address a link drawn carries, which the left button follows.
+    /// The file or address a link drawn names, which the left button follows.
     Link(Target),
 }
 

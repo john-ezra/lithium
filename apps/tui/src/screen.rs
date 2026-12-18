@@ -971,21 +971,30 @@ impl Screen {
         None
     }
 
-    /// The address a left click without a modifier lands on in a pane, which follows it as T3 Code's click does. A
-    /// click with one is the terminal's, which opens the link itself, and a terminal's program has its own clicks.
+    /// The link a left click without a modifier lands on in a pane, which follows it as T3 Code's click does. A
+    /// click with one is the terminal's, which opens the link itself, and a terminal's program has its own clicks. An
+    /// address is read from the link the terminal has for the cell. A file is the reply's own to name, and only in the
+    /// thread's pane, where the keys choose one too and its folder and machine are the thread's.
     fn link_under(&self, app: &App, event: &MouseEvent) -> Option<Click> {
         let left =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left));
         if !left || event.modifiers != Modifiers::NONE {
             return None;
         }
-        let (Pane::Thread | Pane::Companion(Companion::Child(_) | Companion::PullRequest(_))) = self.pane_at(event)?
-        else {
+        let pane = self.pane_at(event)?;
+        let (Pane::Thread | Pane::Companion(Companion::Child(_) | Companion::PullRequest(_))) = pane else {
             return None;
         };
         let session = app.session();
-        let link = session.link_id(i32::from(event.x), i32::from(event.y)).ok()??;
-        links::address(&session.context().link_url(link).ok()?).map(Click::Link)
+        let address = || {
+            let link = session.link_id(i32::from(event.x), i32::from(event.y)).ok()??;
+            links::address(&session.context().link_url(link).ok()?)
+        };
+        let file = || match pane {
+            Pane::Thread => self.page_conversation()?.borrow().file_at(event.x, event.y),
+            Pane::Companion(_) => None,
+        };
+        address().or_else(file).map(Click::Link)
     }
 
     fn press(&mut self, app: &App, press: details::DetailsAction) {

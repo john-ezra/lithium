@@ -70,6 +70,13 @@ impl Items {
         }
     }
 
+    pub(super) fn replies(&self) -> impl Iterator<Item = &Markdown> {
+        self.displays.iter().filter_map(|display| match display {
+            ItemDisplay::Own { body: Body::Markdown(markdown, _), .. } => Some(markdown),
+            _ => None,
+        })
+    }
+
     pub(super) fn step_line(&self, id: ItemId) -> Option<&Text> {
         match self.display(id)? {
             ItemDisplay::Own { body: Body::Step(step), .. } => Some(&step.lines.line),
