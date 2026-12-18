@@ -65,9 +65,13 @@ pub(super) const LIST: Tool = Tool {
 pub(super) const READ: Tool = Tool {
     name: "read_issue",
     title: "Read issue",
-    description: "Read an issue: body, priority, project, state, labels, assignees, recent comments and linked pull requests. Pass its \
-                  url, or its key.",
-    input: || object(target_properties(), &[]),
+    description: "Read an issue by URL or key, including its body, priority, project, state, labels, assignees, \
+                  comments and linked pull requests. Pass nextCommentsCursor as commentsCursor for older comments.",
+    input: || {
+        let mut properties = target_properties();
+        properties.insert("commentsCursor".into(), json!({"type":"string","minLength":1}));
+        object(properties, &[])
+    },
     access: Access::Reads,
     open_world: true,
     call: read,
@@ -156,8 +160,15 @@ fn comment_properties() -> Map<String, Value> {
 pub(super) const COMMENT: Tool = Tool {
     name: "comment_on_issue",
     title: "Comment on issue",
-    description: "Post a comment on an issue.",
-    input: || object(comment_properties(), &["body"]),
+    description: "Post a comment or reply on an issue. Returns the new commentId.",
+    input: || {
+        let mut properties = comment_properties();
+        properties.insert(
+            "replyToCommentId".into(),
+            json!({"type":"string","minLength":1,"maxLength":128,"description":"ID of a comment or reply on this issue. Omit to start a new discussion."}),
+        );
+        object(properties, &["body"])
+    },
     access: Access::Acts,
     open_world: true,
     call: comment,
@@ -401,6 +412,16 @@ impl Target {
     }
 }
 
+fn fetch_issue(
+    linear: &Linear,
+    connection: &LinearConnection,
+    key: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, Failure> {
+    let after = trimmed(args, "commentsCursor", usize::MAX)?;
+    issues::read(&linear.api(&connection.key), key, after.as_deref()).map_err(|refusal| refused("detail", refusal))
+}
+
 /// Blocks on Linear.
 fn resolve(linear: &Linear, context: &Context, arguments: &Map<String, Value>) -> Result<Target, Failure> {
     if let Some(url) = trimmed(arguments, "url", usize::MAX)? {
@@ -417,8 +438,7 @@ fn resolve(linear: &Linear, context: &Context, arguments: &Map<String, Value>) -
             own.or_else(|| connected.bindings.iter().map(|binding| binding.project).find(|project| bound(*project)));
         let lender = own.or(preferred).or_else(|| connected.bindings.first().map(|binding| binding.project));
         let Some(project) = lender else { return Err(unsupported()) };
-        let issue =
-            issues::read(&linear.api(&connected.key), &key).map_err(|refusal| refused("resolveUrl", refusal))?;
+        let issue = fetch_issue(linear, connected, &key, arguments)?;
         let canonical = issue["url"].as_str().and_then(issues::parse_url);
         if canonical.is_none_or(|(theirs, _, _)| theirs != workspace) {
             let detail = "This issue URL does not belong to the connected workspace.";
@@ -524,18 +544,22 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     })
 }
 
+fn read_target(linear: &Linear, context: &Context, arguments: &Map<String, Value>) -> Result<(Target, Value), Failure> {
+    let mut target = resolve(linear, context, arguments)?;
+    let issue = match target.issue.take() {
+        Some(issue) => issue,
+        None => fetch_issue(linear, context.connected()?, &target.key, arguments)?,
+    };
+    // An old identifier still resolves after a team change, but writes check the current team.
+    target.writable &= issue["team"]["key"].as_str().is_some_and(|key| key.eq_ignore_ascii_case(&target.team));
+    Ok((target, issue))
+}
+
 fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
-        let target = resolve(linear, context, arguments)?;
-        let issue = match &target.issue {
-            Some(issue) => issue.clone(),
-            None => {
-                let api = linear.api(&context.connected()?.key);
-                issues::read(&api, &target.key).map_err(|refusal| refused("detail", refusal))?
-            }
-        };
+        let (target, issue) = read_target(linear, context, arguments)?;
         let mut said = target.identity();
-        let detail = issues::detail(&issue);
+        let detail = issues::detail(&issue, target.writable);
         for (field, value) in detail.as_object().into_iter().flatten() {
             said[field] = value.clone();
         }
@@ -629,13 +653,17 @@ fn comment_body(arguments: &Map<String, Value>) -> Result<&str, Failure> {
 fn comment(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
         let text = comment_body(arguments)?;
+        let reply = trimmed(arguments, "replyToCommentId", 128)?;
         let target = resolve(linear, context, arguments)?;
-        if !target.writable {
+        if !target.writable || (reply.is_some() && Some(target.project) != context.project) {
             return Err(read_only("comment"));
         }
         let api = linear.api(&context.connected()?.key);
-        issues::comment(&api, &target.team, &target.key, text).map_err(|refusal| refused("comment", refusal))?;
-        Ok(target.identity())
+        let id = issues::comment(&api, &target.team, &target.key, text, reply.as_deref())
+            .map_err(|r| refused("comment", r))?;
+        let mut said = target.identity();
+        said["commentId"] = json!(id);
+        Ok(said)
     })
 }
 
@@ -688,18 +716,7 @@ fn link(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let thread = caller.acting_on(thread_id(&caller, &arguments)?)?;
         let arguments = with_project(arguments, &thread);
         let context = Context::of(&caller, &arguments).await?;
-        let read = caller.daemon.linear().run(move |linear| {
-            let target = resolve(linear, &context, &arguments)?;
-            // Reading the issue proves it is there and names it for the thread.
-            let issue = match &target.issue {
-                Some(issue) => issue.clone(),
-                None => {
-                    let api = linear.api(&context.connected()?.key);
-                    issues::read(&api, &target.key).map_err(|refusal| refused("detail", refusal))?
-                }
-            };
-            Ok::<_, Failure>((target, issue))
-        });
+        let read = caller.daemon.linear().run(move |linear| read_target(linear, &context, &arguments));
         let (target, issue) = read.await.map_err(|reason| Failure { code: "internal_error", message: reason })??;
         let text = |field: &str| issue[field].as_str().unwrap_or_default().to_owned();
         let url = target.url.clone().unwrap_or_else(|| text("url"));

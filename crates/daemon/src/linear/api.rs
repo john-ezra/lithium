@@ -112,15 +112,16 @@ impl Api<'_> {
     }
 
     /// `None` where Linear has no issue by it that the key can see.
-    pub(crate) fn issue(&self, identifier: &str, comments: u32) -> Result<Option<Value>, Refusal> {
+    pub(crate) fn issue(&self, identifier: &str, comments: u32, after: Option<&str>) -> Result<Option<Value>, Refusal> {
         let query = format!(
-            "query Issue($id: String!, $comments: Int!) {{ issue(id: $id) {{ {ISSUE} description \
+            "query Issue($id: String!, $comments: Int!, $after: String) {{ issue(id: $id) {{ {ISSUE} description \
              team {{ key states(first: 100) {{ nodes {{ {STATE} }} }} }} \
-             comments(first: $comments, orderBy: createdAt) {{ nodes {{ id body createdAt user {{ {USER} }} \
-             botActor {{ name userDisplayName }} }} pageInfo {{ hasNextPage endCursor }} }} \
+             comments(first: $comments, after: $after, orderBy: createdAt) {{ \
+             nodes {{ id parentId body quotedText createdAt user {{ id displayName }} botActor {{ name userDisplayName }} }} \
+             pageInfo {{ hasNextPage endCursor }} }} \
              attachments(first: 50) {{ nodes {{ url title metadata }} }} }} }}"
         );
-        match self.call(&query, json!({"id": identifier, "comments": comments})) {
+        match self.call(&query, json!({"id": identifier, "comments": comments, "after": after})) {
             Ok(mut data) => Ok(Some(data["issue"].take()).filter(|issue| issue.is_object())),
             // Linear answers an identifier it does not know with an error and no data.
             Err(refusal) if refusal.reason == Reason::Failed && refusal.detail.to_lowercase().contains("not found") => {
@@ -156,10 +157,16 @@ impl Api<'_> {
         }
     }
 
-    pub(crate) fn comment(&self, issue: &str, body: &str) -> Result<(), Refusal> {
-        let query = "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }";
-        let data = self.call(query, json!({"input": {"issueId": issue, "body": body}}))?;
-        applied(&data["commentCreate"])
+    pub(crate) fn comment(&self, input: Value) -> Result<String, Refusal> {
+        let query = "mutation CommentCreate($input: CommentCreateInput!) {
+            commentCreate(input: $input) { success comment { id } }
+        }";
+        let data = self.call(query, json!({"input": input}))?;
+        let created = &data["commentCreate"];
+        applied(created)?;
+        created["comment"]["id"].as_str().map(str::to_owned).ok_or_else(|| {
+            Refusal::failed("Linear posted the comment without returning its ID. Read the issue before retrying.")
+        })
     }
 
     pub(crate) fn update(&self, identifier: &str, input: Value) -> Result<(), Refusal> {
