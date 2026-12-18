@@ -153,3 +153,21 @@ fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_the_stop_k
         [ClientMessage::Interrupt(request::Interrupt { thread: THREAD, turn: ItemId(2) })]
     );
 }
+
+#[test]
+fn a_thread_waiting_between_turns_says_what_for_above_the_message_box_until_the_wait_ends() {
+    let (app, _) = screen();
+    let build = BackgroundCommand { id: Some("b1".to_owned()), text: "Build the archive".to_owned(), awaited: true };
+    app.proxy().send(event(ThreadEvent::Commands { commands: vec![build] })).unwrap();
+    let waiting = settled(&app);
+    app.proxy().send(event(ThreadEvent::Commands { commands: Vec::new() })).unwrap();
+    let ended = settled(&app);
+
+    // The page's bar names the command too, above the conversation.
+    let under_the_conversation = |frame: &str| {
+        let rows = frame.lines().skip_while(|row| !row.contains("Earlier answer"));
+        rows.take_while(|row| !row.contains("Message the agent")).any(|row| row.contains("Build the archive"))
+    };
+    assert!(under_the_conversation(&waiting), "{waiting}");
+    assert!(!under_the_conversation(&ended), "{ended}");
+}

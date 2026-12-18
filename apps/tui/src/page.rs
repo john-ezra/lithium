@@ -16,7 +16,7 @@ use crate::issues;
 use crate::keys::{self, Command, Hint};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
-use crate::list::{ThreadStanding, branch_shown, running_badge};
+use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
 use crate::menu::{self, Then};
 use crate::message_box::{MessageBox, SendMode};
 use crate::recall::Direction;
@@ -266,12 +266,7 @@ fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -
         }
         own => parts.push(own.word(&app.theme()).0.to_owned()),
     }
-    if let Some((link, watch)) =
-        thread.pull_requests.iter().find_map(|link| Some((link, link.watching().filter(|watch| watch.holds())?)))
-    {
-        let reason = if watch.until_merged { "merge" } else { "checks" };
-        parts.push(format!("PR #{} {reason}", link.number));
-    }
+    parts.extend(watch_holds_for(thread));
     if let Some((machine, label)) = &facts.child {
         let place = if *machine != model.on() {
             format!(" on {}", one_line(app, &model.machine_name(*machine)))

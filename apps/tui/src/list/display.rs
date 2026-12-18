@@ -12,7 +12,7 @@ use opentui::prelude::*;
 use opentui::style::Span;
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ThreadStanding {
     Deleting,
     Unconfirmed,
@@ -144,6 +144,15 @@ pub fn standing_word(standing: PullRequestStanding, theme: &Theme) -> (&'static 
         PullRequestStanding::Merged => ("merged", theme.accent),
         PullRequestStanding::Closed => ("closed", theme.error),
     }
+}
+
+/// What a pull request its agent watches holds the thread for, as `PR #12 checks`.
+pub fn watch_holds_for(thread: &Thread) -> Option<String> {
+    let held =
+        thread.pull_requests.iter().find_map(|link| Some((link, link.watching().filter(|watch| watch.holds())?)));
+    let (link, watch) = held?;
+    let reason = if watch.until_merged { "merge" } else { "checks" };
+    Some(format!("PR #{} {reason}", link.number))
 }
 
 fn pull_requests_word(badge: PullRequestBadge, theme: &Theme) -> (String, Color) {

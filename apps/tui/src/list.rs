@@ -20,7 +20,7 @@ use crate::keys_line::KeysLine;
 use crate::not_loaded;
 use crate::window::Window;
 pub(crate) use display::running_badge;
-pub use display::{SPIN_EVERY, ThreadStanding, branch_shown, standing_word};
+pub use display::{SPIN_EVERY, ThreadStanding, branch_shown, standing_word, watch_holds_for};
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, OrganizeAction, Thread, ThreadId, ThreadState, ThreadSummary};
 use lithium_client::group::{GroupKey, Grouping};

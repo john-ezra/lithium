@@ -12,7 +12,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::large;
 use crate::links::Target;
-use crate::list::ThreadStanding;
+use crate::list::{ThreadStanding, watch_holds_for};
 use crate::panes::Companion;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
 use crate::steps;
@@ -24,8 +24,8 @@ use lithium_client::change::ThreadChange;
 use lithium_client::comments;
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
-    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadId, ThreadState,
+    Action, Answer, Attachment, BackgroundCommand, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question,
+    Reply, Task, TaskStatus, Thread, ThreadId, ThreadState,
 };
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -374,7 +374,7 @@ impl Conversation {
         }
         self.has_rows = rows.conversation > 0;
         let gap = u16::from(rows.conversation >= CLEAR_FROM);
-        let reserved = if self.activity.state.is_some() { 1 + gap } else { 0 };
+        let reserved = if self.activity.stands.is_some() { 1 + gap } else { 0 };
         let clear = u16::from(rows.conversation >= CLEAR_FROM + reserved);
         self.around.padding_y(clear).gap(gap).height(rows.conversation).visible(rows.conversation > 0);
         // As wide as both where no scrollbar shows, so that a message ends in the same column either way.
@@ -563,6 +563,24 @@ impl Conversation {
         (self.now)().saturating_mul(1000)
     }
 
+    /// How the thread stands and in what words while no turn of its own runs and no message is about to open one, which
+    /// nothing in the conversation then shows: held by a pull request its agent watches, waiting for a command or a
+    /// task, or with a command left running. T3 Code says the same on a line at the end of its timeline.
+    fn between_turns(&self, thread: &Thread) -> Option<(ThreadStanding, String)> {
+        if !self.reachable || thread.running_turn.is_some() || thread.next_waiting().is_some() {
+            return None;
+        }
+        let state = thread.state();
+        match state {
+            ThreadState::Working => {
+                Some((ThreadStanding::In(state), format!("Waiting on {}", watch_holds_for(thread)?)))
+            }
+            ThreadState::Waiting => Some((ThreadStanding::In(state), thread.wait_reason()?)),
+            ThreadState::Idle => Some((ThreadStanding::Running, left_running(&thread.commands)?)),
+            _ => None,
+        }
+    }
+
     fn draw_activity(&mut self, app: &App) {
         let thread = self.thread.read();
         let turn = thread.running_turn.filter(|_| self.reachable);
@@ -570,24 +588,28 @@ impl Conversation {
         let state = (starting || turn.is_some()).then(|| thread.state());
         let started = turn.and_then(|id| self.items.item(&thread, id)?.started);
         let thinking = starting || state == Some(ThreadState::Working) && self.folding.thinking(&thread);
+        let beside_mark = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
+        let (stands, said) = match self.between_turns(&thread) {
+            Some((stands, said)) => (Some(stands), Some(cut_end(app, &one_line(app, &said), beside_mark))),
+            None => (state.map(ThreadStanding::In), thinking.then(|| "Thinking".to_owned())),
+        };
         let muted = self.theme(app).muted;
-        self.activity.show(state, started, thinking, muted, self.now_ms());
+        self.activity.show(stands, started, said.as_deref(), muted, self.now_ms());
 
         let preview = thinking.then(|| self.folding.live_answer(&thread)).flatten();
         self.zen_preview.visible(preview.is_some());
         if let Some(preview) = preview {
-            let room = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
-            let rows = wrapped_within(app, &one_line(app, &preview), room, THOUGHT_ROWS);
+            let rows = wrapped_within(app, &one_line(app, &preview), beside_mark, THOUGHT_ROWS);
             let continuation = format!("\n{}", " ".repeat(GLANCE_INDENT.into()));
             self.zen_preview.set_text(format!("{THOUGHT} {}", rows.join(&continuation)).fg(muted));
         }
     }
 
     pub fn spin(&self, turn: usize) {
-        if let Some(state) = self.activity.state
-            && ThreadStanding::In(state).turns()
+        if let Some(stands) = self.activity.stands
+            && stands.turns()
         {
-            self.activity.mark.set_text(ThreadStanding::In(state).mark(turn));
+            self.activity.mark.set_text(stands.mark(turn));
         }
     }
 
@@ -1299,6 +1321,15 @@ pub(crate) fn size_in_words(bytes: u64) -> String {
     format!("{size:.1} TB")
 }
 
+/// One command by its opening line, as [`Thread::wait_reason`] names the one waited for, and more by their number.
+fn left_running(commands: &[BackgroundCommand]) -> Option<String> {
+    match commands {
+        [] => None,
+        [only] => Some(format!("Running {}", only.text.lines().next().unwrap_or_default())),
+        several => Some(format!("Running {} commands", several.len())),
+    }
+}
+
 fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
     // Searched from the end: almost always one of the newest.
     thread.items.iter().rev().find(|item| item.id == id)
@@ -1307,16 +1338,16 @@ fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
 struct Activity {
     view: View,
     mark: Text,
-    thinking: Text,
+    said: Text,
     time: Text,
-    state: Option<ThreadState>,
+    stands: Option<ThreadStanding>,
     started: Option<u64>,
 }
 
 impl Activity {
     fn new(app: &App) -> Self {
         let mark = Text::new(app, "").shrink(0.0);
-        let thinking = Text::new(app, "").wrap(WrapMode::None);
+        let said = Text::new(app, "").wrap(WrapMode::None);
         let time = Text::new(app, "").wrap(WrapMode::None);
         let view = View::new(app)
             .row()
@@ -1325,21 +1356,31 @@ impl Activity {
             .padding_edge(Edge::Left, LEFT)
             .gap(1)
             .child(&mark)
-            .child(&thinking)
+            .child(&said)
             .child(&time);
-        Self { view, mark, thinking, time, state: None, started: None }
+        Self { view, mark, said, time, stands: None, started: None }
     }
 
-    fn show(&mut self, state: Option<ThreadState>, started: Option<u64>, thinking: bool, muted: Color, now: u64) {
-        self.view.visible(state.is_some());
-        if self.state != state
-            && let Some(state) = state
+    fn show(
+        &mut self,
+        stands: Option<ThreadStanding>,
+        started: Option<u64>,
+        said: Option<&str>,
+        muted: Color,
+        now: u64,
+    ) {
+        self.view.visible(stands.is_some());
+        if self.stands != stands
+            && let Some(stands) = stands
         {
-            self.mark.set_text(ThreadStanding::In(state).mark(0));
+            self.mark.set_text(stands.mark(0));
         }
-        self.state = state;
+        self.stands = stands;
         self.mark.fg(muted);
-        self.thinking.visible(thinking).fg(muted).set_text(if started.is_some() { "Thinking ·" } else { "Thinking" });
+        self.said.visible(said.is_some()).fg(muted);
+        if let Some(said) = said {
+            self.said.set_text(if started.is_some() { format!("{said} ·") } else { said.to_owned() });
+        }
         self.time.visible(started.is_some()).fg(muted);
         if self.started != started {
             self.started = started;
