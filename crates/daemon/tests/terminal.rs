@@ -153,7 +153,8 @@ async fn type_in(client: &mut Client, thread: ThreadId, text: &str) {
 }
 
 async fn type_into(client: &mut Client, thread: ThreadId, number: TerminalNumber, text: &str) {
-    client.send(request::TerminalInput { thread, number, bytes: Bytes::from(text.as_bytes()), reply: false }).await;
+    let input = request::TerminalInput { thread, number, bytes: Bytes::from(text.as_bytes()), reply: false };
+    client.call(input).await.unwrap();
 }
 
 #[test]
