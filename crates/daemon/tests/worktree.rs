@@ -1030,7 +1030,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     std::thread::spawn(move || std::io::copy(&mut std::fs::File::from(ours), &mut std::io::sink()));
 
     let answer = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        while tokio::net::UnixStream::connect(&path.0).await.is_err() {
+        while lithium_local::connect(&path.0).await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut client = Client::join(&path.0).await;

@@ -1,0 +1,16 @@
+[package]
+name = "lithium-local"
+description = "The connection between this machine's daemon and its clients, made and checked the same way by both"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+lithium-protocol.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+lithium-testing.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

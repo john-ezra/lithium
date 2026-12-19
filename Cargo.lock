@@ -690,6 +690,7 @@ dependencies = [
  "inotify",
  "jiff 1.0.3",
  "lithium-client",
+ "lithium-local",
  "lithium-protocol",
  "lithium-testing",
  "lithium-update",
@@ -723,11 +724,22 @@ dependencies = [
 name = "lithium-client"
 version = "0.0.0"
 dependencies = [
+ "lithium-local",
  "lithium-protocol",
  "lithium-testing",
  "lithiumd",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "lithium-local"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "lithium-protocol",
+ "lithium-testing",
  "tokio",
 ]
 
@@ -777,6 +789,7 @@ dependencies = [
  "agent-client-protocol-schema",
  "jiff 1.0.3",
  "libc",
+ "lithium-local",
  "lithium-protocol",
  "lithium-testing",
  "lithium-update",

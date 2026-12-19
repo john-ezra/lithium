@@ -1,5 +1,6 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
+use lithium_local::{Reader, Writer, connect, split};
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
 use lithium_protocol::{
     Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId,
@@ -15,8 +16,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// No claim of how fast the daemon is: it must outlast an interrupted agent's stopping, in which the daemon may send
 /// nothing, and a refused start's every `git`.
@@ -235,8 +234,8 @@ pub fn temp_folder() -> String {
 /// Replies are kept until asked for, and what came meanwhile until read, so that a test reads the replies it waits
 /// for and the messages it follows apart, whichever of them comes first.
 pub struct Client {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
+    lines: Lines<BufReader<Reader>>,
+    writer: Writer,
     asked: u64,
     replies: HashMap<RequestId, Replied>,
     held: VecDeque<DaemonLine>,
@@ -273,7 +272,7 @@ pub enum Heard {
 
 impl Client {
     pub async fn connect(path: &Path) -> Self {
-        let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
+        let (reader, writer) = split(connect(path).await.expect("connect"));
         let lines = BufReader::new(reader).lines();
         let (replies, held, numbered, threads) = (HashMap::new(), VecDeque::new(), HashMap::new(), HashMap::new());
         Self { lines, writer, asked: 0, replies, held, numbered, threads, follows: HashMap::new() }

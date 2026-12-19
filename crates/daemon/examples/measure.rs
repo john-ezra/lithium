@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 /// Linux's default `vm.dirty_expire_centisecs`.
 const WRITEBACK: Duration = Duration::from_secs(30);
@@ -173,7 +172,7 @@ async fn write_back(threads: PathBuf) {
 }
 
 async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> std::io::Result<Thread> {
-    let (reader, mut writer) = UnixStream::connect(socket).await?.into_split();
+    let (reader, mut writer) = lithium_local::split(lithium_local::connect(socket).await?);
     let mut lines = BufReader::new(reader).lines();
     let mut next = async || -> std::io::Result<String> {
         lines.next_line().await?.ok_or(std::io::ErrorKind::UnexpectedEof.into())

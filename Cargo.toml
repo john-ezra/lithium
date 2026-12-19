@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/tui", "crates/update", "crates/protocol", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
+members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
 
 [workspace.package]
 # Release builds set this in the runner checkout using the latest tag and protocol version.
@@ -16,6 +16,7 @@ jiff = "1.0.3"
 inotify = { version = "0.11.5", default-features = false }
 libc = "0.2.191"
 lithium-client = { path = "crates/client" }
+lithium-local = { path = "crates/local" }
 lithium-protocol = { path = "crates/protocol" }
 lithium-testing = { path = "crates/testing" }
 lithium-update = { path = "crates/update" }

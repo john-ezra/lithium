@@ -57,30 +57,6 @@ fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<
     ))
 }
 
-/// The daemon and every local client must agree on this path and on [`LocalUser::check_peer`], which is why they live
-/// with the protocol. The `<uid>` is there because other accounts may share the temporary directory. Where that path
-/// is too long to bind, the socket is in the home, which no other account can write to; a shorter place in a shared
-/// `/tmp` is one another account could take first.
-pub fn local_socket_path() -> PathBuf {
-    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    if let Some(path) = variable("LITHIUM_SOCKET") {
-        return PathBuf::from(path);
-    }
-    let usual = match variable("XDG_RUNTIME_DIR") {
-        Some(runtime) => PathBuf::from(runtime).join("lithium"),
-        None => std::env::temp_dir().join(format!("lithium-{}", LocalUser::current().0)),
-    }
-    .join("lithiumd.sock");
-    let in_home = || Home::of_this_user().ok().map(|home| home.path().join("lithiumd.sock"));
-    if can_be_bound(&usual) { usual } else { in_home().filter(|path| can_be_bound(path)).unwrap_or(usual) }
-}
-
-/// Unlike [`LONGEST_SOCKET_PATH`], this is the limit of the system the program runs on.
-fn can_be_bound(path: &Path) -> bool {
-    let with_zero = std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
-    path.as_os_str().len() < with_zero
-}
-
 /// The daemon and the interface must agree on it as on the socket, which is why it lives with the protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Home(PathBuf);
@@ -150,28 +126,6 @@ pub fn started_as() -> io::Result<PathBuf> {
         }
     });
     Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalUser(pub u32);
-
-impl LocalUser {
-    pub fn current() -> Self {
-        // SAFETY: geteuid takes no arguments, touches no memory, and cannot fail.
-        Self(unsafe { libc::geteuid() })
-    }
-
-    /// Each side checks its own connection before sending or reading anything: a socket's path proves nothing about who
-    /// answers at it.
-    pub fn check_peer(self, peer: u32) -> io::Result<()> {
-        if peer == self.0 {
-            return Ok(());
-        }
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("the other end belongs to user {peer}, and only user {} is trusted", self.0),
-        ))
-    }
 }
 
 /// The daemon can change the channel while an interface saves its panes. Lock the directory

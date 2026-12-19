@@ -3,11 +3,9 @@
 
 use super::{SOCKET, TOKEN};
 use lithium_protocol::tools::{ToolsAnswer, ToolsHello};
-use lithium_protocol::{LocalUser, decode, encode};
+use lithium_protocol::{decode, encode};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 const UNREACHED: &str = "lithiumd tools: cannot reach the daemon";
@@ -19,7 +17,7 @@ pub fn bridge() -> ExitCode {
     };
     // A token that is no token is sent as none, which the daemon refuses as it does any wrong one.
     let token = std::env::var(TOKEN).ok().and_then(|token| token.parse().ok());
-    let Ok(stream) = UnixStream::connect(socket).and_then(|stream| own(&stream).map(|()| stream)) else {
+    let Ok(stream) = lithium_local::connect_bridge(socket.as_ref()) else {
         return failed(UNREACHED);
     };
     let Ok(mut reading) = stream.try_clone().map(BufReader::new) else { return failed(UNREACHED) };
@@ -66,34 +64,4 @@ fn copy_flushed(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 fn failed(why: &str) -> ExitCode {
     eprintln!("{why}");
     ExitCode::FAILURE
-}
-
-/// Checked before anything is sent: what answers at a socket's path is not known to be the daemon until then, and it
-/// would read the token.
-fn own(stream: &UnixStream) -> io::Result<()> {
-    LocalUser::current().check_peer(peer_user(stream.as_raw_fd())?)
-}
-
-#[cfg(target_os = "linux")]
-fn peer_user(socket: libc::c_int) -> io::Result<u32> {
-    let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the kernel writes at most `length` bytes, the size of `credentials`, and says in `length` how many.
-    let got = unsafe {
-        libc::getsockopt(socket, libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut credentials).cast(), &mut length)
-    };
-    if got != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(credentials.uid)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_user(socket: libc::c_int) -> io::Result<u32> {
-    let (mut user, mut group) = (0, 0);
-    // SAFETY: getpeereid writes only the two ids it is given.
-    if unsafe { libc::getpeereid(socket, &mut user, &mut group) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(user)
 }

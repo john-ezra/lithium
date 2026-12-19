@@ -927,11 +927,6 @@ pub(crate) mod tests {
             self.1.path().join(name)
         }
 
-        #[track_caller]
-        pub(crate) fn socket(&self, inside: &str) -> PathBuf {
-            self.1.socket(inside)
-        }
-
         pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
             self.state().join(format!("threads/{id}.jsonl"))
         }

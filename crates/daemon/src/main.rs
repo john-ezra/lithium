@@ -1,4 +1,5 @@
-use lithium_protocol::{Home, RESTART_PENDING, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
+use lithium_local::local_socket_path;
+use lithium_protocol::{Home, RESTART_PENDING, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
     Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,

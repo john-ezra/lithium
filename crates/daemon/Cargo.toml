@@ -10,6 +10,7 @@ license.workspace = true
 jiff.workspace = true
 agent-client-protocol-schema.workspace = true
 libc.workspace = true
+lithium-local.workspace = true
 lithium-protocol.workspace = true
 lithium-update.workspace = true
 ring = "0.17.14"

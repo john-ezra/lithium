@@ -23,7 +23,6 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 
 fn main() -> ExitCode {
@@ -127,7 +126,7 @@ async fn converse(directory: &Path, recording: &Path, session: Session<'_>) -> R
 async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     let Session { folder, prompt, mode, mut interrupt, mut turns } = session;
     let failed = |error: std::io::Error| error.to_string();
-    let (reader, mut writer) = UnixStream::connect(socket).await.map_err(failed)?.into_split();
+    let (reader, mut writer) = lithium_local::split(lithium_local::connect(socket).await.map_err(failed)?);
     let mut lines = BufReader::new(reader).lines();
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
