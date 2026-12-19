@@ -1,9 +1,8 @@
-use lithium_protocol::{Attachment, ContentHash, ThreadId, Upload};
+use lithium_protocol::{Attachment, ContentHash, ThreadId, Upload, private_file};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -176,11 +175,10 @@ impl Content {
     fn write(&self, next: &mut u64, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let incoming = self.directory.join(format!("{INCOMING}{next}"));
         *next += 1;
-        let written = OpenOptions::new()
+        let written = private_file()
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
             .open(&incoming)
             .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
             .and_then(|()| std::fs::rename(&incoming, path));

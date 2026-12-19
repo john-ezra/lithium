@@ -13,13 +13,13 @@ use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
-    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
+    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private, private_file, private_folder,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -301,13 +301,12 @@ impl Store {
         let home = Home::at(home);
         let directory = &home.userdata();
         std::fs::create_dir_all(home.worktrees())?;
-        DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-        let lock = OpenOptions::new()
+        private_folder().recursive(true).create(directory)?;
+        make_private(directory)?;
+        let lock = private_file()
             .create(true)
             .truncate(false)
             .write(true)
-            .mode(0o600)
             .open(directory.join("lock"))
             .map_err(|error| io::Error::new(error.kind(), format!("lock in it cannot be opened: {error}")))?;
         lock.try_lock().map_err(|error| match error {
@@ -514,7 +513,7 @@ impl Store {
         kin: Kin<'_>,
     ) -> io::Result<StoredThread> {
         let path = self.thread_path(id);
-        let file = OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path)?;
+        let file = private_file().append(true).create_new(true).open(&path)?;
         let (delegated_from, first, forked_from, first_item) = match kin {
             Kin::Alone => (None, None, None, None),
             Kin::Child(from, first) => (Some(from), Some(first), None, None),
@@ -727,13 +726,8 @@ pub(crate) fn incoming(path: &Path) -> PathBuf {
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let incoming = incoming(path);
     let write = || {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&incoming)?;
+        let mut file =
+            private_file().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&incoming)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&incoming, path)?;
@@ -773,7 +767,7 @@ fn read_last_thread(path: &Path) -> io::Result<u64> {
 
 fn private_directory(directory: &Path, name: &str) -> io::Result<PathBuf> {
     let path = directory.join(name);
-    match DirBuilder::new().mode(0o700).create(&path) {
+    match private_folder().create(&path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
         _ => Ok(path),
     }
@@ -904,6 +898,7 @@ pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
     use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    use std::os::unix::fs::PermissionsExt;
 
     use lithium_testing::TestFolder;
 

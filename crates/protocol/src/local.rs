@@ -20,8 +20,7 @@ impl LoginService {
                 "LITHIUM_SERVICE holds {name:?}, where a name of letters, digits, '.', '-', and '_' is due"
             ));
         }
-        let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
-        let home = home.ok_or("HOME is not set, so the user's own folders are not known")?;
+        let home = crate::home().ok_or("HOME is not set, so the user's own folders are not known")?;
         let file = if cfg!(target_os = "macos") {
             home.join("Library/LaunchAgents").join(format!("{name}.plist"))
         } else {
@@ -90,7 +89,7 @@ impl Home {
         let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
         let home = variable("LITHIUM_HOME")
             .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(variable("HOME")?).join(".lithium")))
+            .or_else(|| Some(crate::home()?.join(".lithium")))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "neither LITHIUM_HOME nor HOME is set"))?;
         Ok(Self(std::path::absolute(home)?))
     }
@@ -180,11 +179,10 @@ pub fn edit_interface<T>(state: &Path, change: impl FnOnce(&mut T)) -> io::Resul
 where
     T: Default + serde::de::DeserializeOwned + serde::Serialize,
 {
-    use std::fs::{DirBuilder, File, OpenOptions};
+    use std::fs::File;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-    DirBuilder::new().recursive(true).mode(0o700).create(state)?;
+    crate::private_folder().recursive(true).create(state)?;
     let guard = File::open(state)?;
     guard.lock()?;
     let path = state.join("interface.json");
@@ -195,7 +193,7 @@ where
     };
     change(&mut settings);
     let incoming = state.join(format!(".incoming-interface-{}", std::process::id()));
-    let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&incoming)?;
+    let mut file = crate::private_file().create(true).truncate(true).write(true).open(&incoming)?;
     let mut text = serde_json::to_vec_pretty(&settings)?;
     text.push(b'\n');
     file.write_all(&text)?;

@@ -5,6 +5,7 @@ use super::{
 use crate::accounts::provider_name;
 use crate::fit::{one_line, shown_reason, wrapped};
 use lithium_client::data::{Availability, DistributionChange, MemberId, SkillDistribution};
+use lithium_client::local::home;
 use lithium_client::machine::Machine;
 use lithium_client::revision::Revision;
 use lithium_client::skills::Destination;
@@ -60,7 +61,7 @@ impl Target {
     pub(super) fn path(&self, path: &str) -> String {
         match self.remote() {
             Some(_) => path.to_owned(),
-            None => crate::fit::folder_as_shown(path, std::env::var("HOME").ok().as_deref()),
+            None => crate::fit::folder_as_shown(path, home().as_deref().and_then(|home| home.to_str())),
         }
     }
 

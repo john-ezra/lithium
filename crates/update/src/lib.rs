@@ -208,7 +208,7 @@ fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, Str
     let mut list = Command::new(mise);
     list.args(["ls", "--installed", "--json"]);
     // Where it reads the user's own settings and no project's, which may be one mise is not to trust.
-    if let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_dir()) {
+    if let Some(home) = lithium_protocol::home().filter(|home| home.is_dir()) {
         list.current_dir(home);
     }
     let listed = list.output().map_err(unrun)?;

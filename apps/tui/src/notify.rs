@@ -189,9 +189,8 @@ impl Notifications {
 }
 
 fn keep(file: &Path, word: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     if let Some(folder) = file.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+        lithium_client::local::private_folder().recursive(true).create(folder)?;
     }
     std::fs::write(file, word)
 }

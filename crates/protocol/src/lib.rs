@@ -38,6 +38,7 @@ mod log;
 pub mod machines;
 pub mod matching;
 mod model_id;
+mod places;
 pub mod preferences;
 mod pull_request;
 mod reply;
@@ -69,6 +70,7 @@ pub use local::{
     refuse_unread_settings, started_as, temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
+pub use places::{home, make_private, private_file, private_folder};
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,

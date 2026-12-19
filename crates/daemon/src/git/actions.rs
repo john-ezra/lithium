@@ -6,7 +6,6 @@ use crate::child::group::{CapturedOutput, OutputLimits, RunningGroup};
 use lithium_protocol::{ChangedFile, GitStatus, ThreadId};
 use std::ffi::OsStr;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -609,7 +608,7 @@ impl Scratch {
         loop {
             let made = MADE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("lithium-{}-{made}", std::process::id()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            match lithium_protocol::private_folder().create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),

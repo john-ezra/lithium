@@ -7,9 +7,9 @@
 
 use crate::store::{incoming, replace};
 use lithium_protocol::{TerminalNumber, TerminalSize, ThreadId};
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -83,7 +83,7 @@ impl HistoryFile {
         written.extend_from_slice(drawn);
         if !*removed {
             for directory in [&self.directory, &self.thread] {
-                DirBuilder::new().mode(0o700).create(directory).or_else(|error| match error.kind() {
+                lithium_protocol::private_folder().create(directory).or_else(|error| match error.kind() {
                     io::ErrorKind::AlreadyExists => Ok(()),
                     _ => Err(error),
                 })?;

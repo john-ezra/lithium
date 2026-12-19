@@ -1,11 +1,11 @@
 //! Taken only as a dev-dependency, so none of it is part of what the crates build for anyone else.
 
 use lithium_protocol::{
-    At, DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, temporary_path_for_sockets,
+    At, DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, private_folder, temporary_path_for_sockets,
 };
 use serde::Serialize;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -67,7 +67,7 @@ impl TestFolder {
         let own = format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let path = temporary_path_for_sockets(&own, room)
             .unwrap_or_else(|error| panic!("the test's folder has no place: {error}"));
-        std::fs::DirBuilder::new().mode(0o700).create(&path).expect("the test's folder is made");
+        private_folder().create(&path).expect("the test's folder is made");
         Self { path, room }
     }
 

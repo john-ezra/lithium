@@ -16,7 +16,7 @@ const LINKS_AT_ONCE: usize = 2;
 static LINKS_ASKED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) async fn listed(path: String, from: Option<String>) -> FolderListing {
-    let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let home = lithium_protocol::home().and_then(|home| home.into_os_string().into_string().ok());
     let Some(target) = target(&path, from.as_deref(), home.as_deref()) else {
         return FolderListing::Unread { missing: false };
     };

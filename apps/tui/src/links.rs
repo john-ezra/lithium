@@ -505,7 +505,7 @@ fn file_url(path: &str) -> String {
 
 /// The file at a path [`named`], on this machine, whose home folder `~/` is.
 pub fn local(named: &str) -> PathBuf {
-    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = || lithium_client::local::home().unwrap_or_default();
     match named.strip_prefix("~/") {
         Some(rest) => home().join(rest),
         None if named == "~" => home(),

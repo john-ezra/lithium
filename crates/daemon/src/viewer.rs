@@ -2,7 +2,7 @@
 //! from the home folder, or absolute, anywhere the user's account can read, following links, but never the daemon's own
 //! state. A file to read is text, and a picture a reply shows is an image.
 
-use lithium_protocol::Bytes;
+use lithium_protocol::{Bytes, home};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -38,7 +38,6 @@ async fn reading<T: Send + 'static>(read: impl FnOnce() -> Result<T, String> + S
 
 /// As written, with `.` and `..` taken away as Node's `path.resolve` takes them, which T3 Code's server reads by.
 fn named(folder: &Path, path: &str) -> Option<PathBuf> {
-    let home = || std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
     let joined = match path.strip_prefix("~/") {
         Some(rest) => home()?.join(rest),
         None if path == "~" => home()?,

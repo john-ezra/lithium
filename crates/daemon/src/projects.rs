@@ -368,7 +368,7 @@ pub(crate) fn no_such_project(id: ProjectId) -> String {
 /// Made, with those above it, if it is not there. `~` names the home directory.
 fn made_folder(typed: &str) -> Result<String, String> {
     let typed = typed.trim();
-    let home = || std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let home = || lithium_protocol::home()?.into_os_string().into_string().ok();
     let path = match typed.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
             let home = home().ok_or("the daemon does not know its home directory, which ~ names")?;
