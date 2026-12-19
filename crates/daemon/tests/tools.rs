@@ -776,6 +776,17 @@ async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refu
     assert_eq!(taken["isError"], false, "{taken}");
 }
 
+async fn wait_for_address(path: &SocketPath, name: &str) {
+    until("learned where to send work", async || {
+        let MachinesAnswer::Machines { members, .. } = Client::ask_machines(&path.0, &MachinesRequest::List).await
+        else {
+            return None;
+        };
+        members.iter().any(|member| member.name == name && member.can_be_dialed()).then_some(())
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
@@ -797,6 +808,7 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
         members.iter().any(|m| m.name == "Framework").then_some(())
     })
     .await;
+    wait_for_address(&path, "Mac mini").await;
     drop(hub);
     let mut there = Client::join(&far.0).await;
     let added = there.call(request::AddProject { folder: temp_folder() }).await.unwrap();
@@ -1898,14 +1910,7 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
     let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
     assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
-    until("learned where to send work", async || {
-        let MachinesAnswer::Machines { members, .. } = Client::ask_machines(&home.0, &MachinesRequest::List).await
-        else {
-            return None;
-        };
-        members.iter().any(|member| member.can_be_dialed()).then_some(())
-    })
-    .await;
+    wait_for_address(&home, "worker").await;
     let task = request::StartTask(request::Start {
         agent: Some("claude".into()),
         folder: clone(&worker),
