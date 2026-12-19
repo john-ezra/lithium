@@ -265,6 +265,10 @@ impl AgentSettings {
             }
             return;
         };
+        if let Some(why) = status.unsupported() {
+            lines.push(Line::Said(shown_reason(app, why)));
+            return;
+        }
         if let Some(draft) = &self.draft {
             return draft.lines(app, status, lines, width, &self.target);
         }

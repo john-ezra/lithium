@@ -390,9 +390,7 @@ impl Group {
                     let name = one_line(app, &r.target.name);
                     let enabled = plan.is_some_and(|p| r.target.enabled(p));
                     let description = r.description(catalogue, enabled);
-                    if let Some(machine) = r.target.machine
-                        && r.status.is_some()
-                    {
+                    if let Some(machine) = r.configurable() {
                         lines.push(row(Edit::Status(machine), &name, &one_line(app, &description), false));
                     } else {
                         say(app, lines, width, &format!("{name} · {description}"));
@@ -407,9 +405,7 @@ impl Group {
                         continue;
                     }
                     let name = one_line(app, &r.target.name);
-                    if let Some(machine) = r.target.machine
-                        && r.status.is_some()
-                    {
+                    if let Some(machine) = r.configurable() {
                         lines.push(choice(
                             Action::Select(machine),
                             &name,
@@ -457,7 +453,11 @@ impl Group {
                 if r.target.id.is_none() || r.target.source(plan) {
                     continue;
                 }
-                if !r.target.enabled(plan) && r.target.switched_off {
+                if !r.target.enabled(plan)
+                    && let Some(reason) = r.unsupported()
+                {
+                    say(app, lines, width, &format!("{name} · {reason}"));
+                } else if !r.target.enabled(plan) && r.target.switched_off {
                     say(app, lines, width, &format!("{name} · Switched off here"));
                 } else {
                     lines.push(row(
@@ -499,6 +499,15 @@ fn say(app: &App, lines: &mut Vec<Line>, width: usize, text: &str) {
 }
 
 impl Row {
+    fn unsupported(&self) -> Option<&str> {
+        self.status.as_deref()?.unsupported()
+    }
+
+    fn configurable(&self) -> Option<Machine> {
+        self.status.as_deref().filter(|status| status.unsupported().is_none())?;
+        self.target.machine
+    }
+
     fn inspect(&mut self, cx: &mut dyn Context) {
         if self.target.can_inspect() {
             let remote = self.target.machine.filter(|m| *m != Machine::HERE).map(|_| self.target.name.clone());
@@ -522,8 +531,8 @@ impl Row {
     }
 
     fn description(&self, catalogue: &[String], enabled: bool) -> String {
-        if let Some(error) = &self.error {
-            return error.clone();
+        if let Some(error) = self.error.as_deref().or_else(|| self.unsupported()) {
+            return error.to_owned();
         }
         if let Some(status) = &self.status {
             let detail = status::summary(status, catalogue);

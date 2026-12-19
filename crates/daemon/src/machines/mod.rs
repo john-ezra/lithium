@@ -2,15 +2,16 @@
 //! by it alone, and is set on a member only by asking it.
 
 mod catalogue;
+#[cfg(unix)]
 mod configuration;
 mod exchange;
 mod files;
 mod hub;
 mod kind;
+mod library;
 mod link;
 mod noise;
 mod pairing;
-mod personal_skills;
 mod preferences;
 mod presence;
 mod projects;
@@ -62,7 +63,7 @@ const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 pub(crate) struct Machines {
     child_owners: Mutex<Option<roster::ChildOwners>>,
     catalogue: catalogue::Catalogue,
-    configuration: Arc<configuration::Configuration>,
+    configuration: Arc<dyn library::LocalLibrary>,
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
     // Keep the launch link before an upgrade moves it away from the running binary.
@@ -147,7 +148,10 @@ impl Machines {
         let machines = Self {
             child_owners: Mutex::default(),
             catalogue: catalogue::Catalogue::open(store.machines()),
+            #[cfg(unix)]
             configuration: Arc::new(configuration::Configuration::new(store.home())),
+            #[cfg(not(unix))]
+            configuration: Arc::new(library::absent::NoLocalLibrary::default()),
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
             launcher: crate::service::launcher(),
@@ -221,7 +225,7 @@ impl Machines {
             MachinesRequest::Preferences { machine, action } => self.preferences(machine, action).await,
             MachinesRequest::Hub { action } => self.hub(action).await,
             MachinesRequest::PersonalSkills { machine: None } => {
-                personal_skills::preview().await.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
+                self.configuration.personal_skills().await.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
             }
             MachinesRequest::PersonalSkills { machine: Some(name) } => {
                 self.remote_configuration(&name, &exchange::Request::PersonalSkills).await
@@ -474,7 +478,7 @@ impl Machines {
                 if before.authority.as_ref().map(|a| &a.distribution)
                     != roster.authority.as_ref().map(|a| &a.distribution)
                 {
-                    self.follow_distribution(&roster);
+                    self.configuration.follow_distribution(&roster, self);
                     self.list.send(ListChange::ConfigurationChanged);
                 }
                 if before.authority.as_ref().map(|a| &a.projects) != roster.authority.as_ref().map(|a| &a.projects) {

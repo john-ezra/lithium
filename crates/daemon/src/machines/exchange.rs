@@ -2,12 +2,12 @@
 //! of work links.
 
 use super::catalogue;
-use super::configuration::peers::{Packet, Selection};
+use super::library::{Packet, Selection};
 use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
-use super::{Machines, NOT_A_MEMBER, lock, personal_skills};
+use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
 use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
@@ -202,7 +202,7 @@ impl Machines {
             };
             let following = machines.follow_hub();
             tokio::pin!(following);
-            let watching = machines.clone().watch_library();
+            let watching = machines.configuration.clone().watch_library(machines.clone());
             tokio::pin!(watching);
             loop {
                 tokio::select! {
@@ -425,9 +425,9 @@ impl Machines {
                         eprintln!("lithiumd: could not synchronize the group catalogue: {error}");
                     }
                     if !library && !self.configuration.participating() {
-                        self.configuration.peer_status.disabled(key);
+                        self.configuration.peer_status().disabled(key);
                     } else if self.share_library(key, &mut connection, Selection::new()).await.is_err() {
-                        self.configuration.peer_status.offline(key);
+                        self.configuration.peer_status().offline(key);
                     }
                 }
                 connection.close().await;
@@ -436,7 +436,7 @@ impl Machines {
             Err(unasked) => Err(unasked),
         };
         if given.is_err() {
-            self.configuration.peer_status.offline(key);
+            self.configuration.peer_status().offline(key);
         }
         if let Err(ExchangeFailure::Failed(error)) = given {
             eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
@@ -563,7 +563,7 @@ impl Machines {
                 return;
             }
         }
-        self.configuration.peer_status.offline(key);
+        self.configuration.peer_status().offline(key);
     }
 
     async fn share_library(
@@ -666,7 +666,7 @@ impl Machines {
                     }
                 }
                 Some(Request::PersonalSkills) => {
-                    Ok(Answer::PersonalSkills { result: personal_skills::preview().await })
+                    Ok(Answer::PersonalSkills { result: self.configuration.personal_skills().await })
                 }
                 Some(Request::EnvironmentStatus { project, expected }) => {
                     Ok(Answer::EnvironmentStatus { result: self.shared_status(project, &expected).await })
@@ -724,7 +724,7 @@ impl Machines {
         let mut answer = roster.told_to(&caller);
         if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
             answer.library = self.configuration.participating()
-                || self.configuration.peer_status.participating(caller)
+                || self.configuration.peer_status().participating(caller)
                 || roster.members().any(|(entry, _)| entry.key != caller);
         }
         Ok(answer)

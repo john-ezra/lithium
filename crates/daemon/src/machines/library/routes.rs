@@ -1,12 +1,8 @@
 //! The hub sees a stamp per selection, including confirmed deletions. All supporting
 //! documents have the same audience, so one stamp covers them without naming them.
 
-use super::{Listing, Profile, PublicKey, Report, Reports, Roster, Round, Selection, lock};
+use super::{Listing, Packet, Profile, PublicKey, Report, Reports, Roster, Selection, lock};
 use std::collections::BTreeMap;
-
-pub(super) fn selection(unit: &str) -> &str {
-    if unit.starts_with("docs/") { "docs" } else { unit }
-}
 
 impl Profile {
     fn uncovered(&self, other: &Self, hub: Option<&Self>) -> Selection {
@@ -39,7 +35,12 @@ impl Reports {
         lock(&self.0).get(&peer).is_some_and(|report| report.profile.is_some())
     }
 
-    pub(super) fn take_directory(&self, roster: &Roster, hub: PublicKey, directory: BTreeMap<PublicKey, Listing>) {
+    pub(in crate::machines) fn take_directory(
+        &self,
+        roster: &Roster,
+        hub: PublicKey,
+        directory: BTreeMap<PublicKey, Listing>,
+    ) {
         let mut reports = lock(&self.0);
         reports.retain(|key, report| *key == hub || report.profile.is_some());
         for (key, listing) in directory {
@@ -49,16 +50,18 @@ impl Reports {
         }
     }
 
-    pub(super) fn record(
+    /// True where the other members must be told.
+    pub(in crate::machines) fn record(
         &self,
         roster: &Roster,
         peer: PublicKey,
         mut profile: Option<Profile>,
         hub: bool,
         initial: bool,
-        round: &mut Round,
-    ) {
+        packet: &mut Packet,
+    ) -> bool {
         let mut reports = lock(&self.0);
+        let mut changed = false;
         let connected = roster.of(&peer).and_then(|m| m.here.as_ref()?.last_connected);
         if let Some(sender) = profile.as_ref().filter(|p| hub && p.ready) {
             for (key, report) in &*reports {
@@ -66,18 +69,18 @@ impl Reports {
                 if *key == peer || !roster.enabled(*key) {
                     continue;
                 }
-                let units = sender.uncovered(other, round.packet.profile.as_ref());
+                let units = sender.uncovered(other, packet.profile.as_ref());
                 if !units.is_empty() {
-                    round.packet.routes.insert(*key, units);
+                    packet.routes.insert(*key, units);
                 }
             }
             // A listener may have to wake a member that can only dial out. A blocked
             // transfer must not keep waking the same pair until something changes.
-            if !round.packet.routes.is_empty()
+            if !packet.routes.is_empty()
                 && roster.of(&peer).is_some_and(|m| !m.entry.dialed_at().is_empty())
                 && reports.get(&peer).is_none_or(|last| !last.advertised(sender, connected))
             {
-                round.changed = true;
+                changed = true;
             }
         }
         let mut listing = profile
@@ -85,7 +88,7 @@ impl Reports {
             .map(|p| Listing {
                 plan: Some(p.plan.clone()),
                 available: std::mem::take(&mut p.available),
-                pending: p.pending || !p.ready || !round.packet.changes.is_empty(),
+                pending: p.pending || !p.ready || !packet.changes.is_empty(),
                 conflict: p.conflict,
                 offline: false,
             })
@@ -94,8 +97,8 @@ impl Reports {
             // The opening report describes the member independently of batches in flight.
             let previous = reports.remove(&peer).map(|r| r.listing);
             if initial {
-                round.changed |= previous.as_ref() != Some(&listing);
-                round.packet.directory = Some(
+                changed |= previous.as_ref() != Some(&listing);
+                packet.directory = Some(
                     reports
                         .iter()
                         .filter(|(key, _)| roster.enabled(**key))
@@ -107,5 +110,6 @@ impl Reports {
             }
         }
         reports.insert(peer, Report { profile, listing, connected });
+        changed
     }
 }

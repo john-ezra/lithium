@@ -267,8 +267,7 @@ impl Configuration {
 }
 
 impl Machines {
-    pub(crate) async fn watch_native_skills(self: Arc<Self>) {
-        let config = &self.configuration;
+    pub(super) async fn watch_native(self: Arc<Self>, config: Arc<Configuration>) {
         let mut active = config.native_active.subscribe();
         {
             let _guard = lock(&config.writing);

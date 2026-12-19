@@ -21,6 +21,15 @@ impl Daemon {
         Self { machines, listening: None, store, directory }
     }
 
+    fn without_library() -> Self {
+        let mut daemon = Self::new();
+        daemon.machines = Arc::new(Machines {
+            configuration: Arc::new(library::absent::NoLocalLibrary::default()),
+            ..Machines::new(&daemon.store, ListSender::new(8), crate::linear::ENDPOINT)
+        });
+        daemon
+    }
+
     fn lasting(lifetime: Duration) -> Self {
         let mut daemon = Self::new();
         daemon.machines = Arc::new(Machines {
@@ -98,7 +107,11 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
 }
 
 async fn paired() -> (Daemon, Daemon, SocketAddr) {
-    let (mut target, caller) = (Daemon::new(), Daemon::new());
+    paired_to(Daemon::new()).await
+}
+
+async fn paired_to(mut target: Daemon) -> (Daemon, Daemon, SocketAddr) {
+    let caller = Daemon::new();
     let address = target.listen().await;
     let code = target.allow("Framework").await;
     assert_eq!(caller.pair("Mac mini", address, &code).await, MachinesAnswer::Done);

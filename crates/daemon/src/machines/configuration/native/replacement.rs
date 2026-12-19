@@ -1,7 +1,7 @@
 // Exchange the original and a staged link on the native filesystem. Even an
 // interrupted setup leaves a usable native entry and keeps the user's files.
 use super::source;
-use crate::machines::personal_skills::Package;
+use crate::machines::configuration::personal_skills::Package;
 use lithium_protocol::configuration::{NativeConflict, SkillChange, SkillPlan};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs;

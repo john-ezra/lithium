@@ -1,4 +1,4 @@
-use crate::machines::personal_skills;
+use crate::machines::configuration::personal_skills;
 use lithium_protocol::configuration::AgentFolder;
 use std::collections::BTreeMap;
 use std::fs;

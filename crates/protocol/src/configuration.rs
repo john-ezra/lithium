@@ -32,10 +32,11 @@ pub struct DistributionChange {
     pub desired: SkillDistribution,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<Box<LibraryReport>>,
+    /// Empty on a machine that can report the group's settings but cannot keep a library.
     pub default_folder: String,
     pub source: Option<AgentFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +47,15 @@ pub struct Configuration {
     pub native_skills: std::collections::BTreeMap<Harness, SkillPlan>,
     pub skill_preview: Option<Box<SkillPlan>>,
     pub import_preview: Option<Box<ImportPlan>>,
+}
+
+impl Configuration {
+    pub fn unsupported(&self) -> Option<&str> {
+        if !self.default_folder.is_empty() {
+            return None;
+        }
+        self.report.as_ref()?.problem.as_deref()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,14 +1,15 @@
 mod distribution;
 mod native;
-pub(super) mod peers;
+mod peers;
+mod personal_skills;
 mod source;
 
-use super::exchange::{Answer, ExchangeFailure, Request};
-use super::{Machines, lock, noise::PublicKey, personal_skills::Profiles, roster::Roster};
+use super::library::{LocalLibrary, Packet, Pending, Reports};
+use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::store;
-use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness};
-use lithium_protocol::machines::MachinesAnswer;
+use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness, PersonalSkills};
 use lithium_protocol::{Home, encode};
+use personal_skills::Profiles;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,7 +24,7 @@ pub(super) struct Configuration {
     writing: Mutex<()>,
     accounts: std::sync::OnceLock<Arc<crate::accounts::Accounts>>,
     distribution_error: Mutex<Option<String>>,
-    pub(super) peer_status: peers::Reports,
+    peer_status: Reports,
     peers_active: tokio::sync::watch::Sender<bool>,
     native_active: tokio::sync::watch::Sender<bool>,
 }
@@ -71,57 +72,65 @@ enum Saved {
     V1(Settings),
 }
 
-impl Machines {
-    pub(super) async fn remote_configuration(&self, name: &str, request: &Request) -> Result<MachinesAnswer, String> {
-        let (key, addresses) = self.settings_target(name)?;
-        // A local alias can be assigned to another member while the entry dialog is open.
-        if let Request::Environment { project, action } = request
-            && let lithium_protocol::environment::EnvironmentAction::Secret { checkout, .. } = &**action
-            && (checkout.member != key.member_id() || checkout.project != *project)
-        {
-            return Err("The checkout changed. Reopen its project environment.".into());
-        }
-        match self.ask(&key, addresses, request).await {
-            Ok(Answer::Environment { result }) => result.map(|status| MachinesAnswer::Environment { status }),
-            Ok(Answer::Configuration { result }) => result.map(|status| MachinesAnswer::Configuration { status }),
-            Ok(Answer::PersonalSkills { result }) => {
-                result.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
-            }
-            Ok(_) => Err("Update Lithium on that machine first".into()),
-            Err(ExchangeFailure::NotTaken) => Err("Connection refused".into()),
-            Err(_) => Ok(MachinesAnswer::Unreachable {
-                reason: "No reply. Refresh to check the configuration before trying again.".into(),
-            }),
-        }
+impl LocalLibrary for Configuration {
+    fn peer_status(&self) -> &Reports {
+        &self.peer_status
     }
 
-    pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<Box<Status>, String> {
-        let action = match action {
-            Configure::Distribute(change) => {
-                self.distribute(change).await?;
-                Configure::Inspect
-            }
-            action => action,
-        };
-        let inspect = matches!(action, Configure::Inspect);
-        let machines = self.clone();
-        let (status, exchange) = tokio::task::spawn_blocking(move || {
-            if matches!(action, Configure::Peers { plan: Some(_), .. }) {
-                machines.key()?;
-            }
-            let _guard = lock(&machines.writing);
-            let roster = machines.roster()?;
-            machines.configuration.apply(action, &roster, &machines).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|_| "Agent configuration interrupted")??;
-        if exchange {
-            self.library_changed();
+    fn participating(&self) -> bool {
+        self.read().is_ok_and(|s| s.peers.is_some())
+    }
+
+    fn forget_peer(&self, peer: PublicKey) -> io::Result<()> {
+        let _guard = lock(&self.writing);
+        self.peer_status.forget(peer);
+        let mut settings = self.read()?;
+        if settings.peer_plans.remove(&peer).is_some() {
+            self.save(settings)?;
         }
-        if !inspect {
-            self.list.send(crate::thread::ListChange::ConfigurationChanged);
-        }
-        Ok(Box::new(status))
+        Ok(())
+    }
+
+    fn attach_accounts(&self, accounts: &Arc<crate::accounts::Accounts>) {
+        let _ = self.accounts.set(accounts.clone());
+    }
+
+    // Called under the roster write lock, or before the first connection at startup.
+    fn follow_distribution(&self, roster: &Roster, machines: &Machines) {
+        let _guard = lock(&self.writing);
+        let result = self.enrol(roster, machines);
+        *lock(&self.distribution_error) = result.err().map(|e| e.to_string());
+    }
+
+    fn library_round(
+        &self,
+        machines: &Machines,
+        roster: &Roster,
+        peer: PublicKey,
+        contact: bool,
+        remote: Option<Packet>,
+    ) -> io::Result<(Packet, bool)> {
+        machines.peer_round(self, roster, peer, contact, remote)
+    }
+
+    fn is_library_merge(&self, folder: &str) -> bool {
+        self.holds_merge(folder)
+    }
+
+    fn configure(&self, action: Configure, roster: &Roster, machines: &Machines) -> io::Result<(Status, bool)> {
+        self.apply(action, roster, machines)
+    }
+
+    fn personal_skills(&self) -> Pending<Result<PersonalSkills, String>> {
+        Box::pin(personal_skills::preview())
+    }
+
+    fn watch_library(self: Arc<Self>, machines: Arc<Machines>) -> Pending<()> {
+        Box::pin(machines.watch_library(self))
+    }
+
+    fn watch_native_skills(self: Arc<Self>, machines: Arc<Machines>) -> Pending<()> {
+        Box::pin(machines.watch_native(self))
     }
 }
 
@@ -149,7 +158,7 @@ impl Configuration {
             writing: Mutex::new(()),
             accounts: std::sync::OnceLock::new(),
             distribution_error: Mutex::default(),
-            peer_status: peers::Reports::default(),
+            peer_status: Reports::default(),
             peers_active: tokio::sync::watch::channel(false).0,
             native_active: tokio::sync::watch::channel(false).0,
         }
