@@ -176,6 +176,9 @@ impl Machines {
         repositories: &[ProjectRepository],
     ) -> Result<(), String> {
         let own = self.key()?.public();
+        let local = self.project_view.get().filter(|_| owner == own).and_then(std::sync::Weak::upgrade);
+        let current = local.as_ref().map(|local| local.for_registration(projects));
+        let projects = current.as_ref().map_or(projects, |(_, current)| current.as_slice());
         self.rewrite(|roster| {
             if roster.hub() != Some(own) || (owner != own && !roster.enabled(owner)) {
                 return Ok(());

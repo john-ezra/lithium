@@ -22,6 +22,8 @@ const VERSION: u32 = 1;
 pub(crate) struct Projects {
     path: PathBuf,
     held: Mutex<ProjectsFile>,
+    // Registration installs the shared settings through apply(), which takes held itself.
+    registration: Mutex<()>,
     list: ListSender,
     /// Only Both can start new conversations.
     standing: watch::Receiver<Standing>,
@@ -106,7 +108,7 @@ impl Projects {
                 held
             }
         };
-        Ok(Self { path, held: Mutex::new(held), list, standing })
+        Ok(Self { path, held: Mutex::new(held), registration: Mutex::new(()), list, standing })
     }
 
     fn cannot_host(&self) -> bool {
@@ -138,6 +140,21 @@ impl Projects {
     /// The owner reports only its own fields, never a copy of last week's group settings.
     pub(crate) fn local_listing(&self) -> Vec<Project> {
         self.lock().projects.iter().map(|kept| self.local_project(kept)).collect()
+    }
+
+    /// Git lookups or a hub handover can leave a listing behind the local edits. Only register
+    /// folders from that listing, and keep local edits out until their shared settings are installed.
+    pub(crate) fn for_registration(&self, listing: &[Project]) -> (MutexGuard<'_, ()>, Vec<Project>) {
+        let registering = self.registration.lock().expect("project registration is consistent");
+        let held = self.lock();
+        let projects = listing
+            .iter()
+            .filter_map(|listed| {
+                let at = held.projects.binary_search_by_key(&listed.id, |p| p.id).ok()?;
+                Some(self.local_project(&held.projects[at]))
+            })
+            .collect();
+        (registering, projects)
     }
 
     pub(crate) fn apply(&self, shared: BTreeMap<ProjectId, SharedProject>) {
@@ -272,6 +289,7 @@ impl Projects {
 
     pub(crate) async fn edit_local(self: &Arc<Self>, id: ProjectId, change: ProjectChange) -> Result<u64, String> {
         self.off("saving the project", move |projects| {
+            let _editing = projects.registration.lock().expect("project registration is consistent");
             projects.standing.borrow().require_host()?;
             let mut held = projects.lock();
             if held.shared.contains_key(&id) {
