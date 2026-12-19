@@ -123,8 +123,9 @@ fn recorded(name: &str) -> Vec<Vec<Step>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity/lithium").join(name);
     let recording = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let mut processes: Vec<Vec<Step>> = Vec::new();
+    let folder = serde_json::to_string(&temp_folder()).unwrap();
     for line in recording.lines().skip(1) {
-        let line = line.replace(RECORDED_FOLDER, &temp_folder());
+        let line = line.replace(RECORDED_FOLDER, folder.trim_matches('"'));
         let mut entry: Value = serde_json::from_str(&line).unwrap();
         if entry["process"] == "start" {
             processes.push(Vec::new());
@@ -1396,7 +1397,7 @@ read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}
 read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s"}}'
 read -r _
 sleep 607 < /dev/null > /dev/null 2>&1 &
-printf '%s %s %s\n' "$$" "$!" "$(pwd)" > "$OUT.part"
+printf '%s %s %s\n' "$(pid $$)" "$(pid $!)" "$(here)" > "$OUT.part"
 mv "$OUT.part" "$OUT"
 trap 'echo asked > "$OUT.asked"; exit 0' TERM
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial"}}}}'
@@ -1406,16 +1407,16 @@ while :; do sleep 1; done
 fn stand_in(out: &Path) -> Antigravity {
     let out = out.to_owned();
     Antigravity::spawning(move || {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(STAND_IN).arg("sh").arg(&out);
+        let mut command = Command::new(lithium_testing::sh());
+        command.arg("-c").arg(format!("{}{STAND_IN}", lithium_testing::NAMING)).arg("sh").arg(&out);
         command
     })
 }
 
 /// Killed once the test is over, so that a test that fails leaves nothing behind.
 struct SpawnedGroup {
-    group: libc::pid_t,
-    child: libc::pid_t,
+    group: u32,
+    child: u32,
     folder: String,
 }
 
@@ -1425,21 +1426,22 @@ fn started(out: &Path) -> SpawnedGroup {
     SpawnedGroup { group: group.parse().unwrap(), child: child.parse().unwrap(), folder: folder.to_owned() }
 }
 
+#[cfg(unix)]
 impl Drop for SpawnedGroup {
     fn drop(&mut self) {
+        let group = self.group as libc::pid_t;
         // SAFETY: getpgid and kill take integers and touch no memory.
         unsafe {
-            if libc::getpgid(self.child) == self.group {
-                libc::kill(-self.group, libc::SIGKILL);
+            if libc::getpgid(self.child as libc::pid_t) == group {
+                libc::kill(-group, libc::SIGKILL);
             }
         }
     }
 }
 
-async fn gone(pid: libc::pid_t) -> bool {
+async fn gone(pid: u32) -> bool {
     for _ in 0..50 {
-        // SAFETY: a signal of 0 is never sent; kill only checks that the process exists.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if !lithium_testing::running(pid) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1450,7 +1452,7 @@ async fn gone(pid: libc::pid_t) -> bool {
 #[test]
 fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_started() {
     let path = SocketPath::new();
-    let out = path.0.with_file_name("started");
+    let out = path.folder().join("started");
     let antigravity = stand_in(&out);
     let running = Run::start(&path, agents(&antigravity));
     running.block_on(async {
@@ -1465,14 +1467,15 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
     let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     assert!(checking.block_on(gone(started.child)), "what agy started outlived the daemon");
     assert!(checking.block_on(gone(started.group)), "agy outlived the daemon");
-    assert_eq!(started.folder, temp_folder());
+    assert_eq!(Path::new(&started.folder), Path::new(&temp_folder()));
+    #[cfg(unix)]
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_goes_to_a_new_one() {
     let path = SocketPath::new();
-    let out = path.0.with_file_name("started");
+    let out = path.folder().join("started");
     client::start_daemon(&path, agents(&stand_in(&out)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client.say(thread.id, "First").await;
@@ -1490,5 +1493,6 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
         "{items:?}"
     );
     assert!(child_gone && agy_gone, "agy or what it started outlived the interrupted turn");
+    #[cfg(unix)]
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
 }

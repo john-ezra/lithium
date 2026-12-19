@@ -66,13 +66,13 @@ impl Scratch {
 }
 
 pub(crate) fn holds(scratch: &str, folder: &str) -> bool {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let real = |path: &Path| lithium_protocol::canonical(path).unwrap_or_else(|_| path.to_owned());
     Path::new(folder).parent().is_some_and(|above| real(above) == real(Path::new(scratch)))
 }
 
 /// Links are resolved in as much of it as is there, and the rest is kept as written.
 fn resolved(path: &Path) -> PathBuf {
-    let there = path.ancestors().find_map(|above| Some((std::fs::canonicalize(above).ok()?, above)));
+    let there = path.ancestors().find_map(|above| Some((lithium_protocol::canonical(above).ok()?, above)));
     let Some((mut resolved, above)) = there else { return path.to_owned() };
     // Pushed a name at a time, since joining nothing would end the path in a slash.
     resolved.extend(path.strip_prefix(above).expect("an ancestor of the path"));

@@ -2,31 +2,19 @@
 //! A skill moves into place as one directory. Never replace a directory containing private entries we did not copy.
 
 use super::{Settings, noise, source};
-use crate::machines::personal_skills;
+use crate::machines::configuration::personal_skills;
+use crate::machines::library::{INSTRUCTIONS, Item, Package, SKILL};
 use lithium_protocol::{Bytes, ContentHash, configuration::ConflictFile, encode};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-pub(super) const INSTRUCTIONS: &str = "instructions";
-pub(super) const SKILL: &str = "skills/";
 const LIMIT: usize = 16 * 1024 * 1024;
 const COUNT: usize = 4096;
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-enum Item {
-    Folder,
-    File { bytes: Bytes, executable: bool },
-    Link(String),
-}
-
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct Package(BTreeMap<String, Item>);
 
 pub(super) struct Working {
     pub package: Package,

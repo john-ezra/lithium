@@ -3,14 +3,13 @@
 //! action says the agent waits, and beside the agent otherwise. T3 Code types it into a terminal; the daemon runs it in
 //! the user's login shell and shows what it prints in the conversation.
 
+use crate::child::group::{ending_signal, output_pipe};
 use crate::git::Git;
 use crate::store::Store;
-use crate::terminal::login_shell;
+use crate::terminal::{login_shell, runs};
 use crate::thread::Thread;
 use lithium_protocol::{Attachment, ItemId, ProjectAction, RuntimeMode, Selection};
-use std::ffi::OsString;
 use std::io;
-use std::os::unix::process::ExitStatusExt;
 use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -124,14 +123,10 @@ impl SetupRun {
         stop: oneshot::Receiver<()>,
         asked: &mut StopRequest,
     ) -> io::Result<(ExitStatus, OutputTail)> {
-        let (writer, mut reader) = tokio::net::unix::pipe::pipe()?;
-        let writer = writer.into_blocking_fd()?;
+        let (writer, mut reader) = output_pipe().await?;
         let shell = login_shell();
         let mut command = self.git.own_program(&shell);
-        // A name that begins with a dash makes a login shell, by convention, which reads the user's own start-up files.
-        let mut login = OsString::from("-");
-        login.push(shell.file_name().unwrap_or("sh".as_ref()));
-        command.arg0(login).arg("-c").arg(&self.command).current_dir(folder);
+        runs(&mut command, &shell, &self.command).current_dir(folder);
         command.env(PROJECT_ROOT, &self.root).env(WORKTREE_PATH, folder).envs(PLAIN);
         command.stdin(Stdio::null()).stdout(Stdio::from(writer.try_clone()?)).stderr(Stdio::from(writer));
         let started = self.git.start_own(self.thread.id(), NAMED, &mut command);
@@ -177,7 +172,7 @@ fn failure(status: ExitStatus, asked: &StopRequest) -> Option<String> {
     if let StopRequest::Stopped = asked {
         return Some("was stopped".to_owned());
     }
-    match (status.code(), status.signal()) {
+    match (status.code(), ending_signal(status)) {
         (Some(0), _) => None,
         (Some(code), _) => Some(format!("exited with {code}")),
         (None, Some(signal)) => Some(format!("was ended by signal {signal}")),
@@ -295,7 +290,7 @@ mod tests {
     fn setting_up(runtime: &Runtime, directory: &TestDirectory, command: &str) -> (Arc<Daemon>, String) {
         let repository = directory.beside("repository");
         std::fs::create_dir_all(&repository).unwrap();
-        let repository = std::fs::canonicalize(repository).unwrap();
+        let repository = lithium_protocol::canonical(repository).unwrap();
         git(&repository, &["init", "--quiet"]);
         let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
         git(&repository, &[&identity[..], &["commit", "--quiet", "--allow-empty", "-m", "First"]].concat());

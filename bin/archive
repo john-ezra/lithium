@@ -60,10 +60,11 @@ fi
 tar "$@" -czf "$work/$name.tar.gz" -C "$work" "$name"
 mkdir -p "$dest"
 mv "$work/$name.tar.gz" "$dest/"
-# Named without its folder, as install.sh's download of it is.
+# The upload runner compares the entire line. Git Bash can mark a binary file with '*'.
 if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$dest" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+    sum=$(sha256sum -b < "$dest/$name.tar.gz")
 else
-    (cd "$dest" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+    sum=$(shasum -a 256 < "$dest/$name.tar.gz")
 fi
+printf '%s  %s\n' "${sum%% *}" "$name.tar.gz" > "$dest/$name.tar.gz.sha256"
 echo "package: made $dest/$name.tar.gz and its .sha256" >&2

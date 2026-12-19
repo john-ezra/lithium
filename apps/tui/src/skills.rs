@@ -176,7 +176,7 @@ fn simple_read(script: &str, folder: &Path) -> Vec<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|path| path.ends_with("/SKILL.md"))
-        .map(|path| shell_path(folder, &path).to_string_lossy().into_owned())
+        .map(|path| shell_path(folder, &path).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
         .collect()
 }
 

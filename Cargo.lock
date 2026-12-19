@@ -690,6 +690,7 @@ dependencies = [
  "inotify",
  "jiff 1.0.3",
  "lithium-client",
+ "lithium-local",
  "lithium-protocol",
  "lithium-testing",
  "lithium-update",
@@ -723,6 +724,7 @@ dependencies = [
 name = "lithium-client"
 version = "0.0.0"
 dependencies = [
+ "lithium-local",
  "lithium-protocol",
  "lithium-testing",
  "lithiumd",
@@ -732,9 +734,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lithium-local"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "lithium-protocol",
+ "lithium-testing",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lithium-protocol"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.4",
  "libc",
  "serde",
  "serde_json",
@@ -755,9 +769,11 @@ dependencies = [
 name = "lithium-testing"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "lithium-protocol",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -777,6 +793,7 @@ dependencies = [
  "agent-client-protocol-schema",
  "jiff 1.0.3",
  "libc",
+ "lithium-local",
  "lithium-protocol",
  "lithium-testing",
  "lithium-update",
@@ -792,6 +809,7 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

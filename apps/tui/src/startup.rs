@@ -5,12 +5,11 @@ use crate::keys::{Hint, Keys};
 use crate::keys_line::KeysLine;
 use crate::{screen, theme};
 use lithium_client::link::Link;
-use lithium_client::local::{LoginService, started_as};
+use lithium_client::local::{LoginService, private_folder, started_as};
 use opentui::input::{KeyEventKind, MouseButton, MouseEventKind};
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::io::{self, IsTerminal};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
@@ -38,7 +37,7 @@ pub fn connect(
     match ask()? {
         None => Ok(None),
         Some(Startup::Manual) => {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state)?;
+            private_folder().recursive(true).create(state)?;
             println!("Run lithiumd in a separate terminal, then run lithium here.");
             Ok(None)
         }
@@ -65,7 +64,7 @@ fn install(runtime: &Runtime, socket: &Path) -> Result<Link, Box<dyn std::error:
         Err(error) if absent(&error) && unconfigured()? => {}
         result => return Ok(result?),
     }
-    let daemon = started_as()?.with_file_name("lithiumd");
+    let daemon = started_as()?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
     let output = Command::new(daemon).args(["service", "install"]).output()?;
     if !output.status.success() {
         return Err(format!(

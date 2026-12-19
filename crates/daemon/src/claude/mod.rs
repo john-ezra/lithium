@@ -32,7 +32,7 @@ use lithium_protocol::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -175,7 +175,7 @@ const ADAPTER_DIR: &str = env!(
 
 /// Every link in the program's path is resolved, since a tool manager may start it through a link.
 pub fn adapter() -> io::Result<PathBuf> {
-    let program = std::fs::canonicalize(std::env::current_exe()?)?;
+    let program = lithium_protocol::canonical(std::env::current_exe()?)?;
     // An absolute folder takes the place of the program's in the join.
     Ok(program.parent().expect("a program is a file in a folder").join(ADAPTER_DIR).join("main.js"))
 }
@@ -185,7 +185,15 @@ pub fn adapter() -> io::Result<PathBuf> {
 const ADAPTER_ENVIRONMENT: &[&str] = &[
     // By which `node` is found: without it, a `node` outside the system's own folders, as mise installs it, is not.
     "PATH",
+    // Without it `node` cannot start on Windows.
+    #[cfg(windows)]
+    "SystemRoot",
 ];
+
+/// Windows names variables without regard to case, and calls `PATH` `Path`.
+fn same_variable(name: &OsStr, kept: &str) -> bool {
+    if cfg!(windows) { name.eq_ignore_ascii_case(kept) } else { name == kept }
+}
 
 /// How the SDK has an app name itself to Anthropic. It goes beside `claude`'s own label for having been started by the
 /// SDK, which some of what `claude` does depends on.
@@ -247,7 +255,7 @@ impl Claude {
         let environment: Vec<(OsString, OsString)> = environment.into_iter().collect();
         let adapters: Vec<_> = environment
             .iter()
-            .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| name == kept))
+            .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| same_variable(name, kept)))
             .cloned()
             .collect();
         let groups = Groups::default();
@@ -1589,12 +1597,15 @@ mod tests {
 
     /// From a daemon whose environment holds `PATH`, a variable no one reads, and a switch of the SDK's.
     fn printing_its_environment() -> Claude {
-        let environment = [
+        #[cfg_attr(unix, expect(unused_mut, reason = "only Windows adds one"))]
+        let mut environment = vec![
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
             ("LITHIUM_TEST_MADE_UP".into(), "made up".into()),
             ("DEBUG_CLAUDE_AGENT_SDK".into(), "1".into()),
         ];
-        Claude::spawning(|| Ok(Command::new("env")), environment, None)
+        #[cfg(windows)]
+        environment.push(("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap()));
+        Claude::spawning(|| Ok(Command::new(lithium_testing::tool("env"))), environment, None)
     }
 
     #[tokio::test]
@@ -1606,7 +1617,12 @@ mod tests {
         while let Some(line) = adapter.line().await.unwrap() {
             names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));
         }
-        assert_eq!(names, ADAPTER_ENVIRONMENT);
+        // Git's env sets these itself, and writes each name the system gave it in capitals.
+        #[cfg(windows)]
+        names.retain(|name| !["TERM", "HOME"].contains(&name.as_str()));
+        let expected =
+            ADAPTER_ENVIRONMENT.iter().map(|name| if cfg!(windows) { name.to_uppercase() } else { name.to_string() });
+        assert_eq!(names, expected.collect::<Vec<_>>());
 
         let options =
             claude.agent(Path::new("/"), Conversation::New).options(&SessionSettings::default(), None).unwrap();

@@ -3,9 +3,10 @@
 
 use super::{
     Configuration, Machines, Packet, PublicKey, Record, Roster, SKILL, Settings,
-    files::{self, Package, Working},
+    files::{self, Working},
     noise, source,
 };
+use crate::machines::library::Package;
 use lithium_protocol::configuration::{Conflict, ConflictKey, Resolution, ResolutionChoice as Pick, Resolve};
 use lithium_protocol::{ContentHash, encode};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -36,14 +37,12 @@ fn changed() -> io::Error {
 
 const MERGES: &str = "library-merges";
 
-impl Machines {
-    pub(crate) fn is_library_merge(&self, folder: &str) -> bool {
-        let Some(parent) = Path::new(folder).parent() else { return false };
-        parent.ends_with(MERGES) && self.configuration.merge_directory().is_ok_and(|root| parent == root)
-    }
-}
-
 impl Configuration {
+    pub(in crate::machines::configuration) fn holds_merge(&self, folder: &str) -> bool {
+        let Some(parent) = Path::new(folder).parent() else { return false };
+        parent.ends_with(MERGES) && self.merge_directory().is_ok_and(|root| parent == root)
+    }
+
     fn merge_directory(&self) -> io::Result<PathBuf> {
         Ok(self.home.userdata().canonicalize()?.join(MERGES))
     }

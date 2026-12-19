@@ -505,7 +505,7 @@ fn file_url(path: &str) -> String {
 
 /// The file at a path [`named`], on this machine, whose home folder `~/` is.
 pub fn local(named: &str) -> PathBuf {
-    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = || lithium_client::local::home().unwrap_or_default();
     match named.strip_prefix("~/") {
         Some(rest) => home().join(rest),
         None if named == "~" => home(),
@@ -536,7 +536,9 @@ pub fn named(folder: &str, path: &str) -> String {
             other => named.push(other),
         }
     }
-    named.to_string_lossy().into_owned()
+    let named = named.to_string_lossy();
+    // A thread on a Unix machine names its files with `/`, whichever system shows them.
+    if folder.starts_with('/') { named.replace(std::path::MAIN_SEPARATOR, "/") } else { named.into_owned() }
 }
 
 const ROOTS: [&str; 24] = [

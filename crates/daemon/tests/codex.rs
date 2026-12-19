@@ -404,12 +404,13 @@ async fn a_recorded_turn_shows_the_command_codex_ran_holding_what_it_wrote_betwe
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_keeps_the_image_a_tool_returned_and_the_image_codex_viewed() {
     let path = SocketPath::new();
-    let viewed = path.0.with_file_name("shape.png");
+    let viewed = path.folder().join("shape.png");
     let image = b"\x89PNG\r\n\x1a\n what the replay put there";
     std::fs::write(&viewed, image).unwrap();
     let mut recording = Recording::read("lithium/images_returned_and_viewed.ndjson");
+    let shown = serde_json::to_string(viewed.to_str().unwrap()).unwrap();
     for line in recording.processes.iter_mut().flatten().flat_map(|exchange| &mut exchange.written) {
-        *line = line.replace("/tmp/codex-replay/work/shape.png", viewed.to_str().unwrap());
+        *line = line.replace("/tmp/codex-replay/work/shape.png", shown.trim_matches('"'));
     }
     let prompts = recording.prompts();
 
@@ -1830,7 +1831,7 @@ done
 fn stand_in(launches: &Path, first: &str) -> Codex {
     let (launches, first) = (launches.to_owned(), first.to_owned());
     let command = move || {
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first);
         command
     };
@@ -1853,7 +1854,7 @@ fn sent_to(launches: &Path, number: usize) -> Vec<Value> {
 
 async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, SocketPath, PathBuf) {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
+    let launches = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, first));
     let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, prompts)).await.unwrap();
     (thread, path, launches)
@@ -1927,7 +1928,7 @@ async fn a_message_an_app_server_took_before_stopping_unanswered_fails_its_turn_
 async fn an_interrupt_before_codex_names_a_turn_leaves_only_the_next_message_for_a_fresh_server() {
     for (blocked, sent_before) in [("account/read", &[][..]), ("turn/start", &["First"][..])] {
         let path = SocketPath::new();
-        let launches = path.0.with_file_name("launches");
+        let launches = path.folder().join("launches");
         start_daemon(&path, stand_in(&launches, blocked));
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
@@ -1967,7 +1968,7 @@ async fn an_interrupt_before_codex_names_a_turn_leaves_only_the_next_message_for
 #[tokio::test(flavor = "multi_thread")]
 async fn a_daemon_with_no_codex_says_so_and_that_the_message_did_not_reach_codex() {
     let path = SocketPath::new();
-    let missing = path.0.with_file_name("no-such-codex");
+    let missing = path.folder().join("no-such-codex");
     start_daemon(&path, Codex::spawning(move || Command::new(&missing), []));
 
     let thread = converse(&path.0, &["First"]).await;
@@ -2012,7 +2013,7 @@ async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_message() {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
+    let launches = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "waits"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
@@ -2048,11 +2049,13 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
 }
 
 /// Kills whatever is still in the group when dropped, so that a test that fails leaves nothing behind.
+#[cfg(unix)]
 struct SpawnedGroup {
     group: libc::pid_t,
     child: libc::pid_t,
 }
 
+#[cfg(unix)]
 fn started_by(launches: &Path) -> SpawnedGroup {
     let ids = std::fs::read_to_string(format!("{}.child", launches.display())).unwrap();
     let [group, child] = ids.split_whitespace().map(|id| id.parse().unwrap()).collect::<Vec<_>>()[..] else {
@@ -2061,6 +2064,7 @@ fn started_by(launches: &Path) -> SpawnedGroup {
     SpawnedGroup { group, child }
 }
 
+#[cfg(unix)]
 impl Drop for SpawnedGroup {
     fn drop(&mut self) {
         // SAFETY: getpgid and kill take integers and touch no memory.
@@ -2074,6 +2078,7 @@ impl Drop for SpawnedGroup {
     }
 }
 
+#[cfg(unix)]
 async fn emptied(group: libc::pid_t) -> bool {
     for _ in 0..100 {
         // SAFETY: a signal of 0 is never sent; kill only checks that the group has a process in it.
@@ -2088,15 +2093,17 @@ async fn emptied(group: libc::pid_t) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_resumes() {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
+    let launches = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "ignores"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     client.say_on(thread.id, "First", supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
+    #[cfg(unix)]
     let started = started_by(&launches);
 
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
+    #[cfg(unix)]
     let ended = emptied(started.group).await;
     client.exchange_on(&mut thread, "Second", supervised()).await;
 
@@ -2108,6 +2115,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
         ),
         "{items:?}"
     );
+    #[cfg(unix)]
     assert!(ended, "the app-server's group was left with a process in it");
     assert_eq!(
         sent_to(&launches, 1)[4..],
@@ -2116,10 +2124,11 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
+    let launches = path.folder().join("launches");
     let codex = stand_in(&launches, "ignores");
     let running = Run::start(&path, agents(codex.clone()));
     running.block_on(async {

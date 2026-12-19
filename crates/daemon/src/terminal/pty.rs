@@ -2,12 +2,17 @@
 //! terminal than the master's, as a path into another mount of the terminals' filesystem could. macOS lacks it, and
 //! opens the terminal side by the name the master gives.
 
-use lithium_protocol::TerminalSize;
+use super::{Ready, Screen};
+use crate::child::group::{Groups, RunningGroup};
+use lithium_protocol::{TerminalSize, ThreadId};
+pub(crate) use std::fs::File as Master;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::process::Command;
 
 pub(crate) struct Pty {
     pub master: File,
@@ -35,6 +40,26 @@ pub(crate) fn open(size: TerminalSize) -> io::Result<Pty> {
     }
     Ok(Pty { master, terminal })
 }
+
+/// The shell is started with the terminal as its standard streams. Only the shell holds the terminal then, and what it
+/// starts, so the terminal closes once they have all gone.
+pub(crate) fn start(
+    pty: Pty,
+    groups: &Groups,
+    thread: ThreadId,
+    mut command: Command,
+) -> io::Result<(Master, RunningGroup)> {
+    command
+        .stdin(Stdio::from(pty.terminal.try_clone()?))
+        .stdout(Stdio::from(pty.terminal.try_clone()?))
+        .stderr(Stdio::from(pty.terminal.try_clone()?));
+    let shell = groups.start_terminal(thread, "a terminal's shell", &mut command)?;
+    drop(pty.terminal);
+    Ok((pty.master, shell))
+}
+
+/// A terminal asks nothing a pseudo-console does.
+pub(crate) fn answer(_: &Master, _: &mut Vec<u8>, _: &Screen, _: &mut Vec<u8>) {}
 
 pub(crate) fn set_size(master: &File, size: TerminalSize) -> io::Result<()> {
     let size = libc::winsize { ws_row: size.rows, ws_col: size.cols, ws_xpixel: 0, ws_ypixel: 0 };
@@ -103,13 +128,6 @@ impl WakePipe {
         let mut taken = [0; 64];
         while matches!(io::Read::read(&mut &self.reader, &mut taken), Ok(1..)) {}
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Ready {
-    /// Also set when the terminal has closed, which reading says.
-    pub read: bool,
-    pub write: bool,
 }
 
 /// Nothing is ready once `within` has passed; without it, it waits until something is.

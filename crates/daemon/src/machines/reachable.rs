@@ -100,14 +100,12 @@ impl Own {
 }
 
 pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
     let directory = home.userdata().join("machines");
     let saved = files::read_reachable(&directory).map_err(|error| error.to_string())?;
     let own = saved.unwrap_or_default().choosing(kind, saved.is_none_or(|own| own.closed));
-    std::fs::DirBuilder::new()
+    lithium_protocol::private_folder()
         .recursive(true)
-        .mode(0o700)
         .create(&directory)
         .and_then(|()| files::write_reachable(&directory, own))
         .map_err(|error| format!("cannot keep this machine's kind: {error}"))

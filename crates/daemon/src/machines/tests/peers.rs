@@ -1,4 +1,4 @@
-use super::{Daemon, MachineKind, MachinesAnswer, MachinesRequest, paired};
+use super::{Daemon, MachineKind, MachinesAnswer, MachinesRequest, paired, paired_to};
 use lithium_protocol::configuration::{Configuration, Configure, PeerPlan, ResolutionChoice, Resolve, SkillSelection};
 use std::fs;
 use std::path::PathBuf;
@@ -215,6 +215,78 @@ async fn a_member_can_receive_a_selected_skill_that_the_hub_cannot_take() {
     running.shutdown().await;
     assert!(!copy.join("skills/private").exists());
     assert!(!hub_root.join("skills/review").exists());
+}
+
+#[tokio::test]
+async fn a_machine_without_a_library_can_manage_sharing_between_other_members() {
+    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
+
+    let (hub, receiver, address) = paired().await;
+    let manager = Daemon::without_library();
+    assert_eq!(manager.pair("hub", address, &hub.allow("manager").await).await, MachinesAnswer::Done);
+    let library = hub.create_library().await;
+    let source = hub.configure(Configure::Inspect).await.report.unwrap().member.unwrap();
+    let other = receiver.configure(Configure::Inspect).await.report.unwrap().member.unwrap();
+    let desired = SkillDistribution { source: Some(source.clone()), enabled: [source, other].into() };
+    let expected = manager.configure(Configure::Inspect).await.report.unwrap().distribution.unwrap();
+    let change = DistributionChange { expected, desired: desired.clone() };
+    manager.configure(Configure::Distribute(Box::new(change))).await;
+    fs::write(library.join("AGENTS.md"), "shared").unwrap();
+    receiver.sync("Mac mini").await;
+    assert_eq!(manager.configure(Configure::Status).await.report.unwrap().distribution, Some(desired));
+    assert_eq!(fs::read_to_string(receiver.store.home().path().join("AGENTS.md")).unwrap(), "shared");
+    assert!(!manager.store.home().path().join("AGENTS.md").exists());
+}
+
+#[tokio::test]
+async fn a_machine_without_a_library_completes_an_exchange_as_one_with_it_turned_off() {
+    let (_hub, member, _) = paired_to(Daemon::without_library()).await;
+    member.create_library().await;
+    member.share(SkillSelection::All).await;
+    member.sync("Mac mini").await;
+    assert_eq!(member.configure(Configure::Status).await.peers.unwrap().machines[0].status, "Off");
+}
+
+#[tokio::test]
+async fn a_hub_without_a_library_still_routes_a_skill_between_members() {
+    let (hub, source, address) = paired_to(Daemon::without_library()).await;
+    let reader = Daemon::new();
+    assert_eq!(reader.pair("hub", address, &hub.allow("reader").await).await, MachinesAnswer::Done);
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(source.machines.keep_listening(
+        vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
+        tokio::sync::mpsc::unbounded_channel().0,
+    ));
+    source.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Both }).await;
+    let skill = source.create_library().await.join("skills/review");
+    let copy = reader.create_library().await.join("skills/review/SKILL.md");
+    fs::create_dir(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "review").unwrap();
+    source.share(SkillSelection::All).await;
+    reader.share(SkillSelection::All).await;
+    source.sync("Mac mini").await;
+    let mut updates = reader.machines.follow();
+    running.spawn(reader.machines.keep_exchanging());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !copy.exists() {
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_machine_without_a_library_refuses_to_start_one_here_or_for_another_member() {
+    let (hub, member, _) = paired_to(Daemon::without_library()).await;
+    let folder = hub.directory.beside("library");
+    let create = || Configure::CreateAt(folder.display().to_string());
+    for (asking, machine) in [(&hub, None), (&member, Some("Mac mini".into()))] {
+        let answer = asking.ask(MachinesRequest::Configure { machine, action: create() }).await;
+        assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
+    }
+    assert!(!folder.exists());
 }
 
 #[tokio::test]

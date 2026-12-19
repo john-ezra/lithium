@@ -1,5 +1,7 @@
 //! The limit on open files applies to the whole process, so this test has a process of its own.
 
+#![cfg(unix)]
+
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};

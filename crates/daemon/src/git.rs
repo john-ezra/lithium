@@ -230,7 +230,9 @@ impl Git {
         // A system's Git may keep a settings file of its own beside the one `GIT_CONFIG_SYSTEM` names, as Apple's does,
         // naming a credential helper.
         environment.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
-        environment.extend(std::env::var_os("PATH").map(|path| ("PATH".into(), path)));
+        // Nothing starts on Windows without `SystemRoot`.
+        environment
+            .extend(["PATH", "SystemRoot"].into_iter().filter_map(|name| Some((name.into(), std::env::var_os(name)?))));
         Self { environment: Some(environment), ..Self::default() }
     }
 
@@ -345,7 +347,11 @@ impl Git {
         };
         let made = WorktreeRollback { repository: PathBuf::from(&repository), directory, branch, commit };
         let worktree = Worktree { path, branch: made.branch.clone(), repository };
-        let working = if prefix.is_empty() { made.directory.clone() } else { made.directory.join(&prefix) };
+        let working = if prefix.is_empty() {
+            made.directory.clone()
+        } else {
+            made.directory.join(&prefix).components().collect()
+        };
         let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
         self.run(folder, Purpose::Make, PRINTED, branched).await?.succeeded("Git would not make the branch")?;
         if let Some(base) = base {
@@ -428,8 +434,9 @@ impl Git {
     async fn take_away(&self, made: &WorktreeRollback, why: String) -> String {
         let repository = made.repository.as_path();
         let mut left = Vec::new();
-        let worktree =
-            [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--force"), made.directory.as_os_str()];
+        // A making Windows killed at once leaves the worktree locked, which a second `--force` overrides.
+        let forced: &[&str] = if cfg!(windows) { &["--force", "--force"] } else { &["--force"] };
+        let worktree = ["worktree", "remove"].iter().chain(forced).map(OsStr::new).chain([made.directory.as_os_str()]);
         let removed = self.run(repository, Purpose::Undo, PRINTED, worktree).await;
         if !removed.is_ok_and(|removed| removed.code == Some(0)) && std::fs::symlink_metadata(&made.directory).is_ok() {
             left.push(format!("the worktree at {}", made.directory.display()));
@@ -763,7 +770,7 @@ fn folder_name(name: &str, otherwise: &str) -> String {
 fn unused_folder(worktrees: &Path, repository: &str, name: &str) -> Result<PathBuf, String> {
     let cannot = |error: io::Error| format!("the daemon cannot make a folder for the worktree: {error}");
     std::fs::create_dir_all(worktrees).map_err(cannot)?;
-    let parent = std::fs::canonicalize(worktrees).map_err(cannot)?.join(repository);
+    let parent = lithium_protocol::canonical(worktrees).map_err(cannot)?.join(repository);
     let named = |number| match number {
         1 => parent.join(name),
         number => parent.join(format!("{name}-{number}")),
@@ -828,11 +835,12 @@ pub(crate) mod tests {
         String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_returns_once_gits_group_has_ended_though_a_program_that_left_it_holds_its_pipes() {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
-        let folder = std::fs::canonicalize(&directory.0).unwrap();
+        let folder = lithium_protocol::canonical(&directory.0).unwrap();
         let (held, holds) = (folder.join("held"), folder.join("holds.sh"));
         // The program leaves the group, says so, whole, once it has, and ends once the test's folder is gone.
         let leaves = concat!(
@@ -878,7 +886,7 @@ pub(crate) mod tests {
     fn origin(beside: &Path, name: &str) -> PathBuf {
         let origin = beside.join(name);
         std::fs::create_dir_all(&origin).unwrap();
-        let origin = std::fs::canonicalize(origin).unwrap();
+        let origin = lithium_protocol::canonical(origin).unwrap();
         git(&origin, &["init", "--quiet", "--initial-branch=main"]);
         std::fs::write(origin.join("README.md"), "A project\n").unwrap();
         git(&origin, &["add", "README.md"]);
@@ -895,13 +903,14 @@ pub(crate) mod tests {
         let clone = beside.join(name);
         let waits = beside.join(format!("{name}-waits.sh"));
         let script = format!(
-            "#!/bin/sh\necho $$ > '{0}.part' && mv '{0}.part' '{0}'\nwhile [ -d '{1}' ]; do sleep 0.05; done\n",
+            "#!/bin/sh\n{2}echo $(pid $$) > '{0}.part' && mv '{0}.part' '{0}'\nwhile [ -d '{1}' ]; do sleep 0.05; done\n",
             answering.display(),
-            beside.display()
+            beside.display(),
+            lithium_testing::NAMING,
         );
         std::fs::write(&waits, script).unwrap();
-        std::fs::set_permissions(&waits, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        git(&clone, &["config", "remote.origin.uploadpack", waits.to_str().unwrap()]);
+        lithium_testing::runnable(&waits);
+        git(&clone, &["config", "remote.origin.uploadpack", &lithium_testing::slashed(waits.to_str().unwrap())]);
         clone
     }
 
@@ -932,9 +941,8 @@ pub(crate) mod tests {
 
         let reason = reason.expect("the worktree was made");
         assert_eq!(reason, "Git had not made the worktree after 10 minutes, so the daemon stopped making it");
-        let pid: libc::pid_t = std::fs::read_to_string(&answering).unwrap().trim().parse().unwrap();
-        // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
-        until("the end of the remote's side of the fetch", || unsafe { libc::kill(pid, 0) } != 0).await;
+        let pid: u32 = std::fs::read_to_string(&answering).unwrap().trim().parse().unwrap();
+        until("the end of the remote's side of the fetch", || !lithium_testing::running(pid)).await;
         nothing_left(&partial, &worktrees);
     }
 
@@ -970,12 +978,12 @@ pub(crate) mod tests {
         let partial = beside.join("partial");
         let (asks, asked) = (beside.join("asks.sh"), beside.join("asked"));
         std::fs::write(&asks, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho secret\n", asked.display())).unwrap();
-        std::fs::set_permissions(&asks, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        git(&partial, &["config", "core.askPass", asks.to_str().unwrap()]);
+        lithium_testing::runnable(&asks);
+        git(&partial, &["config", "core.askPass", &lithium_testing::slashed(asks.to_str().unwrap())]);
         let helper = beside.join("helper.sh");
         std::fs::write(&helper, "#!/bin/sh\nif [ -n \"$SSH_ASKPASS\" ]; then \"$SSH_ASKPASS\" helper; fi\n").unwrap();
-        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        git(&partial, &["config", "credential.helper", helper.to_str().unwrap()]);
+        lithium_testing::runnable(&helper);
+        git(&partial, &["config", "credential.helper", &lithium_testing::slashed(helper.to_str().unwrap())]);
         let unauthorized = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
                             Content-Length: 0\r\nConnection: close\r\n\r\n";
         let (answers, address) = answering(unauthorized).await;

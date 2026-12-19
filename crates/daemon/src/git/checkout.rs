@@ -62,7 +62,9 @@ impl Git {
                 return Err("Git could not clone the project. Check Git access on the destination machine.".into());
             }
         }
-        if matches!(self.work_tree(path).await, WorkTree::Inside(top) if top == folder)
+        // Git names the top with `/`, where Windows names the folder with `\`.
+        let named = folder.replace(std::path::MAIN_SEPARATOR, "/");
+        if matches!(self.work_tree(path).await, WorkTree::Inside(top) if top == named)
             && self.repository(path).await.as_ref() == Some(&remote.repository)
         {
             Ok(())

@@ -41,7 +41,7 @@ async fn each_thread_without_a_project_works_in_a_new_folder_of_its_own() {
     let other = start_alone(&mut client, &scratch, "Does this start in a folder of its own?").await;
 
     assert!(before.is_empty(), "a new thread yet to be sent a message made {before:?}");
-    assert_eq!(std::fs::canonicalize(path.home().join("scratch")).unwrap(), Path::new(&scratch));
+    assert_eq!(lithium_protocol::canonical(path.home().join("scratch")).unwrap(), Path::new(&scratch));
     for thread in [&one, &other] {
         let folder = Path::new(&thread.folder);
         assert_eq!((folder.parent(), folder.is_dir(), thread.project), (Some(Path::new(&scratch)), true, project));

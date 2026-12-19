@@ -38,6 +38,7 @@ mod log;
 pub mod machines;
 pub mod matching;
 mod model_id;
+mod places;
 pub mod preferences;
 mod pull_request;
 mod reply;
@@ -65,10 +66,15 @@ pub use linear::{
     TeamIssues,
 };
 pub use local::{
-    Home, LONGEST_SOCKET_PATH, LocalUser, LoginService, RESTART_PENDING, edit_interface, local_socket_path,
-    refuse_unread_settings, started_as, temporary_path_for_sockets,
+    Home, LONGEST_SOCKET_PATH, LoginService, RESTART_PENDING, edit_interface, refuse_unread_settings, started_as,
+    temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
+use places::{HOME, private_home};
+pub use places::{
+    canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
+    share_or_device, unfollowed, unwaited,
+};
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,

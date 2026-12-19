@@ -1,5 +1,5 @@
 use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, replacement, source};
-use crate::machines::personal_skills::{Discovery, header, provider_synced};
+use crate::machines::configuration::personal_skills::{Discovery, header, provider_synced};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

@@ -1235,6 +1235,7 @@ mod tests {
     use lithium_protocol::{AccountChange, CommandList};
     use lithium_protocol::{Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, Verdict, checks_standing};
     use std::collections::BTreeMap;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -1331,10 +1332,9 @@ mod tests {
         let folder = |name: &str| {
             let folder = directory.beside(name);
             std::fs::create_dir_all(&folder).unwrap();
-            std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
+            lithium_protocol::canonical(folder).unwrap().into_os_string().into_string().unwrap()
         };
-        let (plain, repository, worktree) =
-            (folder("plain"), folder("repository/sub"), folder("worktrees/repository/b"));
+        let (plain, home, worktree) = (folder("plain"), folder("repository/sub"), folder("worktrees/repository/b"));
         let (library, outer, library_worktree) = (folder("library"), folder("outer"), folder("worktrees/library/c"));
         git(Path::new(&library), &["init", "--quiet"]);
         let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
@@ -1342,7 +1342,7 @@ mod tests {
         git(Path::new(&outer), &["init", "--quiet"]);
         let adding = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &library, "libs/library"];
         git(Path::new(&outer), &adding);
-        let repository = repository.strip_suffix("/sub").unwrap().to_owned();
+        let repository = Path::new(&home).parent().unwrap().to_str().unwrap();
         let made =
             Worktree { path: worktree.clone(), branch: "b".to_owned(), repository: format!("{repository}/.git") };
         let in_worktree = Origin { worktree: Some(made), ..Origin::default() };
@@ -1389,8 +1389,8 @@ mod tests {
         let first = placed();
         let again = placed();
 
-        let home = Some(format!("{repository}/sub"));
-        let submodule = Some(format!("{outer}/libs/library"));
+        let home = Some(home);
+        let submodule = Some(folder("outer/libs/library"));
         assert_eq!(first, [(1, Some(plain)), (2, home.clone()), (3, home), (4, submodule)]);
         assert_eq!(again, first, "the daemon started again placed the threads otherwise");
     }
@@ -1509,6 +1509,7 @@ mod tests {
             assert_eq!(agents.launching("claude_work").now().arguments, ["--verbose"]);
             let settings = std::fs::read_to_string(&path).unwrap();
             assert!(!settings.contains("old-variable") && !settings.contains("old-key"));
+            #[cfg(unix)]
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::read(path.with_extension("v1.json")).unwrap(), legacy);
         });
@@ -1727,9 +1728,8 @@ mod tests {
         let answer = json!({"data": {"repository": {"pullRequest": pull}}});
         std::fs::write(bin.join("pull.json"), answer.to_string()).unwrap();
         let gh = "#!/bin/sh\ncase \"$1 $2\" in\n  'api graphql') cat \"$(dirname \"$0\")/pull.json\";;\n  *) exit 1;;\nesac\n";
-        std::fs::write(bin.join("gh"), gh).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        lithium_testing::program(&bin, "gh", gh);
+        let path = lithium_testing::path_with(&bin);
         let runs = isolated().with_variables(&[("PATH", std::ffi::OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
         let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, runs, no_terminals()).unwrap());

@@ -35,7 +35,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let steps: Vec<String> = args.collect();
-    match record(Path::new(&recording), &std::fs::canonicalize(folder).expect("the folder"), &steps).await {
+    match record(Path::new(&recording), &lithium_protocol::canonical(folder).expect("the folder"), &steps).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("record_antigravity: {error}");

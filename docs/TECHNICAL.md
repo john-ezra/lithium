@@ -15,7 +15,7 @@ This page does not describe what each view does. The interface does that itself:
 
 ## Installing
 
-The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon).
+The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon), and for [Windows](#windows) (x86-64) when its experimental build succeeds.
 
 Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
 
@@ -79,6 +79,42 @@ The script leaves interactive setup to the first launch. For an unattended first
 | `LITHIUM_RELEASE_BASE_URL` | Where a release's files are downloaded from, in place of GitHub. |
 
 Set one for the script, not for `curl`, as `curl ... | LITHIUM_VERSION=1.2.3 sh`.
+
+### Windows
+
+Windows (x86-64) is experimental. It is tested on Windows 11 and may lag behind Linux and macOS.
+
+`install.ps1` needs PowerShell 5.1 or later and Windows' own `tar`. It downloads and checks the archive as `install.sh` does, and unpacks it into the same home:
+
+```
+~\.lithium\versions\
+  <version>\          each version, in a folder of its own
+  current             a junction to the version in use
+```
+
+A junction stands in for the link because a link to a folder needs an administrator. The script adds `current\bin` to your user `PATH`, keeping its other entries as written, and to the `PATH` of the PowerShell that ran it. Other terminals see it once opened again. It takes `LITHIUM_VERSION`, `LITHIUM_HOME`, and `LITHIUM_RELEASE_BASE_URL` as `install.sh` does. Lithium refuses a `LITHIUM_HOME` outside your profile, as it sets no file's access on Windows and the home would keep whatever its folder gives.
+
+For an unattended first install, run it as a script block with `--service` or `--no-service`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1))) --service
+```
+
+Known gaps:
+
+- Stopping, restarting and updating the service kill the daemon and its processes rather than stop them in order. A group of processes is killed with no time to end, and a child can escape its job in the moment before it is put in it.
+- An update can report a failed restart or remove the previous version before the new daemon is running. Check the running version after updating.
+- Turning startup at login on in Settings requires a registered task. Use `lithiumd service install` for the first setup. Turning startup off disables the whole task, including restarts.
+- A terminal's ConPTY blocks on writes, and its output is polled.
+- Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
+- Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
+- Windows checkouts cannot share private project files or save project secrets.
+- The Windows CI job runs Clippy and the tests. It skips notices, packaging, the install script, the service's life, and the adapter's Node tests.
+- Signed-in providers and pairing a Windows machine are untried.
+- The service sees no tool that only a PowerShell profile puts on `PATH`.
+- After an update, the old interface waits on the new one.
+- `install.ps1` replaces `current` in two steps, so for a moment there is none.
+- A program whose name already ends in `.exe` is not found on `PATH`, and Claude's adapter looks for `node` without `PATHEXT`, so a `node.cmd` is missed.
 
 ### mise
 
@@ -761,12 +797,13 @@ Daemons also share reports of live connections over encrypted links, identifying
 
 ### Layout
 
-The repository is one Cargo workspace with seven crates, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
+The repository is one Cargo workspace with eight crates, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
 
 - `apps/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
+- `crates/local`, the crate `lithium-local`, holds where this machine's daemon and its clients meet, how each side makes the connection, and who is at the other end. What is particular to a system is in a file of its own, `unix.rs` for Linux and macOS.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
-- `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It depends on the protocol crate and on nothing of a terminal's.
+- `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It depends on the protocol and local crates and on nothing of a terminal's.
 - `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
@@ -790,14 +827,15 @@ To run Claude from a source checkout, use npm to install the locked Agent SDK on
 
 The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
 
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, or `macos-arm64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
+`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `LICENSE.md`, Lithium's license, and `licenses/`, the notices for Rust dependencies, T3 Code text and LiteLLM prices.
-- `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
+- `lib/opentui/`, OpenTUI's licence notices and, on Linux and macOS, its shared library.
 - `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
-- `install.sh`, the copy of the install script that `lithium update` runs.
+- On Windows, `bin/lithiumdw.exe`, the service supervisor, and `bin/opentui.dll`, the shared library beside the executables.
+- `install.sh` (`install.ps1` on Windows), the copy of the install script that `lithium update` runs.
 
 `bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Both `bin/check` and `bin/package` check for missing notices offline.
 
@@ -822,7 +860,7 @@ Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, 
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so.
+The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A separate [Windows check](../.github/workflows/windows.yml) runs Clippy and the tests on the same events. Windows is experimental. Its result is advisory and the release trigger follows only the Linux check.
 
 ### Measuring
 
@@ -863,7 +901,7 @@ Release runs from `main` so the release environment stays restricted to that bra
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
+Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A fourth read-only runner builds the experimental `windows-x64` archive in parallel. After macOS signing, the publishing runner includes the Windows archive and checksum if they are ready. It does not wait for the Windows build. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 

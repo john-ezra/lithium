@@ -27,6 +27,12 @@ case "$(uname -s)-$(uname -m)" in
         # its own, so only the app's lets an upgraded daemon keep what the user allowed.
         daemon=lib/Lithium.app/Contents/MacOS
         ;;
+    # Git's sh on Windows. Windows finds the library beside the programs, not by a folder named in them.
+    MINGW*-x86_64 | MSYS*-x86_64)
+        platform=windows-x64
+        library=opentui.dll
+        daemon=bin
+        ;;
     *)
         echo "package: no archive is made for $(uname -s) $(uname -m)" >&2
         exit 1
@@ -44,9 +50,18 @@ trap 'rm -rf "$work"' EXIT
 # user's own; the workspace's are already relative.
 # From the daemon's folder up to the archive's, then down to the adapter's.
 up=$(printf '%s\n' "$daemon" | sed 's|[^/][^/]*|..|g')
-LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui \
-    RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo" \
-    cargo build --profile dist --locked --bin lithiumd --bin lithium \
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+if [ "$platform" = windows-x64 ]; then
+    # The build copies the library beside the programs from the repository's folder, and rustc names Windows paths.
+    exe=.exe library_dir=bin cargo_home=$(cygpath -w "$cargo_home")
+    set -- --bin lithiumdw
+else
+    exe='' library_dir=lib/opentui
+    export LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui
+    set --
+fi
+LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo" \
+    cargo build --profile dist --locked --bin lithiumd --bin lithium "$@" \
         --message-format=json-render-diagnostics > "$work/artifacts.jsonl"
 
 root="$work/$name"
@@ -56,8 +71,9 @@ cp LICENSE.md "$root/"
 cp crates/daemon/src/guidance/LICENSE "$root/licenses/T3-Code"
 cp crates/daemon/src/usage/LICENSE "$root/licenses/LiteLLM"
 bin/crate-notices < "$work/artifacts.jsonl" > "$root/licenses/Rust"
-cp "$target/dist/lithium" "$root/bin/"
-cp "$target/dist/lithiumd" "$root/$daemon/"
+cp "$target/dist/lithium$exe" "$root/bin/"
+cp "$target/dist/lithiumd$exe" "$root/$daemon/"
+[ -z "$exe" ] || cp "$target/dist/lithiumdw.exe" "$root/bin/"
 if [ "$daemon" != bin ]; then
     ln -s "../$daemon/lithiumd" "$root/bin/lithiumd"
     app="$root/lib/Lithium.app"
@@ -88,8 +104,8 @@ if [ "$daemon" != bin ]; then
 PLIST
 fi
 native=.native/opentui
-cp "$native/$library" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" \
-    "$root/lib/opentui/"
+cp "$native/$library" "$root/$library_dir/"
+cp "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" "$root/lib/opentui/"
 
 # Installed afresh from the lockfile, so that the repository's own installed SDK, whatever it is, never reaches an
 # install.
@@ -98,6 +114,6 @@ cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$ada
 (cd "$root/lib/claude" && npm ci >&2)
 
 # The copy lithium update runs, for an install this script made.
-cp install.sh "$root/"
+if [ -n "$exe" ]; then cp install.ps1 "$root/"; else cp install.sh "$root/"; fi
 
 bin/archive "$root" "$target/dist"

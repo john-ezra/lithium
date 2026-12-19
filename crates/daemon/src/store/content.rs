@@ -1,9 +1,8 @@
-use lithium_protocol::{Attachment, ContentHash, ThreadId, Upload};
+use lithium_protocol::{Attachment, ContentHash, ThreadId, Upload, private_file};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -176,11 +175,10 @@ impl Content {
     fn write(&self, next: &mut u64, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let incoming = self.directory.join(format!("{INCOMING}{next}"));
         *next += 1;
-        let written = OpenOptions::new()
+        let written = private_file()
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
             .open(&incoming)
             .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
             .and_then(|()| std::fs::rename(&incoming, path));
@@ -203,7 +201,11 @@ fn file_name(sha256: &ContentHash, name: &str) -> String {
     }
 }
 
+/// Windows opens no folder to sync, and keeps a folder's entries in its own journal.
 pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
     File::open(directory)?.sync_all()
 }
 
@@ -231,6 +233,7 @@ pub(super) mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use lithium_protocol::SendId;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     fn keeping(directory: &TestDirectory) -> (Store, ThreadId) {
@@ -301,12 +304,15 @@ pub(super) mod tests {
 
         let first = store.keep(thread, "image/png", image.clone()).unwrap();
         let [file] = &stored_files(&directory)[..] else { panic!("not one file") };
+        #[cfg(unix)]
         let written = std::fs::metadata(file).unwrap();
         let second = store.keep(thread, "image/png", image).unwrap();
 
         assert_eq!(first, second);
         assert_eq!(stored_files(&directory), std::slice::from_ref(file));
+        #[cfg(unix)]
         let after = std::fs::metadata(file).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             (after.ino(), after.mtime_nsec()),
             (written.ino(), written.mtime_nsec()),

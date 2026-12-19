@@ -2,19 +2,19 @@
 //! logged or quoted, since its errors can hold keys and the names of devices, so a failure is told only by its kind, in
 //! fixed words.
 
+use lithium_protocol::program_in;
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 const ANSWERED_WITHIN: Duration = Duration::from_millis(3_500);
 
-/// The app does not put the command on `PATH`.
-const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+/// Where the Mac app keeps its command, `Tailscale`, which it does not put on `PATH`.
+const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS";
 
 /// Shown to the user in fixed words, never in Tailscale's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,17 +209,9 @@ fn diagnosed(said: &str) -> Option<Unavailable> {
 }
 
 fn program() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path).map(|folder| folder.join("tailscale")).find(|path| executable(path))
-    });
-    on_path.or_else(|| {
-        let app = Path::new(MAC_APP);
-        (cfg!(target_os = "macos") && executable(app)).then(|| app.to_owned())
-    })
-}
-
-fn executable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    let on_path = std::env::var_os("PATH")
+        .and_then(|path| std::env::split_paths(&path).find_map(|folder| program_in(&folder, "tailscale")));
+    on_path.or_else(|| cfg!(target_os = "macos").then(|| program_in(Path::new(MAC_APP), "Tailscale")).flatten())
 }
 
 fn ipv4(addresses: &[IpAddr]) -> Vec<IpAddr> {

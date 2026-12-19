@@ -250,7 +250,7 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
     let path = SocketPath::new();
     let given = Prompts::default();
     client::start_daemon(&path, noting(&given));
-    let later = path.0.parent().unwrap().join("later");
+    let later = path.folder().join("later");
     let later = later.to_str().unwrap().to_owned();
     let send_id = SendId::new().unwrap();
     let mut client = Client::join(&path.0).await;

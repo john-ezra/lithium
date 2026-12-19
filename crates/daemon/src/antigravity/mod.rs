@@ -111,7 +111,7 @@ const USAGE_WITHIN: Duration = Duration::from_secs(30);
 const USAGE_MOST: usize = 64 * 1024;
 
 async fn limits(program: &'static str, groups: Groups) -> Option<Vec<Limit>> {
-    let mut command = Command::new(program);
+    let mut command = Command::new(lithium_protocol::program_named(program, None));
     command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Asked in the background, it is never to update itself.
@@ -285,7 +285,7 @@ impl Antigravity {
 
     pub fn installed() -> Self {
         let agy = Self::spawning(|| {
-            let mut agy = Command::new("agy");
+            let mut agy = Command::new(lithium_protocol::program_named("agy", None));
             agy.arg("acp");
             agy
         });

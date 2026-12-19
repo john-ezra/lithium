@@ -63,7 +63,7 @@ impl OnDisk {
 
 impl Target for OnDisk {
     fn cut(&self, path: &Path, length: u64) -> io::Result<()> {
-        Self::open(path)?.set_len(length)
+        OpenOptions::new().write(true).open(path)?.set_len(length)
     }
 
     fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), PartialWrite> {

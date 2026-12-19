@@ -1,11 +1,17 @@
 //! Taken only as a dev-dependency, so none of it is part of what the crates build for anyone else.
 
+#[cfg_attr(unix, path = "unix.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod platform;
+
+pub use platform::{kill, program, runnable, running, sh, shell, slashed, stop, stoppable, tool};
+
 use lithium_protocol::{
-    At, DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, temporary_path_for_sockets,
+    At, DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, make_private, private_folder,
+    temporary_path_for_sockets,
 };
 use serde::Serialize;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -67,7 +73,7 @@ impl TestFolder {
         let own = format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let path = temporary_path_for_sockets(&own, room)
             .unwrap_or_else(|error| panic!("the test's folder has no place: {error}"));
-        std::fs::DirBuilder::new().mode(0o700).create(&path).expect("the test's folder is made");
+        private_folder().create(&path).expect("the test's folder is made");
         Self { path, room }
     }
 
@@ -89,18 +95,25 @@ impl TestFolder {
                 self.room,
             );
         }
-        self.path.join(inside)
+        platform::socket_in(&self.path, inside)
     }
 }
 
-/// The command that starts `sh` as a test's terminal, with its home at `home` so that it reads no one's start-up files,
-/// and with no prompt: a shell without a line editor, as dash, which is `/bin/sh` on Debian, prints its prompt after
-/// the kernel has echoed what was typed before the shell started, so what the command writes would follow the prompt
-/// on its line.
-pub fn shell(home: &Path) -> Vec<String> {
-    let home = format!("HOME={}", home.display());
-    ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=", "/bin/sh"].map(str::to_owned).into()
+/// `PATH` with `folder` before the rest.
+pub fn path_with(folder: &Path) -> std::ffi::OsString {
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(folder.to_owned()).chain(std::env::split_paths(&rest)))
+        .expect("no folder's name holds what parts PATH")
 }
+
+/// How the system words a program's exit with `code`.
+pub fn exit(code: i32) -> String {
+    format!("{}: {code}", platform::EXIT)
+}
+
+/// Begins a stand-in's script. `pid` names a process as the system does, and `here` the folder as the system writes it.
+pub const NAMING: &str =
+    r#"pid() { cat "/proc/$1/winpid" 2> /dev/null || echo "$1"; }; here() { pwd -W 2> /dev/null || pwd; }; "#;
 
 /// A folder that cannot be removed at once gets back the permissions a test may have taken, and removal is retried
 /// while something the test started still writes in it. A test otherwise passing then fails, since what got in the way
@@ -122,6 +135,9 @@ impl Drop for TestFolder {
             None => "it was removed once every folder in it was writable and nothing wrote in it".to_owned(),
             Some(error) => format!("it is left: {error}"),
         };
+        if last.is_none() && platform::held(&first) {
+            return;
+        }
         let said = format!("the test's folder {} could not be removed at once: {first}; {then}", folder.display());
         if !std::thread::panicking() {
             panic!("{said}");
@@ -140,7 +156,7 @@ fn remove(folder: &Path) -> io::Result<()> {
 
 /// Not into a folder a link leads to.
 fn writable(folder: &Path) {
-    let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
+    let _ = make_private(folder);
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -157,12 +173,14 @@ mod tests {
     fn a_folder_is_made_private_and_goes_once_dropped() {
         let folder = TestFolder::new("lithium-testing-test", 0);
         let path = folder.path().to_owned();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777;
 
         drop(folder);
 
+        #[cfg(unix)]
         assert_eq!(mode, 0o700);
-        assert_eq!(std::fs::canonicalize(path.parent().unwrap()).unwrap(), path.parent().unwrap());
+        assert_eq!(lithium_protocol::canonical(path.parent().unwrap()).unwrap(), path.parent().unwrap());
         assert!(!path.exists(), "the folder is left");
     }
 }

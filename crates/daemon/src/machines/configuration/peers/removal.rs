@@ -1,11 +1,8 @@
 //! Local absence is a question, never a revision. An explicit group decision
 //! uses the same causal history and live-file checks as conflict resolution.
 
-use super::{
-    Configuration, Machines, Packet, Record, Roster, Settings,
-    files::{Package, Working},
-    resolve::Dispute,
-};
+use super::{Configuration, Machines, Packet, Record, Roster, Settings, files::Working, resolve::Dispute};
+use crate::machines::library::Package;
 use lithium_protocol::configuration::{ConflictKey, LibraryItem, LibraryItemState};
 use lithium_protocol::{ContentHash, encode};
 use sha2::{Digest, Sha256};

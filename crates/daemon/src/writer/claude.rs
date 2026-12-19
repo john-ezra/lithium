@@ -3,12 +3,11 @@ use crate::accounts::LaunchSetup;
 use crate::claude::{CLIENT_APP, launch};
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::Bytes;
+use lithium_protocol::{Bytes, private_file};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -81,7 +80,7 @@ fn settings_file(scratch: &Path, settings: &str) -> Result<String, String> {
     let cannot = |error: std::io::Error| format!("the daemon cannot write Claude's private settings file: {error}");
     let path = std::path::absolute(scratch.join("settings.json")).map_err(cannot)?;
     let path = path.to_str().ok_or("The temporary path for Claude's settings is not UTF-8.")?;
-    let mut file = File::options().write(true).create_new(true).mode(0o600).open(path).map_err(cannot)?;
+    let mut file = private_file().write(true).create_new(true).open(path).map_err(cannot)?;
     file.write_all(settings.as_bytes()).map_err(cannot)?;
     Ok(path.to_owned())
 }

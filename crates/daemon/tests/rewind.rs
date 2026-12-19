@@ -218,28 +218,22 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
 /// daemon's own, as only a checkpoint does here.
 struct HeldCheckpoint {
     folder: PathBuf,
-    /// Held open so that what is written to it stays until the filter reads it.
-    release: std::fs::File,
 }
 
 impl HeldCheckpoint {
     fn beside(path: &SocketPath) -> Self {
         let folder = repository::folder_beside(path, "held");
-        for pipe in ["entered", "release"] {
-            assert!(repository::known("mkfifo").arg(folder.join(pipe)).status().unwrap().success());
-        }
-        let release = std::fs::File::options().read(true).write(true).open(folder.join("release")).unwrap();
-        let at = text(&folder);
+        let at = lithium_testing::slashed(text(&folder));
         let filter = format!(
-            "if [ -n \"$GIT_INDEX_FILE\" ] && rmdir '{at}/armed' 2>/dev/null; then\n  echo > '{at}/entered'\n  \
-             read released < '{at}/release'\nfi\nexec cat\n"
+            "if [ -n \"$GIT_INDEX_FILE\" ] && rmdir '{at}/armed' 2>/dev/null; then\n  : > '{at}/entered'\n  \
+             while [ ! -e '{at}/release' ] && [ -d '{at}' ]; do sleep 0.05; done\nfi\nexec cat\n"
         );
         std::fs::write(folder.join("filter.sh"), filter).unwrap();
         std::fs::write(folder.join("attributes"), "mine.txt filter=held\n").unwrap();
         let settings =
             format!("[core]\n\tattributesFile = {at}/attributes\n[filter \"held\"]\n\tclean = sh '{at}/filter.sh'\n");
         std::fs::write(folder.join("settings"), settings).unwrap();
-        Self { folder, release }
+        Self { folder }
     }
 
     fn git(&self) -> Git {
@@ -252,16 +246,17 @@ impl HeldCheckpoint {
     }
 
     async fn entered(&self) {
-        let (entered, (read, reading)) = (self.folder.join("entered"), tokio::sync::oneshot::channel());
-        // On a thread of its own, which is left behind should no checkpoint ever be made.
-        std::thread::spawn(move || read.send(std::fs::read(entered)));
-        let waited = tokio::time::timeout(client::HUNG, reading).await;
-        waited.expect("no checkpoint was made before the turn").unwrap().unwrap();
+        let entered = self.folder.join("entered");
+        let waited = tokio::time::timeout(client::HUNG, async {
+            while !entered.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        waited.await.expect("no checkpoint was made before the turn");
     }
 
     fn release(&self) {
-        use std::io::Write;
-        (&self.release).write_all(b"\n").unwrap();
+        std::fs::write(self.folder.join("release"), "").unwrap();
     }
 }
 

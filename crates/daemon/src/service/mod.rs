@@ -5,6 +5,7 @@
 //! their commands, either of which may be a command here. So each command changes the disk first, and ends with the one
 //! request that stops the daemon, which the manager carries out whether or not the command lives to hear the answer.
 
+#[cfg_attr(windows, path = "login/windows.rs")]
 mod login;
 mod manager;
 
@@ -146,7 +147,8 @@ impl Service {
         if let Some(kind) = kind {
             crate::machines::install_kind(kind)?;
         }
-        write(&self.file, &written).map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
+        write(&self.file, &self.manager.encoded(&written))
+            .map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
         Ok(given(&settings, on_tailnet, crate::machines::stored_reachability()))
     }
 
@@ -285,7 +287,7 @@ fn shell_quoted(value: &str) -> String {
 }
 
 /// Written beside it first and then renamed into place, so that the service manager never reads half of it.
-fn write(file: &Path, text: &str) -> std::io::Result<()> {
+fn write(file: &Path, text: &[u8]) -> std::io::Result<()> {
     let folder = file.parent().ok_or_else(|| std::io::Error::other("it is in no folder"))?;
     std::fs::create_dir_all(folder)?;
     let mut beside = file.as_os_str().to_owned();

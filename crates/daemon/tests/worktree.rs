@@ -4,7 +4,9 @@
 mod client;
 mod repository;
 
-use client::{Client, HUNG, Heard, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
+use client::{Client, HUNG, Heard, Run, SocketPath, start_daemon};
+#[cfg(unix)]
+use client::{limited_git, start_daemon_with};
 use lithium_protocol::{
     Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, Writer,
     request,
@@ -32,7 +34,7 @@ fn agents() -> Agents {
 }
 
 fn worktrees(path: &SocketPath, name: &str) -> PathBuf {
-    std::fs::canonicalize(path.home()).unwrap().join("worktrees").join(name)
+    lithium_protocol::canonical(path.home()).unwrap().join("worktrees").join(name)
 }
 
 /// Why the daemon did not start it, if it did not.
@@ -118,7 +120,10 @@ async fn a_thread_started_in_a_worktree_works_there_on_a_new_branch_from_the_rep
     assert_eq!(git(worktree, &["symbolic-ref", "--short", "HEAD"]), "lithium-1");
     assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main", "the repository's own folder moved");
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
-    assert!(listed.contains(&format!("worktree {}\n", first.folder)), "Git does not know the worktree:\n{listed}");
+    assert!(
+        listed.contains(&format!("worktree {}\n", lithium_testing::slashed(&first.folder))),
+        "Git does not know the worktree:\n{listed}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -190,7 +195,11 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
     assert_eq!(before.0, ["project/lithium-1"]);
     assert_eq!(before.1, "?? notes.md");
     assert!(before.2.contains("refs/heads/lithium-1 "), "the branch was never made: {}", before.2);
-    assert!(before.3.contains(&format!("worktree {}\n", thread.folder)), "Git never knew the worktree: {}", before.3);
+    assert!(
+        before.3.contains(&format!("worktree {}\n", lithium_testing::slashed(&thread.folder))),
+        "Git never knew the worktree: {}",
+        before.3
+    );
     assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "Work in progress\n");
 }
 
@@ -258,7 +267,7 @@ async fn deleting_a_thread_with_its_worktree_removes_the_folder_and_gits_record_
     assert_eq!(kept(&path).0, Vec::<String>::new(), "the thread's file is still there");
     assert!(!worktree.exists(), "the worktree's folder is still there");
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
-    assert!(!listed.contains(&thread.folder), "Git still knows the worktree:\n{listed}");
+    assert!(!listed.contains(&lithium_testing::slashed(&thread.folder)), "Git still knows the worktree:\n{listed}");
     assert_eq!(git(&project, &["rev-parse", "refs/heads/lithium-1"]), commit, "the branch went");
 }
 
@@ -270,13 +279,18 @@ async fn a_worktree_already_gone_counts_as_removed_and_git_forgets_it() {
     let mut client = Client::join(&path.0).await;
     let thread = start_in_worktree(&mut client, &project, None).await;
     let worktree = PathBuf::from(&thread.folder);
-    std::fs::remove_dir_all(&worktree).unwrap();
+    // Windows keeps a folder while a program the daemon started still has a file in it open.
+    let hung = std::time::Instant::now() + HUNG;
+    while let Err(error) = std::fs::remove_dir_all(&worktree) {
+        assert!(std::time::Instant::now() < hung, "the worktree stayed: {error}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let not_removed = delete(&mut client, thread.id, true).await;
 
     assert_eq!(not_removed, None);
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
-    assert!(!listed.contains(&thread.folder), "Git still knows the worktree:\n{listed}");
+    assert!(!listed.contains(&lithium_testing::slashed(&thread.folder)), "Git still knows the worktree:\n{listed}");
     assert!(git(&project, &["branch", "--list", "lithium-1"]).contains("lithium-1"), "the branch went");
 }
 
@@ -435,6 +449,7 @@ async fn a_start_that_cannot_make_its_worktree_says_why_and_leaves_nothing_behin
     assert_eq!(git(&project, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_whose_thread_cannot_be_kept_takes_away_the_worktree_it_made() {
     use std::os::unix::fs::PermissionsExt;
@@ -466,7 +481,7 @@ async fn a_thread_started_from_a_folder_below_the_top_works_in_the_same_folder_o
     let mut thread = start_in_worktree(&mut client, &project.join("crates/daemon"), None).await;
     client.exchange(&mut thread, "Hi").await;
 
-    let folder = worktrees(&path, "project").join("lithium-1/crates/daemon");
+    let folder = worktrees(&path, "project").join("lithium-1").join("crates").join("daemon");
     assert_eq!(thread.folder, text(&folder));
     assert_eq!(thread.items.last().unwrap().text, format!("Working in {}", text(&folder)));
     assert!(folder.join("lib.rs").is_file(), "the worktree does not hold the folder's files");
@@ -490,7 +505,7 @@ async fn a_worktree_started_from_a_worktree_is_another_of_the_same_repository() 
     assert_eq!(second.folder, text(&worktrees(&path, "project").join("lithium-2")));
     assert_eq!(git(Path::new(&second.folder), &["rev-parse", "HEAD"]), git(worktree, &["rev-parse", "HEAD"]));
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
-    assert!(listed.contains(&format!("worktree {}\n", second.folder)), "{listed}");
+    assert!(listed.contains(&format!("worktree {}\n", lithium_testing::slashed(&second.folder))), "{listed}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -565,7 +580,7 @@ fn a_thread_in_a_worktree_reopens_there_after_a_restart_marked_by_the_record_its
     let contents = std::fs::read_to_string(&file).unwrap();
     assert_eq!(header(&contents), recorded, "reopening changed the record");
     let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
-    let repository = std::fs::canonicalize(project.join(".git")).unwrap();
+    let repository = lithium_testing::slashed(text(&lithium_protocol::canonical(project.join(".git")).unwrap()));
     let expected = serde_json::json!({"path": started.folder, "branch": "feat/login", "repository": repository});
     assert_eq!(recorded["worktree"], expected);
     assert!(!contents.contains("head_changed"), "where the folder stood in Git was kept in the thread's file");
@@ -596,7 +611,8 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
 
 fn lithiumd(path: &SocketPath) -> Command {
     let mut command = known(env!("CARGO_BIN_EXE_lithiumd"));
-    command.env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0).env("PATH", path.without_providers());
+    path.set_daemon_paths(&mut command);
+    command.env("PATH", path.without_providers());
     command
 }
 
@@ -608,7 +624,11 @@ impl Daemon {
         command.envs(environment.iter().copied());
         let daemon = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let listening = std::time::Instant::now();
-        while std::os::unix::net::UnixStream::connect(&path.0).is_err() {
+        #[cfg(unix)]
+        let listens = || std::os::unix::net::UnixStream::connect(&path.0).is_ok();
+        #[cfg(windows)]
+        let listens = || std::fs::OpenOptions::new().read(true).write(true).open(&path.0).is_ok();
+        while !listens() {
             assert!(listening.elapsed() < HUNG, "the daemon did not listen");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -645,7 +665,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
 
     assert_eq!(thread.folder, text(&worktrees(&path, "project").join("feat-here")));
     let repository = git(Path::new(&thread.folder), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    assert_eq!(repository, text(&project.join(".git")));
+    assert_eq!(repository, lithium_testing::slashed(text(&project.join(".git"))));
     let branches = |repository: &Path| git(repository, &["branch", "--format=%(refname:short)"]);
     assert_eq!(branches(&project), "feat/here\nmain");
     assert_eq!(branches(&other), "main", "the other repository was given the branch");
@@ -653,7 +673,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
 }
 
 fn marks(path: &SocketPath) -> PathBuf {
-    path.0.parent().unwrap().join("ran")
+    path.folder().join("ran")
 }
 
 fn ran(path: &SocketPath) -> Vec<String> {
@@ -661,12 +681,11 @@ fn ran(path: &SocketPath) -> Vec<String> {
 }
 
 fn script(path: &SocketPath, name: &str, then: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let file = path.0.parent().unwrap().join(format!("{name}.sh"));
+    let file = path.folder().join(format!("{name}.sh"));
     let marks = marks(path);
     std::fs::write(&file, format!("#!/bin/sh\necho {name} >> '{}'\n{then}\n", marks.display())).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-    file
+    lithium_testing::runnable(&file);
+    PathBuf::from(lithium_testing::slashed(text(&file)))
 }
 
 fn hook(path: &SocketPath, repository: &Path, name: &str, then: &str) {
@@ -685,10 +704,10 @@ fn origin(path: &SocketPath, name: &str) -> PathBuf {
 /// No files are checked out, so that a checkout has Git fetch what the filter left out from the clone's remote. The
 /// remote answers by running `answers`, which first marks that it was asked, as `asked`.
 fn partial_clone_of(path: &SocketPath, origin: &Path, name: &str, filter: &str, asked: &str, answers: &str) -> PathBuf {
-    let beside = path.0.parent().unwrap();
+    let beside = path.folder();
     let url = format!("file://{}", origin.display());
     git(beside, &["clone", "--quiet", &format!("--filter={filter}"), "--no-checkout", &url, name]);
-    let clone = std::fs::canonicalize(beside.join(name)).unwrap();
+    let clone = lithium_protocol::canonical(beside.join(name)).unwrap();
     let remote = script(path, asked, answers);
     git(&clone, &["config", "remote.origin.uploadpack", text(&remote)]);
     clone
@@ -720,7 +739,7 @@ async fn a_worktree_of_a_partial_clone_is_made_with_what_it_lacks_fetched_from_i
     let worktree = worktrees(&path, "partial").join("feat-login");
     assert_eq!(top.folder, text(&worktree));
     assert_eq!(std::fs::read_to_string(worktree.join("README.md")).unwrap(), "A project\n");
-    assert_eq!(below.folder, text(&worktrees(&path, "treeless").join("lithium-1/crates/daemon")));
+    assert_eq!(below.folder, text(&worktrees(&path, "treeless").join("lithium-1").join("crates").join("daemon")));
     assert_eq!(std::fs::read_to_string(Path::new(&below.folder).join("lib.rs")).unwrap(), "fn main() {}\n");
     assert!(asked >= 2 && ran(&path).iter().all(|asked| asked == "remote"), "{:?}", ran(&path));
     assert_eq!(ran(&path).len(), asked, "reading where a worktree stands asked its remote");
@@ -806,7 +825,7 @@ async fn a_folder_whose_settings_cannot_be_read_stands_nowhere_and_its_thread_is
     let mut client = Client::join(&path.0).await;
     let mut thread = start(&mut client, &project, None).await.expect("the daemon did not start the thread");
     until_on(&mut client, &mut thread, branch("main")).await;
-    let broken = path.0.parent().unwrap().join("broken.config");
+    let broken = path.folder().join("broken.config");
     std::fs::write(&broken, "[this is not\n").unwrap();
     git(&project, &["config", "include.path", text(&broken)]);
 
@@ -845,9 +864,9 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     let path = SocketPath::new();
     start_daemon(&path, agents());
     let slow = repository(&path, "slow");
-    let release = path.0.parent().unwrap().join("release");
+    let release = path.folder().join("release");
     // Ends too once the test's folder is gone, as when the test fails before it releases the hook.
-    let beside = path.0.parent().unwrap().display();
+    let beside = path.folder().display();
     let waits = format!("while [ ! -e '{}' ] && [ -d '{beside}' ]; do sleep 0.05; done", release.display());
     hook(&path, &slow, "post-checkout", &waits);
     let plain = folder_beside(&path, "plain");
@@ -893,26 +912,36 @@ async fn a_worktree_gets_a_folder_of_its_own_under_its_repository_whatever_the_n
     start_daemon(&path, agents());
     let dotted = repository(&path, "...git");
     let project = repository(&path, "project");
+    #[cfg(unix)]
     let broken = empty_repository(&path, "line\nbreak");
-    std::fs::create_dir_all(broken.join("sub\nfolder")).unwrap();
-    std::fs::write(broken.join("sub\nfolder/notes.md"), "Notes\n").unwrap();
-    git(&broken, &["add", "."]);
-    git(&broken, &["commit", "--quiet", "--message", "First"]);
-    let long = format!("{}/{}", "a".repeat(130), "b".repeat(130));
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(broken.join("sub\nfolder")).unwrap();
+        std::fs::write(broken.join("sub\nfolder/notes.md"), "Notes\n").unwrap();
+        git(&broken, &["add", "."]);
+        git(&broken, &["commit", "--quiet", "--message", "First"]);
+    }
+    // Git for Windows takes no longer branch, past the 64 letters a folder's name is cut to all the same.
+    let letters = if cfg!(windows) { 70 } else { 130 };
+    let long = format!("{}/{}", "a".repeat(letters), "b".repeat(letters));
     let mut client = Client::join(&path.0).await;
 
     let in_dotted = start_in_worktree(&mut client, &dotted, None).await;
     let first_long = start_in_worktree(&mut client, &project, Some(&long)).await;
     let second_long = start_in_worktree(&mut client, &project, Some(&format!("{long}c"))).await;
+    #[cfg(unix)]
     let in_broken = start_in_worktree(&mut client, &broken.join("sub\nfolder"), None).await;
 
-    let all = std::fs::canonicalize(path.home()).unwrap().join("worktrees");
+    let all = lithium_protocol::canonical(path.home()).unwrap().join("worktrees");
     let short = "a".repeat(64);
-    assert_eq!(in_dotted.folder, text(&all.join("repository/lithium-1")));
+    assert_eq!(in_dotted.folder, text(&all.join("repository").join("lithium-1")));
     assert_eq!(first_long.folder, text(&all.join("project").join(&short)));
     assert_eq!(second_long.folder, text(&all.join("project").join(format!("{short}-2"))));
-    assert_eq!(in_broken.folder, text(&all.join("line-break/lithium-1/sub\nfolder")));
-    assert!(Path::new(&in_broken.folder).join("notes.md").is_file());
+    #[cfg(unix)]
+    {
+        assert_eq!(in_broken.folder, text(&all.join("line-break/lithium-1/sub\nfolder")));
+        assert!(Path::new(&in_broken.folder).join("notes.md").is_file());
+    }
     let branch = git(Path::new(&second_long.folder), &["symbolic-ref", "--short", "HEAD"]);
     assert_eq!(branch, format!("{long}c"));
 }
@@ -933,10 +962,9 @@ async fn a_client_that_looks_at_a_thread_again_is_told_where_its_folder_stands_n
 }
 
 /// A process killed a moment ago may not yet be gone.
-fn still_there(pid: libc::pid_t) -> bool {
+fn still_there(pid: u32) -> bool {
     let deadline = std::time::Instant::now() + HUNG;
-    // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
-    while unsafe { libc::kill(pid, 0) } == 0 {
+    while lithium_testing::running(pid) {
         if std::time::Instant::now() > deadline {
             return true;
         }
@@ -949,7 +977,7 @@ fn still_there(pid: libc::pid_t) -> bool {
 fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_nothing_of_git_running() {
     let path = SocketPath::new();
     let project = repository(&path, "project");
-    let beside = path.0.parent().unwrap().to_owned();
+    let beside = path.folder().to_owned();
     let pids = beside.join("pids");
     // Both end too once the test's folder is gone, as when the test fails.
     let waits = format!("while [ -d '{}' ]; do sleep 0.05; done", beside.display());
@@ -957,7 +985,11 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
         &path,
         &project,
         "post-checkout",
-        &format!("({waits}) & echo $! $$ > '{0}.part' && mv '{0}.part' '{0}'; {waits}", pids.display()),
+        &format!(
+            "{1}({waits}) & echo $(pid $!) $(pid $$) > '{0}.part' && mv '{0}.part' '{0}'; {waits}",
+            pids.display(),
+            lithium_testing::NAMING
+        ),
     );
     let run = Run::start(&path, agents());
     let (_client, pids) = run.block_on(async {
@@ -976,12 +1008,13 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
         loop {
             let pids = std::fs::read_to_string(&pids).unwrap_or_default();
             if let [left, hook] = pids.split_whitespace().collect::<Vec<_>>()[..] {
-                break (client, [left.parse::<libc::pid_t>().unwrap(), hook.parse().unwrap()]);
+                break (client, [left.parse::<u32>().unwrap(), hook.parse().unwrap()]);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
 
+    assert!(pids.iter().all(|&pid| lithium_testing::running(pid)), "the ids named are not running");
     run.stop();
 
     assert_eq!(kept(&path), (Vec::new(), Vec::new()), "the worktree's folder is left");
@@ -993,13 +1026,14 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
 }
 
 /// Runs the daemon itself, in a terminal of its own, since a test's process has none to give it.
+#[cfg(unix)]
 #[test]
 fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     let path = SocketPath::new();
     let project = repository(&path, "project");
-    let asked = path.0.parent().unwrap().join("asked");
+    let asked = path.folder().join("asked");
     let opens = format!("if (: < /dev/tty) 2>/dev/null; then echo opened; else echo none; fi > '{}'", asked.display());
     hook(&path, &project, "post-checkout", &opens);
     let (mut ours, mut theirs) = (0, 0);
@@ -1030,7 +1064,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     std::thread::spawn(move || std::io::copy(&mut std::fs::File::from(ours), &mut std::io::sink()));
 
     let answer = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        while tokio::net::UnixStream::connect(&path.0).await.is_err() {
+        while lithium_local::connect(&path.0).await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut client = Client::join(&path.0).await;
@@ -1054,6 +1088,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     assert_eq!(std::fs::read_to_string(&asked).unwrap(), "none\n", "the hook could open the daemon's terminal");
 }
 
+#[cfg(unix)]
 fn installed_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("the tests are given a PATH");
     let found = std::env::split_paths(&path).map(|folder| folder.join("git")).find(|git| git.is_file());
@@ -1061,12 +1096,13 @@ fn installed_git() -> PathBuf {
 }
 
 /// A stand-in for `git`, first on the daemon's `PATH`, records what each `git` the daemon runs is told it may reach.
+/// Windows starts `git.exe` before any stand-in of another kind.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overridden_for_every_other_git() {
-    use std::os::unix::fs::PermissionsExt;
     let path = SocketPath::new();
     let partial = partial_clone(&path);
-    let (stand_in, seen) = (path.0.parent().unwrap().join("stand-in"), path.0.parent().unwrap().join("seen"));
+    let (stand_in, seen) = (path.folder().join("stand-in"), path.folder().join("seen"));
     std::fs::create_dir(&stand_in).unwrap();
     // Each line is what the `git` was told of what it may reach, `-` for nothing, then all it was given to run.
     let script = format!(
@@ -1075,8 +1111,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
         seen.display(),
         installed_git().display()
     );
-    std::fs::write(stand_in.join("git"), script).unwrap();
-    std::fs::set_permissions(stand_in.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    lithium_testing::program(&stand_in, "git", &script);
     let path_given =
         std::env::join_paths(std::iter::once(stand_in.clone()).chain(std::env::split_paths(&path.without_providers())))
             .unwrap();
@@ -1166,6 +1201,7 @@ async fn a_start_takes_away_the_branch_it_made_whatever_a_hook_says() {
     assert_eq!(git(&guarded, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_ended() {
     let path = SocketPath::new();

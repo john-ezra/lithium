@@ -259,6 +259,7 @@ impl Machines {
         if hub == own {
             return self.commit_change(own, group, change);
         }
+        self.check_local_library(own, &change)?;
         if !roster.enabled(hub) {
             return Err(UNAVAILABLE.into());
         }
@@ -270,6 +271,15 @@ impl Machines {
         self.take(hub, *shared)
     }
 
+    fn check_local_library(&self, own: PublicKey, change: &Change) -> Result<(), String> {
+        if let Change::Distribute(change) = change
+            && change.desired.enabled.contains(&own.member_id())
+        {
+            self.configuration.allow_setup()?;
+        }
+        Ok(())
+    }
+
     fn commit_change(&self, caller: PublicKey, group: [u8; 16], change: Change) -> Result<Roster, String> {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| {
@@ -279,6 +289,7 @@ impl Machines {
             if let Change::Distribute(change) = &change {
                 roster.check_distribution(own, self.standing().kind, &change.desired)?;
             }
+            self.check_local_library(own, &change)?;
             if let Change::Project { owner, change, .. } = &change {
                 if *owner != own && !roster.enabled(*owner) {
                     return Err(NOT_A_MEMBER.into());

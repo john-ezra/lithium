@@ -1,5 +1,11 @@
-use std::ffi::{CStr, OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+#[cfg_attr(unix, path = "shell/unix.rs")]
+#[cfg_attr(windows, path = "shell/windows.rs")]
+mod platform;
+
+pub(crate) use platform::runs;
+
+use platform::{LAST_RESORT, account_shell, login};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -48,7 +54,7 @@ const NOT_THIS_TERMINAL: [(&str, &[&str]); 27] = [
 ];
 
 fn of_another_terminal(name: &OsStr) -> bool {
-    let name = name.as_bytes();
+    let name = name.as_encoded_bytes();
     let matches = |pattern: &&str| match pattern.strip_suffix('*') {
         Some(prefix) => name.starts_with(prefix.as_bytes()),
         None => name == pattern.as_bytes(),
@@ -62,10 +68,7 @@ impl Shell {
             Shell::Login => {
                 let program = login_shell();
                 let mut command = Command::new(&program);
-                // A name that begins with a dash makes a login shell, by convention.
-                let mut login = OsString::from("-");
-                login.push(program.file_name().unwrap_or(OsStr::new("sh")));
-                command.arg0(login);
+                login(&mut command, &program);
                 command
             }
             Shell::Given(argv) => {
@@ -87,34 +90,7 @@ pub(crate) fn login_shell() -> PathBuf {
 /// reach the system's directory of users.
 fn chosen(shell: Option<OsString>, account: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
     let mut named = shell.map(PathBuf::from).into_iter().chain(std::iter::once_with(account).flatten());
-    named.find(|shell| shell.is_absolute()).unwrap_or_else(|| PathBuf::from("/bin/sh"))
-}
-
-fn account_shell() -> Option<PathBuf> {
-    // SAFETY: sysconf takes an integer and touches no memory.
-    let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
-    let mut room = usize::try_from(suggested).unwrap_or(4096).max(1024);
-    loop {
-        let mut buffer = vec![0 as libc::c_char; room];
-        // SAFETY: an all-zero passwd is a valid one, which getpwuid_r fills in.
-        let mut record: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut found = std::ptr::null_mut();
-        // SAFETY: the record, buffer, and result live across the call, which writes at most `room` bytes into the
-        // buffer; getuid touches no memory.
-        let failed =
-            unsafe { libc::getpwuid_r(libc::getuid(), &mut record, buffer.as_mut_ptr(), buffer.len(), &mut found) };
-        if failed == libc::ERANGE && room < 1 << 20 {
-            room *= 4;
-            continue;
-        }
-        if failed != 0 || found.is_null() || record.pw_shell.is_null() {
-            return None;
-        }
-        // SAFETY: getpwuid_r points pw_shell at a string in the buffer, which ends in a zero byte, while the buffer
-        // lives.
-        let shell = unsafe { CStr::from_ptr(record.pw_shell) };
-        return Some(PathBuf::from(OsStr::from_bytes(shell.to_bytes())));
-    }
+    named.find(|shell| shell.is_absolute()).unwrap_or_else(|| PathBuf::from(LAST_RESORT))
 }
 
 pub(crate) fn environment(
@@ -205,6 +181,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shell_is_shells_then_the_accounts_then_sh() {
         let account = || Some(PathBuf::from("/usr/bin/zsh"));

@@ -3,11 +3,12 @@
 //! serves the socket reads every message. Errors are in words for the user.
 
 use crate::machine::Machine;
+use lithium_local::{LocalUser, Reader, Writer, connect, split};
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
-    ProjectId, Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, decode, encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, PROTOCOL_VERSION, Project, ProjectId,
+    Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
+    WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -16,8 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -47,10 +46,10 @@ pub(crate) fn asking(message: impl Into<ClientMessage>) -> ClientLine {
 }
 
 pub struct Link {
-    lines: Lines<BufReader<OwnedReadHalf>>,
+    lines: Lines<BufReader<Reader>>,
     /// Includes its hello.
     received: u64,
-    writer: OwnedWriteHalf,
+    writer: Writer,
     /// The name this machine knows the other by; `None` for this machine's own daemon.
     on: Option<String>,
     /// Lines that came before the link was carried and answered nothing it asked, such as a thread's events. The app is
@@ -440,7 +439,7 @@ impl Link {
         hello_within: Duration,
         opening: &[u8],
     ) -> Result<(Self, Hello), ConnectFailure> {
-        let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
+        let stream = connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
                 error.kind(),
                 format!(
@@ -459,11 +458,11 @@ impl Link {
             )),
             _ => ConnectFailure::unanswered(error),
         })?;
-        let peer = stream.peer_cred().map_err(|error| {
+        let peer = LocalUser::of_peer(&stream).map_err(|error| {
             let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
             ConnectFailure::unanswered(io::Error::new(error.kind(), reason))
         })?;
-        user.check_peer(peer.uid()).map_err(|error| {
+        user.check_peer(&peer).map_err(|error| {
             ConnectFailure::refused(io::Error::new(
                 error.kind(),
                 format!(
@@ -472,7 +471,7 @@ impl Link {
                 ),
             ))
         })?;
-        let (reader, mut writer) = stream.into_split();
+        let (reader, mut writer) = split(stream);
         let mut reader = BufReader::new(reader);
 
         let exchange = async {
@@ -777,7 +776,7 @@ impl Told {
     }
 }
 
-async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<String> {
+async fn next_line(lines: &mut Lines<BufReader<Reader>>) -> io::Result<String> {
     lines
         .next_line()
         .await?
@@ -798,7 +797,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 }
 
 async fn receive(
-    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    lines: &mut Lines<BufReader<Reader>>,
     mut received: u64,
     mut numbering: StreamNumbers,
     told: &Told,
@@ -828,7 +827,7 @@ async fn receive(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use lithium_testing::TestFolder;

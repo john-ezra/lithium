@@ -6,10 +6,9 @@
 //! deleted.
 
 use crate::store::{incoming, replace};
-use lithium_protocol::{TerminalNumber, TerminalSize, ThreadId};
-use std::fs::{DirBuilder, OpenOptions};
+use lithium_protocol::{TerminalNumber, TerminalSize, ThreadId, unfollowed};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -83,7 +82,7 @@ impl HistoryFile {
         written.extend_from_slice(drawn);
         if !*removed {
             for directory in [&self.directory, &self.thread] {
-                DirBuilder::new().mode(0o700).create(directory).or_else(|error| match error.kind() {
+                lithium_protocol::private_folder().create(directory).or_else(|error| match error.kind() {
                     io::ErrorKind::AlreadyExists => Ok(()),
                     _ => Err(error),
                 })?;
@@ -99,7 +98,7 @@ impl HistoryFile {
         if *removed || printed.is_empty() {
             return Ok(());
         }
-        OpenOptions::new().append(true).custom_flags(libc::O_NOFOLLOW).open(&self.path)?.write_all(printed)
+        unfollowed(OpenOptions::new().append(true)).open(&self.path)?.write_all(printed)
     }
 
     pub(crate) fn remove(&self) {

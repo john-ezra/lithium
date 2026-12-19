@@ -153,7 +153,7 @@ impl Codex {
     /// The user's own program, run as the user runs it, so it gets the daemon's whole environment.
     pub fn installed() -> Self {
         let codex = || {
-            let mut codex = Command::new("codex");
+            let mut codex = Command::new(lithium_protocol::program_named("codex", None));
             codex.arg("app-server");
             codex
         };
@@ -650,8 +650,9 @@ impl Codex {
         let setup = self.launching.now();
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
-                // Starting in a folder that is not there fails as a program that is not there does.
-                io::ErrorKind::NotFound if !folder.is_dir() => {
+                // Starting in a folder that is not there fails as a program that is not there does, or on Windows as a
+                // name that is not a folder.
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory if !folder.is_dir() => {
                     format!("Codex would not start in this thread's folder, {}, which is not there.", folder.display())
                 }
                 io::ErrorKind::NotFound => "Codex would not start: there is no `codex` program on PATH.".to_owned(),
@@ -1843,7 +1844,7 @@ mod tests {
             ("CODEX_HOME".into(), "/codex".into()),
         ];
         let printing = || {
-            let mut command = Command::new("sh");
+            let mut command = Command::new(lithium_testing::sh());
             command.args(["-c", r#"env; printf '%s\n' "$@""#, "sh"]);
             command
         };
@@ -1865,13 +1866,31 @@ mod tests {
         expected.sort();
         // `sh` sets these itself.
         given.retain(|line| !["PWD=", "SHLVL=", "_="].iter().any(|own| line.starts_with(own)));
+        // Git's sh sets these too, and writes PATH its own way.
+        #[cfg(windows)]
+        for lines in [&mut given, &mut expected] {
+            let own = ["EXEPATH=", "MSYSTEM=", "PATH=", "PLINK_PROTOCOL=", "SYSTEMROOT=", "TERM=", "WINDIR="];
+            lines.retain(|line| !own.iter().any(|own| line.starts_with(own)));
+        }
         assert_eq!(given, expected);
+    }
+
+    /// Prints the folder it runs in, as the system writes it.
+    fn pwd() -> Command {
+        #[cfg(unix)]
+        return Command::new("pwd");
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("cmd");
+            command.args(["/c", "cd"]);
+            command
+        }
     }
 
     #[tokio::test]
     async fn an_app_server_is_started_in_the_threads_folder() {
-        let folder = std::env::temp_dir().canonicalize().unwrap();
-        let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
+        let folder = lithium_protocol::canonical(std::env::temp_dir()).unwrap();
+        let codex = Codex::spawning(pwd, [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
         let mut server = (codex.launch)(Some(ThreadId(1)), folder.clone(), None, Setup::default()).await.unwrap();
 
@@ -1881,7 +1900,7 @@ mod tests {
     #[tokio::test]
     async fn a_thread_whose_folder_is_gone_says_so() {
         let gone = std::env::temp_dir().join("lithium-no-such-folder-for-codex");
-        let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
+        let codex = Codex::spawning(pwd, [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
         let Err(why) = codex.connect(ThreadId(1), &gone, ConversationStart::New, None).await else {
             panic!("Codex started")

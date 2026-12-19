@@ -8,9 +8,13 @@ use lithium_protocol::{
     encode, request,
 };
 use lithiumd::{Agents, TestAgent};
+#[cfg(windows)]
+use std::fs::File as Stream;
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU16;
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Stream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
 
@@ -29,9 +33,9 @@ fn agents() -> Agents {
 
 /// Canonical, as the daemon names folders.
 fn folder(path: &SocketPath) -> String {
-    let folder = path.0.parent().unwrap().join("work");
+    let folder = path.folder().join("work");
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
+    lithium_protocol::canonical(folder).unwrap().into_os_string().into_string().unwrap()
 }
 
 struct TerminalScreen {
@@ -127,18 +131,23 @@ fn shows_line(line: &str) -> impl Fn(&TerminalScreen) -> bool {
 
 /// A process that has exited and is yet to be reaped is still in `/proc`, as a zombie, and does not run.
 #[cfg(target_os = "linux")]
-fn runs(pid: libc::pid_t) -> bool {
+fn runs(pid: u32) -> bool {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     let state = stat.rsplit_once(')').and_then(|(_, after)| after.split_whitespace().next());
     state.is_some_and(|state| !matches!(state, "Z" | "X"))
 }
 
 /// Asks as the daemon does on macOS, so that a process it found gone as it ended a terminal is gone here too.
-#[cfg(not(target_os = "linux"))]
-fn runs(pid: libc::pid_t) -> bool {
+#[cfg(all(unix, not(target_os = "linux")))]
+fn runs(pid: u32) -> bool {
     // SAFETY: a signal of 0 is never sent; kill takes integers and touches no memory.
-    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+    unsafe {
+        libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
 }
+
+#[cfg(windows)]
+use lithium_testing::running as runs;
 
 /// Writes first more than the socket and the messages waiting for it hold, which leaves the daemon waiting on the
 /// client; then more lines than a terminal keeps for a follower, each written alone and so each its own message however
@@ -167,9 +176,10 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         // The shell writes on once the test says the client has left, and says when it has.
-        let typed = "echo \"in $(pwd).\"; while [ ! -e go ]; do sleep 0.01; done; echo later.; : > wrote\r";
-        type_in(&mut client, thread.id, typed).await;
-        shown.until(&mut client, shows_line(&format!("in {folder}."))).await;
+        let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
+        let typed = format!("echo \"in $({pwd}).\"; while [ ! -e go ]; do sleep 0.01; done; echo later.; : > wrote\r");
+        type_in(&mut client, thread.id, &typed).await;
+        shown.until(&mut client, shows_line(&format!("in {}.", lithium_testing::slashed(&folder)))).await;
         thread.id
     });
     std::fs::write(std::path::Path::new(&folder).join("go"), "").unwrap();
@@ -337,14 +347,16 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
         follower.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut follower, |shown| shown.screens == 1 && shown.running == Some(true)).await;
-        type_in(&mut follower, thread.id, "(trap '' HUP; exec sleep 600) & printf 'job %s.\\n' $!\r").await;
+        let started = "(trap '' HUP; exec sleep 600) & printf 'job %s.\\n' \"$(pid $!)\"\r";
+        type_in(&mut follower, thread.id, &format!("{}{started}", lithium_testing::NAMING)).await;
         let job = |shown: &TerminalScreen| {
             let contents = shown.contents();
             let job = contents.lines().find_map(|line| line.strip_prefix("job ")?.strip_suffix('.'));
-            job.and_then(|job| job.parse::<libc::pid_t>().ok())
+            job.and_then(|job| job.parse::<u32>().ok())
         };
         shown.until(&mut follower, |shown| job(shown).is_some()).await;
         let job = job(&shown).unwrap();
+        assert!(runs(job), "the job named is not running");
 
         let mut deleting = Client::join(&path.0).await;
         let answer = deleting.call(request::Delete { thread: thread.id, remove_worktree: false }).await;
@@ -535,13 +547,13 @@ impl Spawned {
     }
 
     fn start_as(path: &SocketPath, setting: impl FnOnce(&mut std::process::Command)) -> (Self, Connection) {
-        let home = path.0.parent().unwrap().join("home");
+        let home = path.folder().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lithiumd"));
+        lithium_testing::stoppable(&mut command);
         setting(&mut command);
+        path.set_daemon_paths(&mut command);
         let process = command
-            .env("LITHIUM_HOME", path.home())
-            .env("LITHIUM_SOCKET", &path.0)
             .env("PATH", path.without_providers())
             .env("SHELL", "/bin/sh")
             .env("HOME", &home)
@@ -557,7 +569,11 @@ impl Spawned {
         let spawned = Self { process };
         let started = std::time::Instant::now();
         loop {
-            match UnixStream::connect(&path.0) {
+            #[cfg(unix)]
+            let connected = Stream::connect(&path.0);
+            #[cfg(windows)]
+            let connected = std::fs::OpenOptions::new().read(true).write(true).open(&path.0);
+            match connected {
                 Ok(stream) => break (spawned, Connection::new(stream)),
                 Err(_) if started.elapsed() < HUNG => std::thread::sleep(Duration::from_millis(5)),
                 Err(error) => panic!("the daemon did not listen: {error}"),
@@ -573,8 +589,7 @@ impl Spawned {
     }
 
     fn signal_and_wait(&mut self) -> std::process::ExitStatus {
-        // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
-        unsafe { libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM) };
+        lithium_testing::stop(&self.process);
         self.process.wait().unwrap()
     }
 }
@@ -588,13 +603,14 @@ impl Drop for Spawned {
 }
 
 struct Connection {
-    lines: io::BufReader<UnixStream>,
-    writer: UnixStream,
+    lines: io::BufReader<Stream>,
+    writer: Stream,
     asked: u64,
 }
 
 impl Connection {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: Stream) -> Self {
+        #[cfg(unix)]
         stream.set_read_timeout(Some(HUNG)).unwrap();
         let mut connection = Self { writer: stream.try_clone().unwrap(), lines: io::BufReader::new(stream), asked: 0 };
         let mut hello = String::new();
@@ -682,6 +698,7 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
 
 /// The daemon starts with signals ignored and blocked, as under `nohup`, which ignores the hangup, or a service
 /// manager, which may ignore or block others.
+#[cfg(unix)]
 #[test]
 fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_started() {
     let path = SocketPath::new();

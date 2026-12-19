@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use lithium_testing::TestFolder;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};

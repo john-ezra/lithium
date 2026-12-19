@@ -7,6 +7,7 @@ use lithium_protocol::{
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use repository::{empty_repository, folder_beside, git, repository, text};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -248,9 +249,9 @@ async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetche
     let origin = repository(&path, "origin");
     git(&origin, &["config", "uploadpack.allowFilter", "true"]);
     let url = format!("file://{}", origin.display());
-    let beside = path.0.parent().unwrap();
+    let beside = path.folder();
     git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, "partial"]);
-    let partial = std::fs::canonicalize(beside.join("partial")).unwrap();
+    let partial = lithium_protocol::canonical(beside.join("partial")).unwrap();
     let held = git(&partial, &["count-objects", "-v"]);
     let mut client = Client::join(&path.0).await;
     let thread = start(&mut client, &partial, None).await;
@@ -316,6 +317,7 @@ async fn no_more_than_a_thousand_files_git_does_not_track_are_listed() {
 
 /// macOS's file system holds names only in UTF-8 and refuses the one that is not; the others are still told apart
 /// there.
+#[cfg(unix)]
 #[tokio::test]
 async fn files_with_any_name_are_told_apart_and_shown_with_their_own_contents() {
     let path = SocketPath::new();
@@ -357,6 +359,7 @@ async fn files_with_any_name_are_told_apart_and_shown_with_their_own_contents() 
     assert_eq!(told, expected);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_shows_where_it_points_and_a_repository_within_is_not_read() {
     let path = SocketPath::new();

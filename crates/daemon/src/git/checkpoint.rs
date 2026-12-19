@@ -4,8 +4,8 @@
 
 use super::diff::Deadline;
 use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED, actions::Scratch};
+use lithium_protocol::os_string;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -232,12 +232,12 @@ fn anchored(path: &[u8]) -> OsString {
         }
         rule.push(*byte);
     }
-    OsString::from_vec(rule)
+    os_string(rule)
 }
 
 /// `path` is from the repository's top, as `git ls-files --full-name` prints it.
 fn excluded(path: &[u8]) -> OsString {
-    OsString::from_vec([b":(top,literal,exclude)".as_slice(), path].concat())
+    os_string([b":(top,literal,exclude)".as_slice(), path].concat())
 }
 
 fn removed(printed: &str, mark: &str) -> bool {
@@ -267,7 +267,7 @@ mod tests {
 
     fn repository(directory: &TestDirectory) -> (PathBuf, PathBuf) {
         std::fs::create_dir_all(directory.0.join("work")).unwrap();
-        let top = std::fs::canonicalize(&directory.0).unwrap();
+        let top = lithium_protocol::canonical(&directory.0).unwrap();
         git(&top, &["init", "--quiet", "--initial-branch=main"]);
         for (path, text) in [("outside.txt", "outside\n"), ("work/kept.txt", "kept\n"), (".gitignore", "*.log\n")] {
             std::fs::write(top.join(path), text).unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use crate::child::group::ASKED_TO_END;
 use crate::store::tests::TestDirectory;
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ impl Scratch {
     fn new() -> Self {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
-        let folder = std::fs::canonicalize(&directory.0).unwrap();
+        let folder = lithium_protocol::canonical(&directory.0).unwrap();
         Self { directory, folder }
     }
 
@@ -31,7 +32,7 @@ impl Scratch {
 
     fn terminals(&self, arguments: &[&str]) -> Terminals {
         let arguments = arguments.iter().map(|&argument| argument.to_owned());
-        Terminals::with_shell(lithium_testing::shell(&self.folder).into_iter().chain(arguments))
+        Terminals::with_shell(lithium_testing::shell(&self.folder, "").into_iter().chain(arguments))
     }
 }
 
@@ -89,7 +90,7 @@ impl Watching {
     }
 }
 
-async fn ids(watching: &mut Watching, label: &str) -> Vec<libc::pid_t> {
+async fn ids(watching: &mut Watching, label: &str) -> Vec<u32> {
     let marked = format!("{label} ");
     let shown =
         watching.until(|shown| shown.lines().any(|line| line.starts_with(&marked) && line.ends_with('.'))).await;
@@ -101,9 +102,10 @@ fn shows(terminal: &Terminal, holds: impl Fn(&str) -> bool) -> bool {
     matches!(&terminal.shared.lock().stage, Stage::Running(live) if holds(&live.screen.contents()))
 }
 
-fn gone(pid: libc::pid_t) -> bool {
+#[cfg(unix)]
+fn gone(pid: u32) -> bool {
     // SAFETY: a signal of 0 is never sent; kill touches no memory.
-    unsafe { libc::kill(pid, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -114,9 +116,11 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
-    following.type_in(b"echo \"in $(pwd) as $TERM $COLORTERM\".\r", false);
+    let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
+    following.type_in(format!("echo \"in $({pwd}) as $TERM $COLORTERM\".\r").as_bytes(), false);
 
-    let expected = format!("in {} as xterm-256color truecolor.", scratch.folder.display());
+    let folder = lithium_testing::slashed(&scratch.folder.display().to_string());
+    let expected = format!("in {folder} as xterm-256color truecolor.");
     watching.until(|shown| shown.lines().any(|line| line == expected)).await;
     assert_eq!(told.recv_timeout(HUNG), Ok(true));
     drop((following, terminal));
@@ -198,6 +202,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     assert!(state.followers.iter().all(|follower| follower.last.is_none()), "a last screen outlived its handing on");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
     let scratch = Scratch::new();
@@ -221,16 +226,19 @@ async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
     assert!(ids.iter().all(|&id| gone(id)), "the shell or its job is left");
 }
 
+/// Windows has nothing to ask a shell by, so gives it no time.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() {
     let scratch = Scratch::new();
-    let script = "trap '' HUP; echo \"ids $$.\"; while :; do sleep 1; done";
+    let script = format!("{}trap '' HUP; echo \"ids $(pid $$).\"; while :; do sleep 1; done", lithium_testing::NAMING);
     let (tell, told) = told();
     let terminal =
-        scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
+        scratch.terminals(&["-c", &script]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let shell = ids(&mut watching, "ids").await[0];
+    assert!(!gone(shell), "the id named is not running");
 
     let dropped = Instant::now();
     drop(terminal);
@@ -258,8 +266,7 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
     watching.ended().await;
 
     let survived = !gone(left);
-    // SAFETY: kill takes integers; the process is the test's, alive a moment ago.
-    unsafe { libc::kill(left, libc::SIGKILL) };
+    lithium_testing::kill(left);
     assert!(survived, "the process that left the session was ended");
 }
 
@@ -278,7 +285,8 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     assert_eq!(ids(&mut watching, "wide").await, [30, 100]);
     assert!(!watching.screen.contents().lines().any(|line| line == "not a reply."), "a reply reached the shell");
     drop(first);
-    second.type_in(b"echo \"narrow $(stty size).\"\r", false);
+    // Git's sh on Windows can lose the first key typed as its terminal is resized.
+    second.type_in(b" echo \"narrow $(stty size).\"\r", false);
     assert_eq!(ids(&mut watching, "narrow").await, [20, 60]);
 }
 

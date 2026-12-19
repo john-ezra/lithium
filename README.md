@@ -43,7 +43,7 @@ A background service on each machine keeps work running when you close Lithium's
 
 ## Installing
 
-Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The release needs no compiler or npm.
+Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). Windows (x86-64) is experimental: it is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). The release needs no compiler or npm.
 
 You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs). Install only the tools you use on each machine. If you only control other machines from here, skip this table.
 
@@ -62,6 +62,12 @@ curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh |
 ```
 
 Add `~/.local/bin` to your `PATH` if needed.
+
+On Windows, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
+
+```powershell
+irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
+```
 
 See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
 

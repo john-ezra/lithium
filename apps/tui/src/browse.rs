@@ -46,7 +46,7 @@ enum Row<'a> {
     Folder(&'a Folder),
 }
 
-/// `folder` ends in `/`.
+/// `folder` ends in the slash that parts it.
 struct Typed<'a> {
     folder: &'a str,
     part: &'a str,
@@ -120,7 +120,7 @@ impl Browser {
             return Step::Adds(self.adds(value));
         }
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return Step::Stays };
-        let into = |name: &str| format!("{}{name}/", typed.folder);
+        let into = |name: &str| format!("{}{name}{}", typed.folder, &typed.folder[typed.folder.len() - 1..]);
         let highlighted = self.highlighted.take().and_then(|at| self.rows(value).into_iter().nth(at));
         let step = match highlighted {
             Some(Row::Up(parent)) => Some(parent),
@@ -226,19 +226,30 @@ impl Browser {
 }
 
 fn typed(value: &str) -> Option<Typed<'_>> {
-    let browses = ["/", "~/", "./", "../"].into_iter().any(|start| value.starts_with(start));
-    let cut = value.rfind('/').filter(|_| browses)? + 1;
+    let browses = windows(value) || ["/", "~/", "./", "../"].into_iter().any(|start| value.starts_with(start));
+    let cut = value.rfind(slashes(value)).filter(|_| browses)? + 1;
     Some(Typed { folder: &value[..cut], part: &value[cut..] })
 }
 
 fn relative(value: &str) -> bool {
     let value = value.trim();
-    matches!(value, "." | "..") || value.starts_with("./") || value.starts_with("../")
+    matches!(value, "." | "..") || ["./", "../", ".\\", "..\\"].into_iter().any(|start| value.starts_with(start))
+}
+
+/// A path on Windows, as `C:\Users` or `~\`, which either slash parts, whichever system the interface runs on.
+fn windows(value: &str) -> bool {
+    let drive = value.get(1..3).is_some_and(|after| after == ":\\" || after == ":/");
+    drive || ["~\\", ".\\", "..\\"].into_iter().any(|start| value.starts_with(start))
+}
+
+fn slashes(value: &str) -> &'static [char] {
+    if windows(value) { &['/', '\\'] } else { &['/'] }
 }
 
 fn parent(folder: &str) -> Option<String> {
     let trimmed = folder.trim();
-    let trimmed = match trimmed.trim_end_matches('/') {
+    let slashes = slashes(trimmed);
+    let trimmed = match trimmed.trim_end_matches(slashes) {
         "" => trimmed,
         bare => bare,
     };
@@ -250,7 +261,7 @@ fn parent(folder: &str) -> Option<String> {
             count => Some(format!("/{}/", parts[..count - 1].join("/"))),
         };
     }
-    trimmed.rfind('/').map(|at| trimmed[..=at].to_owned())
+    trimmed.rfind(slashes).map(|at| trimmed[..=at].to_owned())
 }
 
 /// A name stored decomposed, as macOS stores it, matches as typed composed.

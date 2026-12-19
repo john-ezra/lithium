@@ -30,9 +30,9 @@ pub fn git(folder: &Path, args: &[&str]) -> String {
 
 /// Canonical, as the daemon names folders.
 pub fn folder_beside(path: &SocketPath, name: &str) -> PathBuf {
-    let folder = path.0.parent().unwrap().join(name);
+    let folder = path.folder().join(name);
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::canonicalize(folder).unwrap()
+    lithium_protocol::canonical(folder).unwrap()
 }
 
 pub fn empty_repository(path: &SocketPath, name: &str) -> PathBuf {

@@ -902,7 +902,8 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
     let source = json!({"type": "base64", "media_type": "image/png", "data": Bytes(pixels).base64()});
     assert_eq!(content[0], json!({"type": "image", "source": source}));
     let pointed = content[1]["text"].as_str().unwrap();
-    assert!(pointed.starts_with("Second\n\n[Attached image \"shot.png\" is saved at: /"), "{pointed}");
+    let saved = pointed.strip_prefix("Second\n\n[Attached image \"shot.png\" is saved at: ").expect(pointed);
+    assert!(Path::new(saved).is_absolute(), "{pointed}");
     let mut steer = user("Second");
     steer["message"]["content"] = content;
     steer["priority"] = json!("next");
@@ -913,7 +914,7 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_message_resumes_the_session() {
     let path = SocketPath::new();
-    let launches: PathBuf = path.0.with_file_name("launches");
+    let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "hangs"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
@@ -978,6 +979,7 @@ async fn a_thread_rewound_to_before_a_message_resumes_the_session_at_the_turn_be
     assert_eq!(started, [options(None), resumed]);
 }
 
+#[cfg(unix)]
 fn started_by(launches: &Path) -> SpawnedGroup {
     let file = format!("{}.child", launches.display());
     let ids = std::fs::read_to_string(file).unwrap();
@@ -988,11 +990,13 @@ fn started_by(launches: &Path) -> SpawnedGroup {
 }
 
 /// Killed with whatever is still in the group once the test is over, so that a test that fails leaves nothing behind.
+#[cfg(unix)]
 struct SpawnedGroup {
     group: libc::pid_t,
     child: libc::pid_t,
 }
 
+#[cfg(unix)]
 impl Drop for SpawnedGroup {
     fn drop(&mut self) {
         // SAFETY: getpgid and kill take integers and touch no memory.
@@ -1007,6 +1011,7 @@ impl Drop for SpawnedGroup {
 }
 
 /// The daemon reaps an adapter once its group is empty, and only then is the group gone.
+#[cfg(unix)]
 async fn emptied(group: libc::pid_t) -> bool {
     for _ in 0..100 {
         // SAFETY: a signal of 0 is never sent; kill only checks that the group has a process in it.
@@ -1019,6 +1024,7 @@ async fn emptied(group: libc::pid_t) -> bool {
 }
 
 /// A process killed is gone once its parent, here whichever process adopted it, has reaped it.
+#[cfg(unix)]
 async fn gone(pid: libc::pid_t) -> bool {
     for _ in 0..50 {
         // SAFETY: a signal of 0 is never sent; kill only checks that the process exists.
@@ -1030,10 +1036,11 @@ async fn gone(pid: libc::pid_t) -> bool {
     false
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_stops_mid_turn_takes_the_processes_it_started_with_it() {
     let path = SocketPath::new();
-    let launches: PathBuf = path.0.with_file_name("launches");
+    let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "abandons"));
 
     let (thread, _) = converse(&path.0, &["First".to_owned()]).await;
@@ -1048,10 +1055,11 @@ async fn an_adapter_that_stops_mid_turn_takes_the_processes_it_started_with_it()
     assert_eq!(asked.trim(), "unreaped", "the group was signalled after the adapter was reaped");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
+    let launches = path.folder().join("launches");
     let claude = stand_in(&launches, "shields");
     let running = Run::start(
         &path,
@@ -1075,6 +1083,7 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
     assert!(checking.block_on(emptied(group)), "the adapter's group was left with a process in it");
 }
 
+#[cfg(unix)]
 async fn partly_replied(path: &Path) -> (Client, Thread) {
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
     client.say(thread.id, "First").await;
@@ -1082,10 +1091,11 @@ async fn partly_replied(path: &Path) -> (Client, Thread) {
     (client, thread)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
+    let launches = path.folder().join("launches");
     let claude = stand_in(&launches, "ignores");
     let running = Run::start(
         &path,
@@ -1219,7 +1229,7 @@ async fn two_turns_through_processes(first: &str) -> (Thread, Vec<Value>) {
 
 async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, Vec<Value>, Vec<String>) {
     let path = SocketPath::new();
-    let launches: PathBuf = path.0.with_file_name("launches");
+    let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, first));
 
     let (thread, _) = converse(&path.0, &prompts.iter().map(|&prompt| prompt.to_owned()).collect::<Vec<_>>()).await;
@@ -1245,7 +1255,7 @@ async fn an_adapter_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_
     let conversation = conversation(&thread);
     assert_eq!(conversation[..2], [(UserMessage, "First", false), (AssistantText, "Partial", true)]);
     assert_eq!(conversation[2].0, Failure);
-    assert!(conversation[2].1.contains("exit status: 3"), "{:?}", conversation[2].1);
+    assert!(conversation[2].1.contains(&lithium_testing::exit(3)), "{:?}", conversation[2].1);
     assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
@@ -1267,6 +1277,7 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
 }
 
 /// `pid` is a child of this process, and is left to be reaped.
+#[cfg(unix)]
 async fn exited(pid: libc::pid_t) -> bool {
     for _ in 0..50 {
         // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
@@ -1285,10 +1296,11 @@ async fn exited(pid: libc::pid_t) -> bool {
 }
 
 /// A process the adapter leaves behind holds its pipes open, standing in for a program started for another thread.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_held_open() {
     let path = SocketPath::new();
-    let launches: PathBuf = path.0.with_file_name("launches");
+    let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "bequeaths"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.exchange(&mut thread, "First").await;
@@ -2281,7 +2293,7 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
         assert_eq!(conversation[..2], [(UserMessage, "First", false), (AssistantText, "Partial", true)]);
         let (kind, why, _) = conversation[2];
         assert_eq!(kind, Failure);
-        assert!(why.contains("exit status: 3") && why.ends_with("MARKER-7Q complaint 99"), "{why}");
+        assert!(why.contains(&lithium_testing::exit(3)) && why.ends_with("MARKER-7Q complaint 99"), "{why}");
         assert!(!why.contains("complaint 0\n"), "more of stderr was kept than the end: {why}");
         assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
         return;
@@ -2357,7 +2369,7 @@ fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_ne
 fn stand_in(launches: &Path, first: &str) -> Claude {
     let (launches, first, sent) = (launches.to_owned(), first.to_owned(), sent_beside(launches));
     let command = move || {
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first).arg(&sent);
         Ok(command)
     };
@@ -2372,8 +2384,8 @@ fn stand_in_agents(launches: &Path) -> Agents {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claude_with_lithiums_guidance() {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
-    let file = path.0.with_file_name("append.md");
+    let launches = path.folder().join("launches");
+    let file = path.folder().join("append.md");
     std::fs::write(&file, "From the file.\n").unwrap();
     let claude = stand_in(&launches, "lasts");
     let provider = Provider {
@@ -2415,7 +2427,7 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
 #[test]
 fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
     let path = SocketPath::new();
-    let launches = path.0.with_file_name("launches");
+    let launches = path.folder().join("launches");
     let first = Run::start(&path, stand_in_agents(&launches));
     let before = first.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;

@@ -19,7 +19,10 @@ fn a_pasted_path_and_a_long_paste_are_attached_to_the_message_sent() {
     std::fs::write(&shot, b"\x89PNG pixels").unwrap();
     let long = "x".repeat(32 * 1024);
 
-    app.paste(&shot.display().to_string().replace(' ', "\\ "));
+    // Windows pastes a dropped path with a space in double quotes.
+    let shot_pasted =
+        if cfg!(windows) { format!("\"{}\"", shot.display()) } else { shot.display().to_string().replace(' ', "\\ ") };
+    app.paste(&shot_pasted);
     app.paste(&long);
     app.type_text("Look");
     app.press("enter");

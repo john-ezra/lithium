@@ -13,8 +13,6 @@ use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, 
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -35,6 +33,8 @@ impl<'a> Daemon<'a> {
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
+        lithium_testing::stoppable(&mut command);
+        path.set_daemon_paths(&mut command);
         let rest = path.without_providers();
         command.env(
             "PATH",
@@ -45,8 +45,6 @@ impl<'a> Daemon<'a> {
             .env("HOME", path.home())
             .env_remove("XDG_CONFIG_HOME")
             .env("LITHIUM_SERVICE", "lithium-test")
-            .env("LITHIUM_HOME", path.home())
-            .env("LITHIUM_SOCKET", &path.0)
             .env("LITHIUM_LISTEN", listen)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -59,12 +57,17 @@ impl<'a> Daemon<'a> {
     fn ask(&self, request: &MachinesRequest) -> MachinesAnswer {
         let began = Instant::now();
         let stream = loop {
-            match UnixStream::connect(&self.path.0) {
+            #[cfg(unix)]
+            let connected = std::os::unix::net::UnixStream::connect(&self.path.0);
+            #[cfg(windows)]
+            let connected = std::fs::OpenOptions::new().read(true).write(true).open(&self.path.0);
+            match connected {
                 Ok(stream) => break stream,
                 Err(_) if began.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
                 Err(error) => panic!("the daemon did not listen: {error}"),
             }
         };
+        #[cfg(unix)]
         stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
         lines.next().unwrap().unwrap();
@@ -90,8 +93,7 @@ impl<'a> Daemon<'a> {
     }
 
     fn stop(mut self) -> String {
-        // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        lithium_testing::stop(&self.child);
         assert!(self.child.wait().unwrap().success());
         let mut log = String::new();
         self.child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
@@ -183,6 +185,8 @@ fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daem
     (target, caller)
 }
 
+/// Windows starts its own `schtasks.exe` before any stand-in.
+#[cfg(unix)]
 #[test]
 fn disabling_startup_remotely_preserves_the_service_and_never_stops_work() {
     let (target, caller) = (SocketPath::new(), SocketPath::new());
@@ -197,10 +201,8 @@ fn disabling_startup_remotely_preserves_the_service_and_never_stops_work() {
     };
     for path in [&target, &caller] {
         let programs = path.without_providers();
-        let command = std::env::split_paths(&programs).next().unwrap().join(manager);
         let script = format!("#!/bin/sh\necho \"$@\" >> \"$HOME/requests\"\necho '{response}'\n");
-        std::fs::write(&command, script).unwrap();
-        std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        lithium_testing::program(&std::env::split_paths(&programs).next().unwrap(), manager, &script);
     }
     let file = target.home().join(file);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -252,7 +254,8 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
 }
 
-#[tokio::test]
+// A client's pipe closes on Windows only once the runtime is free to finish the read it had under way.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_controller_is_online_through_another_member_until_its_last_link_ends() {
     let [desk_path, laptop_path, viewer_path] = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
     let desk = Daemon::start(&desk_path, "127.0.0.1:0");
@@ -360,7 +363,7 @@ fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
 /// `peers` are each a name, a user, and whether the device is tagged. Every device's address is loopback's, where the
 /// daemons listen.
 fn tailscale(path: &SocketPath, own: &str, user: Option<i64>, peers: &[(&str, i64, bool)]) -> PathBuf {
-    let folder = path.0.parent().unwrap().join("tailscale");
+    let folder = path.folder().join("tailscale");
     std::fs::create_dir_all(&folder).unwrap();
     let device = |name: &str, user: Option<i64>, tagged: bool| {
         let tags = if tagged { serde_json::json!(["tag:server"]) } else { serde_json::Value::Null };
@@ -383,8 +386,7 @@ fn tailscale(path: &SocketPath, own: &str, user: Option<i64>, peers: &[(&str, i6
     let script = "#!/bin/sh\nhere=$(dirname \"$0\")\ncase $* in\nstatus\\ --json) cat \"$here/status.json\" ;;\n\
                   'whois --proto tcp --json 127.0.0.1:'[0-9]*) [ -s \"$here/whois.json\" ] && cat \"$here/whois.json\" \\\n\
                   || { echo 'peer not found' >&2; exit 1; } ;;\n*) echo 'peer not found' >&2; exit 1 ;;\nesac\n";
-    std::fs::write(folder.join("tailscale"), script).unwrap();
-    std::fs::set_permissions(folder.join("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    lithium_testing::program(&folder, "tailscale", script);
     folder
 }
 
@@ -604,7 +606,7 @@ async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_
     assert_eq!(made(MachineKind::Both), MachinesAnswer::Kind { machine: None, kind: MachineKind::Both });
     let again = Client::project(&path.0, project).await;
 
-    let name = folder.rsplit('/').next().unwrap().to_owned();
+    let name = folder.rsplit(['/', std::path::MAIN_SEPARATOR]).next().unwrap().to_owned();
     let bare =
         Project { title: name, defaults: Defaults::default(), actions: Vec::new(), checkout: true, ..held.clone() };
     assert_eq!(as_worker, bare);
@@ -768,6 +770,8 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     }
 }
 
+/// Windows keeps no private project files yet.
+#[cfg(unix)]
 #[tokio::test]
 async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_different_local_copy() {
     use lithium_protocol::environment::{EnvironmentAction, SharedFiles};

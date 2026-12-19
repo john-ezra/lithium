@@ -48,7 +48,8 @@ impl Antigravity {
     async fn write(&self, writing: WriteInput) -> Result<Value, String> {
         let scratch =
             Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-        let folder = std::fs::canonicalize(&scratch.0).map_err(|error| format!("the daemon cannot write: {error}"))?;
+        let folder =
+            lithium_protocol::canonical(&scratch.0).map_err(|error| format!("the daemon cannot write: {error}"))?;
         let text = self.converse(&folder, &writing).await?;
         if !holds_only_its_own(&folder) {
             return Err("Antigravity wrote files during text generation.".to_owned());

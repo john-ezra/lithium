@@ -13,7 +13,6 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, Command};
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -152,9 +151,9 @@ async fn ending(process: &mut Option<Process>) {
 /// A task holds the process from the start and ends its group once asked, so that nothing the adapter started, such as
 /// `claude` or a tool it runs, outlives it.
 struct Process {
-    leader: libc::pid_t,
+    leader: group::RawPid,
     /// So that the adapter's exit is noticed while its output is still held open, as by a process it started.
-    exits: Signal,
+    exits: group::Exits,
     /// Dropped to ask for the adapter's group to be ended.
     end: Option<oneshot::Sender<Infallible>>,
     reaped: JoinHandle<io::Result<ExitStatus>>,
@@ -189,11 +188,7 @@ impl Process {
 
     /// Leaving it unreaped.
     async fn exits(&mut self) {
-        while !group::exited(self.leader) {
-            if self.exits.recv().await.is_none() {
-                return std::future::pending().await;
-            }
-        }
+        self.exits.of(self.leader).await;
     }
 
     /// If the group is not yet being ended, first waits for the adapter to exit by itself, up to `exited_by`.
@@ -252,7 +247,7 @@ impl Adapter {
         held: impl Send + 'static,
     ) -> io::Result<Self> {
         // Made first, so that no exit goes unnoticed.
-        let exits = signal(SignalKind::child())?;
+        let exits = group::Exits::new()?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut started = match thread {
             Some(thread) => groups.start(thread, named, command).await?,
@@ -695,7 +690,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_adapter_that_stops_is_spoken_of_by_the_name_it_was_given() {
-        let mut command = Command::new("sh");
+        let mut command = Command::new(lithium_testing::sh());
         command.args(["-c", "exit 3"]);
         let mut adapter =
             Adapter::spawn(&mut command, "Some program", Some(ThreadId(1)), &Groups::default(), ()).await.unwrap();
@@ -704,7 +699,7 @@ pub(crate) mod tests {
         let why = adapter.stopped(None).await;
 
         assert!(ended.expect("the output never ended").unwrap().is_none());
-        assert_eq!(why, "Some program stopped (exit status: 3) before the turn finished.");
+        assert_eq!(why, format!("Some program stopped ({}) before the turn finished.", lithium_testing::exit(3)));
     }
 
     fn kept(written: &[u8]) -> Option<String> {

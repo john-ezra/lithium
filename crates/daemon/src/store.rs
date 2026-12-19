@@ -13,13 +13,13 @@ use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
-    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
+    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private, private_file, private_folder,
+    unfollowed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -302,13 +302,12 @@ impl Store {
         let home = Home::at(home);
         let directory = &home.userdata();
         std::fs::create_dir_all(home.worktrees())?;
-        DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-        let lock = OpenOptions::new()
+        private_folder().recursive(true).create(directory)?;
+        make_private(directory)?;
+        let lock = private_file()
             .create(true)
             .truncate(false)
             .write(true)
-            .mode(0o600)
             .open(directory.join("lock"))
             .map_err(|error| io::Error::new(error.kind(), format!("lock in it cannot be opened: {error}")))?;
         lock.try_lock().map_err(|error| match error {
@@ -515,7 +514,7 @@ impl Store {
         kin: Kin<'_>,
     ) -> io::Result<StoredThread> {
         let path = self.thread_path(id);
-        let file = OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path)?;
+        let file = private_file().append(true).create_new(true).open(&path)?;
         let (delegated_from, first, forked_from, first_item) = match kin {
             Kin::Alone => (None, None, None, None),
             Kin::Child(from, first) => (Some(from), Some(first), None, None),
@@ -728,13 +727,7 @@ pub(crate) fn incoming(path: &Path) -> PathBuf {
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let incoming = incoming(path);
     let write = || {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&incoming)?;
+        let mut file = unfollowed(&mut private_file()).write(true).create(true).truncate(true).open(&incoming)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&incoming, path)?;
@@ -774,7 +767,7 @@ fn read_last_thread(path: &Path) -> io::Result<u64> {
 
 fn private_directory(directory: &Path, name: &str) -> io::Result<PathBuf> {
     let path = directory.join(name);
-    match DirBuilder::new().mode(0o700).create(&path) {
+    match private_folder().create(&path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
         _ => Ok(path),
     }
@@ -905,6 +898,8 @@ pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
     use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use lithium_testing::TestFolder;
 
@@ -925,11 +920,6 @@ pub(crate) mod tests {
 
         pub(crate) fn beside(&self, name: &str) -> PathBuf {
             self.1.path().join(name)
-        }
-
-        #[track_caller]
-        pub(crate) fn socket(&self, inside: &str) -> PathBuf {
-            self.1.socket(inside)
         }
 
         pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
@@ -1289,12 +1279,14 @@ pub(crate) mod tests {
     }
 
     /// A child held between its fork and its exec, holding a copy of every descriptor the process had as it forked.
+    #[cfg(unix)]
     struct Starting {
         forked: [libc::c_int; 2],
         go: [libc::c_int; 2],
         status: std::thread::JoinHandle<io::Result<std::process::ExitStatus>>,
     }
 
+    #[cfg(unix)]
     impl Starting {
         fn new() -> Self {
             use std::os::unix::process::CommandExt;
@@ -1330,6 +1322,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn reopen_while_a_program_starts(directory: &Path, end: impl FnOnce(Store) -> Option<Store>) -> io::Result<Store> {
         let first = Store::open(directory).unwrap();
         let starting = Starting::new();
@@ -1340,6 +1333,7 @@ pub(crate) mod tests {
         reopened
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_store_frees_its_directory_once_gone_even_while_a_program_is_starting_and_not_once_only_closed() {
         let directory = TestDirectory::new();
@@ -1357,6 +1351,7 @@ pub(crate) mod tests {
         assert!(gone.is_ok(), "a store that is gone still held the directory: {:?}", gone.err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_state_directory_is_made_private_to_this_user_whether_new_or_not() {
         let directory = TestDirectory::new();

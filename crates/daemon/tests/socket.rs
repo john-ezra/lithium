@@ -17,6 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// Not there, and absolute on either system.
+const MISSING: &str = if cfg!(windows) { r"C:\no\such\folder\anywhere" } else { "/no/such/folder/anywhere" };
+
 fn agents(piece_delay: Duration) -> Agents {
     Agents::new()
         .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
@@ -630,11 +633,12 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
     assert_eq!(untimed, after_one_exchange(&thread, "Hi there", send_id));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_resolved() {
     let path = SocketPath::new();
     start_daemon(&path, agents(Duration::ZERO));
-    let folder = path.0.with_file_name("folder");
+    let folder = path.folder().join("folder");
     std::fs::create_dir_all(folder.join("real")).unwrap();
     std::os::unix::fs::symlink(folder.join("real"), folder.join("link")).unwrap();
     let mut client = Client::join(&path.0).await;
@@ -644,7 +648,7 @@ async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_r
     let mut seen = first.clone();
     client.exchange(&mut seen, "First").await;
     client.exchange(&mut seen, "Second").await;
-    let real = std::fs::canonicalize(folder.join("real")).unwrap();
+    let real = lithium_protocol::canonical(folder.join("real")).unwrap();
 
     let real = real.to_str().unwrap();
     assert_eq!(first, fresh(&first, "fails", real));
@@ -697,7 +701,7 @@ async fn the_list_names_the_agents_the_one_a_start_that_names_none_is_on_first()
 async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connection_goes_on() {
     let path = SocketPath::new();
     start_daemon(&path, agents(Duration::ZERO));
-    let file = path.0.with_file_name("not-a-folder");
+    let file = path.folder().join("not-a-folder");
     std::fs::write(&file, "").unwrap();
     let mut client = Client::join(&path.0).await;
 
@@ -719,7 +723,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }),
         ClientMessage::Start(request::Start {
             agent: Some("test".to_owned()),
-            folder: "/no/such/folder/anywhere".to_owned(),
+            folder: MISSING.to_owned(),
             worktree: None,
             first: None,
             send_id: SendId::new().unwrap(),
@@ -742,7 +746,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     let expected = [
         "no agent named \"codex\"; it has asks, asks and leaves, fails, panics, test",
         "is not an absolute path",
-        "cannot open the folder /no/such/folder/anywhere",
+        &format!("cannot open the folder {MISSING}"),
         "is not a folder",
         "no thread 41",
     ];
@@ -830,11 +834,12 @@ async fn a_second_daemon_cannot_take_the_socket_of_a_running_one() {
 }
 
 /// Who may connect is the kernel's report of the peer, so a directory others can enter is no reason to refuse.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_daemon_listens_at_a_socket_in_a_directory_others_can_enter() {
     use std::os::unix::fs::PermissionsExt;
     let path = SocketPath::new();
-    let directory = path.0.parent().unwrap();
+    let directory = path.folder();
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     start_daemon(&path, agents(Duration::ZERO));
@@ -1122,9 +1127,9 @@ impl Agent for Waking {
 
 /// Canonical, as the daemon names folders.
 fn folder_beside(path: &SocketPath, name: &str) -> String {
-    let folder = path.0.parent().unwrap().join(name);
+    let folder = path.folder().join(name);
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
+    lithium_protocol::canonical(folder).unwrap().into_os_string().into_string().unwrap()
 }
 
 fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
