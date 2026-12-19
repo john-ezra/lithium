@@ -14,7 +14,7 @@ use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use crate::panes::Companion;
-use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
+use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
 use lithium_client::data::{
     Action, BranchList, CommandList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread, ThreadId,
 };
@@ -339,6 +339,13 @@ impl<'a> Model<'a> {
     /// Whether the group has machines besides this one.
     pub fn several_machines(&self) -> bool {
         self.daemons.machines().several()
+    }
+
+    /// A controller with no peers needs a machine before it can offer a project.
+    pub fn controller_setup(&self) -> Option<&MachinesListed> {
+        self.daemons
+            .machines_listed()
+            .filter(|group| group.members.is_empty() && self.daemons.machines().is_controller(Machine::HERE))
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.

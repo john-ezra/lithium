@@ -9,6 +9,23 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 
+pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
+    TcpStream::connect(address).await.map_err(|error| {
+        format!(
+            "Cannot reach {address} ({error}). On the other machine, open Settings > Environments, \
+             select the first row and check Listening at."
+        )
+    })
+}
+
+// A peer that speaks an older pairing protocol also closes without a reply.
+pub(super) fn no_reply(address: SocketAddr, check: &str) -> String {
+    format!(
+        "{address} closed the connection. Compare the running versions in Settings > Updates. \
+         Stable and Dev can be incompatible. After changing channels, install the update. {check}"
+    )
+}
+
 #[derive(Serialize, Deserialize)]
 struct Offer {
     group: Option<[u8; 16]>,

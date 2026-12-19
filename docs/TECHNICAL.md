@@ -33,7 +33,7 @@ The daemon looks for these programs on its `PATH`. You can add a program to a di
 
 ### Choosing providers
 
-On a new machine, all providers start off. The first time you open `lithium` in an empty, unpaired workspace, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then open a project, start a conversation without a project or connect another machine. A controller needs no local provider. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
+On a new machine, all providers start off. A controller skips provider setup and offers [Join a group](#pairing-machines) on its empty home screen. On other machines, press `J` in the first provider picker to join without enabling a local provider. To run agents here, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then connect another machine or, on a machine that can start conversations, open a project or start without one. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
 
 In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 
@@ -572,6 +572,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Hide or show the projects column | `sidebar.collapse` | Alt+; | The page and the list |
 | Hide or show the details column | `threadPanel.toggle` | Alt+' | The page and the list |
 | Open settings | `settings.open` | Alt+, | The page and the list |
+| Join a group or add a machine | `machines.pair` | None | The page and the list |
 | Check for updates | `settings.updates` | Ctrl+Alt+U | The page and the list |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
@@ -621,6 +622,12 @@ lithiumd service uninstall
 
 ## Pairing machines
 
+To join an existing group, press Enter on an unpaired controller’s home screen or use `Alt+K` and search for **Join a group**. Select the hub or another listening member on the same Tailscale account. The member needs a connection to the hub. If you haven’t chosen the new machine’s kind yet, choose it when prompted. Once the group appears, press Esc to return to your work.
+
+**If pairing fails**, press `U` in Machines to open [Updates](#upgrading). Compare the running versions on both machines. A new installation defaults to Stable, which can be incompatible with a group running Dev. In that case, switch the new machine to Dev, choose **Check for updates**, install the update and retry. Changing the channel alone leaves the old version running. A code cannot resolve a version mismatch.
+
+**To pair by code**, open **Settings > Environments** on a listening member, press `A` and name the new machine. On the new machine choose **Pair by code** or press `P` in Machines. Paste the pairing link or enter the address and then the code. Give the member a name. Each code works once and expires after five minutes.
+
 You can work on one machine without a group. To create a group, choose a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group** in **Settings > Environments** there. You can also run `lithium pair --create-group`. It becomes the **hub**, regardless of [kind](#what-a-machine-is-for). If you pair two machines that have no group yet, the one accepting the connection becomes the hub.
 
 The hub publishes membership, [preferences](#shared-preferences) and [projects](#where-a-project-lives). Check the current hub in **Settings > Environments** or with `lithium pair --hub`. A new machine can join through any listening member that can reach the hub. The hub must confirm each addition or removal.
@@ -646,7 +653,7 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a reachable member, or choose **Pair by code**. Once paired, this page lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
+Open Settings with `Alt+,` and choose **Environments**. This page offers **Join a group** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.

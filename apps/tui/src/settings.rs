@@ -102,7 +102,7 @@ impl Section {
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and checkouts",
             Section::SourceControl => "Linear",
-            Section::Environments => "Machines in your group and their availability",
+            Section::Environments => "Join a group, add machines and manage connections",
             Section::Archive => "Archived threads",
         }
     }
@@ -195,6 +195,8 @@ impl Section {
                 "online",
                 "connections",
                 "pair",
+                "code",
+                "tailnet",
                 "link",
                 "allow",
                 "tailscale",

@@ -100,7 +100,7 @@ impl Screen {
     }
 
     pub(super) fn providers(&mut self, app: &App, on: Machine, first: bool) {
-        self.dialogs.borrow_mut().welcome.open(on, first);
+        self.dialogs.borrow_mut().welcome.open(on, first, self.machines.hosts_projects(on));
         self.cover(app, DialogKind::Welcome);
     }
 
@@ -237,10 +237,7 @@ impl Screen {
                 self.cover(app, DialogKind::Issues);
             }
             SeparatePage::Machines => {
-                let from_setup = self.stack().dialog() == Some(DialogKind::Welcome);
-                let asked = self.dialogs.borrow_mut().machines.open(from_setup);
-                self.cover(app, DialogKind::Machines);
-                self.drive(app, DialogKind::Machines, |dialogs, around| dialogs.machines.chose(asked, around));
+                self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(false, around));
             }
             SeparatePage::Archived => {
                 self.show_list(app);

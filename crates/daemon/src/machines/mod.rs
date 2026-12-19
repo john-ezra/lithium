@@ -633,16 +633,13 @@ impl Machines {
         replace: bool,
     ) -> Result<(), String> {
         let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
-        let mut stream =
-            TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
+        let mut stream = pairing::connect(address).await?;
         let mut handshake = noise::handshake(PAIRING, own, psk, true).map_err(failed)?;
         stream.write_all(&[PAIRING]).await.map_err(failed)?;
         write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
         let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
             Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-                return Err(format!(
-                    "the daemon at {address} took no pairing with that code: a code is good once, for five minutes"
-                ));
+                return Err(pairing::no_reply(address, "Use a fresh code. Each code works once for five minutes."));
             }
             second => second.map_err(failed)?,
         };

@@ -6,19 +6,21 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature, apart_said};
+use crate::dialogs::{Dialog, DialogKind, DialogOpen, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Ask, Context, Feature, Model, apart_said};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::machines::{
     self, ADDRESS_FAULT, NOT_ASKED, answered, clock, is_pairing_link, lasting, pairing_link, read_pairing_link,
 };
+use crate::settings::Section;
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
 use lithium_client::data::{
-    Availability, HubAction, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    Availability, HubAction, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus,
+    TailnetDevice, UnusedCode,
 };
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::Machine;
@@ -33,6 +35,7 @@ use std::net::{IpAddr, SocketAddr};
 #[derive(Debug, PartialEq, Eq)]
 pub enum MachinesPageChoice {
     Back,
+    Updates,
     Startup(bool),
     Providers(String),
     /// Sent by the page through its context, its answer awaited under the ticket it is sent with.
@@ -202,7 +205,9 @@ pub struct MachinesPage {
     /// All from the one message that carries them, so what is shown of this machine never disagrees.
     reachable: Option<Reachability>,
     opened: Option<Destination>,
-    from_setup: bool,
+    from_settings: bool,
+    release: Option<ReleaseStatus>,
+    reading_release: Option<Ticket>,
     startup: Option<Startup>,
     tailnet: Option<Result<Vec<TailnetDevice>, String>>,
     /// Waits apart from `waiting`, as Tailscale may be slow to answer and nothing else on the page waits on it.
@@ -230,7 +235,12 @@ pub struct MachinesPage {
 
 const MOVE_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
-const PAGE_KEYS: &[Hint] = &[Hint::own("p", "pair by code"), Hint::own("a", "make a code"), Hint::own("r", "refresh")];
+const PAGE_KEYS: &[Hint] = &[
+    Hint::own("p", "pair by code"),
+    Hint::own("a", "make a code"),
+    Hint::own("r", "refresh"),
+    Hint::own("u", "updates"),
+];
 
 impl MachinesPage {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
@@ -260,7 +270,9 @@ impl MachinesPage {
             listing: None,
             cursor: None,
             opened: None,
-            from_setup: false,
+            from_settings: false,
+            release: None,
+            reading_release: None,
             startup: None,
             choosing: None,
             pairing: None,
@@ -278,14 +290,26 @@ impl MachinesPage {
         }
     }
 
-    pub fn open(&mut self, from_setup: bool) -> Option<MachinesPageChoice> {
-        self.from_setup = from_setup;
+    pub fn open(&mut self, pairing: bool, cx: &mut dyn Context) {
+        self.from_settings = !pairing;
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
         (self.choosing, self.refused, self.pairing) = (None, None, None);
         self.startup = None;
-        self.cursor = self.group.as_ref().map(initial_row);
-        self.view.visible(true);
-        Some(MachinesPageChoice::Ask(Asked::Refresh))
+        self.release = None;
+        if pairing {
+            self.show_devices();
+            self.send(Asked::Devices, cx);
+        } else {
+            self.cursor = self.group.as_ref().map(initial_row);
+            self.send(Asked::Refresh, cx);
+        }
+        cx.cover(DialogKind::Machines);
+    }
+
+    fn show_devices(&mut self) {
+        self.opened = Some(Destination::Add);
+        self.tailnet = None;
+        self.cursor = None;
     }
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
@@ -331,6 +355,13 @@ impl MachinesPage {
     }
 
     fn send(&mut self, asked: Asked, cx: &mut dyn Context) {
+        if self.opened == Some(Destination::Add)
+            && (asked == Asked::Refresh || asked == Asked::Devices && self.tailnet.is_none())
+        {
+            let ticket = cx.daemons().manage_release(None, ReleaseAction::Status);
+            cx.hear(ticket);
+            self.reading_release = Some(ticket);
+        }
         let ticket = asked.clone().send(cx.daemons());
         cx.hear(ticket);
         match asked {
@@ -346,6 +377,10 @@ impl MachinesPage {
 
     pub fn daemon_lost(&mut self) {
         self.code = None;
+        self.tailnet = None;
+        self.listing = None;
+        self.release = None;
+        self.reading_release = None;
         self.startup = None;
         self.pairing = None;
         (self.reachable, self.choosing, self.refused) = (None, None, None);
@@ -370,8 +405,10 @@ impl MachinesPage {
         let answer = answered(response);
         if self.listing.take_if(|waits_on| *waits_on == ticket).is_some() {
             let listed = match answer {
-                Ok(MachinesResponse::Tailnet(devices)) => {
-                    Ok(devices.into_iter().filter(|device| device.member.is_none()).collect())
+                Ok(MachinesResponse::Tailnet(mut devices)) => {
+                    devices.retain(|device| device.member.is_none());
+                    devices.sort_by_key(|device| !device.online);
+                    Ok(devices)
                 }
                 Err(reason) => Err(reason),
                 Ok(_) => Err(NOT_ASKED.to_owned()),
@@ -439,7 +476,7 @@ impl MachinesPage {
             Asked::CreateGroup => "create a group",
             Asked::TransferHub(_) => "transfer the hub",
             Asked::Allow(_) => "make a code",
-            Asked::Pair { .. } | Asked::PairTailnet(_) => "add it to the group",
+            Asked::Pair { .. } | Asked::PairTailnet(_) => "pair",
             Asked::Switch { on: true, .. } => "switch it on",
             Asked::Switch { on: false, .. } => "switch it off",
             Asked::Revoke(_) => "revoke the code",
@@ -532,6 +569,7 @@ impl MachinesPage {
                 return Some(MachinesPageChoice::Ask(Asked::Refresh));
             }
             () if self.busy() => {}
+            () if key.matches("u") => return Some(MachinesPageChoice::Updates),
             () if key.matches("e")
                 && let Some(member) = self.provider_host() =>
             {
@@ -587,13 +625,12 @@ impl MachinesPage {
                     _ => {}
                 },
                 Some(Row::Switch(switch)) => return self.turn(switch),
+                Some(Row::Open(Destination::Add)) => {
+                    self.show_devices();
+                    return Some(MachinesPageChoice::Ask(Asked::Devices));
+                }
                 Some(Row::Open(destination)) => {
                     self.opened = Some(destination);
-                    if self.opened == Some(Destination::Add) {
-                        self.tailnet = None;
-                        self.cursor = None;
-                        return Some(MachinesPageChoice::Ask(Asked::Devices));
-                    }
                     self.cursor = self.rows_in_order().into_iter().next();
                 }
                 Some(Row::ByCode) => self.asking = Some((MachinesPrompt::Address, String::new())),
@@ -893,10 +930,10 @@ impl MachinesPage {
     fn asked(&self, app: &App) -> Option<String> {
         let (asking, typed) = self.asking.as_ref()?;
         let question = match asking {
-            MachinesPrompt::Address => "Address or pairing link: ".to_owned(),
+            MachinesPrompt::Address => "Pairing link or address (IP:port): ".to_owned(),
             MachinesPrompt::Code(address) => format!("Pairing code from {address}: "),
-            MachinesPrompt::Name(address, _) => format!("Name to know {address} by: "),
-            MachinesPrompt::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
+            MachinesPrompt::Name(address, _) => format!("Name for the machine at {address}: "),
+            MachinesPrompt::Allowed => "Name for the machine joining with this code: ".to_owned(),
             MachinesPrompt::CreateGroup => {
                 let question = "Create a group with this machine as its hub? It will manage membership, shared settings and projects.";
                 return Some(question.into());
@@ -997,9 +1034,7 @@ impl MachinesPage {
             (None, _, _) => lines.said("Asking the daemon which machines are in this machine's group.", 0),
             (_, Some(on), _) => self.choice_lines(&mut lines, on),
             (Some(group), None, Some(Destination::Here)) => self.local_lines(&mut lines, group),
-            (Some(group), None, Some(Destination::Add)) => {
-                self.device_lines(&mut lines, group.members.is_empty() && !group.is_hub)
-            }
+            (Some(group), None, Some(Destination::Add)) => self.device_lines(&mut lines, group),
             (Some(group), None, _) => match self.shown_member() {
                 Some(member) => self.view_lines(&mut lines, member, &down),
                 None => self.list_lines(&mut lines, group),
@@ -1025,16 +1060,17 @@ impl MachinesPage {
     }
 
     fn list_lines(&self, lines: &mut Lines, group: &MachinesListed) {
-        if !group.hub.is_empty() {
+        if joining(group) {
+            lines.said("This machine hasn’t joined a group yet.", 0);
+        } else if !group.hub.is_empty() {
             lines.text(&format!("Hub · {}", one_line(lines.app, &group.hub)));
         }
         let app = lines.app;
-        let local_kind =
-            self.reachable.as_ref().map(|here| match (here.needs_kind, group.members.is_empty() && !group.is_hub) {
-                (true, true) => "Local only",
-                (true, false) => "Choose a kind",
-                (false, _) => kind_title(here.kind),
-            });
+        let local_kind = self.reachable.as_ref().map(|here| match (here.needs_kind, joining(group)) {
+            (true, true) => "Local only",
+            (true, false) => "Choose a kind",
+            (false, _) => kind_title(here.kind),
+        });
         let kinds = group.members.iter().map(|member| kind_title(member.kind));
         let widest = kinds.chain(local_kind).map(str::len).max().unwrap_or_default();
         let room = lines.inside.saturating_sub(4);
@@ -1071,7 +1107,7 @@ impl MachinesPage {
             );
         }
         lines.text("");
-        let action = if group.members.is_empty() && !group.is_hub { "Join a group" } else { "+ Add machine" };
+        let action = if joining(group) { "Join a group" } else { "+ Add machine" };
         let row = Row::Open(Destination::Add);
         lines.add(Some(self.cursor.as_ref() == Some(&row)), &[(action.to_owned(), None)], None);
         lines.on(Mark::Row(row));
@@ -1103,7 +1139,7 @@ impl MachinesPage {
         match &self.reachable {
             Some(Reachability { needs_kind: true, .. }) => {
                 let mut parts = vec![(label, None)];
-                if members.is_empty() && !group.is_hub {
+                if joining(group) {
                     parts.extend([("Local only".to_owned(), None), ("Choose when pairing".to_owned(), muted)]);
                 } else {
                     parts.push(("Choose a kind".to_owned(), None));
@@ -1185,19 +1221,30 @@ impl MachinesPage {
         }
     }
 
-    fn device_lines(&self, lines: &mut Lines, joining: bool) {
+    fn device_lines(&self, lines: &mut Lines, group: &MachinesListed) {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
-        lines.text(if joining { "Join a group" } else { "Add machine" });
-        lines.said("Pick a machine that accepts connections.", 0);
+        lines.text(pairing_title(group));
+        if let Some(release) = &self.release {
+            let running = one_line(app, &release.running);
+            lines.said(&format!("This machine · Lithium {running} · {:?} updates", release.channel), 0);
+        }
         lines.text("");
+        if joining(group) {
+            lines.said("Choose the hub or a member that can reach it. If both machines are unpaired, the one you choose becomes the hub.", 0);
+        } else {
+            lines.said(
+                "Choose the new machine. If it isn’t listening yet, select Join a group on that machine instead.",
+                0,
+            );
+        }
         lines.text("Your Tailscale devices");
-        lines.said("Online means the device is on Tailscale. It may not be running Lithium.", 0);
         match &self.tailnet {
             None => lines.said("Asking Tailscale for this machine's devices.", 4),
-            Some(Err(reason)) => {
-                lines.said(&format!("{}: r asks again, and p pairs by code.", shown_reason(app, reason)), 4)
-            }
+            Some(Err(reason)) => lines.said_in(&shown_reason(app, reason), 4, lines.theme.warning),
             Some(Ok(available)) => {
+                if !available.is_empty() {
+                    lines.said("A device can be online without running Lithium.", 0);
+                }
                 let devices: Vec<_> = available
                     .iter()
                     .map(|device| {
@@ -1206,30 +1253,28 @@ impl MachinesPage {
                     })
                     .collect();
                 let width = devices.iter().map(|(_, name, _)| columns(app, name)).max().unwrap_or(0);
-                let address_width = devices.iter().map(|(_, _, addresses)| addresses.len()).max().unwrap_or(0);
                 for (device, name, addresses) in &devices {
                     let row = device.addresses.first().copied().map(Row::Device);
                     let online = match device.online {
                         true => ("online".to_owned(), Some(lines.theme.success)),
                         false => ("offline".to_owned(), Some(lines.theme.warning)),
                     };
-                    let parts = [(pad(app, name, width), None), (pad(app, addresses, address_width), muted), online];
-                    lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts, None);
+                    let parts = [(pad(app, name, width), None), (addresses.clone(), muted)];
+                    lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts, Some(online));
                     if let Some(row) = row {
                         lines.on(Mark::Row(row));
                     }
                 }
                 if devices.is_empty() {
-                    lines.said("No other devices to add.", 4);
+                    lines
+                        .said("No new devices found. Check the Tailscale account on both machines or pair by code.", 4);
                 }
             }
-        }
-        if self.tailnet.is_none() {
-            return;
         }
         lines.text("");
         lines.add(Some(self.cursor == Some(Row::ByCode)), &[("Pair by code".to_owned(), None)], None);
         lines.on(Mark::Row(Row::ByCode));
+        lines.said("On the other machine, press A in Settings > Environments.", 4);
     }
 
     fn choice_lines(&self, lines: &mut Lines, on: &Choosing) {
@@ -1497,6 +1542,14 @@ fn initial_row(group: &MachinesListed) -> Row {
     Row::Open(if group.members.is_empty() { Destination::Add } else { Destination::Here })
 }
 
+fn joining(group: &MachinesListed) -> bool {
+    group.members.is_empty() && !group.is_hub
+}
+
+pub fn pairing_title(group: &MachinesListed) -> &'static str {
+    if joining(group) { "Join a group" } else { "Add machine" }
+}
+
 const LOCAL_SUFFIX: &str = " (this machine)";
 
 fn local_label(app: &App, group: &MachinesListed, room: usize) -> String {
@@ -1582,10 +1635,16 @@ fn pad(app: &App, text: &str, width: usize) -> String {
 
 impl MachinesPage {
     /// What the screen does once the page has asked something.
-    pub fn chose(&mut self, chosen: Option<MachinesPageChoice>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn chose(&mut self, chosen: Option<MachinesPageChoice>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match chosen {
-            Some(MachinesPageChoice::Back) if self.from_setup => DialogOutcome::Close,
-            Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
+            Some(MachinesPageChoice::Back) if self.from_settings => DialogOutcome::Settings(None),
+            Some(MachinesPageChoice::Back) => DialogOutcome::Close,
+            Some(MachinesPageChoice::Updates) => {
+                around.close();
+                around.queue(Ask::Run(Command::Settings));
+                around.queue(Ask::OpenDialog(DialogOpen::Settings(Section::Updates)));
+                DialogOutcome::Took
+            }
             Some(MachinesPageChoice::Providers(name)) => {
                 if let Some(on) = around.daemons().machines().named(&name)
                     && around.up(on)
@@ -1610,10 +1669,26 @@ impl MachinesPage {
     }
 }
 
-/// It owns no command, and hears what it asked of the group.
 impl Feature for MachinesPage {
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        model.up(Machine::HERE) && !model.starting()
+    }
+
+    fn title(&self, _: &App, _: Command, _: &Model) -> &'static str {
+        self.group.as_ref().map_or("Pair a machine", pairing_title)
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        self.open(true, cx);
+    }
+
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
-        if matches!(self.startup, Some(Startup::Pending(pending, _)) if pending == ticket) {
+        if self.reading_release.take_if(|pending| *pending == ticket).is_some() {
+            self.release = match answer {
+                Answer::Response(Response::Machines(MachinesResponse::Release(status))) => Some(status),
+                _ => None,
+            };
+        } else if matches!(self.startup, Some(Startup::Pending(pending, _)) if pending == ticket) {
             let result = match answer {
                 Answer::Response(response) => answered(response),
                 Answer::Dropped => Err("No reply. Refresh to check startup at login.".into()),

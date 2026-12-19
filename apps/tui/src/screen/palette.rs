@@ -319,7 +319,7 @@ impl Screen {
                     Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
                     _ => None,
                 },
-                _ if entry.place == CommandPlace::Anywhere || command == Command::Usage => None,
+                _ if entry.place == CommandPlace::Anywhere || matches!(command, Command::Usage | Command::Pair) => None,
                 _ => Some(thread.clone()),
             };
             search::OfferedCommand {

@@ -87,7 +87,7 @@ versions_host_exclude = ["john-ezra/lithium"]
 Run `lithium`. On macOS, set your terminal to send Option as Alt.
 
 1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
-2. Press `Space` to select each provider you want on this machine, then `Enter` to enable your choices. Sign in through the provider’s CLI. Press `Esc` to skip this step.
+2. To [join an existing group](#connect-your-machines), press `J` in the provider picker, or `Enter` on an unpaired controller. For local agents, press `Space` to select providers and `Enter` to enable them. Sign in through each provider’s CLI. Press `Esc` to skip provider setup.
 3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
 
 After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
@@ -118,6 +118,8 @@ For a private project request, press `Tab` to check the files and machines invol
 `Ctrl+C` quits Lithium. In a live terminal it interrupts the foreground program. If you have unsent work in any thread, Lithium asks before discarding it. Use the arrows to select a choice, `Enter` to act or `Esc` to go back. Your agents keep working. Run `lithium` again and press `Alt+L` to return to a conversation.
 
 ## Connect your machines
+
+**Joining an existing group?** On the new machine, press `Alt+K`, search for **Join a group** and select the hub or another listening member on your Tailscale account. You can also [pair by code](docs/TECHNICAL.md#pairing-machines). If the group runs Dev, check the new machine’s version in **Settings > Updates**. A fresh install defaults to Stable. After switching to Dev, check for updates and install the offered build.
 
 For a new group, choose a machine that usually stays on as the **hub**. It shares the list of machines, projects and thread titles. If it goes offline, you can still open threads and delegate work on reachable machines.
 

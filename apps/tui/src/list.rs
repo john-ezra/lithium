@@ -933,6 +933,7 @@ impl Feature for List {
                 cx.queue(Ask::New { machine, folder, text: None });
             }
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
+            (Command::AddProject, _) if cx.model().controller_setup().is_some() => cx.queue(Ask::Run(Command::Pair)),
             (Command::AddProject, _) => self.ask_to_add(),
             (Command::Rename, Some(Spot::Project(key))) => {
                 let list = self.copy.read();

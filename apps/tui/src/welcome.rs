@@ -7,7 +7,6 @@ use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, key_named};
 use crate::keys_line::KeysLine;
-use crate::settings::SeparatePage;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Account, AccountChange};
@@ -29,7 +28,7 @@ pub struct Welcome {
     window: Window<usize>,
     room: Room,
     on: Machine,
-    first: bool,
+    actions: &'static [Action],
     next: bool,
     cursor: usize,
     chosen: BTreeSet<String>,
@@ -56,7 +55,7 @@ impl Welcome {
             room: room.clone(),
             window: Window::new(clicks),
             on: Machine::HERE,
-            first: false,
+            actions: &[],
             next: false,
             cursor: 0,
             chosen: BTreeSet::new(),
@@ -65,9 +64,13 @@ impl Welcome {
         }
     }
 
-    pub fn open(&mut self, on: Machine, first: bool) {
+    pub fn open(&mut self, on: Machine, first: bool, hosts_projects: bool) {
         self.on = on;
-        self.first = first;
+        self.actions = match (first, hosts_projects) {
+            (false, _) => &[],
+            (true, true) => &LOCAL_ACTIONS,
+            (true, false) => &[CONNECT],
+        };
         self.next = false;
         self.chosen.clear();
         self.saving.clear();
@@ -76,15 +79,19 @@ impl Welcome {
     }
 
     pub fn first_launch(&self) -> bool {
-        self.first
+        !self.actions.is_empty()
     }
 
     fn accounts(&self, around: &dyn DialogSurroundings) -> Vec<Account> {
         around.model().offered(self.on).into_iter().flat_map(|offer| offer.accounts).filter(Account::is_first).collect()
     }
 
+    fn can_join(&self) -> bool {
+        self.first_launch() && !self.next && self.chosen.is_empty()
+    }
+
     fn advance(&mut self) -> DialogOutcome {
-        if !self.first {
+        if !self.first_launch() {
             return DialogOutcome::Close;
         }
         self.next = true;
@@ -137,7 +144,26 @@ impl Welcome {
     }
 }
 
-const ACTIONS: [&str; 3] = ["Open a project", "Start a conversation", "Connect another machine"];
+struct Action {
+    title: &'static str,
+    help: &'static str,
+    command: Command,
+}
+
+const CONNECT: Action = Action {
+    title: "Connect another machine",
+    help: "Join a group using Tailscale or a one-time code.",
+    command: Command::Pair,
+};
+const LOCAL_ACTIONS: [Action; 3] = [
+    Action { title: "Open a project", help: "Choose a folder to work in.", command: Command::AddProject },
+    Action {
+        title: "Start a conversation",
+        help: "Start a thread without a project.",
+        command: Command::NewWithoutProject,
+    },
+    CONNECT,
+];
 
 impl Dialog for Welcome {
     fn view(&self) -> &View {
@@ -167,8 +193,7 @@ impl Dialog for Welcome {
             return DialogOutcome::Took;
         }
         self.error = None;
-        let accounts = self.accounts(around);
-        let count = if self.next { ACTIONS.len() } else { accounts.len() };
+        let count = if self.next { self.actions.len() } else { self.accounts(around).len() };
         if key.matches("up") {
             self.cursor = self.cursor.saturating_sub(1);
         } else if key.matches("down") {
@@ -179,13 +204,11 @@ impl Dialog for Welcome {
             if !self.next {
                 return self.apply(around);
             }
-            return match self.cursor {
-                0 => DialogOutcome::Run(Command::AddProject),
-                1 => DialogOutcome::Run(Command::NewWithoutProject),
-                _ => DialogOutcome::Apart(SeparatePage::Machines),
-            };
+            return DialogOutcome::Run(self.actions[self.cursor].command);
+        } else if self.can_join() && key.matches("j") {
+            return DialogOutcome::Run(Command::Pair);
         } else if !self.next && key.matches("space") {
-            if let Some(account) = accounts.get(self.cursor)
+            if let Some(account) = self.accounts(around).get(self.cursor)
                 && !account.enabled
                 && !self.chosen.remove(&account.provider)
                 && account.missing_programs.is_empty()
@@ -211,16 +234,11 @@ impl Dialog for Welcome {
         self.window.afresh();
         let mut hints = vec![Hint::own("↑↓", "move")];
         let (title, help) = if self.next {
-            for (at, action) in ACTIONS.iter().enumerate() {
-                self.row(app, at, action, "");
+            for (at, action) in self.actions.iter().enumerate() {
+                self.row(app, at, action.title, "");
             }
             hints.push(Hint::own("enter", "choose"));
-            let help = match self.cursor {
-                0 => "Choose a folder to work in.",
-                1 => "Start a thread without a project.",
-                _ => "Pair using Tailscale or a one-time code.",
-            };
-            ("Get started".to_owned(), help.to_owned())
+            ("Get started".to_owned(), self.actions[self.cursor].help.to_owned())
         } else {
             let title = around
                 .machine_named(app, self.on)
@@ -239,7 +257,10 @@ impl Dialog for Welcome {
                 self.row(app, at, &label, &detail);
             }
             hints.push(Hint::own("space", "toggle"));
-            hints.push(Hint::own("enter", if self.first { "continue" } else { "done" }));
+            hints.push(Hint::own("enter", if self.first_launch() { "continue" } else { "done" }));
+            if self.can_join() {
+                hints.push(Hint::own("j", "join a group"));
+            }
             let help = match accounts.get(self.cursor) {
                 _ if !around.up(self.on) => DROPPED.to_owned(),
                 None => "Waiting for providers…".into(),
@@ -271,7 +292,7 @@ impl Dialog for Welcome {
             (title, help)
         };
         if self.saving.is_empty() {
-            hints.push(Hint::own("esc", if self.first { "skip" } else { "cancel" }));
+            hints.push(Hint::own("esc", if self.first_launch() { "skip" } else { "cancel" }));
         } else {
             hints.clear();
         }

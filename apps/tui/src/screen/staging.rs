@@ -213,7 +213,7 @@ impl Screen {
                     .offered(Machine::HERE)
                     .is_some_and(|offer| !offer.accounts.is_empty() && !offer.accounts.iter().any(|a| a.enabled))
             {
-                self.providers(app, Machine::HERE, self.machines.hosts_projects(Machine::HERE));
+                self.providers(app, Machine::HERE, true);
             }
         }
         self.follow_avoided(app);

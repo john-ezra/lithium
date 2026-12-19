@@ -206,16 +206,15 @@ async fn call(
     hold: impl FnOnce(&PublicKey) -> Result<(), String>,
 ) -> Result<(TcpStream, snow::TransportState, PublicKey), String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
-    let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
+    let mut stream = super::pairing::connect(address).await?;
     let mut handshake = noise::tailnet_handshake(own, true).map_err(failed)?;
     stream.write_all(&[TAILNET_PAIRING]).await.map_err(failed)?;
     write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
     let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-            return Err(format!(
-                "the daemon at {address} took no pairing over Tailscale: it is set to be reached by code only, its \
-                 Tailscale does not place this machine as a device of its own user, or the daemon there is of a \
-                 Lithium that cannot pair so"
+            return Err(super::pairing::no_reply(
+                address,
+                "Check that both machines use the same Tailscale account and the other accepts pairing without a code.",
             ));
         }
         second => second.map_err(failed)?,

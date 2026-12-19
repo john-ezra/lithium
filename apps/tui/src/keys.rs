@@ -24,6 +24,7 @@ pub enum Command {
     Agents,
     PreviousAgents,
     Settings,
+    Pair,
     Updates,
     Changes,
     PullRequest,
@@ -380,6 +381,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::ThreadsColumn, Owner::Shell, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"])),
     first(entry(Command::DetailsColumn, Owner::Shell, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"])),
     in_list(first(entry(Command::Settings, Owner::Dialog(DialogKind::Settings), "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]))),
+    in_list(first(entry(Command::Pair, Owner::Dialog(DialogKind::Machines), "machines.pair", &[], CommandPlace::PageOrList, "pair", "Pair a machine", &["join a group", "add machine", "connect", "pairing code", "tailscale", "tailnet"]))),
     in_list(first(entry(Command::Updates, Owner::Dialog(DialogKind::Settings), "settings.updates", &["ctrl+alt+u"], CommandPlace::PageOrList, "updates", "Check for updates", &["update", "upgrade", "version", "release", "lithium"]))),
     entry(Command::Keys, Owner::Shell, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];

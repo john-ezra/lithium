@@ -804,13 +804,19 @@ impl Page {
             (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
+        let pair = self.unplaced(unsent) && model.controller_setup().is_some();
         // As T3 Code offers its project picker below the headline of a thread without one.
         let aside = match () {
+            () if pair => Some(Hint::own("enter", "connect via Tailscale or a code")),
             () if alone => facts.hint(Command::Project, "choose a project"),
             () if choosing => facts.hint(Command::NewWithoutProject, "start without a project"),
             () => None,
         };
-        let project_key = facts.key(Command::Project).and_then(|key| keys::key_named(&key));
+        let headline_key = if pair {
+            keys::key_named("enter")
+        } else {
+            facts.key(Command::Project).and_then(|key| keys::key_named(&key))
+        };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = self.find.is_open() && matches!(*self.shown, PageContents::Thread(_));
@@ -839,7 +845,7 @@ impl Page {
         let room = width.saturating_sub(margins);
         let (asks, chooses) = self.asks(app, model, facts, room);
         self.asks.set_text(asks);
-        let chooses = chooses.zip(project_key.map(Click::Key));
+        let chooses = chooses.zip(headline_key.map(Click::Key));
         self.asks_keys.show(vec![keys_line::Line::clickable(chooses.into_iter().collect())]);
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         // The box's sides, which the strip's words keep to as well.
@@ -1203,7 +1209,9 @@ impl Page {
             _ if model.alone() => "What should we work on?",
             _ if new.folder.is_empty() && facts.awaiting_projects => "",
             _ if new.folder.is_empty() => {
-                let asks = cut_end(app, "Add a project to start", room);
+                let label =
+                    model.controller_setup().map_or("Add a project to start", crate::machines_page::pairing_title);
+                let asks = cut_end(app, label, room);
                 let chooses = 0..columns(app, &asks);
                 return (vec![asks.into()], Some(chooses));
             }
@@ -1326,6 +1334,10 @@ impl Page {
 
     fn shown_key(&mut self, app: &App, key: &KeyEvent, around: &mut Around) -> feature::Keyed {
         let cx = around.by(Part::MessageBox);
+        if key.matches("enter") && self.unplaced(cx.model().unsent()) && cx.model().controller_setup().is_some() {
+            cx.queue(Ask::Run(Command::Pair));
+            return feature::Keyed::Took;
+        }
         let taken = || crate::slash::typed(&self.message_box.text(), &cx.model()).taken();
         if key.matches("enter") && self.editing().is_none() && taken() {
             self.message_box.send(SendMode::Steering, cx);
