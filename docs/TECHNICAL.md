@@ -505,7 +505,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
 | Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
-| Show usage and limits | `usage.show` | None | The page and the list |
+| Show usage and limits | `usage.show` | Alt+U | The page and the list |
 | Rename this thread | `thread.renameCurrent` | None | A thread's page |
 | Manage agent goal | `thread.goal` | None | The page |
 | Ask agent to compact context | `thread.compact` | None | An idle conversation |
@@ -540,7 +540,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Focus next pane | `workspace.focusNext` | Alt+O | The page, the panes beside it, and the list |
 | Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
 | Choose messages, steps, and images | `thread.calls` | Alt+V | The page, an agent's or side chat's pane, and the list |
-| Choose links | `thread.links` | Alt+U | The page, an agent's or side chat's pane, and the list |
+| Choose links | `thread.links` | Ctrl+Alt+F | The page, an agent's or side chat's pane, and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |

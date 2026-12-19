@@ -126,7 +126,7 @@ fn a_file_a_child_names_is_read_from_the_childs_folder_through_the_childs_thread
     app.press("enter");
     app.proxy().send(FromMachine { machine: mini, said: thread_given(far) }).unwrap();
     settled(&app);
-    app.press("alt+u");
+    app.press("ctrl+alt+f");
     app.press("enter");
     let beside = settled(&app);
     let link = |(row, line): (usize, &str)| Some((row, line.split_once("Summary")?.0.chars().count()));
