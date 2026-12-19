@@ -100,7 +100,7 @@ use opentui::prelude::*;
 use reopen::{Left, Replace, Wanted};
 use screen::StartPage;
 use std::cell::RefCell;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -135,12 +135,12 @@ fn main() -> ExitCode {
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
     log_panics_by_place_only("lithium");
     if let Err(unread) = refuse_unread_settings() {
-        eprintln!("{}", failure(&unread));
+        report(&failure(&unread));
         return ExitCode::FAILURE;
     }
     let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
     let Ok(args) = args else {
-        eprintln!("lithium: an argument is not UTF-8");
+        report("lithium: an argument is not UTF-8");
         return ExitCode::FAILURE;
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
@@ -165,13 +165,13 @@ fn invoke<T>(
     execute: impl FnOnce(T) -> ExitCode,
 ) -> ExitCode {
     if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-        println!("{help}");
+        say(help);
         return ExitCode::SUCCESS;
     }
     match parse(args) {
         Ok(command) => execute(command),
         Err(error) => {
-            eprintln!("{}\n\nRun '{name} --help' for usage.", failure(&error));
+            report(&format!("{}\n\nRun '{name} --help' for usage.", failure(&error)));
             ExitCode::FAILURE
         }
     }
@@ -185,9 +185,9 @@ fn open((on, request): (Option<String>, Request)) -> ExitCode {
     match run(on, request) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{}", failure(&error));
+            report(&failure(&error));
             if let Some(file) = resumed.filter(|file| file.exists()) {
-                eprintln!("{}", fit::printable_line(&reopen::kept_in(&file)));
+                report(&fit::printable_line(&reopen::kept_in(&file)));
             }
             ExitCode::FAILURE
         }
@@ -206,11 +206,11 @@ fn machine_command(future: impl Future<Output = Result<String, String>>) -> Exit
         .and_then(|runtime| runtime.block_on(future));
     match done {
         Ok(said) => {
-            println!("{said}");
+            say(&said);
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{}", failure(&error));
+            report(&failure(&error));
             ExitCode::FAILURE
         }
     }
@@ -220,18 +220,18 @@ fn thread((on, command): (Option<String>, thread_command::ThreadCommand)) -> Exi
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("{}", failure(&error));
+            report(&failure(&error));
             return ExitCode::FAILURE;
         }
     };
     let outcome = runtime.block_on(thread_command::run(command, &local_socket_path(), on.as_deref()));
     if let Some(printed) = outcome.printed {
-        println!("{printed}");
+        say(&printed);
     }
     match outcome.failed {
         None => ExitCode::SUCCESS,
         Some((code, why)) => {
-            eprintln!("{}", failure(&why));
+            report(&failure(&why));
             ExitCode::from(code)
         }
     }
@@ -246,7 +246,7 @@ fn update(yes: bool) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{}", failure(&error));
+            report(&failure(&error));
             ExitCode::FAILURE
         }
     }
@@ -255,6 +255,17 @@ fn update(yes: bool) -> ExitCode {
 /// An error may hold a path or an argument from outside, so it is made printable as text on the screen is.
 fn failure(error: &dyn std::fmt::Display) -> String {
     format!("lithium: {}", fit::printable_line(&error.to_string()))
+}
+
+/// What a command leaves in the shell it ran in. Nobody may be there to take it, as where the terminal closed under the
+/// interface or a pipe's reader left: `println!` panics on both, and this does not.
+fn say(line: &str) {
+    let _ = writeln!(io::stdout(), "{line}");
+}
+
+/// As [`say`], on stderr.
+fn report(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -365,7 +376,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     if let Some(file) = read
         && let Err(error) = std::fs::remove_file(&file)
     {
-        eprintln!("Cannot remove {}: {error}", file.display());
+        report(&format!("Cannot remove {}: {error}", file.display()));
     }
     // An upgrade can remove the folder of this interface before it is replaced.
     let running = std::env::current_exe().and_then(|program| program.canonicalize()).map_err(|error| error.to_string());
