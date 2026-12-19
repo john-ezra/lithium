@@ -36,6 +36,8 @@ pub enum Action {
     Disconnect,
 }
 
+pub(super) const STOP_SHARING: Action = Action::Group(machines::Edit::Stop);
+
 pub(super) struct FolderInput {
     pub(super) path: String,
     creating: bool,
@@ -273,7 +275,7 @@ impl AgentSettings {
         let Some(folder) = &status.source else {
             lines.push(Line::Heading(heading.into()));
             if library_machine {
-                lines.push(choice(Action::Group(machines::Edit::Stop), "Stop sharing", "Keep local files", false));
+                lines.push(choice(STOP_SHARING, "Stop sharing", "Keep local files", false));
                 return;
             }
             lines.push(choice(Action::Use, "Use an existing folder", "Keep files where they are", false));
@@ -316,7 +318,7 @@ impl AgentSettings {
                         .into_iter()
                         .map(Line::Said),
                 );
-                lines.push(choice(Action::Group(machines::Edit::Stop), "Stop sharing", "Keep files and links", false));
+                lines.push(choice(STOP_SHARING, "Stop sharing", "Keep files and links", false));
             }
             return;
         }
@@ -324,12 +326,7 @@ impl AgentSettings {
         if !enabled {
             lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
         } else if library_machine {
-            lines.push(choice(
-                Action::Group(machines::Edit::Stop),
-                "Stop sharing",
-                "Keep files or change folder",
-                false,
-            ));
+            lines.push(choice(STOP_SHARING, "Stop sharing", "Keep files or change folder", false));
         } else {
             lines.push(Line::Said("Receives updates from the group library. Local edits stay here.".into()));
         }

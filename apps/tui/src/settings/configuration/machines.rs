@@ -125,6 +125,26 @@ impl AgentSettings {
         matches!(&self.target, Target::Group(g) if matches!(g.page, Page::Status(_)))
     }
 
+    /// The library page can also open this question. Review the group's selection there too, so a change of
+    /// membership withdraws the question and a later edit cannot replace the selection under review.
+    pub(in crate::settings) fn review_stop(&mut self) {
+        if self.selected()
+            && let Some(group) = self.edit_group()
+        {
+            group.review_enabled();
+        }
+    }
+
+    pub(in crate::settings) fn stop_question(&self, app: &App, width: usize) -> Option<Vec<String>> {
+        let Target::Group(group) = &self.target else { return None };
+        let Page::Review(change) = &group.page else { return None };
+        let source = group.source(change.expected.source.as_ref())?;
+        let name = one_line(app, &source.target.name);
+        let mut lines = wrapped(app, &format!("Stop sharing skills from {name}?"), width);
+        lines.extend(wrapped(app, "Every machine keeps its files and links. Automatic updates stop.", width));
+        Some(lines)
+    }
+
     pub(in crate::settings) fn follow_group(&mut self, cx: &mut dyn Context) {
         if let Target::Group(group) = &mut self.target {
             let revision = cx.daemons().group_told().0;
@@ -165,21 +185,26 @@ impl AgentSettings {
         true
     }
 
-    pub(super) fn group_action(&mut self, edit: Edit, cx: &mut dyn Context) {
-        if matches!(edit, Edit::Review(_) | Edit::Stop) && self.selected() {
+    fn edit_group(&mut self) -> Option<&mut Group> {
+        if self.selected() {
             let machine = self.machine();
-            let Some(status) = self.status.take() else { return };
-            let Some(mut group) = self.previous.take() else { return };
+            let status = self.status.take()?;
+            let mut group = self.previous.take()?;
             if let Some(row) = group.rows.iter_mut().find(|r| r.target.machine == Some(machine)) {
                 row.status = Some(Box::new(status));
             }
             *self = Self { target: Target::Group(group), ..Self::default() };
         }
-        let Target::Group(group) = &mut self.target else { return };
+        let Target::Group(group) = &mut self.target else { return None };
+        self.error = None;
+        Some(group)
+    }
+
+    pub(super) fn group_action(&mut self, edit: Edit, cx: &mut dyn Context) {
+        let Some(group) = self.edit_group() else { return };
         if group.saving.is_some() {
             return;
         }
-        self.error = None;
         match edit {
             Edit::Back => group.page = Page::Overview,
             Edit::Folders => group.page = Page::Folders,
@@ -192,12 +217,7 @@ impl AgentSettings {
                     self.error = Some("Refresh to check the library and group membership.".into());
                 }
             }
-            Edit::Enabled => {
-                if let Some(expected) = group.plan() {
-                    group.page =
-                        Page::Review(DistributionChange { expected: expected.clone(), desired: expected.clone() });
-                }
-            }
+            Edit::Enabled => group.review_enabled(),
             Edit::Toggle(index) => {
                 if let Page::Review(change) = &mut group.page
                     && let Some(row) = group.rows.get(index)
@@ -205,22 +225,17 @@ impl AgentSettings {
                     row.target.toggle(change);
                 }
             }
-            Edit::Stop => {
-                if let Some(expected) = group.plan() {
-                    group.page = Page::Review(DistributionChange {
-                        expected: expected.clone(),
-                        desired: SkillDistribution::default(),
-                    });
+            Edit::Stop | Edit::Save => {
+                let Page::Review(change) = &mut group.page else { return };
+                if edit == Edit::Stop {
+                    change.desired = SkillDistribution::default();
                 }
-            }
-            Edit::Save => {
-                if let Page::Review(change) = &group.page
-                    && change.desired != change.expected
-                {
-                    let ticket = cx.daemons().configure_agents(None, Configure::Distribute(Box::new(change.clone())));
-                    cx.hear(ticket);
-                    group.saving = Some(ticket);
+                if change.desired == change.expected {
+                    return;
                 }
+                let ticket = cx.daemons().configure_agents(None, Configure::Distribute(Box::new(change.clone())));
+                cx.hear(ticket);
+                group.saving = Some(ticket);
             }
         }
     }
@@ -285,6 +300,12 @@ impl Group {
 
     fn plan(&self) -> Option<&SkillDistribution> {
         self.find(Machine::HERE)?.status.as_ref()?.report.as_ref()?.distribution.as_ref()
+    }
+
+    fn review_enabled(&mut self) {
+        if let Some(expected) = self.plan() {
+            self.page = Page::Review(DistributionChange { expected: expected.clone(), desired: expected.clone() });
+        }
     }
 
     fn review(&mut self, machine: Machine) -> bool {
@@ -463,18 +484,10 @@ impl Group {
                 width,
                 "Edit skills, instructions and docs on the library machine. Lithium sends current and future skills to enabled machines and adds missing links. Existing files stay in place.",
             );
-        } else {
-            lines.push(Line::Heading("Stop sharing skills?".into()));
-            say(app, lines, width, "Every machine keeps its current files and links. Automatic updates stop.");
         }
         lines.push(row(Edit::Back, "Cancel", "", false));
         if plan != &change.expected {
-            lines.push(row(
-                Edit::Save,
-                if plan.source.is_none() { "Stop sharing" } else { "Apply changes" },
-                "Save with hub",
-                false,
-            ));
+            lines.push(row(Edit::Save, "Apply changes", "Save with hub", false));
         } else {
             lines.push(row(Edit::Stop, "Stop sharing", "Keep local files", false));
         }

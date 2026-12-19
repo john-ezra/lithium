@@ -275,6 +275,17 @@ pub enum Act {
 }
 
 impl Act {
+    fn confirmation(self) -> Option<&'static str> {
+        match self {
+            Self::Remove(_) => Some("Remove"),
+            Self::MakeHome { .. } => Some("Prefer"),
+            Self::Manage(Manage::Install(_)) => Some("Install"),
+            Self::Configure(ConfigAction::Delete(_)) => Some("Delete"),
+            Self::Configure(configuration::STOP_SHARING) => Some("Stop sharing"),
+            _ => None,
+        }
+    }
+
     fn preference(self, group_defaults: bool, presets: &[String]) -> Option<PreferenceAction> {
         let (key, value) = match self {
             Act::FollowPreset(index) => {
@@ -697,25 +708,16 @@ impl Settings {
                         self.window.to_first();
                         None
                     }
-                    Mark::Act(
-                        act @ (Act::Remove(_)
-                        | Act::Configure(ConfigAction::Delete(_))
-                        | Act::MakeHome { .. }
-                        | Act::Manage(Manage::Install(_))),
-                    ) => {
+                    Mark::Act(act) if let Some(label) = act.confirmation() => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
                             Some(why) => self.tell(&why),
                             None => {
-                                if let Act::Manage(Manage::Install(only)) = act {
-                                    self.updates.select(only);
+                                match act {
+                                    Act::Manage(Manage::Install(only)) => self.updates.select(only),
+                                    Act::Configure(configuration::STOP_SHARING) => self.configuration.review_stop(),
+                                    _ => {}
                                 }
-                                let label = match act {
-                                    Act::Manage(_) => "Install",
-                                    Act::MakeHome { .. } => "Prefer",
-                                    Act::Configure(_) => "Delete",
-                                    _ => "Remove",
-                                };
                                 self.asking = Some(Asking { act, choice: Confirm::new("Cancel", label) });
                             }
                         }
@@ -777,20 +779,25 @@ impl Settings {
             Act::Manage(action) => self.updates.question(app, action, inside),
             Act::Remove(project) if list.has_listed(project.machine) => list.removal_asked(app, project, inside),
             Act::Configure(ConfigAction::Delete(item)) => self.configuration.deletion_question(app, item, inside),
+            Act::Configure(configuration::STOP_SHARING) => self.configuration.stop_question(app, inside),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside),
             _ => None,
         });
-        // A blank row sets the question apart from the rows above it.
-        let asked = asked.map(|asked| [String::new()].into_iter().chain(asked).collect::<Vec<_>>());
         if asking.is_some() && asked.is_none() {
             self.asking = None;
         }
+        let standalone = asked.is_some() && matches!(asking, Some(Act::Configure(configuration::STOP_SHARING)));
         let warning = match self.page {
             Some(Section::Configuration) => self.said.as_ref().or(self.configuration.error.as_ref()),
             _ => self.said.as_ref(),
         };
-        let notice = match &asked {
-            Some(asked) => Some((asked.clone(), theme.foreground)),
+        let notice = match asked {
+            Some(mut rows) => {
+                if !standalone {
+                    rows.insert(0, String::new());
+                }
+                Some((rows, theme.foreground))
+            }
             None => warning.map(|said| (wrapped(app, said, inside), theme.warning)),
         };
         let notice_rows = notice.as_ref().map_or(0, |(rows, _)| rows.len());
@@ -803,7 +810,7 @@ impl Settings {
         if homing.is_none_or(|held| held.homes.is_empty()) {
             self.homing = None;
         }
-        let lines = self.lines(app, held, inside);
+        let lines = if standalone { Vec::new() } else { self.lines(app, held, inside) };
         self.refused = held
             .projects
             .iter()
