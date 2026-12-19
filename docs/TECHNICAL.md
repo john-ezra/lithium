@@ -93,7 +93,11 @@ Each line of the mise settings in the README's steps answers to something:
 
 Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
-**Check for updates** checks each machine on its own channel. Machines with unknown availability check in the background. Offline machines are skipped, though not one whose daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
+**Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface on this machine. The choice stays on this machine. Reopening after an update skips the check.
+
+When updates are available, click the notice or press `Ctrl+Alt+U` to review the results. Checking never downloads a release or restarts a service.
+
+Both the startup check and **Check for updates** ask each machine to check its own channel on GitHub. GitHub receives requests for public release metadata and, when needed, a comparison of two version tags. Machines with unknown availability check in the background. Offline machines are skipped unless their daemon answers on another protocol. Choose **Retry** to reach one directly, even if its thread connection is down. **Check** on a machine asks just that one.
 
 Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Select **Install** and press Enter. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
 
@@ -244,7 +248,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     machines/            this machine's key, group membership, shared preferences, projects, favorites and catalogue
     keybindings.json     your own keys, if you set any
     tool-calls           how much of the agent's work to show in chat
-    interface.json       the update channel, display choices, pane layouts, last open thread per project and project last used
+    interface.json       the update channel, startup check setting, display choices, pane layouts, last open thread per project and project last used
     left-<id>.json       what an interface replaced by an update had yet to send, until the next one reads it
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use

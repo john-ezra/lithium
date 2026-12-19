@@ -204,6 +204,7 @@ pub struct Page {
     session_room: Cell<bool>,
     refusal: Text,
     refusal_row: View,
+    updates: Text,
     asks: Text,
     /// A click on the project the page names chooses another.
     asks_keys: keys_line::NamedKeys,
@@ -248,6 +249,7 @@ pub struct PageFacts {
     pub down: Option<Disconnected>,
     /// What the projects list says of each machine it could not list.
     pub not_listed: Vec<String>,
+    pub updates: usize,
     /// Whether the details column says all the session row would.
     pub detailed: bool,
 }
@@ -481,7 +483,9 @@ impl Page {
         session.visible(false);
         // Broken into rows by hand before it is shown.
         let refusal = Text::new(app, "").wrap(WrapMode::None);
-        let refusal_row = margins(View::new(app)).child(&refusal).visible(false);
+        let updates = Text::new(app, "").wrap(WrapMode::None).visible(false);
+        clicks.on(&updates, Click::Command(Command::Updates));
+        let refusal_row = margins(View::new(app).column()).child(&refusal).child(&updates).visible(false);
         // Alt+Enter is unbound so that it does nothing where neither the queue nor background sends work, rather than
         // OpenTUI's default of submitting.
         let message = Textarea::new(app)
@@ -584,6 +588,7 @@ impl Page {
             session_room: Cell::new(false),
             refusal,
             refusal_row,
+            updates,
             asks,
             asks_keys,
             aside,
@@ -1126,7 +1131,7 @@ impl Page {
             request: conversation
                 .filter(|_| menu == 0)
                 .and_then(|conversation| conversation.borrow_mut().wants(app, facts.hint(Command::Review, "review"))),
-            refusal: rows(about.len()),
+            refusal: rows(about.len() + usize::from(facts.updates > 0)),
             notice,
             goal,
             cue: cue && !conversation.is_some_and(|shown| shown.borrow().reviewing_approval()),
@@ -1143,7 +1148,19 @@ impl Page {
         self.session_room.set(has_room_for_session(given));
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
-        self.refusal.set_text(about_shown(app, about, room, usize::from(given.refusal)));
+        let show_updates = usize::from(given.refusal) > about.len();
+        self.refusal.visible(!about.is_empty()).set_text(about_shown(app, about, room, usize::from(given.refusal)));
+        self.updates.visible(show_updates);
+        if show_updates {
+            let key = facts.key(Command::Updates).unwrap_or_else(|| "Settings > Updates".into());
+            let notice = match facts.updates {
+                1 => format!("Update available for 1 machine · {key}"),
+                n => format!("Updates available for {n} machines · {key}"),
+            };
+            let notice =
+                if columns(app, &notice) <= room { notice } else { format!("Updates ({}) · {key}", facts.updates) };
+            self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
+        }
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
         let unplaced = self.unplaced(unsent);
         let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;

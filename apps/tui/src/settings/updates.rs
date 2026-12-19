@@ -23,11 +23,26 @@ pub enum Manage {
 pub struct Updates {
     listing: Option<Ticket>,
     group_check: bool,
+    startup: Startup,
     /// The telling of the group the rows follow, and the machines then [`apart`].
     listed: (Revision, Vec<String>),
     rows: Vec<Row>,
     error: Option<String>,
     local_last: bool,
+}
+
+#[derive(Default, PartialEq)]
+enum Startup {
+    #[default]
+    Waiting,
+    Checking,
+    Done,
+}
+
+#[derive(PartialEq)]
+enum CheckAfter {
+    Status,
+    ProtocolMismatch,
 }
 
 enum Outcome {
@@ -46,7 +61,7 @@ impl Outcome {
 struct Row {
     machine: Option<String>,
     pending: Option<(Ticket, ReleaseAction)>,
-    check_after: bool,
+    check_after: Option<CheckAfter>,
     selected: bool,
     result: Option<Outcome>,
     availability: Result<Availability, &'static str>,
@@ -58,7 +73,7 @@ impl Row {
         let mut row = Row {
             machine: member.map(|m| m.name.clone()),
             pending: None,
-            check_after: false,
+            check_after: None,
             selected: false,
             result: None,
             availability: member.map_or(Ok(Availability::Online), |member| reached(member, &apart(cx.daemons()))),
@@ -81,26 +96,26 @@ impl Row {
         if was == now || matches!(self.pending, Some((_, ReleaseAction::Install { .. }))) {
             return;
         }
-        if !self.can_ask() {
+        if !self.can_ask() || (now == Ok(Availability::Unknown) && self.ready()) {
             if let Some((ticket, _)) = self.pending.take() {
                 cx.stop_hearing(ticket);
             }
             self.status = None;
-            self.check_after = false;
-            return;
+            self.selected = false;
+            self.check_after = None;
         }
-        if now == Ok(Availability::Unknown) && self.ready() {
-            self.status = None;
-        }
-        if self.status.is_none() && self.pending.is_none() {
+        if self.can_ask() && self.status.is_none() && self.pending.is_none() {
             self.send(ReleaseAction::Status, cx);
         }
     }
 
     fn check(&mut self, cx: &mut dyn Context) {
         match self.pending {
-            Some((_, ReleaseAction::Status | ReleaseAction::Choose(_))) => self.check_after = true,
+            Some((_, ReleaseAction::Status | ReleaseAction::Choose(_))) => self.check_after = Some(CheckAfter::Status),
             None if self.status.is_some() => self.send(ReleaseAction::Check, cx),
+            None if self.availability == Ok(Availability::Offline) => {
+                self.check_after = Some(CheckAfter::ProtocolMismatch)
+            }
             _ => {}
         }
     }
@@ -146,6 +161,30 @@ impl Updates {
         self.listing.is_some() || self.rows.iter().any(|row| row.pending.is_some())
     }
 
+    pub fn check_on_startup(&mut self, cx: &mut dyn Context) {
+        if self.startup != Startup::Waiting {
+            return;
+        }
+        self.startup = Startup::Checking;
+        if self.rows.is_empty() {
+            self.refresh(cx);
+        }
+        self.check_group(cx);
+    }
+
+    pub fn unseen(&self) -> usize {
+        if self.startup == Startup::Checking { self.rows.iter().filter(|row| row.ready()).count() } else { 0 }
+    }
+
+    pub(super) fn review(&mut self) -> Option<Manage> {
+        let reviewing = self.unseen() > 0;
+        if self.startup == Startup::Checking {
+            // Include machines paired since startup when the user first opens Updates.
+            self.listed = Default::default();
+        }
+        reviewing.then_some(Manage::Install((self.rows.len() == 1).then_some(0)))
+    }
+
     pub(super) fn refresh_on_entry(&self) -> bool {
         !self.busy() && !self.rows.iter().any(|row| row.result.is_some() || row.ready())
     }
@@ -154,9 +193,16 @@ impl Updates {
         if self.busy() {
             return;
         }
+        self.startup = Startup::Done;
         self.refresh(cx);
+        self.check_group(cx);
+    }
+
+    fn check_group(&mut self, cx: &mut dyn Context) {
         self.group_check = true;
-        self.rows[0].check(cx);
+        for row in &mut self.rows {
+            row.check(cx);
+        }
     }
 
     fn refresh(&mut self, cx: &mut dyn Context) {
@@ -178,18 +224,39 @@ impl Updates {
         failed.collect()
     }
 
-    pub(super) fn follow_group(&mut self, cx: &mut dyn Context) {
+    pub(super) fn follow_group(&mut self, cx: &mut dyn Context, showing: bool) {
+        if showing && self.unseen() > 0 {
+            self.startup = Startup::Done;
+        }
+        if self.listing.is_some() || (!showing && self.startup != Startup::Checking) {
+            return;
+        }
         let told = (cx.daemons().group_told().0, apart(cx.daemons()));
-        if self.listed == told || self.listing.is_some() {
+        if self.listed == told {
             return;
         }
         self.listed = told;
+        let Some(group) = cx.daemons().machines_listed() else { return };
+        let members = group.members.clone();
         for row in &mut self.rows {
             let Some(name) = &row.machine else { continue };
-            let Some(group) = cx.daemons().machines_listed() else { return };
-            let member = group.members.iter().find(|member| &member.name == name);
+            let member = members.iter().find(|member| &member.name == name);
             let now = member.map_or(Err("No longer in this group"), |member| reached(member, &self.listed.1));
-            row.observe(now, cx);
+            // A protocol mismatch can be the first evidence that a skipped machine is reachable.
+            let missed = row.check_after == Some(CheckAfter::ProtocolMismatch) && self.listed.1.contains(name);
+            if showing || missed || row.can_ask() {
+                row.observe(now, cx);
+            }
+            if missed {
+                row.check(cx);
+            }
+        }
+        if showing {
+            for member in &members {
+                if !self.rows.iter().any(|row| row.machine.as_ref() == Some(&member.name)) {
+                    self.rows.push(Row::ask(Some(member), cx));
+                }
+            }
         }
     }
 
@@ -256,6 +323,10 @@ impl Updates {
         if self.installing() {
             return;
         }
+        // Reading versions on entry leaves a scheduled check alone. A manual action takes over.
+        if action != Manage::Refresh {
+            self.startup = Startup::Done;
+        }
         match action {
             Manage::Machine(i) => {
                 let Some(row) = self.rows.get_mut(i) else { return };
@@ -266,7 +337,7 @@ impl Updates {
                             Channel::Dev => Channel::Stable,
                         }),
                         None if row.availability.is_ok() => {
-                            row.check_after = self.group_check;
+                            row.check_after = self.group_check.then_some(CheckAfter::Status);
                             ReleaseAction::Status
                         }
                         None => return,
@@ -280,12 +351,7 @@ impl Updates {
                     row.check(cx);
                 }
             }
-            Manage::Check(None) => {
-                self.group_check = true;
-                for row in &mut self.rows {
-                    row.check(cx);
-                }
-            }
+            Manage::Check(None) => self.check_group(cx),
             Manage::Install(_) => {
                 for row in self.rows.iter_mut().filter(|row| row.selected) {
                     if row.machine.is_none() {
@@ -360,14 +426,21 @@ impl Updates {
                 });
             }
         }
-        if std::mem::take(&mut row.check_after) {
+        if row.check_after.take() == Some(CheckAfter::Status) {
             row.check(cx);
         }
         self.finish_remote_installs(cx);
         true
     }
 
-    pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize, confirming_all: bool) {
+    pub(super) fn lines(
+        &self,
+        app: &App,
+        lines: &mut Vec<Line>,
+        width: usize,
+        confirming_all: bool,
+        startup_checks: bool,
+    ) {
         let choice = |action, name: &str, said: String| Line::Choice {
             mark: Mark::Act(Act::Manage(action)),
             name: name.into(),
@@ -377,14 +450,15 @@ impl Updates {
         let busy = self.busy();
         let installing = self.installing();
         let group = self.rows.len() > 1;
-        let scope =
-            if self.rows.iter().any(|row| row.check_after || matches!(row.pending, Some((_, ReleaseAction::Check)))) {
-                "Checking…"
-            } else if group {
-                "Each machine’s own channel"
-            } else {
-                "On this machine"
-            };
+        let scope = if self.rows.iter().any(|row| {
+            row.check_after == Some(CheckAfter::Status) || matches!(row.pending, Some((_, ReleaseAction::Check)))
+        }) {
+            "Checking…"
+        } else if group {
+            "Each machine’s own channel"
+        } else {
+            "On this machine"
+        };
         if !installing {
             lines.push(choice(Manage::Check(None), "Check for updates", scope.into()));
         }
@@ -401,6 +475,15 @@ impl Updates {
             lines.push(Line::Said("Updating… Keep Lithium open until the restarts finish.".into()));
         } else if !busy {
             lines.push(choice(Manage::Refresh, "Refresh", "Read versions and channels".into()));
+        }
+        if !installing {
+            let state = if startup_checks { "On" } else { "Off" };
+            lines.push(Line::Choice {
+                mark: Mark::Act(Act::StartupChecks),
+                name: "Check group on startup".into(),
+                said: format!("{state} · Each machine asks GitHub"),
+                chosen: false,
+            });
         }
         if let Some(error) = &self.error {
             lines.push(Line::Said(one_line(app, error)));
@@ -453,7 +536,7 @@ impl Updates {
                     lines.push(Line::Heading(name));
                     if let Err(why) = row.availability {
                         lines.push(Line::Said(why.into()));
-                    } else if row.check_after {
+                    } else if row.check_after == Some(CheckAfter::Status) {
                         lines.push(Line::Said("Checking in background…".into()));
                     } else if row.pending.is_some() {
                         lines.push(Line::Said("Reading settings…".into()));
@@ -488,22 +571,16 @@ mod tests {
     use lithium_protocol::machines::{
         Channel, MachineKind, MachinesAnswer, MachinesRequest, Member, ReleaseAction, ReleaseStatus, UpdateOffer,
     };
+    use opentui::testing::TestApp;
 
-    #[test]
-    fn update_all_never_restarts_a_machine_that_answered_after_confirmation_opened() {
-        let (app, _) = screen_of_height(36);
-        let reply = |asked, answer| {
-            let (request, _) = machine_requests().into_iter().find(|(_, req)| *req == asked).unwrap();
-            app.proxy().send(MachinesReply { request, answer: Ok(answer) }).unwrap();
-            settled(&app);
-        };
-        let release = |machine, action, update| {
-            let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Stable, update };
-            reply(MachinesRequest::Release { machine, action }, MachinesAnswer::Release { status });
-        };
-        let offer =
-            |offer| Some(UpdateOffer { target: "1.1.0".into(), offer, turns: 1, terminals: 0, threads: vec![] });
-        let other = Member {
+    fn reply(app: &TestApp, asked: MachinesRequest, answer: MachinesAnswer) {
+        let (request, _) = machine_requests().into_iter().rfind(|(_, req)| *req == asked).unwrap();
+        app.proxy().send(MachinesReply { request, answer: Ok(answer) }).unwrap();
+        settled(app);
+    }
+
+    fn other() -> Member {
+        Member {
             name: "Other".into(),
             addresses: vec!["192.0.2.7:7300".parse().unwrap()],
             kind: MachineKind::Both,
@@ -511,11 +588,64 @@ mod tests {
             connected: false,
             other_links: None,
             last_connected: None,
+        }
+    }
+
+    #[test]
+    fn a_group_check_reaches_an_apparently_offline_machine_once_even_if_its_older_protocol_is_seen_twice() {
+        use crate::testing::{FromMachine, among, earlier, thread_page};
+        use lithium_client::link::{Disconnected, Outage};
+        use lithium_client::machine::Machine;
+        use lithium_protocol::{GroupUpdate, MachinesListed};
+
+        let (app, machines, _) = among(80, 36, thread_page(earlier()), &["Other"], |_| Machine::HERE);
+        let members = vec![Member { other_links: Some(vec![]), ..other() }];
+        app.proxy()
+            .send(GroupUpdate::Machines(MachinesListed { members: members.clone(), ..Default::default() }))
+            .unwrap();
+        settled(&app);
+        app.press("ctrl+alt+u");
+        settled(&app);
+        reply(&app, MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![] });
+        let disconnected = |outage| {
+            app.proxy()
+                .send(FromMachine {
+                    machine: machines.named("Other").unwrap(),
+                    said: Disconnected { reason: "Cannot open threads".into(), outage },
+                })
+                .unwrap();
+            settled(&app);
         };
+        let on_other = |action| MachinesRequest::Release { machine: Some("Other".into()), action };
+        let answer = |action| {
+            let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Stable, update: None };
+            reply(&app, on_other(action), MachinesAnswer::Release { status });
+        };
+        disconnected(Outage::Older);
+        answer(ReleaseAction::Status);
+        answer(ReleaseAction::Check);
+        disconnected(Outage::Retrying);
+        disconnected(Outage::Older);
+        answer(ReleaseAction::Status);
+
+        let checks = machine_requests().into_iter().filter(|(_, request)| *request == on_other(ReleaseAction::Check));
+        assert_eq!(checks.count(), 1);
+    }
+
+    #[test]
+    fn update_all_never_restarts_a_machine_that_answered_after_confirmation_opened() {
+        let (app, _) = screen_of_height(36);
+        let release = |machine, action, update| {
+            let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Stable, update };
+            reply(&app, MachinesRequest::Release { machine, action }, MachinesAnswer::Release { status });
+        };
+        let offer =
+            |offer| Some(UpdateOffer { target: "1.1.0".into(), offer, turns: 1, terminals: 0, threads: vec![] });
         in_settings(&app, &["Updates"]);
         reply(
+            &app,
             MachinesRequest::List,
-            MachinesAnswer::Machines { members: vec![other], dialed_at: vec![], codes: vec![] },
+            MachinesAnswer::Machines { members: vec![other()], dialed_at: vec![], codes: vec![] },
         );
         release(None, ReleaseAction::Status, None);
         release(Some("Other".into()), ReleaseAction::Status, None);

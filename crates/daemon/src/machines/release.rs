@@ -82,22 +82,31 @@ impl Machines {
         let state = self.directory.parent().expect("machines is inside userdata");
         let running = env!("CARGO_PKG_VERSION").to_owned();
         let mut status = ReleaseStatus { running, channel: Channel::Stable, update: None };
-        if matches!(action, ReleaseAction::Status) {
-            status.channel = read_channel(state)?;
-            return Ok(status);
-        }
-        let mut checked = self.updates.checked.try_lock().map_err(|_| "An update is already in progress")?;
+        let lock = || self.updates.checked.try_lock().map_err(|_| "An update is already in progress");
         match action {
-            ReleaseAction::Status => unreachable!(),
+            ReleaseAction::Status => status.channel = read_channel(state)?,
             ReleaseAction::Check => {
                 status.channel = read_channel(state)?;
-                *checked = self.updates.check(status.channel, &status.running)?;
-                status.update = checked.as_ref().map(|plan| plan.offer.clone());
+                // A background lookup in another window must not block a confirmation while GitHub answers.
+                let mut next = self.updates.check(status.channel, &status.running)?;
+                let mut checked = lock()?;
+                if read_channel(state)? != status.channel {
+                    return Err("The channel changed. Check again.".into());
+                }
+                if let Some(plan) = &mut next {
+                    if let Some(previous) = checked.as_ref()
+                        && previous.still_applies_to(plan)
+                    {
+                        plan.offer.offer = previous.offer.offer;
+                    }
+                    status.update = Some(plan.offer.clone());
+                }
+                *checked = next;
             }
             ReleaseAction::Install { offer, target } => {
+                let mut checked = lock()?;
                 let plan = checked
-                    .take()
-                    .filter(|p| p.offer.offer == offer && p.offer.target == target)
+                    .take_if(|p| p.offer.offer == offer && p.offer.target == target)
                     .ok_or("The update changed. Check again.")?;
                 status.channel = read_channel(state)?;
                 if status.channel != plan.channel || plan.installer.version()? != plan.installed {
@@ -106,6 +115,7 @@ impl Machines {
                 self.updates.install(plan, state)?;
             }
             ReleaseAction::Choose(channel) => {
+                let mut checked = lock()?;
                 edit_interface(state, |settings: &mut Settings| settings.update_channel = channel)
                     .map_err(|_| "Cannot save update channel")?;
                 *checked = None;
@@ -188,7 +198,16 @@ impl Updates {
         Ok(Some(Plan { offer, channel, installer, installed, launcher, work }))
     }
 
+    fn check_work(&self, plan: &Plan) -> Result<(), String> {
+        if self.work()?.iter().any(|(work, _)| !plan.covers(work)) {
+            return Err("New work started. Check again to confirm the restart.".into());
+        }
+        Ok(())
+    }
+
     fn install(&self, plan: Plan, state: &Path) -> Result<(), String> {
+        // The offer can date from startup, and work can also start while the installer runs.
+        self.check_work(&plan)?;
         let target = &plan.offer.target;
         if plan.installed != *target {
             let version = lithium_update::Version::parse(target).map_err(|_| "Unknown target version")?;
@@ -208,15 +227,24 @@ impl Updates {
         {
             return Err("The service does not follow the new version. Check the install path or pin.".into());
         }
-        if self.work()?.iter().any(|(work, _)| {
-            !plan.work.iter().any(|before| {
-                before.thread == work.thread
-                    && (work.turn.is_none() || work.turn == before.turn)
-                    && (work.terminals == 0 || work.starts == before.starts)
-            })
-        }) {
-            return Err("New work started. Check again to confirm the restart.".into());
-        }
-        Ok(())
+        self.check_work(&plan)
+    }
+}
+
+impl Plan {
+    // An earlier confirmation can cover less work now, but never more or a different release.
+    fn still_applies_to(&self, next: &Self) -> bool {
+        self.channel == next.channel
+            && self.installed == next.installed
+            && self.offer.target == next.offer.target
+            && next.work.iter().all(|work| self.covers(work))
+    }
+
+    fn covers(&self, work: &Work) -> bool {
+        self.work.iter().any(|before| {
+            before.thread == work.thread
+                && (work.turn.is_none() || work.turn == before.turn)
+                && (work.terminals == 0 || work.starts == before.starts)
+        })
     }
 }

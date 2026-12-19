@@ -133,7 +133,9 @@ impl Section {
                 "empty",
                 "sidebar",
             ],
-            Section::Updates => &["check for updates", "update channel", "stable", "dev", "version"],
+            Section::Updates => {
+                &["check for updates", "check group on startup", "update channel", "stable", "dev", "version"]
+            }
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Configuration => &[
                 "agent configuration",
@@ -250,6 +252,7 @@ pub enum Act {
     FollowPreset(Option<usize>),
     ResetPreference(Preference),
     LoadedSkills(bool),
+    StartupChecks,
     Manage(Manage),
     Configure(ConfigAction),
     Readable(bool),
@@ -327,7 +330,7 @@ impl Act {
             Act::ResetPreference(_) => "reset",
             Act::Environment(_) => "open",
             Act::Connect(_) => "connect",
-            Act::Provider(..) => "toggle",
+            Act::Provider(..) | Act::StartupChecks => "toggle",
             Act::RefreshProviders(_) => "refresh",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
@@ -357,6 +360,7 @@ pub struct SettingsValues {
     pub preferences: Option<Box<Profile>>,
     pub presets: Vec<String>,
     pub loaded_skills: bool,
+    pub startup_checks: bool,
     pub readable: bool,
     pub every_project: bool,
     pub providers: Vec<ProviderHost>,
@@ -574,8 +578,13 @@ impl Settings {
         if section == Section::Configuration {
             return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
-        (section == Section::Updates && self.updates.refresh_on_entry())
-            .then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
+        if section == Section::Updates {
+            self.cursor = self.updates.review().map(Act::Manage);
+            if self.updates.refresh_on_entry() {
+                return Some(SettingsChoice::Act(Act::Manage(Manage::Refresh)));
+            }
+        }
+        None
     }
 
     pub fn choose(&mut self, act: Act) {
@@ -1075,7 +1084,7 @@ impl Settings {
             Section::Updates => {
                 let confirming_all =
                     matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
-                self.updates.lines(app, &mut lines, inside, confirming_all);
+                self.updates.lines(app, &mut lines, inside, confirming_all, held.startup_checks);
             }
             Section::Providers => {
                 for host in &held.providers {
@@ -1424,12 +1433,12 @@ impl Feature for Settings {
         {
             self.tell("Connection lost. Reopen this checkout after reconnecting.");
         }
+        let showing_updates = cx.model().has_keys() && self.page == Some(Section::Updates);
+        self.updates.follow_group(cx, showing_updates);
         if !cx.model().has_keys() {
             return false;
         }
-        if self.page == Some(Section::Updates) {
-            self.updates.follow_group(cx);
-        } else if self.page == Some(Section::Configuration) {
+        if self.page == Some(Section::Configuration) {
             self.configuration.follow_group(cx);
             cx.daemons().connect(self.configuration.machine());
         }
@@ -1483,10 +1492,13 @@ impl Feature for Settings {
                 cx.cover(DialogKind::Settings);
             }
             (Command::Updates, _) => {
+                let reviewing = self.updates.unseen() > 0;
                 self.open(Section::Updates, listed.is_some());
                 self.enter(Section::Updates);
                 cx.cover(DialogKind::Settings);
-                self.updates.look(cx);
+                if !reviewing {
+                    self.updates.look(cx);
+                }
             }
             _ => {}
         }

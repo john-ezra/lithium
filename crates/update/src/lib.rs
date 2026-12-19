@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 #[derive(Deserialize)]
 struct Release {
@@ -28,9 +28,9 @@ impl Release {
 
 fn github<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
     let url = format!("https://api.github.com/repos/john-ezra/lithium/{path}");
+    // A release check must not pick up extra requests or credentials from a user's curl configuration.
     let response = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", &url])
-        .stderr(Stdio::inherit())
+        .args(["-q", "-fsSL", "--max-time", "30", &url])
         .output()
         .map_err(|error| format!("cannot ask GitHub for releases: {error}"))?;
     if !response.status.success() {

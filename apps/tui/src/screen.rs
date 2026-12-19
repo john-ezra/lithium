@@ -239,6 +239,17 @@ pub fn build(
     screen.borrow_mut().reveal(app);
     if let Some(left) = left {
         screen.borrow_mut().take_up(app, left);
+    } else if screen.borrow().interface.checks_updates_on_startup() {
+        let screen = Rc::downgrade(&screen);
+        app.set_timeout(STARTUP_CHECK_AFTER, move |cx| {
+            let Some(screen) = screen.upgrade() else { return };
+            let mut screen = screen.borrow_mut();
+            if screen.interface.refresh_startup_checks() {
+                screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
+                    dialogs.settings.updates.check_on_startup(around);
+                });
+            }
+        });
     }
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
@@ -611,6 +622,7 @@ fn column_said(column: Column, shows: bool) -> String {
 /// As tmux's resize-pane keys with alt move an edge.
 const RESIZE_STEP: u16 = 5;
 
+const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 const AGES_EVERY: Duration = Duration::from_secs(30);
 
 const COUNTS_EVERY: Duration = Duration::from_secs(1);
@@ -1910,6 +1922,7 @@ impl Screen {
             }),
             down: self.daemons.down(self.on),
             not_listed: self.list.not_listed(app),
+            updates: self.dialogs.borrow().settings.updates.unseen(),
             detailed,
         }
     }

@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn startup_checks_require_opt_in_even_on_existing_installations() {
+    use lithium_client::link::MachinesReply;
+    use lithium_protocol::machines::{Channel, MachinesAnswer, MachinesRequest, ReleaseAction, ReleaseStatus};
+
+    let state = TestDirectory::new("startup-checks");
+    std::fs::write(state.0.join("interface.json"), r#"{"update_channel":"dev"}"#).unwrap();
+    let checks = || {
+        next_interface(Interface::in_state(&state.0));
+        let (app, _) = screen();
+        app.advance(STARTUP_CHECK_AFTER);
+        let asked = |action| MachinesRequest::Release { machine: None, action };
+        if let Some((request, _)) = machine_requests().into_iter().find(|(_, q)| *q == asked(ReleaseAction::Status)) {
+            let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Dev, update: None };
+            app.proxy().send(MachinesReply { request, answer: Ok(MachinesAnswer::Release { status }) }).unwrap();
+            settled(&app);
+        }
+        machine_requests().iter().any(|(_, q)| *q == asked(ReleaseAction::Check))
+    };
+
+    let before = checks();
+    assert!(Interface::in_state(&state.0).toggle_startup_checks());
+    let enabled = checks();
+    assert!(Interface::in_state(&state.0).toggle_startup_checks());
+    assert_eq!([before, enabled, checks()], [false, true, false]);
+}
+
 /// Once the page has asked where the folder stands, as it does every so often.
 fn head_read(app: &TestApp, standing: GitStanding) {
     app.advance(HEADS_EVERY);
