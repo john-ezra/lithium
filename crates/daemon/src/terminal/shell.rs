@@ -17,8 +17,9 @@ const TERMINAL: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "
 /// Only what a program sets for itself, as its documentation or source says, belongs here: not what the user sets too,
 /// such as `TERMINFO`, `TERMINAL`, or `EMACS`, nor which daemon to reach, so that `lithium` run in the shell reaches
 /// the daemon that runs it. A `*` entry also drops the user's own variables of that prefix.
-const NOT_THIS_TERMINAL: [(&str, &[&str]); 26] = [
+const NOT_THIS_TERMINAL: [(&str, &[&str]); 27] = [
     ("shells, of the terminal's size", &["COLUMNS", "LINES"]),
+    ("terminals that support program resume", &["OSC7577_TOKEN"]),
     ("terminals that name themselves, as Apple's, iTerm2, WezTerm, Ghostty, and VS Code do", &["TERM_*"]),
     ("JetBrains' terminal", &["TERMINAL_*"]),
     ("X's terminals", &["WINDOWID"]),
@@ -138,6 +139,7 @@ mod tests {
             ("TMUX_PANE", "%1"),
             ("COLUMNS", "80"),
             ("LINES", "24"),
+            ("OSC7577_TOKEN", "outer-terminal"),
             ("TERM_PROGRAM", "tmux"),
             ("KITTY_LISTEN_ON", "unix:/tmp/kitty"),
             ("KITTY_SOME_LATER_NAME", "1"),

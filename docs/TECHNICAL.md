@@ -251,7 +251,9 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
   scratch/               the folders of threads started without a project
 ```
 
-A terminal's history file holds whatever its shell printed, passwords and secrets that scrolled past included, readable by you alone in `userdata/terminals/<id>/<n>`; it goes when you close the terminal or its shell exits, and with every other of its thread when the thread is archived or deleted.
+A terminal's history file holds its output, including any passwords or secrets printed on screen. Only you can read it in `userdata/terminals/<id>/<n>`. Lithium removes it when you close the terminal, its shell exits or you archive or delete the thread.
+
+Thread shells do not inherit the host terminal's program resume token (`OSC7577_TOKEN`). OSC 7577 reports can include private command arguments, so the daemon discards them before sending output to clients or saving it in history.
 
 Shells with OSC 133 integration can tell Lithium when a foreground command starts and ends. Programs that use OSC 7501 can report progress, an input request or a result. The daemon keeps these reports in memory so another client can see them after reconnecting. A silent terminal has unknown activity. A terminal request is a label from a program. Answer it in that terminal. Only the agent can request a Lithium approval.
 
