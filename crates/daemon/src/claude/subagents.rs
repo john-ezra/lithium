@@ -110,7 +110,7 @@ impl Natives {
                     }
                 }
             }
-            ("system", Some("task_started")) if heard.task_type.as_deref() != Some(SHELL_TASK) => self.started(heard),
+            ("system", Some("task_started")) if heard.starts_a_subagent() => self.started(heard),
             ("system", Some("task_progress")) => {
                 let native = heard.task_id.and_then(|task| self.started.get(&task));
                 if let (Some(native), Some(progress)) = (native.filter(|native| !native.ended), heard.description)
@@ -445,6 +445,9 @@ struct Line {
     tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     task_type: Option<String>,
+    /// A task that watches rather than works, which Claude Code does not count as working.
+    #[serde(default, deserialize_with = "lenient")]
+    ambient: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     description: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -458,6 +461,14 @@ struct Line {
     status: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     summary: Option<String>,
+}
+
+impl Line {
+    /// A task that only watches, as Claude Code's does for comments on a document Claude wrote, ends with the session
+    /// and not before, so a subagent made of it would hold its thread waiting on nothing.
+    fn starts_a_subagent(&self) -> bool {
+        self.ambient != Some(true) && self.task_type.as_deref() != Some(SHELL_TASK)
+    }
 }
 
 #[derive(Deserialize)]

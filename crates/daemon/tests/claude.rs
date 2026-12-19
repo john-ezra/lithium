@@ -3130,6 +3130,29 @@ async fn a_forked_skill_runs_as_a_subagent_that_ends_with_its_last_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_task_claude_code_calls_ambient_starts_no_subagent() {
+    let lines = vec![
+        json!({"type": "system", "subtype": "task_started", "task_id": "task-watch", "ambient": true,
+            "description": "live updates for artifact https://claude.ai/artifact/example"}),
+        // Started after it, so that its end comes only once any subagent made of the first would show.
+        json!({"type": "system", "subtype": "task_started", "task_id": "task-fork", "description": "/fork-probe",
+            "prompt": "go", "subagent_type": "general-purpose", "task_type": "local_agent"}),
+        json!({"type": "system", "subtype": "task_notification", "task_id": "task-fork", "status": "completed",
+            "summary": "/fork-probe", "output_file": ""}),
+    ];
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn_of(lines)]], Arc::default()));
+    let thread = converse_in_time(&path.0, &["/fork-probe go"]).await;
+
+    let mut client = Client::join(&path.0).await;
+    let mut parent = client.open(thread.id).await;
+    let ended = |thread: &Thread| thread.tasks.iter().any(|task| task.ended.is_some());
+    tokio::time::timeout(Duration::from_secs(5), client.follow_until(&mut parent, ended)).await.expect("none ended");
+    let titles: Vec<_> = parent.tasks.iter().map(|task| task.title.as_str()).collect();
+    assert_eq!(titles, ["/fork-probe"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_foreground_subagent_the_user_stops_ends_stopped_once_claude_code_says_so() {
     let stopped = json!({"type": "system", "subtype": "task_notification", "task_id": "task-a", "status": "stopped",
         "summary": "Count slowly", "tool_use_id": "toolu_a", "output_file": ""});
