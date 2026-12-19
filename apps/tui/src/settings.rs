@@ -81,7 +81,7 @@ impl Section {
             Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
-            Section::Configuration => "Agent configuration",
+            Section::Configuration => "Skills & Instructions",
             Section::Threads => "Threads",
             Section::ScheduledTasks => "Scheduled tasks",
             Section::Projects => "Projects",
@@ -96,7 +96,7 @@ impl Section {
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
             Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Every key",
-            Section::Configuration => "Shared instructions and skills",
+            Section::Configuration => "Library, distribution and status across machines",
             Section::Providers => "Providers by machine, launch options and text generation",
             Section::Threads => "Permissions, and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
@@ -135,7 +135,17 @@ impl Section {
             ],
             Section::Updates => &["check for updates", "update channel", "stable", "dev", "version"],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
-            Section::Configuration => &["import", "instructions", "skills", "AGENTS.md", "CLAUDE.md", "GEMINI.md"],
+            Section::Configuration => &[
+                "agent configuration",
+                "skill manager",
+                "import",
+                "sync",
+                "peer updates",
+                "harnesses",
+                "AGENTS.md",
+                "CLAUDE.md",
+                "GEMINI.md",
+            ],
             Section::Providers => &[
                 "refresh providers",
                 "usage",
@@ -609,7 +619,8 @@ impl Settings {
         if self.configuration.input.is_some() {
             return self.configuration.typed(key, back);
         }
-        if self.asking.is_none()
+        if self.page == Some(Section::Configuration)
+            && self.asking.is_none()
             && (back || key.matches("escape"))
             && let Some(action) = self
                 .configuration
@@ -617,8 +628,10 @@ impl Settings {
                 .or_else(|| self.configuration.native_back())
                 .or_else(|| self.configuration.conflict_back())
                 .or_else(|| self.configuration.peer_back())
+                .or_else(|| self.configuration.group_back())
         {
             self.cursor = Some(Act::Configure(action));
+            self.window.to_first();
             return None;
         }
         if self.page == Some(Section::Configuration)
@@ -629,6 +642,13 @@ impl Settings {
             self.cursor = Some(Act::Configure(ConfigAction::Select(self.configuration.machine())));
             self.window.to_first();
             return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
+        }
+        if self.page == Some(Section::Configuration)
+            && self.configuration.reading_status()
+            && (key.matches("up") || key.matches("down"))
+        {
+            self.window.scroll(if key.matches("up") { -1 } else { 1 });
+            return None;
         }
         if self.configuration.reading_preview() {
             if key.matches("up") || key.matches("down") {
@@ -706,6 +726,7 @@ impl Settings {
                             act,
                             Act::Configure(
                                 ConfigAction::Select(_)
+                                    | ConfigAction::Group(_)
                                     | ConfigAction::Preview(_)
                                     | ConfigAction::Native(_)
                                     | ConfigAction::Conflict(_)
@@ -812,7 +833,10 @@ impl Settings {
             // A page the search opened is opened at the setting found, which only the page says the value of.
             let found = self.page.and(self.at).and_then(|found| index::opens_at(found, &lines)).map(Mark::Act);
             let chosen = lines.iter().find_map(|line| match line {
-                Line::Choice { mark: mark @ Mark::Act(Act::Provider(..)), .. } => Some(*mark),
+                Line::Choice {
+                    mark: mark @ Mark::Act(Act::Provider(..) | Act::Configure(ConfigAction::Group(_))),
+                    ..
+                } => Some(*mark),
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
                 _ => None,
             });
@@ -1507,7 +1531,7 @@ impl Feature for Settings {
             }
             return;
         }
-        if self.configuration.heard(app, ticket, &answer) || self.updates.heard(ticket, &answer, cx) {
+        if self.configuration.heard(app, ticket, &answer, cx) || self.updates.heard(ticket, &answer, cx) {
             return;
         }
         let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {

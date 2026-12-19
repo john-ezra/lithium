@@ -4,10 +4,11 @@
 
 pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
 pub use lithium_protocol::configuration::{
-    AgentFolder, Configuration, Configure, Conflict, ConflictFile, ConflictKey, Harness, Import, ImportChange,
-    ImportChoice, ImportLibrary, ImportPlan, InstructionChange, InstructionPlan, LibraryItem, LibraryItemState,
-    NativeSkills, PeerPlan, PeerUpdates, PersonalSkill, PersonalSkills, Resolution, ResolutionChoice, Resolve,
-    SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
+    AgentFolder, Configuration, Configure, Conflict, ConflictFile, ConflictKey, DistributionChange, Harness, Import,
+    ImportChange, ImportChoice, ImportLibrary, ImportPlan, InstructionChange, InstructionPlan, LibraryItem,
+    LibraryItemState, LibraryReport, NativeSkills, ObservedHarness, PeerPlan, PeerUpdates, PersonalSkill,
+    PersonalSkills, Resolution, ResolutionChoice, Resolve, SkillAccess, SkillChange, SkillDifference,
+    SkillDistribution, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
 };
 pub use lithium_protocol::environment::{
     CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, SharedFiles,
@@ -24,7 +25,7 @@ pub use lithium_protocol::{
     DefaultModel, Defaults, Diff, Discussion, FileDiff, FileEntry, Folder, FolderListing, FoundMessage, FoundThread,
     GitAct, GitAction, GitStanding, GitStatus, Goal, GoalStatus, Head, Hint, HintField, Input, IssueLink,
     IssueListState, IssueRow, Item, ItemId, ItemKind, ItemState, LimitReading, Limits, LinearAnswer, LinearAsk,
-    LinearStatus, MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewSchedule,
+    LinearStatus, MarkedSpan, MemberId, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewSchedule,
     NotLoadedReason, OptionValue, Options, OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction,
     ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge,
     PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,

@@ -301,11 +301,23 @@ Omit the machine name to act here. `show` compares the requested settings with w
 
 ## Agent configuration
 
-By default, you manage your own files. Lithium uses whatever each harness discovers. To let Lithium manage links, open **Settings > Agent configuration** (Alt+,).
+Open **Settings > Skills & Instructions** (Alt+,). Until you turn on management, Lithium uses the files each provider already discovers. With no group, Settings opens your local library.
 
-If you have linked machines, choose the one you want to manage. Its name stays at the top of Settings. For example, select a headless machine, choose **Use an existing folder** and enter `~/Documents/Agent Config`. The selected machine resolves `~/` in its own home, checks its harnesses and applies changes there. Esc returns from the library to the machine list. With no linked machines, Settings opens the local library directly.
+### Share one library with the group
 
-Both machines need a version that supports remote agent configuration. The selected machine must accept connections from yours. If a connection drops while applying changes, reconnect and refresh to see what took effect. Lithium never repeats the change automatically. Selecting a machine does not turn on peer updates.
+1. Choose **Set skill directory** and select the machine that holds your library. Choose **Use an existing folder** and enter the library path or its `skills/` directory, for example `~/Documents/Agent Config/skills`. A controller or a machine set to Both can supply the library. A worker can receive it.
+2. Choose **Use for group**. If the machine already has a library, its shortcut on the first page takes you straight to this review.
+3. Check **Skills enabled** and choose **Apply changes**. Lithium suggests reachable machines with enabled providers. You can also turn on a machine that is offline. The hub remembers the selection and the machine catches up when it reconnects.
+
+Edit the original folder to share a change. Lithium distributes all current and future skill packages, the selected global instructions and supporting files in `docs/`. Each receiving machine uses its own selected library or sets up the default location. If that location already contains guidance, choose the folder explicitly on that machine. Local edits on receivers stay local. The hub stores machine identities for this choice. Each machine resolves its own paths and manages its own links.
+
+Lithium adds missing links for enabled providers, including providers you turn on later. It leaves existing files and working links alone. Choose a machine to see missing skills, manual links, conflicts and sync status by provider. **Open library** gives you imports, conflict review and recovery. Refresh checks the machines again. A running provider may need a new session to pick up changes.
+
+Use **Skills enabled** to change which machines receive updates. Turning skills off stops automatic updates and leaves files and links in place. **Change source** lets you choose a different machine. To change the folder on the same machine, stop sharing first, then choose the folder and review it again. If existing links still point to the old folder, review the conflicts to switch them.
+
+Update Lithium on participating machines before setup. A direct connection is needed to inspect a remote library. If a connection drops while applying changes, reconnect and refresh to see what took effect.
+
+### Choose a local library
 
 Settings requests details over the encrypted link as you open each view. These can include paths, skill names, file differences and, during conflict review, the first differing line. The editor opens only local files. For a remote library, select a skill to see its path on that machine.
 
@@ -315,7 +327,7 @@ Put each skill in `skills/<name>/` with its `SKILL.md`, scripts and supporting f
 
 ### Harness links
 
-Choose a harness. **All skills** includes future additions while the daemon runs and catches up at startup. **Selected skills** includes only the skills you pick. **Review changes** shows the proposed links for the global file and each skill together. Esc cancels. Choosing a folder or enabling a provider alone changes no harness files.
+When managing a library independently, choose a harness. **All skills** includes future additions while the daemon runs and catches up at startup. **Selected skills** includes only the skills you pick. **Review changes** shows the proposed links for the global file and each skill together. Esc cancels. Without group sharing, choosing a folder or enabling a provider alone changes no harness files.
 
 | Harness | Global file | One link per skill under |
 | --- | --- | --- |
@@ -333,7 +345,7 @@ To withdraw a link Lithium created, deselect the skill or the global file and ap
 
 ### Import personal skills
 
-Choose **Import personal skills** under Agent configuration. **Locations** lists the personal skill directories on the selected machine. Open a skill and choose **Compare copies** to see shared folders, identical copies and the files that differ between versions. Refresh checks again. You can inspect skills before choosing a library, even with the providers disabled.
+Choose **Import personal skills** in the machine’s library. **Locations** lists the personal skill directories on the selected machine. Open a skill and choose **Compare copies** to see shared folders, identical copies and the files that differ between versions. Refresh checks again. You can inspect skills before choosing a library, even with the providers disabled.
 
 Lithium looks in `~/.codex/skills` and `~/.claude/skills`, respecting absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. Codex and Antigravity share `~/.agents/skills`. Antigravity also uses `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` and personal registrations in `~/.gemini/config/skills.json`.
 
@@ -347,13 +359,13 @@ The review shows each original’s location in a hidden `.lithium-originals/` fo
 
 ### Peer updates
 
-On each participating machine, use the default library or choose another folder. Only the selected global file, supporting documents in `docs/` and included skill packages travel as library updates. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no library files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for the selected machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
+Group sharing sets up peer updates for you. The manual settings below apply when you manage libraries independently. Only the selected global file, supporting documents in `docs/` and included skill packages travel as library updates. Open **Peer updates** to review the folder and what will be shared. Pairing alone sends no library files. Choose **All skills** to include current and future skills, or **Selected skills** to start with none and choose each one. Refresh to see names from participating peers. Choose **Start peer updates** to approve the selection for the selected machine. To revise it later, choose **Apply changes**. The machine selection also limits new native links, even when a harness uses All skills. Narrowing the selection leaves existing files and links in place. To withdraw a managed link, review the selection for that harness separately.
 
-A controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
+With manual peer updates a controller or a machine set to Both can publish changes by default. Select **Local edits** to make it receive-only. Workers always receive and forward accepted updates without publishing their own changes. Lithium flags receive-only edits and keeps the working files. Switching to an editable kind allows publishing again unless you chose receive-only separately.
 
 You can use local files and keep editing on eligible machines while the hub is offline. Sharing resumes on contact with the hub. Participants send the hub their selections, available skill names and version information, even if it has no library. Members can see each other’s skill names, selections and status before choosing what to receive. If the hub also selected an item, it can pass the item on after the editor goes offline. Otherwise only machines that selected it exchange it directly, over encrypted links. Each machine uses its chosen filename for the same global instructions. Clear the instruction selection to leave that document out.
 
-Changing folders or choosing different instructions stops peer updates until you review the new setup. After moving the library on the same filesystem, select the new location and approve sharing again to continue its history. If the folder is replaced, transfers pause. Stop peer updates and review the new folder before starting again. Copies and moves to another filesystem start a separate history. You may need to resolve differences with other machines.
+With manual peer updates, changing folders or choosing different instructions stops sharing until you review the new setup. After moving the library on the same filesystem, select the new location and approve sharing again to continue its history. If the folder is replaced, transfers pause. Stop peer updates and review the new folder before starting again. Copies and moves to another filesystem start a separate history. You may need to resolve differences with other machines.
 
 Share only what belongs in the selected instructions, `docs/` and included skill directories. Each document or skill package can hold up to 16 MiB and 4,096 entries. Scripts retain execute permission. Packages include hidden files and relative links within the package. Hidden items in `docs/` stay local. Git history, external link targets and unrelated top-level files stay local. A private Git directory or an external link inside an installed skill can prevent replacing it.
 
@@ -373,7 +385,7 @@ When this volume treats two names as the same path, Lithium shows both names as 
 
 ### Removal and recovery
 
-To stop using one managed skill in a harness, deselect it for that harness and apply the change. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path, select **Delete** and press Enter. Esc cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
+For an independently managed library, deselect a skill for a harness and apply the change to stop using it there. The library and other destinations keep their copies. To remove an entire skill or document from participating libraries, open **Peer updates** on an editable machine and choose **Delete from group**. Select the item, review its path, select **Delete** and press Enter. Esc cancels. Links to a removed item can remain in place and work again after recovery. Move private Git data or external links out of a package before deleting it.
 
 If you move or remove a shared item outside Lithium, **Restore** puts a copy back in the selected library. **Confirm deletion** asks whether to remove it from the group. Unpublished edits to a missing item stay in that library until you restore it. A missing library folder pauses updates. Neither disconnecting nor losing access to the folder authorizes a deletion.
 

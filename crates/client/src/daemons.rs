@@ -80,6 +80,7 @@ pub struct Daemons {
     updating: HashMap<Ticket, Machine>,
     /// Of the group's listing and of the reachability, each moving with every telling.
     group_told: (Revision, Revision),
+    configuration_revision: Revision,
     shown: Shown,
     /// What was shown, and the revision, as the library last followed it.
     followed: Option<(Shown, Revision)>,
@@ -615,6 +616,7 @@ impl Daemons {
             machines_listed: None,
             updating: HashMap::new(),
             group_told: Default::default(),
+            configuration_revision: Revision::default(),
             shown: Shown::default(),
             followed: None,
             revision: Revision::default(),
@@ -1791,6 +1793,11 @@ impl Daemons {
     /// As the daemon last listed them, or why it would not, once asked with [`Daemons::ask_commands`] or told.
     pub fn agent_commands(&self, at: &FolderAt, agent: &str) -> Option<&CommandList> {
         self.commands.list(at, agent)
+    }
+
+    /// Of library and native link changes reported by the connected daemons.
+    pub fn configuration_revision(&self) -> Revision {
+        self.configuration_revision
     }
 
     /// Of every agent's commands in every folder.

@@ -25,10 +25,26 @@ pub(in crate::settings) struct Draft {
     instructions: bool,
     names: Vec<String>,
     detail: Option<usize>,
+    repair: bool,
 }
 
 fn row(page: Page, name: &str, detail: &str, selected: bool) -> Line {
     choice(Action::Native(page), name, detail, selected)
+}
+
+pub(super) fn repairs(status: &Configuration, lines: &mut Vec<Line>) {
+    let Some(report) = &status.report else { return };
+    for &harness in &report.providers {
+        if let Some(plan) = status.native_skills.get(&harness)
+            && (plan.changes.values().any(|c| matches!(c, SkillChange::Conflict(_) | SkillChange::Blocked(_)))
+                || matches!(
+                    plan.instructions.change,
+                    InstructionChange::Conflict(_) | InstructionChange::Blocked(_) | InstructionChange::Switch(_)
+                ))
+        {
+            lines.push(row(Page::Open(harness), provider_name(harness.id()), "Review conflicts", false));
+        }
+    }
 }
 
 pub(super) fn choices(status: &Configuration, lines: &mut Vec<Line>) {
@@ -85,7 +101,12 @@ impl AgentSettings {
                 names.sort();
                 names.dedup();
             }
-            self.draft = Some(Draft { harness, selection, instructions, names, detail: None });
+            let repair = status.report.as_ref().is_some_and(|report| report.following);
+            self.draft =
+                Some(Draft { harness, selection: selection.clone(), instructions, names, detail: None, repair });
+            if repair {
+                return Some(NativeSkills::Review { harness, selection, instructions: Some(instructions) });
+            }
             return None;
         }
         let draft = self.draft.as_mut()?;
@@ -141,7 +162,7 @@ impl AgentSettings {
 
     pub(in crate::settings) fn native_back(&mut self) -> Option<Action> {
         let draft = self.draft.as_mut()?;
-        if self.status.as_mut()?.skill_preview.take().is_some() {
+        if self.status.as_mut()?.skill_preview.take().is_some() && !draft.repair {
             draft.detail = None;
             return Some(Action::Native(Page::Review));
         }
@@ -164,7 +185,7 @@ impl Draft {
         };
         if let Some(plan) = &status.skill_preview {
             lines.push(Line::Heading(format!("Review changes · {provider}")));
-            lines.push(row(Page::Back, "Back", "Adjust selection", false));
+            lines.push(row(Page::Back, "Back", if self.repair { "Library" } else { "Adjust selection" }, false));
             let global = &plan.instructions;
             let label = match &global.change {
                 InstructionChange::Link => "Create link",
@@ -176,7 +197,11 @@ impl Draft {
                 InstructionChange::Conflict(_) => "Conflict",
                 InstructionChange::Blocked(_) => "Blocked",
             };
-            lines.push(row(Page::Global, "Global file", label, global.included));
+            if self.repair {
+                say(lines, &format!("Global file · {label}"));
+            } else {
+                lines.push(row(Page::Global, "Global file", label, global.included));
+            }
             if let Some(source) = &global.source {
                 say(lines, &format!("From {}", target.path(source)));
             }
@@ -255,6 +280,10 @@ impl Draft {
                 "Save selection",
                 false,
             ));
+            return;
+        }
+        if self.repair {
+            lines.push(row(Page::Back, "Back", "Library", false));
             return;
         }
         lines.push(Line::Heading(format!("Manage {provider}")));

@@ -29,14 +29,18 @@ impl Profiles {
         Ok(Self { codex: profile("CODEX_HOME", ".codex")?, claude: profile("CLAUDE_CONFIG_DIR", ".claude")?, home })
     }
 
+    pub fn skill_directory(&self, harness: Harness) -> PathBuf {
+        match harness {
+            Harness::Codex => self.codex.join("skills"),
+            Harness::Claude => self.claude.join("skills"),
+            Harness::Antigravity => self.home.join(".gemini/config/skills"),
+        }
+    }
+
     pub fn discover(&self, harness: Harness) -> Discovery {
         let index = Discovery {
             harness,
-            destination: match harness {
-                Harness::Codex => self.codex.join("skills"),
-                Harness::Claude => self.claude.join("skills"),
-                Harness::Antigravity => self.home.join(".gemini/config/skills"),
-            },
+            destination: self.skill_directory(harness),
             other_roots: Vec::new(),
             entries: Vec::new(),
             hidden: Vec::new(),

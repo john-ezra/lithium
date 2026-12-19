@@ -37,7 +37,7 @@ pub(super) fn create(path: &Path, home: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
+fn expand(input: &str) -> io::Result<PathBuf> {
     let mut path = PathBuf::from(input);
     if let Ok(relative) = path.strip_prefix("~") {
         path =
@@ -46,6 +46,11 @@ pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other("Use an absolute path or start with ~/"));
     }
+    Ok(path)
+}
+
+pub(super) fn resolve(input: &str, home: &Path) -> io::Result<PathBuf> {
+    let path = expand(input)?;
     let resolved = projected(&path)?;
     if personal_skills::Profiles::current()?.reserved(&resolved) {
         return Err(io::Error::other("Choose a personal folder outside plugins, built-ins and synced skills."));
@@ -209,4 +214,31 @@ pub(super) fn empty(path: &Path) -> io::Result<AgentFolder> {
 
 pub(super) fn default_document(folder: &AgentFolder) -> Option<String> {
     GLOBAL_FILES.iter().find_map(|name| folder.documents.iter().find(|doc| doc == name).cloned())
+}
+
+pub(super) fn has_documents(root: &Path) -> io::Result<bool> {
+    let docs = root.join("docs");
+    match docs.symlink_metadata() {
+        Ok(meta) => Ok(!meta.is_dir() || fs::read_dir(docs)?.next().is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Accept either the library or its skills/ directory. Recheck the parent independently
+/// so a path into a permitted child cannot select a reserved library.
+pub(super) fn library(input: &str, home: &Path) -> io::Result<PathBuf> {
+    let path = expand(input)?;
+    if path.file_name().is_some_and(|name| name == "skills")
+        && !path.join("skills").is_dir()
+        && let Some(parent) = path.parent()
+        && path.symlink_metadata().is_ok_and(|m| m.is_dir())
+    {
+        return resolve(&parent.display().to_string(), home);
+    }
+    let path = resolve(input, home)?;
+    if !path.join("skills").is_dir() && fs::read_dir(&path)?.flatten().any(|e| e.path().join("SKILL.md").is_file()) {
+        return Err(io::Error::other("Choose a library with packages under skills/, or its skills/ directory."));
+    }
+    Ok(path)
 }

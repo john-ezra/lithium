@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Approval {
     library: String,
-    plan: PeerPlan,
+    pub(super) plan: PeerPlan,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,7 +154,7 @@ impl Settings {
         self.peers.as_ref().is_none_or(|approval| approval.plan.skills.includes(name))
     }
 
-    fn approved_library(&self) -> io::Result<(&Path, &str)> {
+    pub(super) fn approved_library(&self) -> io::Result<(&Path, &str)> {
         let root = self.source.as_deref().ok_or_else(|| io::Error::other("Choose a library."))?;
         let approval = self.peers.as_ref().ok_or_else(|| io::Error::other("Approve peer updates."))?;
         if files::library_id(root)? != approval.library {
@@ -510,6 +510,17 @@ impl Machines {
         let config = &self.configuration;
         let _guard = lock(&config.writing);
         let mut settings = config.read()?;
+        if let Some(plan) = roster.distribution() {
+            // The hub may route between participants without taking any files itself.
+            // A previous opt-in on either end must never bypass the group switch.
+            if roster.hub() != Some(peer) && !plan.enabled.contains(&peer.member_id()) {
+                config.peer_status.disabled(peer);
+                return Ok(Round::default());
+            }
+            if !settings.following || roster.participation(self)?.is_none() {
+                settings.peers = None;
+            }
+        }
         if roster.hub() == Some(peer)
             && let Some(directory) = remote.as_mut().and_then(|r| r.directory.take())
         {

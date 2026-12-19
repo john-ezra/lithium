@@ -376,6 +376,12 @@ impl Accounts {
         self.running().get(name).map(Account::limits)
     }
 
+    pub(crate) fn enabled_harnesses(&self) -> BTreeSet<lithium_protocol::configuration::Harness> {
+        use lithium_protocol::configuration::Harness;
+        let held = self.lock();
+        Harness::ALL.into_iter().filter(|h| held.takes_work && held.enabled.contains(h.id())).collect()
+    }
+
     /// Those whose provider the daemon has.
     pub(crate) fn listed(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
         let held = self.lock();

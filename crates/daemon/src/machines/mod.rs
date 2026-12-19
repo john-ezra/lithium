@@ -178,6 +178,7 @@ impl Machines {
         }) {
             eprintln!("lithiumd: cannot check the group timestamps: {error}");
         }
+        machines.start_distribution();
         machines
     }
 
@@ -469,6 +470,12 @@ impl Machines {
             if changed {
                 roster.check_stamps()?;
                 files::write_group(&self.directory, &roster).map_err(said)?;
+                if before.authority.as_ref().map(|a| &a.distribution)
+                    != roster.authority.as_ref().map(|a| &a.distribution)
+                {
+                    self.follow_distribution(&roster);
+                    self.list.send(ListChange::ConfigurationChanged);
+                }
                 if before.authority.as_ref().map(|a| &a.projects) != roster.authority.as_ref().map(|a| &a.projects) {
                     self.apply_projects(&roster);
                 }

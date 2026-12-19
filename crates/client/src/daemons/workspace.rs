@@ -69,7 +69,10 @@ impl Daemons {
             WorkspaceUpdate::AgentsStartFast { allowed } => {
                 self.offered_mut(machine, |offered| offered.agents_start_fast = allowed);
             }
-            WorkspaceUpdate::ConfigurationChanged => self.commands.forget(machine),
+            WorkspaceUpdate::ConfigurationChanged => {
+                self.commands.forget(machine);
+                self.configuration_revision.bump();
+            }
             WorkspaceUpdate::Commands { agent, folder, commands } => {
                 self.listed_commands(FolderAt { machine, folder }, agent, commands);
             }

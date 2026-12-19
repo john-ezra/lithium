@@ -3,6 +3,7 @@ mod machines;
 mod native;
 mod peers;
 mod preview;
+mod status;
 use super::{Act, Answer, Context, Line, Mark, Response, Ticket};
 use crate::fit::{one_line, shown_reason, wrapped};
 use lithium_client::data::{Configuration, Configure};
@@ -17,6 +18,7 @@ use std::path::Path;
 pub enum Action {
     Open,
     Select(Machine),
+    Group(machines::Edit),
     Peers(peers::Edit),
     Conflict(conflict::Page),
     Delete(Option<usize>),
@@ -42,6 +44,7 @@ pub(super) struct FolderInput {
 #[derive(Default)]
 pub struct AgentSettings {
     target: Target,
+    previous: Option<Box<machines::Group>>,
     skill_path: Option<usize>,
     conflict_file: Option<usize>,
     managing_items: bool,
@@ -57,15 +60,25 @@ pub struct AgentSettings {
 impl AgentSettings {
     pub fn run(&mut self, app: &App, action: Action, cx: &mut dyn Context) {
         match action {
-            Action::Open => *self = Self { target: Target::open(cx), ..Self::default() },
-            Action::Select(machine) => self.target.select(machine),
+            Action::Open => {
+                *self = Self::default();
+                if cx.daemons().machines_listed().is_some_and(|g| !g.can_create_group || !g.members.is_empty()) {
+                    self.target = Target::Group(Box::new(machines::Group::open(cx)));
+                    return;
+                }
+            }
+            Action::Group(edit) => return self.group_action(edit, cx),
+            Action::Select(machine) if !self.enter(machine, cx) => return,
             _ => {}
         }
-        if matches!(self.target, Target::Choose(..)) || self.pending.is_some() {
+        if matches!(self.target, Target::Group(_)) || self.pending.is_some() {
             return;
         }
         self.error = None;
-        if !cx.daemons().machines().has(self.machine()) {
+        if !cx.daemons().machines().has(self.machine())
+            || matches!(&self.target, Target::Selected(dest) if
+            !cx.daemons().skill_destinations().iter().any(|now| now.machine == dest.machine && now.id == dest.id))
+        {
             self.error = Some("Machine unavailable. Go back and choose a machine.".into());
             return;
         }
@@ -91,6 +104,7 @@ impl AgentSettings {
                 let Some(action) = self.show(page, cx) else { return };
                 Configure::Import(Box::new(action))
             }
+            Action::Group(_) => unreachable!(),
             Action::Open | Action::Select(_) | Action::Refresh => Configure::Status,
             Action::Disconnect => Configure::Disconnect,
             Action::Create | Action::Use => {
@@ -164,7 +178,10 @@ impl AgentSettings {
         None
     }
 
-    pub(super) fn heard(&mut self, app: &App, ticket: Ticket, answer: &Answer) -> bool {
+    pub(super) fn heard(&mut self, app: &App, ticket: Ticket, answer: &Answer, cx: &mut dyn Context) -> bool {
+        if self.group_answer(app, ticket, answer, cx) {
+            return true;
+        }
         if self.preview.as_mut().is_some_and(|p| p.heard(ticket, answer)) {
             return true;
         }
@@ -174,7 +191,12 @@ impl AgentSettings {
         self.pending = None;
         match answer {
             Answer::Response(Response::Machines(MachinesResponse::Configuration(status))) => {
-                self.status = Some(status.as_ref().clone())
+                if matches!(&self.target, Target::Selected(t) if !t.accepts(status)) {
+                    self.error = Some("Machine changed. Go back and refresh.".into());
+                    self.status = None;
+                } else {
+                    self.status = Some(status.as_ref().clone());
+                }
             }
             Answer::Response(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
                 self.error = Some(shown_reason(app, why))
@@ -185,10 +207,14 @@ impl AgentSettings {
     }
 
     pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize, can_run: bool) {
-        if let Target::Choose(_, rows) = &self.target {
-            return Target::lines(app, lines, rows);
+        if let Target::Group(group) = &self.target {
+            return group.lines(app, lines, width);
         }
         let remote = self.target.remote();
+        let report = self.status.as_ref().and_then(|s| s.report.as_ref());
+        let distribution = report.and_then(|r| r.distribution.as_ref()).filter(|d| d.source.is_some());
+        let library_machine = matches!(&self.target, Target::Selected(t) if distribution.is_some_and(|d| t.source(d)));
+        let enabled = matches!(&self.target, Target::Selected(t) if distribution.is_some_and(|d| t.enabled(d)));
         if let Some(input) = &self.input {
             let (heading, help) = if self.preview.is_some() {
                 let heading = if input.creating { "Set up a library" } else { "Existing library" };
@@ -199,10 +225,21 @@ impl AgentSettings {
                     "Set up AGENTS.md and skills/ here, or enter another folder. Existing files stay in place.",
                 )
             } else {
-                ("Use an existing library", "Choose your library folder. Your files stay in place.")
+                ("Set skill directory", "Enter your library folder or its skills/ directory. Your files stay in place.")
             };
             lines.push(Line::Heading(heading.into()));
             lines.extend(wrapped(app, help, width).into_iter().map(Line::Said));
+            if enabled {
+                lines.extend(
+                    wrapped(
+                        app,
+                        "Lithium will receive group updates in this folder. Your local edits stay here.",
+                        width,
+                    )
+                    .into_iter()
+                    .map(Line::Said),
+                );
+            }
             let help = match remote {
                 Some(name) => format!("Use an absolute path or ~/ on {}.", one_line(app, name)),
                 None => "Enter an absolute path or start with ~/".into(),
@@ -235,9 +272,15 @@ impl AgentSettings {
         let heading = if remote.is_some() { "Library" } else { "Library on this machine" };
         let Some(folder) = &status.source else {
             lines.push(Line::Heading(heading.into()));
-            lines.push(choice(Action::Create, "Create a library", &one_line(app, &status.default_folder), false));
+            if library_machine {
+                lines.push(choice(Action::Group(machines::Edit::Stop), "Stop sharing", "Keep local files", false));
+                return;
+            }
             lines.push(choice(Action::Use, "Use an existing folder", "Keep files where they are", false));
-            lines.push(preview::start());
+            lines.push(choice(Action::Create, "Create a library", &one_line(app, &status.default_folder), false));
+            if !enabled {
+                lines.push(preview::start());
+            }
             return;
         };
         if let (Some(peers), Some(draft)) = (&status.peers, &self.peer_plan) {
@@ -247,22 +290,63 @@ impl AgentSettings {
             if self.managing_items {
                 return peers::present(app, lines, peers);
             }
-            return peers::lines(app, lines, width, folder, peers, draft);
+            return peers::lines(app, lines, width, folder, peers, (!enabled).then_some(draft));
         }
         lines.push(Line::Heading(heading.into()));
         lines.extend(wrapped(app, &one_line(app, &folder.path), width).into_iter().map(Line::Said));
+        if self.choosing_directory()
+            && let Target::Selected(target) = &self.target
+            && !target.worker
+            && !distribution.is_some_and(|d| target.source(d))
+            && !folder.unavailable
+        {
+            lines.push(choice(
+                Action::Group(machines::Edit::Review(self.machine())),
+                "Use for group",
+                "Review enabled machines",
+                false,
+            ));
+        }
+        if self.choosing_directory() {
+            if !enabled {
+                lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
+            } else if library_machine {
+                lines.extend(
+                    wrapped(app, "Stop sharing to choose a different folder on this machine.", width)
+                        .into_iter()
+                        .map(Line::Said),
+                );
+                lines.push(choice(Action::Group(machines::Edit::Stop), "Stop sharing", "Keep files and links", false));
+            }
+            return;
+        }
         lines.push(choice(Action::Refresh, "Refresh", "Check files", false));
-        lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
-        if let Some(peers) = &status.peers {
+        if !enabled {
+            lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
+        } else if library_machine {
+            lines.push(choice(
+                Action::Group(machines::Edit::Stop),
+                "Stop sharing",
+                "Keep files or change folder",
+                false,
+            ));
+        } else {
+            lines.push(Line::Said("Receives updates from the group library. Local edits stay here.".into()));
+        }
+        if let Some(peers) = &status.peers
+            && (enabled || distribution.is_none())
+        {
             lines.push(peers::start(peers));
         }
-        lines.push(choice(Action::Disconnect, "Disconnect", "Keep library files", false));
+        if !enabled {
+            lines.push(choice(Action::Disconnect, "Disconnect", "Keep library files", false));
+        }
         lines.push(preview::start());
         if folder.unavailable {
             return;
         }
         lines.push(Line::Heading("Global file".into()));
-        if status.peers.as_ref().is_some_and(|p| p.plan.is_some()) {
+        if !enabled && status.peers.as_ref().is_some_and(|p| p.plan.is_some()) {
             lines.extend(
                 wrapped(app, "Changing the global file stops peer updates until you review sharing again.", width)
                     .into_iter()
@@ -270,27 +354,35 @@ impl AgentSettings {
             );
         }
         let present = folder.instructions.as_ref().is_some_and(|name| folder.documents.contains(name));
-        if !present && !status.notices.is_empty() {
+        if !enabled && !present && !status.notices.is_empty() {
             lines.push(choice(Action::Clear, "Clear selection", "Use skills alone", false));
         }
-        if folder.documents.is_empty() {
+        if !enabled && folder.documents.is_empty() {
             lines.push(Line::Said("Add AGENTS.md to the library and refresh.".into()));
         }
-        for (i, name) in folder.documents.iter().enumerate() {
-            let chosen = folder.instructions.as_ref() == Some(name);
-            lines.push(choice(
-                Action::Instructions(i),
-                &one_line(app, name),
-                if chosen { "Selected · Enter to clear" } else { "Select" },
-                chosen,
-            ));
+        if enabled {
+            lines.push(Line::Said(one_line(app, folder.instructions.as_deref().unwrap_or("No global file"))));
+        } else {
+            for (i, name) in folder.documents.iter().enumerate() {
+                let chosen = folder.instructions.as_ref() == Some(name);
+                lines.push(choice(
+                    Action::Instructions(i),
+                    &one_line(app, name),
+                    if chosen { "Selected · Enter to clear" } else { "Select" },
+                    chosen,
+                ));
+            }
         }
         if present && remote.is_none() {
             lines.push(choice(Action::Edit, "Edit global file", "Open in editor", false));
-        } else if !present && !folder.documents.is_empty() {
+        } else if !enabled && !present && !folder.documents.is_empty() {
             lines.push(Line::Said("Choose one file to share across harnesses.".into()));
         }
-        native::choices(status, lines);
+        if enabled {
+            native::repairs(status, lines);
+        } else {
+            native::choices(status, lines);
+        }
         lines.push(Line::Heading(format!("Skills · {}", folder.skills.len())));
         if folder.skills.is_empty() {
             lines.push(Line::Said("Add skills/<name>/SKILL.md and refresh.".into()));

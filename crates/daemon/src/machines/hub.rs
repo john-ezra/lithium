@@ -6,8 +6,10 @@ use super::preferences::Preferences;
 use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
-use lithium_protocol::machines::{HubAction, MachinesAnswer};
+use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
+use lithium_protocol::machines::{HubAction, MachineKind, MachinesAnswer};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -22,10 +24,17 @@ pub(super) struct Authority {
     pub succession: super::succession::Succession,
     pub preferences: Preferences,
     pub projects: Definitions,
+    #[serde(default, skip_serializing_if = "unselected")]
+    pub distribution: SkillDistribution,
+}
+
+fn unselected(distribution: &SkillDistribution) -> bool {
+    distribution.source.is_none() && distribution.enabled.is_empty()
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Change {
+    Distribute(Box<DistributionChange>),
     Environment(Box<super::projects::environment::Change>),
     Project { owner: PublicKey, project: lithium_protocol::ProjectId, change: lithium_protocol::request::ProjectChange },
     Preferences { target: PublicKey, action: lithium_protocol::preferences::PreferenceAction },
@@ -38,6 +47,8 @@ pub(super) enum Operation {
     Change { group: [u8; 16], change: Change },
     Locate { group: [u8; 16] },
     Prepare { roster: Box<Shared> },
+    // Earlier hubs would accept the move but discard the unknown distribution field.
+    PrepareWithSkills { roster: Box<Shared> },
     Transfer { roster: Box<Shared> },
 }
 
@@ -76,6 +87,29 @@ impl Roster {
         Ok(())
     }
 
+    fn check_distribution(&self, own: PublicKey, kind: MachineKind, desired: &SkillDistribution) -> Result<(), String> {
+        if unselected(desired) {
+            return Ok(());
+        }
+        let source = desired
+            .source
+            .as_ref()
+            .filter(|id| desired.enabled.contains(id))
+            .ok_or("Include the machine that holds the source library.")?;
+        let kinds: BTreeMap<_, _> = self
+            .members()
+            .map(|(entry, _)| (entry.key.member_id(), entry.kind()))
+            .chain([(own.member_id(), kind)])
+            .collect();
+        if !desired.enabled.iter().all(|id| kinds.contains_key(id)) {
+            return Err("Group membership changed. Refresh and review the machines again.".into());
+        }
+        if kinds[source] == MachineKind::Worker {
+            return Err("A worker can only receive skills. Choose a controller or a machine set to Both.".into());
+        }
+        Ok(())
+    }
+
     fn accept_change(&mut self, own: PublicKey, caller: PublicKey, change: Change) -> Result<(), String> {
         if let Change::Preferences { target, .. } = &change
             && *target != own
@@ -86,6 +120,12 @@ impl Roster {
         let members = self.member_keys();
         let authority = self.authority_mut(own)?;
         match change {
+            Change::Distribute(change) => {
+                if authority.distribution != change.expected {
+                    return Err("Skill distribution changed. Refresh and review the machines again.".into());
+                }
+                authority.distribution = change.desired;
+            }
             Change::Environment(change) => authority.projects.change_environment(caller, *change)?,
             Change::Preferences { target, action } => {
                 authority.preferences.publish(target, action, |key| key == own || members.contains(&key))?
@@ -107,6 +147,12 @@ impl Roster {
                 }
                 authority.preferences.forget(key);
                 authority.projects.forget(key);
+                let id = key.member_id();
+                if authority.distribution.source.as_ref() == Some(&id) {
+                    authority.distribution = SkillDistribution::default();
+                } else {
+                    authority.distribution.enabled.remove(&id);
+                }
                 if !self.is_member(&key) {
                     return Err(NOT_A_MEMBER.into());
                 }
@@ -144,6 +190,7 @@ impl Machines {
             revision: 1,
             preferences: self.initial_preferences()?,
             projects: Definitions::default(),
+            distribution: SkillDistribution::default(),
         })
     }
 
@@ -183,6 +230,8 @@ impl Machines {
                     authority.succession = self.succession(&authority.group)?;
                     authority.hub = own;
                     authority.revision = 1;
+                    // Joining the replacement group cannot grant access to the previous group's library.
+                    authority.distribution = SkillDistribution::default();
                     roster.leave_for_replacement();
                     roster.authority = Some(authority);
                     Ok(())
@@ -196,6 +245,10 @@ impl Machines {
             }
         };
         Ok(MachinesAnswer::Hub { summary })
+    }
+
+    pub(super) async fn distribute(&self, change: Box<DistributionChange>) -> Result<(), String> {
+        self.administer(Change::Distribute(change)).await.map(|_| ())
     }
 
     /// On a member the caller can ask for a change but cannot publish it.
@@ -222,6 +275,9 @@ impl Machines {
         let taken = self.rewrite(|roster| {
             if roster.group_id() != Some(group) || !(caller == own || roster.enabled(caller)) {
                 return Err(NOT_A_MEMBER.into());
+            }
+            if let Change::Distribute(change) = &change {
+                roster.check_distribution(own, self.standing().kind, &change.desired)?;
             }
             if let Change::Project { owner, change, .. } = &change {
                 if *owner != own && !roster.enabled(*owner) {
@@ -269,7 +325,7 @@ impl Machines {
                 }
                 Ok(Outcome::Applied(Box::new(roster.told_to(&caller))))
             }
-            Operation::Prepare { roster: shared } => {
+            Operation::Prepare { roster: shared } | Operation::PrepareWithSkills { roster: shared } => {
                 self.require_listener()?;
                 if roster.hub() != Some(caller)
                     || shared.authority.as_ref().is_none_or(|a| a.hub != caller || Some(a.group) != roster.group_id())
@@ -332,10 +388,13 @@ impl Machines {
             .roster;
         if frozen.hub() == Some(own) {
             let prepare = async {
-                let Outcome::Prepared(verifier) = self
-                    .operation(next, addresses.clone(), Operation::Prepare { roster: Box::new(frozen.shared()) })
-                    .await?
-                else {
+                let roster = Box::new(frozen.shared());
+                let request = if roster.authority.as_ref().is_some_and(|a| !unselected(&a.distribution)) {
+                    Operation::PrepareWithSkills { roster }
+                } else {
+                    Operation::Prepare { roster }
+                };
+                let Outcome::Prepared(verifier) = self.operation(next, addresses.clone(), request).await? else {
                     return Err("Could not verify the next hub.".to_owned());
                 };
                 self.sync_catalogue(next).await?;

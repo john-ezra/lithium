@@ -287,6 +287,7 @@ impl Daemon {
             },
         )?;
         let accounts = Arc::new(accounts);
+        machines.attach_accounts(&accounts);
         agents.follow_commands(&list);
         let mut stored = Vec::with_capacity(history.len());
         for loaded in history {

@@ -98,7 +98,7 @@ pub(super) fn lines(
     width: usize,
     folder: &AgentFolder,
     peers: &PeerUpdates,
-    draft: &PeerPlan,
+    draft: Option<&PeerPlan>,
 ) {
     let say = |lines: &mut Vec<Line>, text: &str| {
         lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
@@ -144,69 +144,71 @@ pub(super) fn lines(
             }
         }
     }
-    if !peers.conflicts.is_empty() || peers.items.iter().any(|i| i.state != LibraryItemState::Present) {
-        lines.push(Line::Heading("Sharing".into()));
-    }
-    let shared = match &folder.instructions {
-        Some(name) => format!("{name}, docs/ and included skills"),
-        None => "docs/ and included skills".to_owned(),
-    };
-    say(
-        lines,
-        &format!(
-            "The group sees your choices and skill names. Participating machines exchange {shared} over encrypted links."
-        ),
-    );
-    if peers.worker {
-        say(lines, "Workers receive and forward accepted updates. They keep their own edits private.");
-    } else {
-        lines.push(row(
-            Edit::Access,
-            "Local edits",
-            if draft.receive_only { "Receive only" } else { "Share with peers" },
-            false,
-        ));
-    }
-    let (mode, help) = match draft.skills {
-        SkillSelection::All => ("All skills", "Includes all current and future skills."),
-        SkillSelection::Selected(_) => (
-            "Selected skills",
-            "Only checked skills can be shared or linked to a harness. Existing files and links stay in place.",
-        ),
-    };
-    lines.push(row(Edit::Mode, "Skills", mode, false));
-    say(lines, help);
-    if matches!(draft.skills, SkillSelection::Selected(_)) {
-        let names = names(folder, peers, draft);
-        if names.is_empty() {
-            say(lines, "No skills available yet. Refresh after another machine joins.");
+    if let Some(draft) = draft {
+        if !peers.conflicts.is_empty() || peers.items.iter().any(|i| i.state != LibraryItemState::Present) {
+            lines.push(Line::Heading("Sharing".into()));
         }
-        for (i, name) in names.iter().enumerate() {
-            let selected = draft.skills.includes(name);
+        let shared = match &folder.instructions {
+            Some(name) => format!("{name}, docs/ and included skills"),
+            None => "docs/ and included skills".to_owned(),
+        };
+        say(
+            lines,
+            &format!(
+                "The group sees your choices and skill names. Participating machines exchange {shared} over encrypted links."
+            ),
+        );
+        if peers.worker {
+            say(lines, "Workers receive and forward accepted updates. They keep their own edits private.");
+        } else {
             lines.push(row(
-                Edit::Skill(i),
-                &one_line(app, name),
-                if selected { "Included" } else { "Excluded" },
-                selected,
+                Edit::Access,
+                "Local edits",
+                if draft.receive_only { "Receive only" } else { "Share with peers" },
+                false,
             ));
         }
-    }
-    if !peers.machines.is_empty() {
-        lines.push(Line::Heading("Other machines · Last check".into()));
-        for member in &peers.machines {
-            let mut text = format!("{} · {}", member.name, member.status);
-            if let Some(plan) = &member.plan {
-                text.push_str(if plan.receive_only { " · Receive only" } else { " · Can edit" });
-                match &plan.skills {
-                    SkillSelection::All => text.push_str(" · All skills"),
-                    SkillSelection::Selected(names) if names.is_empty() => text.push_str(" · No skills"),
-                    SkillSelection::Selected(names) => text.push_str(&format!(
-                        " · Selected skills · {}",
-                        names.iter().cloned().collect::<Vec<_>>().join(", ")
-                    )),
-                }
+        let (mode, help) = match draft.skills {
+            SkillSelection::All => ("All skills", "Includes all current and future skills."),
+            SkillSelection::Selected(_) => (
+                "Selected skills",
+                "Only checked skills can be shared or linked to a harness. Existing files and links stay in place.",
+            ),
+        };
+        lines.push(row(Edit::Mode, "Skills", mode, false));
+        say(lines, help);
+        if matches!(draft.skills, SkillSelection::Selected(_)) {
+            let names = names(folder, peers, draft);
+            if names.is_empty() {
+                say(lines, "No skills available yet. Refresh after another machine joins.");
             }
-            say(lines, &text);
+            for (i, name) in names.iter().enumerate() {
+                let selected = draft.skills.includes(name);
+                lines.push(row(
+                    Edit::Skill(i),
+                    &one_line(app, name),
+                    if selected { "Included" } else { "Excluded" },
+                    selected,
+                ));
+            }
+        }
+        if !peers.machines.is_empty() {
+            lines.push(Line::Heading("Other machines · Last check".into()));
+            for member in &peers.machines {
+                let mut text = format!("{} · {}", member.name, member.status);
+                if let Some(plan) = &member.plan {
+                    text.push_str(if plan.receive_only { " · Receive only" } else { " · Can edit" });
+                    match &plan.skills {
+                        SkillSelection::All => text.push_str(" · All skills"),
+                        SkillSelection::Selected(names) if names.is_empty() => text.push_str(" · No skills"),
+                        SkillSelection::Selected(names) => text.push_str(&format!(
+                            " · Selected skills · {}",
+                            names.iter().cloned().collect::<Vec<_>>().join(", ")
+                        )),
+                    }
+                }
+                say(lines, &text);
+            }
         }
     }
     if !peers.issues.is_empty() {
@@ -219,23 +221,27 @@ pub(super) fn lines(
     if peers.items.iter().any(|i| i.state == LibraryItemState::Present) {
         lines.push(row(Edit::Manage, "Delete from group", "Choose a skill or document", false));
     }
-    if peers.plan.as_ref() != Some(draft) && !folder.unavailable {
+    if let Some(draft) = draft
+        && peers.plan.as_ref() != Some(draft)
+        && !folder.unavailable
+    {
         let label = if peers.plan.is_some() { "Apply changes" } else { "Start peer updates" };
         lines.push(row(Edit::Approve, label, "Approve sharing", false));
     }
-    if let Some(plan) = &peers.plan {
+    if draft.is_some()
+        && let Some(plan) = &peers.plan
+    {
         lines.push(row(Edit::Stop, "Stop peer updates", "Keep local files", false));
         if matches!(plan.skills, SkillSelection::Selected(_)) {
             say(lines, "After stopping, each managed harness can link any local skill in its own selection.");
         }
     }
-    lines.push(row(Edit::Cancel, "Back", "Agent configuration", false));
+    lines.push(row(Edit::Cancel, "Back", "Skills & Instructions", false));
 }
 
 pub(super) fn present(app: &App, lines: &mut Vec<Line>, peers: &PeerUpdates) {
     lines.push(Line::Heading("Delete from group".into()));
     lines.push(row(Edit::Manage, "Back", "Peer updates", false));
-    lines.push(Line::Said("To withdraw just one link, deselect it in the harness settings.".into()));
     for (i, item) in peers.items.iter().enumerate() {
         if item.state == LibraryItemState::Present {
             lines.push(choice(Action::Delete(Some(i)), &one_line(app, &item.name), "Review deletion", false));

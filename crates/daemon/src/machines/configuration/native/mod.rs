@@ -1,5 +1,6 @@
 mod import;
 mod instructions;
+mod observed;
 mod plan;
 mod replacement;
 
@@ -20,6 +21,7 @@ use std::time::{Duration, SystemTime};
 #[derive(Clone, Copy, PartialEq)]
 enum Install {
     Automatic,
+    Group,
     Keep,
     Overwrite,
 }
@@ -124,6 +126,22 @@ impl Settings {
             .collect()
     }
 
+    fn link_group(
+        &mut self,
+        profiles: &Profiles,
+        folder: &AgentFolder,
+        home: &Path,
+        providers: &std::collections::BTreeSet<Harness>,
+    ) {
+        let global = self.instructions.as_ref().is_some_and(|name| folder.documents.contains(name))
+            && !self.waiting_for_instructions();
+        for &harness in providers {
+            if let Ok(plan) = self.skill_plan(profiles, folder, home, harness, SkillSelection::All, global) {
+                self.install(&plan, Install::Group);
+            }
+        }
+    }
+
     fn install(&mut self, plan: &SkillPlan, mode: Install) -> Vec<String> {
         let automatic = mode == Install::Automatic;
         let destination = Path::new(&plan.destination);
@@ -136,13 +154,21 @@ impl Settings {
             global: None,
         });
         managed.selection = plan.selection.clone();
-        let mut notices = Vec::new();
-        // The background watcher is authorized to add new skills only.
         if !automatic {
             managed.include_instructions = plan.instructions.included;
-            if let Err(error) = managed.install_instructions(&plan.instructions, mode, &mut notices) {
-                notices.push(format!("Cannot change {}. {error}", plan.instructions.destination));
-            }
+        }
+        let mut notices = Vec::new();
+        // Group enrollment permits additions for enabled providers. Replacing or withdrawing
+        // a link still requires review on the affected machine.
+        if !automatic
+            && (mode != Install::Group
+                || matches!(
+                    plan.instructions.change,
+                    InstructionChange::Link | InstructionChange::Linked | InstructionChange::Existing(_)
+                ))
+            && let Err(error) = managed.install_instructions(&plan.instructions, mode, &mut notices)
+        {
+            notices.push(format!("Cannot change {}. {error}", plan.instructions.destination));
         }
         for (name, change) in &plan.changes {
             let path = destination.join(name);
@@ -161,7 +187,7 @@ impl Settings {
                         replacement::exchange(&path, &target, original, &mut notices)?;
                         managed.links.insert(name.clone(), LinkId::at(&path, &target)?);
                     }
-                    SkillChange::Remove if !automatic && managed.owns(name, &target) => {
+                    SkillChange::Remove if !automatic && mode != Install::Group && managed.owns(name, &target) => {
                         fs::remove_file(&path)?;
                         managed.links.remove(name);
                     }
@@ -181,6 +207,9 @@ impl Settings {
 #[derive(PartialEq)]
 struct Inventory {
     library: PathBuf,
+    providers: Option<std::collections::BTreeSet<Harness>>,
+    instructions: Option<SystemTime>,
+    locations: Vec<Option<SystemTime>>,
     packages: Vec<(String, Option<SystemTime>)>,
 }
 
@@ -200,14 +229,33 @@ impl Configuration {
                 (name.clone(), modified)
             })
             .collect();
-        let stamp = Inventory { library, packages };
+        let providers = settings.following.then(|| self.providers());
+        let instructions = settings
+            .instructions
+            .as_ref()
+            .and_then(|name| library.join(name).symlink_metadata().and_then(|meta| meta.modified()).ok());
+        let profiles = Profiles::current()?;
+        let locations = providers
+            .iter()
+            .flatten()
+            .flat_map(|&harness| {
+                let (profile, _) = profiles.locations(harness);
+                [profile, profiles.skill_directory(harness)].map(|path| path.metadata().and_then(|m| m.modified()).ok())
+            })
+            .collect();
+        let stamp = Inventory { library, packages, providers, instructions, locations };
         if last.as_ref() == Some(&stamp) {
             return Ok(false);
         }
         let before = settings.clone();
-        for plan in settings.native_status(Some(&folder), self.home.path()).values() {
-            if plan.problem.is_none() {
-                settings.install(plan, Install::Automatic);
+        if let Some(providers) = &stamp.providers {
+            settings.approved_library()?;
+            settings.link_group(&profiles, &folder, self.home.path(), providers);
+        } else {
+            for plan in settings.native_status(Some(&folder), self.home.path()).values() {
+                if plan.problem.is_none() {
+                    settings.install(plan, Install::Automatic);
+                }
             }
         }
         if settings != before {
@@ -224,7 +272,7 @@ impl Machines {
         let mut active = config.native_active.subscribe();
         {
             let _guard = lock(&config.writing);
-            config.native_active.send_replace(config.read().is_ok_and(|s| !s.native_skills.is_empty()));
+            config.native_active.send_replace(config.read().is_ok_and(|s| s.following || !s.native_skills.is_empty()));
         }
         let mut last = None;
         loop {
