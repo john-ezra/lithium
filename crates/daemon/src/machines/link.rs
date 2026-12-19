@@ -407,13 +407,10 @@ pub(super) async fn dial(
 ) -> Result<(TcpStream, snow::TransportState), Fault> {
     let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
     let mut handshake = noise::known_handshake(first, own, Some(target)).map_err(Fault::Failed)?;
-    let failure = |error: io::Error| match error.kind() {
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Fault::NotAllowed,
-        _ => Fault::Failed(error),
-    };
-    stream.write_all(&[first]).await.map_err(failure)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(failure)?;
-    let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(failure)?;
+    let second = noise::first_reply(&mut stream, first, &mut handshake)
+        .await
+        .map_err(Fault::Failed)?
+        .ok_or(Fault::NotAllowed)?;
     read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
     let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
     Ok((stream, transport))

@@ -208,17 +208,13 @@ async fn call(
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
     let mut stream = super::pairing::connect(address).await?;
     let mut handshake = noise::tailnet_handshake(own, true).map_err(failed)?;
-    stream.write_all(&[TAILNET_PAIRING]).await.map_err(failed)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-    let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
-        Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-            return Err(super::pairing::no_reply(
+    let second =
+        noise::first_reply(&mut stream, TAILNET_PAIRING, &mut handshake).await.map_err(failed)?.ok_or_else(|| {
+            super::pairing::no_reply(
                 address,
                 "Check that both machines use the same Tailscale account and the other accepts pairing without a code.",
-            ));
-        }
-        second => second.map_err(failed)?,
-    };
+            )
+        })?;
     read_handshake(&mut handshake, &second).map_err(failed)?;
     let target = remote(&handshake).map_err(failed)?;
     if target == own.public() {

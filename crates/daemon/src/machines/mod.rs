@@ -635,14 +635,10 @@ impl Machines {
         let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
         let mut stream = pairing::connect(address).await?;
         let mut handshake = noise::handshake(PAIRING, own, psk, true).map_err(failed)?;
-        stream.write_all(&[PAIRING]).await.map_err(failed)?;
-        write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-        let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
-            Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-                return Err(pairing::no_reply(address, "Use a fresh code. Each code works once for five minutes."));
-            }
-            second => second.map_err(failed)?,
-        };
+        let second = noise::first_reply(&mut stream, PAIRING, &mut handshake)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| pairing::no_reply(address, "Use a fresh code. Each code works once for five minutes."))?;
         read_handshake(&mut handshake, &second).map_err(failed)?;
         let target = remote(&handshake).map_err(failed)?;
         if target == own.public() {
