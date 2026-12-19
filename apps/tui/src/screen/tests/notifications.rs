@@ -33,8 +33,24 @@ fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unre
     assert_eq!(marked, [ClientMessage::MarkUnread(request::MarkUnread { thread: THREAD })], "the mark did not stay");
 }
 
+fn build_listing(confirmed: u64, state: ThreadState, current: bool) -> GroupUpdate {
+    let mut thread = summary(1, "/build", "Deploy", state);
+    thread.activity.input_item = (state == ThreadState::Asking).then_some(ItemId(confirmed));
+    GroupUpdate::Catalogue {
+        listings: vec![lithium_protocol::CachedListing {
+            machine: "Build".into(),
+            confirmed,
+            current,
+            projects: vec![project("/build")],
+            repositories: vec![],
+            scratch: None,
+            threads: vec![thread],
+        }],
+    }
+}
+
 #[test]
-fn a_remote_approval_rings_through_the_hub_only_while_the_owner_is_connected() {
+fn a_remote_approval_rings_only_when_the_owner_reports_it_through_the_hub() {
     let (app, machines, _) = among(104, 24, thread_page(earlier()), &["Desk", "Build"], |_| Machine::HERE);
     let owner = machines.named("Build").unwrap();
     in_settings(&app, &["General", "Sound only"]);
@@ -58,34 +74,62 @@ fn a_remote_approval_rings_through_the_hub_only_while_the_owner_is_connected() {
             ..Default::default()
         })
     };
-    let listing = |confirmed, state| GroupUpdate::Catalogue {
-        listings: vec![lithium_protocol::CachedListing {
-            machine: "Build".into(),
-            confirmed,
-            projects: vec![project("/build")],
-            repositories: vec![],
-            scratch: None,
-            threads: vec![summary(1, "/build", "Deploy", state)],
-        }],
-    };
     let report = |update| {
         app.proxy().send(update).unwrap();
         settled(&app);
     };
     report(group(true));
-    report(listing(1, ThreadState::Working));
-    report(listing(2, ThreadState::Asking));
+    report(build_listing(1, ThreadState::Working, true));
+    report(build_listing(2, ThreadState::Asking, true));
     assert_eq!(notifications(), ["bell"]);
 
     app.proxy().send(FromMachine { machine: owner, said: dropped() }).unwrap();
     settled(&app);
-    report(listing(2, ThreadState::Asking));
+    report(build_listing(2, ThreadState::Asking, true));
     assert!(notifications().is_empty(), "the same approval rang again after a failed direct connection");
 
-    report(listing(3, ThreadState::Working));
     report(group(false));
-    report(listing(4, ThreadState::Asking));
+    report(build_listing(2, ThreadState::Asking, false));
+    report(group(true));
+    report(build_listing(2, ThreadState::Asking, false));
+    report(build_listing(3, ThreadState::Idle, true));
+    assert!(notifications().is_empty(), "an approval answered during the outage rang again");
+
+    report(build_listing(4, ThreadState::Working, true));
+    report(group(false));
+    report(build_listing(5, ThreadState::Asking, false));
+    report(group(true));
+    report(build_listing(5, ThreadState::Asking, false));
+    assert!(notifications().is_empty(), "a cached request rang before the owner confirmed it");
+    report(build_listing(5, ThreadState::Asking, true));
+    assert_eq!(notifications(), ["bell"]);
+    report(build_listing(5, ThreadState::Asking, false));
+    report(build_listing(5, ThreadState::Asking, true));
+    assert!(notifications().is_empty(), "the same request rang again when reconfirmed");
+    report(build_listing(5, ThreadState::Asking, false));
+    report(build_listing(6, ThreadState::Asking, true));
+    assert_eq!(notifications(), ["bell"], "a different request from the same thread was silent");
+}
+
+#[test]
+fn an_approval_reported_through_the_hub_survives_losing_the_direct_view() {
+    let (app, machines, _) = among(104, 24, thread_page(earlier()), &["Build"], |_| Machine::HERE);
+    let owner = machines.named("Build").unwrap();
+    in_settings(&app, &["General", "Sound only"]);
+    (0..2).for_each(|_| app.press("escape"));
+    let direct = WholeList {
+        projects: vec![project("/build")],
+        threads: vec![summary(1, "/build", "Deploy", ThreadState::Working)],
+        ..Default::default()
+    };
+    app.proxy().send(FromMachine { machine: owner, said: direct }).unwrap();
+    settled(&app);
+    app.proxy().send(build_listing(2, ThreadState::Asking, true)).unwrap();
+    settled(&app);
     assert!(notifications().is_empty());
+    app.proxy().send(FromMachine { machine: owner, said: dropped() }).unwrap();
+    settled(&app);
+    assert_eq!(notifications(), ["bell"]);
 }
 
 #[test]

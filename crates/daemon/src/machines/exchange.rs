@@ -13,7 +13,7 @@ use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +45,8 @@ pub(super) enum Request {
     },
     Observe {
         since: Option<(u64, u64)>,
+        #[serde(default)]
+        confirmed: u64,
     },
     PersonalSkills,
     Configure {
@@ -91,6 +93,10 @@ pub(super) enum Answer {
         revision: u64,
         catalogue: u64,
         presence: Snapshot,
+        #[serde(default)]
+        current: BTreeMap<PublicKey, u64>,
+        #[serde(default)]
+        confirm: u64,
     },
     PersonalSkills {
         result: Result<PersonalSkills, String>,
@@ -310,14 +316,18 @@ impl Machines {
                 };
                 failures = 0;
                 let standing = StandingLink::new(self.clone(), hub);
+                let mut confirmed = 0;
                 let mut since = None;
                 let mut seen = None;
-                while let Ok(answer) = connection.ask(&Request::Observe { since }).await {
-                    let Answer::Changed { revision, catalogue, presence } = answer else {
+                while let Ok(answer) = connection.ask(&Request::Observe { since, confirmed }).await {
+                    let Answer::Changed { revision, catalogue, presence, current, confirm } = answer else {
                         // The old hub can tell us about a move or our removal.
                         self.exchange_with(&hub, true);
                         break;
                     };
+                    // An exchange can wake readers before it finishes. Withdraw owners
+                    // that left before exposing any newly received summaries.
+                    self.catalogue.withdraw(&current);
                     if since.is_none() && std::mem::replace(&mut connected_once, true) {
                         self.refresh_repositories(None);
                     }
@@ -325,15 +335,21 @@ impl Machines {
                         seen = Some(presence.clone());
                         standing.report(standing.confirm(), presence);
                     }
-                    match since {
-                        Some((before, last)) if before == revision => {
-                            // A thread edit needs neither the roster nor a scan of the skills library.
-                            if last != catalogue && self.share_catalogue(hub, &mut connection).await.is_err() {
-                                break;
-                            }
-                        }
-                        _ => self.exchange_with(&hub, true),
+                    if since.is_none_or(|(before, _)| before != revision) {
+                        self.exchange_with(&hub, true);
                     }
+                    // A completed exchange covers the joining viewers even if both sides
+                    // already held the same revision and no record crossed the link.
+                    let ready = confirm > confirmed && self.catalogue_ready().await;
+                    if (ready || since.is_none_or(|(_, last)| last != catalogue))
+                        && self.share_catalogue(hub, &mut connection).await.is_err()
+                    {
+                        break;
+                    }
+                    if ready {
+                        confirmed = confirm;
+                    }
+                    self.catalogue.reporting(hub, standing.confirm(), current);
                     since = Some((revision, catalogue));
                 }
             };
@@ -359,6 +375,7 @@ impl Machines {
         &self,
         caller: PublicKey,
         since: Option<(u64, u64)>,
+        confirmed: u64,
         standing: &StandingLink,
         sent: &mut Option<Snapshot>,
     ) -> Result<Answer, String> {
@@ -367,7 +384,8 @@ impl Machines {
         if !serving() {
             return Ok(Answer::Unknown);
         }
-        standing.confirm();
+        let link = standing.confirm();
+        self.catalogue.observing(caller, link, confirmed);
         let mut changed = self.follow();
         let mut published = self.catalogue_publications();
         let wait = async {
@@ -384,12 +402,15 @@ impl Machines {
             }
         };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(30), wait).await;
+        let ready = self.catalogue_ready().await;
         if !serving() {
             return Ok(Answer::Unknown);
         }
         let presence = standing.snapshot().unwrap_or_default();
         *sent = Some(presence.clone());
-        Ok(Answer::Changed { revision: self.exchanges.present(), catalogue: *published.borrow(), presence })
+        let catalogue = *published.borrow();
+        let (confirm, current) = self.catalogue.confirmed(link, ready.then_some(own));
+        Ok(Answer::Changed { revision: self.exchanges.present(), catalogue, presence, current, confirm })
     }
 
     pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
@@ -636,11 +657,11 @@ impl Machines {
             }
             let answered = match request {
                 Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
-                Some(Request::Observe { since }) => {
+                Some(Request::Observe { since, confirmed }) => {
                     // Only one request can be outstanding. Detect a closed subscription even while idle.
                     let mut byte = [0u8];
                     tokio::select! {
-                        result = self.observe(caller,since,&subscription,&mut reported) => result,
+                        result = self.observe(caller,since,confirmed,&subscription,&mut reported) => result,
                         _ = stream.peek(&mut byte) => return,
                     }
                 }

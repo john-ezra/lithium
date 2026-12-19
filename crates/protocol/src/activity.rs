@@ -1,7 +1,7 @@
 //! A short view of the work behind a thread's status. A reply can be ready with commands still running.
 //! The live thread retains the full lists. Keep workspace updates and agent tool replies bounded.
 
-use crate::{ItemKind, ItemState, TerminalHint, Thread, ThreadId, ThreadState};
+use crate::{ItemId, ItemKind, ItemState, TerminalHint, Thread, ThreadId, ThreadState};
 use serde::{Deserialize, Serialize};
 
 const PREVIEWS: usize = 12;
@@ -13,6 +13,9 @@ pub struct ThreadActivity {
     pub waiting_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<InputNeeded>,
+    /// Only the item number travels with the live group listing. No prompt or answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_item: Option<ItemId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<CommandActivity>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -74,18 +77,26 @@ fn preview(text: &str) -> String {
 
 impl Thread {
     pub fn activity(&self) -> ThreadActivity {
+        // Agent replies need the kind of input. Only an interface comparing
+        // successive listings needs to identify the request.
+        ThreadActivity { input_item: None, ..self.listed_activity() }
+    }
+
+    pub fn listed_activity(&self) -> ThreadActivity {
         let state = self.state();
         let mut activity = ThreadActivity::default();
         if state == ThreadState::Waiting {
             activity.waiting_on = self.wait_reason();
         }
         if state == ThreadState::Asking {
-            activity.input = self
+            let asking = self
                 .items
                 .iter()
                 .rev()
                 .take_while(|i| Some(i.id) != self.running_turn)
-                .find(|i| i.state == ItemState::Open && i.kind.asks_the_user())
+                .find(|i| i.state == ItemState::Open && i.kind.asks_the_user());
+            activity.input_item = asking.map(|i| i.id);
+            activity.input = asking
                 .map(|i| {
                     if i.kind == ItemKind::PermissionRequest { InputNeeded::Permission } else { InputNeeded::Question }
                 })

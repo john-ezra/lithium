@@ -98,6 +98,7 @@ impl StandingLink {
 impl Drop for StandingLink {
     fn drop(&mut self) {
         if let Some(id) = self.id.get() {
+            self.machines.catalogue.disconnected(self.key, *id);
             let departed = lock(&self.machines.seen).close(*id);
             if let Some(peer) = departed {
                 self.machines.library_disconnected(peer);

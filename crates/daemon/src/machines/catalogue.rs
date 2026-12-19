@@ -5,7 +5,8 @@
 use super::{Machines, PublicKey, files, lock, said};
 use crate::{daemon::Daemon, projects::now, usage::Reporting};
 use lithium_protocol::{
-    CachedListing, CachedUsage, Project, ProjectRepository, RemoteChild, ThreadId, ThreadSummary, UsageReport, encode,
+    CachedListing, CachedUsage, ItemId, Project, ProjectRepository, RemoteChild, ThreadId, ThreadSummary, UsageReport,
+    encode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,10 +21,27 @@ pub(super) struct Catalogue {
     /// Serialize project registration with its listing, including when two exchanges overlap.
     accepting: Mutex<()>,
     owners: Mutex<BTreeMap<PublicKey, Record>>,
+    collected: watch::Sender<Option<u64>>,
+    subscribers: Mutex<BTreeMap<PublicKey, Subscriber>>,
+    via_hub: Mutex<Option<HubReport>>,
     changed: watch::Sender<()>,
     published: watch::Sender<u64>,
     push: Notify,
     repositories: watch::Sender<Option<Vec<ProjectRepository>>>,
+}
+
+/// Link IDs increase on the hub. A member confirms its listing for everyone who
+/// had joined by the time it checked, even if its contents did not change.
+#[derive(PartialEq, Eq)]
+struct Subscriber {
+    link: u64,
+    confirmed_through: u64,
+}
+
+struct HubReport {
+    hub: PublicKey,
+    link: u64,
+    current: BTreeMap<PublicKey, u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,6 +52,9 @@ struct Record {
     revision: u64,
     confirmed: u64,
     snapshot: Snapshot,
+    /// Sent alongside the live revision, never written to the saved catalogue.
+    #[serde(skip)]
+    requests: Vec<(ThreadId, ItemId)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +72,8 @@ struct Snapshot {
 pub(super) struct Packet {
     group: [u8; 16],
     known: BTreeMap<PublicKey, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    requests: BTreeMap<PublicKey, Vec<(ThreadId, ItemId)>>,
     next: Option<(PublicKey, Record)>,
 }
 
@@ -98,6 +121,9 @@ impl Catalogue {
         let catalogue = Self {
             accepting: Mutex::default(),
             owners: Mutex::default(),
+            collected: watch::channel(None).0,
+            subscribers: Mutex::default(),
+            via_hub: Mutex::default(),
             changed: watch::channel(()).0,
             published: watch::channel(0).0,
             push: Notify::new(),
@@ -119,6 +145,7 @@ impl Catalogue {
     }
 
     pub(super) fn forget(&self, directory: &Path, owner: PublicKey) {
+        lock(&self.subscribers).remove(&owner);
         let mut owners = lock(&self.owners);
         if owners.remove(&owner).is_some() {
             if let Err(error) = std::fs::remove_file(directory.join(filename(owner))) {
@@ -127,14 +154,94 @@ impl Catalogue {
             self.changed.send_replace(());
         }
     }
+
+    pub(super) fn observing(&self, peer: PublicKey, link: u64, confirmed_through: u64) {
+        let mut subscribers = lock(&self.subscribers);
+        let subscriber = Subscriber { link, confirmed_through };
+        if subscribers.get(&peer).is_some_and(|s| s.link > link || *s == subscriber) {
+            return;
+        }
+        subscribers.insert(peer, subscriber);
+        self.changed.send_replace(());
+        self.published.send_modify(|revision| *revision += 1);
+    }
+
+    pub(super) fn confirmed(&self, viewer: u64, hub: Option<PublicKey>) -> (u64, BTreeMap<PublicKey, u64>) {
+        let subscribers = lock(&self.subscribers);
+        let latest = subscribers.values().map(|s| s.link).max().unwrap_or_default();
+        let owners = lock(&self.owners);
+        let mut current = BTreeMap::new();
+        for (&key, record) in owners.iter() {
+            if Some(key) == hub
+                || subscribers.get(&key).is_some_and(|s| s.confirmed_through != 0 && s.confirmed_through >= viewer)
+            {
+                current.insert(key, record.revision);
+            }
+        }
+        (latest, current)
+    }
+
+    pub(super) fn reporting(&self, hub: PublicKey, link: u64, current: BTreeMap<PublicKey, u64>) {
+        let mut report = lock(&self.via_hub);
+        if report.as_ref().is_some_and(|r| r.link == link && r.current == current) {
+            return;
+        }
+        *report = Some(HubReport { hub, link, current });
+        self.changed.send_replace(());
+    }
+
+    pub(super) fn withdraw(&self, current: &BTreeMap<PublicKey, u64>) {
+        let mut report = lock(&self.via_hub);
+        if let Some(report) = report.as_mut() {
+            let before = report.current.len();
+            report.current.retain(|key, _| current.contains_key(key));
+            if before != report.current.len() {
+                self.changed.send_replace(());
+            }
+        }
+    }
+
+    pub(super) fn disconnected(&self, peer: PublicKey, link: u64) {
+        let mut subscribers = lock(&self.subscribers);
+        if subscribers.get(&peer).is_some_and(|s| s.link == link) {
+            subscribers.remove(&peer);
+            self.published.send_modify(|revision| *revision += 1);
+            self.changed.send_replace(());
+        }
+        if lock(&self.via_hub).take_if(|r| r.link == link).is_some() {
+            self.changed.send_replace(());
+        }
+    }
 }
 
 impl Machines {
+    /// A saved copy predates this process. On reconnect the collector may still be
+    /// coalescing edits made during the outage. Later edits need not delay the answer.
+    pub(super) async fn catalogue_ready(&self) -> bool {
+        let needed = self.list.catalogue_updates().borrow().revision;
+        self.catalogue
+            .collected
+            .subscribe()
+            .wait_for(|done| done.is_none_or(|n| n >= needed))
+            .await
+            .is_ok_and(|done| done.is_some())
+    }
+
     /// A sleeping or disconnected owner's data remains visible, but cannot authorize an action.
     pub(crate) fn cached_listings(&self) -> Result<Vec<CachedListing>, String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
         let own = self.key()?.public();
+        let Some(hub) = roster.hub() else { return Ok(Vec::new()) };
+        let current = if own == hub {
+            self.catalogue.confirmed(0, None).1
+        } else {
+            lock(&self.catalogue.via_hub)
+                .as_ref()
+                .filter(|r| r.hub == hub && roster.enabled(hub))
+                .map(|r| r.current.clone())
+                .unwrap_or_default()
+        };
         let mut listings = Vec::new();
         {
             let owners = lock(&self.catalogue.owners);
@@ -142,6 +249,11 @@ impl Machines {
                 let Some(record) = owners.get(&entry.key).filter(|record| record.group == group) else { continue };
                 let snapshot = &record.snapshot;
                 let mut threads = snapshot.threads.clone();
+                for &(thread, item) in &record.requests {
+                    if let Ok(at) = threads.binary_search_by_key(&thread.0, |summary| summary.id.0) {
+                        threads[at].activity.input_item = Some(item);
+                    }
+                }
                 for &(parent, member, thread) in &snapshot.children {
                     let machine = if member == own {
                         String::new()
@@ -159,6 +271,7 @@ impl Machines {
                     CachedListing {
                         machine: local.name.clone(),
                         confirmed: record.confirmed,
+                        current: current.get(&entry.key).is_some_and(|revision| record.revision >= *revision),
                         projects: snapshot.projects.clone(),
                         repositories: snapshot.repositories.clone(),
                         scratch: snapshot.scratch.clone(),
@@ -272,9 +385,17 @@ impl Machines {
             let Some(daemon) = daemon.upgrade() else { return };
             let latest = *updates.borrow_and_update();
             let observed = if recheck { repositories.borrow_and_update().clone() } else { None };
-            match self.publish_listing(&daemon, fresh, counted != Some(latest), recheck, observed).await {
-                Ok(()) => counted = Some(latest),
-                Err(error) => eprintln!("lithiumd: could not update the group catalogue: {error}"),
+            match self.publish_listing(&daemon, fresh, counted != Some(latest.usage), recheck, observed).await {
+                Ok(()) => {
+                    counted = Some(latest.usage);
+                    if self.catalogue.collected.send_replace(Some(latest.revision)).is_none() {
+                        self.catalogue.published.send_modify(|revision| *revision += 1);
+                    }
+                }
+                Err(error) => {
+                    self.catalogue.collected.send_replace(None);
+                    eprintln!("lithiumd: could not update the group catalogue: {error}");
+                }
             }
         }
     }
@@ -305,10 +426,14 @@ impl Machines {
         // A workspace subscription would start provider polling. The catalogue already follows changes separately.
         let mut threads = Vec::new();
         let mut children = Vec::new();
+        let mut requests = Vec::new();
         let members: BTreeMap<_, _> = roster.members().map(|(entry, _)| (entry.key.member_id(), entry.key)).collect();
         for thread in daemon.threads() {
             let Some(held) = thread.hold_summary() else { continue };
             let summary = held.summary();
+            if let Some(item) = summary.activity.input_item {
+                requests.push((summary.id, item));
+            }
             for child in &summary.remote_children {
                 let owner = match &child.member {
                     Some(member) => members.get(member).copied(),
@@ -352,12 +477,12 @@ impl Machines {
         let confirmed = now();
         let mut revision = confirmed.max(1);
         if let Some(previous) = lock(&self.catalogue.owners).get(&own).filter(|held| held.group == group) {
-            if !fresh && previous.snapshot == snapshot {
+            if !fresh && previous.snapshot == snapshot && previous.requests == requests {
                 return Ok(());
             }
             revision = revision.max(previous.revision.saturating_add(1));
         }
-        let record = Record { format: FORMAT.into(), version: 1, group, revision, confirmed, snapshot };
+        let record = Record { format: FORMAT.into(), version: 1, group, revision, confirmed, snapshot, requests };
         self.keep_listing(own, own, own, record)
     }
 
@@ -422,39 +547,59 @@ impl Machines {
         let own = self.key()?.public();
         let group = roster.group_id().ok_or("The group has no hub.")?;
         let hub = roster.hub().ok_or("The group has no hub.")?;
-        let theirs = if let Some(packet) = incoming {
+        let (theirs, mut pending) = if let Some(mut packet) = incoming {
             if packet.group != group {
                 return Err("The catalogue belongs to another group.".into());
             }
-            if let Some((owner, record)) = packet.next {
+            if let Some((owner, mut record)) = packet.next {
+                record.requests = packet.requests.remove(&owner).unwrap_or_default();
                 self.keep_listing(own, peer, owner, record)?;
             }
-            packet.known
+            (packet.known, packet.requests)
         } else {
-            BTreeMap::new()
+            Default::default()
         };
         let _writing = lock(&self.writing);
         let roster = self.roster()?;
         if roster.group_id() != Some(group) || roster.hub() != Some(hub) || !roster.enabled(peer) {
             return Err("The group changed during catalogue exchange.".into());
         }
-        let owners = lock(&self.catalogue.owners);
+        let mut owners = lock(&self.catalogue.owners);
         let mut known = BTreeMap::new();
+        let mut requests = BTreeMap::new();
         let mut next = None;
         for owner in
             std::iter::once(own).chain(roster.members().filter(|(_, local)| !local.off).map(|(entry, _)| entry.key))
         {
-            let record = owners.get(&owner).filter(|record| record.group == group);
-            known.insert(owner, record.map_or(0, |record| record.revision));
-            if owner != peer
-                && (own == hub || owner == own)
-                && next.is_none()
-                && let Some(record) = record
-                && theirs.get(&owner).is_some_and(|revision| *revision < record.revision)
+            let record = owners.get_mut(&owner).filter(|record| record.group == group);
+            let Some(record) = record else {
+                known.insert(owner, 0);
+                continue;
+            };
+            // A restarted member may already have the full listing on disk. Restore just
+            // the request numbers from the same revision, and only from its authority.
+            if owner != own
+                && (peer == hub || peer == owner)
+                && record.requests.is_empty()
+                && theirs.get(&owner) == Some(&record.revision)
+                && let Some(input) = pending.remove(&owner)
             {
+                record.requests = input;
+                self.catalogue.changed.send_replace(());
+            }
+            known.insert(owner, record.revision);
+            if owner == peer || (own != hub && owner != own) {
+                continue;
+            }
+            // A member sends its own request numbers on the first round. The hub
+            // replies only for owners the recipient included in its catalogue.
+            if (own != hub || theirs.contains_key(&owner)) && !record.requests.is_empty() {
+                requests.insert(owner, record.requests.clone());
+            }
+            if next.is_none() && theirs.get(&owner).is_some_and(|revision| *revision < record.revision) {
                 next = Some((owner, record.clone()));
             }
         }
-        Ok(Packet { group, known, next })
+        Ok(Packet { group, known, requests, next })
     }
 }

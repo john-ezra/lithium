@@ -380,11 +380,7 @@ fn built(
         crate::visibility::StoredVisibility::kept_nowhere(),
         Look::kept_nowhere(),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
-        LAST_PROJECT.take().map_or_else(Interface::kept_nowhere, |last| {
-            let mut interface = Interface::kept_nowhere();
-            interface.use_project(last);
-            interface
-        }),
+        NEXT_INTERFACE.take().unwrap_or_else(Interface::kept_nowhere),
         || NOW.get(),
         |_, text| {
             COPIED.with_borrow_mut(|copied| copied.push(text.to_owned()));
@@ -674,7 +670,7 @@ pub(crate) fn repositories_asked() -> Vec<(Machine, RequestId)> {
 thread_local! {
     static LINK_TAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static RULES: RefCell<Option<String>> = const { RefCell::new(None) };
-    static LAST_PROJECT: RefCell<Option<LastProject>> = const { RefCell::new(None) };
+    static NEXT_INTERFACE: RefCell<Option<Interface>> = const { RefCell::new(None) };
     /// Seconds since the Unix epoch.
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -732,8 +728,14 @@ pub(crate) fn rebind(rules: &str) {
 }
 
 /// For the next screen built.
+pub(crate) fn next_interface(interface: Interface) {
+    NEXT_INTERFACE.set(Some(interface));
+}
+
 pub(crate) fn last_used(machine: Option<&str>, folder: &str) {
-    LAST_PROJECT.set(Some(LastProject { machine: machine.map(str::to_owned), folder: folder.to_owned() }));
+    let mut interface = Interface::kept_nowhere();
+    interface.use_project(LastProject { machine: machine.map(str::to_owned), folder: folder.to_owned() });
+    next_interface(interface);
 }
 
 pub(crate) fn link_takes(takes: bool) {

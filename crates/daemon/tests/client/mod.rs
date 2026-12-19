@@ -1,6 +1,6 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
+use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
 use lithium_protocol::{
     Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId,
     ItemKind, ItemState, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection,
@@ -21,6 +21,27 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// No claim of how fast the daemon is: it must outlast an interrupted agent's stopping, in which the daemon may send
 /// nothing, and a refused start's every `git`.
 pub const HUNG: Duration = Duration::from_secs(120);
+
+pub async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> T {
+    let waited = async {
+        loop {
+            if let Some(found) = ready().await {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, waited).await.unwrap_or_else(|_| panic!("never {what}"))
+}
+
+pub async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
+    let allow = MachinesRequest::Allow { name: name.to_owned() };
+    until("listened for other machines", async || match Client::ask_machines(&path.0, &allow).await {
+        MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
+        other => panic!("no code: {other:?}"),
+    })
+    .await
+}
 
 pub fn supervised() -> Option<Selection> {
     Some(Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() })

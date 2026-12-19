@@ -970,7 +970,7 @@ mod tests {
         let mut thread = earlier();
         thread.items[1].text = "Read [Notes](./notes.md).".to_owned();
         let (app, _) = showing(160, 24, thread);
-        app.press("alt+u");
+        app.press("ctrl+alt+f");
         app.press("enter");
         let passage = format!("**Start**\n\n{}\nEnd!", "long paragraph ".repeat(12));
         let file = format!("# Notes\nBefore {passage} after");
@@ -1009,7 +1009,7 @@ mod tests {
         thread.items[1].text = "Changed `src/main.rs:3`.".to_owned();
         let start = thread_page(thread);
         let (app, machines, sent) = among(160, 24, start, &["mini"], |machines| machines.named("mini").unwrap());
-        app.press("alt+u");
+        app.press("ctrl+alt+f");
         app.press("enter");
 
         let asked: Vec<_> = sent

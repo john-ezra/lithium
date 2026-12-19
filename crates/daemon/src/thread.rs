@@ -63,8 +63,14 @@ struct Counted {
     count: u64,
     sender: broadcast::Sender<ListChange>,
     /// Separate from the workspace subscribers. Publishing to the hub never triggers provider limit queries.
-    /// Counts changes to usage so a summary edit alone can reuse the last rollup.
-    catalogue: watch::Sender<u64>,
+    catalogue: watch::Sender<CatalogueUpdates>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CatalogueUpdates {
+    pub revision: u64,
+    /// A summary edit alone can reuse the last usage rollup.
+    pub usage: u64,
 }
 
 impl ListSender {
@@ -73,7 +79,7 @@ impl ListSender {
         Self(Arc::new(Mutex::new(Counted {
             count: 0,
             sender: broadcast::channel(backlog).0,
-            catalogue: watch::channel(0).0,
+            catalogue: watch::channel(CatalogueUpdates::default()).0,
         })))
     }
 
@@ -85,7 +91,10 @@ impl ListSender {
             change,
             ListChange::Listed(_) | ListChange::Unlisted(_) | ListChange::Project(_) | ListChange::ProjectGone(_)
         ) {
-            counted.catalogue.send_modify(|usage| *usage += u64::from(matches!(change, ListChange::Unlisted(_))));
+            counted.catalogue.send_modify(|updates| {
+                updates.revision = counted.count;
+                updates.usage += u64::from(matches!(change, ListChange::Unlisted(_)));
+            });
         }
         let _ = counted.sender.send(change);
         counted.count
@@ -96,12 +105,12 @@ impl ListSender {
         self.0.lock().expect("the workspace's count is consistent").count
     }
 
-    pub(crate) fn catalogue_updates(&self) -> watch::Receiver<u64> {
+    pub(crate) fn catalogue_updates(&self) -> watch::Receiver<CatalogueUpdates> {
         self.0.lock().expect("the workspace's count is consistent").catalogue.subscribe()
     }
 
     fn usage_changed(&self) {
-        self.0.lock().expect("the workspace's count is consistent").catalogue.send_modify(|usage| *usage += 1);
+        self.0.lock().expect("the workspace's count is consistent").catalogue.send_modify(|updates| updates.usage += 1);
     }
 
     /// The changes from now on.

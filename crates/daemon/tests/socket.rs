@@ -106,6 +106,51 @@ fn pending(thread: &Thread) -> Option<ItemId> {
     thread.items.iter().find(request).map(|item| item.id)
 }
 
+#[test]
+fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
+    use lithium_protocol::GroupUpdate;
+    use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+
+    let [hub, owner, viewer] = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
+    client::start_daemon_listening(&hub, Agents::new(), "127.0.0.1:0".parse().unwrap());
+    let worker = Run::start(&owner, agents(Duration::ZERO));
+    let view = || Run::start(&viewer, Agents::new());
+    let first = view();
+    let (mut client, mut thread) = worker.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&owner.0, "asks", &temp_folder()).await;
+        client.say(thread.id, "Take notes").await;
+        asking(&mut client, &mut thread).await;
+        for (path, name) in [(&owner, "Owner"), (&viewer, "Viewer")] {
+            let (code, address) = client::code_from(&hub, name).await;
+            let pair = MachinesRequest::Pair { name: "Hub".into(), address, code };
+            assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
+        }
+        (client, thread)
+    });
+    let first_current = async || {
+        let mut viewer = Client::join(&viewer.0).await;
+        let group = viewer.subscribe(request::Group {}).await.unwrap();
+        loop {
+            if let Streamed::Item(GroupUpdate::Catalogue { listings }) = viewer.streamed::<request::Group>(group).await
+                && let Some(listing) = listings.iter().find(|l| l.machine == "Owner" && l.current)
+                && let Some(job) = listing.threads.first()
+            {
+                break (job.state, job.activity.input_item);
+            }
+        }
+    };
+    assert_eq!(first.block_on(first_current()), (ThreadState::Asking, pending(&thread)));
+    first.stop();
+    worker.block_on(async {
+        client.send(request::Answer { thread: thread.id, item: pending(&thread).unwrap(), answer: Answer::Deny }).await;
+        client.settle(&mut thread).await;
+    });
+    let back = view();
+    assert_eq!(back.block_on(first_current()), (ThreadState::Idle, None));
+    back.stop();
+    worker.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the_agent_and_every_client() {
     let path = SocketPath::new();
@@ -1113,6 +1158,12 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
     }
 }
 
+fn asking_summary(thread: &Thread, title: &str, item: ItemId) -> ThreadSummary {
+    let mut summary = summary(thread, title, ThreadState::Asking);
+    summary.activity.input_item = Some(item);
+    summary
+}
+
 /// As the daemon lists a thread in that state, none of whose turns the user has seen.
 fn listed_allows(state: ThreadState) -> Vec<Action> {
     let runs = matches!(state, ThreadState::Working | ThreadState::Asking);
@@ -1174,7 +1225,7 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
         [
             ended(summary(&idle, "Say hello", ThreadState::Idle)),
             ended(summary(&failed, "Break", ThreadState::Failed)),
-            summary(&asking, "Take notes", ThreadState::Asking),
+            asking_summary(&asking, "Take notes", request),
         ]
     );
     assert_eq!(
@@ -1310,16 +1361,17 @@ async fn a_turn_the_agent_starts_by_itself_is_interrupted_by_naming_what_opened_
     );
 }
 
-async fn allow_and_settle(client: &mut Client, thread: &mut Thread) {
+async fn allow_and_settle(client: &mut Client, thread: &mut Thread) -> ItemId {
     asking(client, thread).await;
     let item = pending(thread).unwrap();
     client.send(request::Answer { thread: thread.id, item, answer: Answer::Allow }).await;
     client.settle(thread).await;
+    item
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_first_messages_title() {
-    use ThreadState::{Asking, Failed, Idle, Working};
+    use ThreadState::{Failed, Idle, Working};
     let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
     start_daemon(&path, waking(&bell));
     let mut watcher = Client::join(&path.0).await;
@@ -1337,18 +1389,24 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             attachments: Vec::new(),
         })
         .await;
-    allow_and_settle(&mut client, &mut thread).await;
+    let first = allow_and_settle(&mut client, &mut thread).await;
     bell.notify_one();
-    allow_and_settle(&mut client, &mut thread).await;
+    let second = allow_and_settle(&mut client, &mut thread).await;
     let mut changes = Vec::new();
     for _ in 0..9 {
         changes.push(watcher.listed().await);
     }
 
     let title = "Ring the bell";
-    let moves = [Working, Asking, Working].map(|state| summary(&thread, title, state));
-    let moves = moves.into_iter().chain([ended(summary(&thread, title, Idle))]);
-    let expected: Vec<_> = [summary(&thread, "", Idle)].into_iter().chain(moves.clone()).chain(moves).collect();
+    let mut expected = vec![summary(&thread, "", Idle)];
+    for item in [first, second] {
+        expected.extend([
+            summary(&thread, title, Working),
+            asking_summary(&thread, title, item),
+            summary(&thread, title, Working),
+            ended(summary(&thread, title, Idle)),
+        ]);
+    }
     assert_eq!(
         unclocked(changes),
         expected,
@@ -1375,7 +1433,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             attachments: Vec::new(),
         })
         .await;
-    allow_and_settle(&mut client, &mut thread).await;
+    let request = allow_and_settle(&mut client, &mut thread).await;
     let mut changes = Vec::new();
     for _ in 0..7 {
         changes.push(watcher.listed().await);
@@ -1387,7 +1445,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
         summary(&thread, "", Working),
         ended(summary(&thread, "", Failed)),
         summary(&thread, title, Working),
-        summary(&thread, title, Asking),
+        asking_summary(&thread, title, request),
         summary(&thread, title, Working),
         ended(summary(&thread, title, Idle)),
     ];

@@ -118,6 +118,9 @@ impl Screen {
     }
 
     pub(super) fn put_up(&mut self, app: &App, kind: DialogKind) {
+        if kind == DialogKind::Settings {
+            self.interface.refresh_startup_checks();
+        }
         self.cover.put_up(kind);
         self.tell_showing(app);
         app.blur();
@@ -211,6 +214,7 @@ impl Screen {
             preferences: group.and_then(|group| group.preferences.clone()),
             presets: group.map(|group| group.presets.clone()).unwrap_or_default(),
             loaded_skills: self.interface.shows_loaded_skills(),
+            startup_checks: self.interface.checks_updates_on_startup(),
             readable: self.interface.keeps_readable(),
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
@@ -288,6 +292,11 @@ impl Screen {
                     dialogs.settings.configuration.run(app, action, around);
                     DialogOutcome::Took
                 });
+            }
+            Act::StartupChecks => {
+                if !self.interface.toggle_startup_checks() {
+                    self.dialogs.borrow_mut().settings.tell("Could not save startup checks. The setting is unchanged.");
+                }
             }
             Act::Manage(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
