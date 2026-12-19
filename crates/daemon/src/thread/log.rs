@@ -230,7 +230,7 @@ impl Log {
             ) || matches!(
                 summary.state,
                 lithium_protocol::ThreadState::Asking | lithium_protocol::ThreadState::Waiting
-            )) && thread.activity() != *summary.activity
+            )) && thread.listed_activity() != *summary.activity
         };
         if thread.state() != summary.state
             || thread.agent != summary.agent

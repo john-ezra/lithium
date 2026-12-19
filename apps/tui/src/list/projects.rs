@@ -34,10 +34,7 @@ impl OnMachine<'_> {
     }
 
     pub fn elsewhere(&self) -> impl Iterator<Item = (ThreadAt, &ThreadSummary)> {
-        self.list
-            .row_threads(&self.copy)
-            .filter(|(at, ..)| at.machine != self.machine)
-            .map(|(at, thread, _)| (at, thread))
+        self.list.row_threads(&self.copy).filter(|(at, _)| at.machine != self.machine)
     }
 
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
@@ -79,7 +76,7 @@ impl OnMachine<'_> {
 
     pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
         let machine = self.machine;
-        self.list.row_threads(&self.copy).filter(move |(at, ..)| at.machine == machine).map(|(_, thread, _)| thread)
+        self.list.row_threads(&self.copy).filter(move |(at, _)| at.machine == machine).map(|(_, thread)| thread)
     }
 }
 

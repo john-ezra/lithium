@@ -1639,6 +1639,7 @@ mod tests {
         let listing = CachedListing {
             machine: "mini".into(),
             confirmed: 1,
+            current: false,
             projects: vec![remote.clone()],
             repositories: Vec::new(),
             scratch: None,

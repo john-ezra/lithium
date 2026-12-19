@@ -22,9 +22,9 @@ use crate::thread_list::ListCopy;
 use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
-    Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, GitStanding,
-    ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId, RuntimeMode,
-    ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
+    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId,
+    RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -959,6 +959,11 @@ impl Daemons {
         self.list.change(|list| list.unlist_project(machine, project));
     }
 
+    fn remember_projects(&self, machine: Machine, listing: &CachedListing) {
+        self.grouping.remember(machine, &listing.repositories);
+        self.offers.change(machine, |offered| offered.scratch.clone_from(&listing.scratch));
+    }
+
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
         self.transport.get_mut().unlink(machine);
         let disconnected =
@@ -974,7 +979,9 @@ impl Daemons {
         let models = self.models.clone();
         let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
         let streams = self.streams.get_mut().remove(&machine).unwrap_or_default();
-        self.list.change(|list| list.dropped(machine));
+        if let Some(listing) = self.list.change(|list| list.dropped(machine)) {
+            self.remember_projects(machine, &listing);
+        }
         let daemon = self.daemon(machine);
         let ends = disconnected.outage.ends();
         daemon.down = Some(disconnected);

@@ -42,7 +42,7 @@ use question::Question;
 pub use removal::REMOVE_DROPPED;
 use removal::Removal;
 use rows::Rows;
-pub(crate) use rows::Spot;
+pub(crate) use rows::{Spot, listed_thread};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;

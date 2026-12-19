@@ -34,7 +34,7 @@ use crate::links::{self, Target};
 use crate::list::{DraftId, List, ListChoice, PageContext, Parked, SPIN_EVERY, Spot};
 use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
-use crate::notify::{Notifications, WatchedThread};
+use crate::notify::Notifications;
 use crate::opener;
 use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
 use crate::panes::{Companion, Pane, PaneDirection};
@@ -2754,18 +2754,7 @@ impl Screen {
         self.find_home(app);
         self.browse(app);
         let listed = self.list.read();
-        let rows = self.list.row_threads(&listed).map(|(id, thread, activity)| {
-            (
-                id,
-                thread.title.as_str(),
-                WatchedThread {
-                    state: listed.activity_current(id.machine).then_some(thread.state),
-                    activity: activity.kind(),
-                    unseen: thread.unseen,
-                },
-            )
-        });
-        self.notifications.watch(app, self.focused, rows);
+        self.notifications.watch(app, self.focused, &listed, &self.list.family());
         let working = listed.threads.iter().any(|(id, thread)| {
             listed.activity_current(id.machine) && matches!(thread.state, ThreadState::Working | ThreadState::Waiting)
         });

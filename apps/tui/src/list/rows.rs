@@ -2,7 +2,7 @@ use super::{DraftId, List, ListChoice, Page, PageContext, Parked};
 use crate::click::RowClick;
 use crate::group::Group;
 use lithium_client::data::{ThreadPlace, ThreadState, ThreadSummary};
-use lithium_client::family::{Activity, ActivityKind, Family};
+use lithium_client::family::{ActivityKind, Family};
 use lithium_client::group::GroupKey;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
@@ -109,7 +109,7 @@ enum Listing {
     Projects { here: Option<ThreadAt>, open: bool },
 }
 
-pub(super) fn listed_thread(family: &Family, at: ThreadAt, thread: &ThreadSummary) -> bool {
+pub(crate) fn listed_thread(family: &Family, at: ThreadAt, thread: &ThreadSummary) -> bool {
     thread.place.archived.is_none() && family.parent(at).is_none()
 }
 
@@ -585,18 +585,13 @@ impl List {
         self.rows.cursor = chosen;
     }
 
-    /// Search and notifications see settled threads and threads whose project is missing.
+    /// Search includes settled threads and threads whose project is missing.
     pub fn row_threads<'a>(
         &self,
         list: &'a ThreadList,
-    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary, Activity)> + use<'a> {
+    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
         let family = self.family();
-        list.threads.iter().filter_map(move |(at, thread)| {
-            if !listed_thread(&family, *at, thread) {
-                return None;
-            }
-            Some((*at, thread, family.activity(list, *at)))
-        })
+        list.threads.iter().filter_map(move |(&at, thread)| listed_thread(&family, at, thread).then_some((at, thread)))
     }
 
     /// Marks a thread or draft for its actions menu.

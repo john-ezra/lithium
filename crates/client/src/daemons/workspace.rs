@@ -149,16 +149,13 @@ impl Daemons {
             }
             GroupUpdate::Catalogue { listings } => {
                 self.list.change(|list| {
-                    if let Some(group) = &self.machines_listed {
-                        list.reporting(group, &self.machines);
-                    }
-                    for listing in listings {
+                    for listing in &listings {
                         let Some(machine) = self.machines.named(&listing.machine) else { continue };
-                        if list.remember(machine, &listing) {
-                            self.grouping.remember(machine, &listing.repositories);
-                            self.offers.change(machine, |offered| offered.scratch = listing.scratch);
+                        if list.remember(machine, listing) {
+                            self.remember_projects(machine, listing);
                         }
                     }
+                    list.reporting(&listings, &self.machines);
                 });
             }
             GroupUpdate::Reachability { needs_kind, kind, by, listening } => {

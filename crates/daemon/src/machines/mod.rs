@@ -354,7 +354,8 @@ impl Machines {
             Ok(key)
         })?;
         if on {
-            self.exchange_with(&key, true);
+            // The hub can hold edits we skipped while this member was switched off.
+            self.exchange_with_hub(true);
         } else {
             self.cut_links(key);
         }
