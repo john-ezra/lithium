@@ -1670,17 +1670,19 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
     let states: Vec<ThreadState> = before.iter().map(|thread| thread.state).collect();
     use ThreadState::{Asking, Failed, Idle, Working};
     assert_eq!(states, [Idle, Failed, Asking, Working], "the first run did not leave each state: {before:#?}");
-    let stopped_in = |summary: &ThreadSummary| match summary.state {
+    // A turn the stop cut off ended at it, by the daemon's clock, so the thread counts from a time no test knows.
+    let stopped_in = |(summary, after): (&ThreadSummary, &ThreadSummary)| match summary.state {
         Asking | Working => ThreadSummary {
             state: Failed,
             unseen: true,
             activity: Default::default(),
             allowed: listed_allows(Failed),
+            active: after.active,
             ..summary.clone()
         },
         _ => summary.clone(),
     };
-    assert_eq!(after, before.iter().map(stopped_in).collect::<Vec<_>>());
+    assert_eq!(after, before.iter().zip(&after).map(stopped_in).collect::<Vec<_>>());
     assert_eq!(
         carried_on.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
         ["First", REPLY, "Again", REPLY]

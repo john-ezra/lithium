@@ -736,9 +736,9 @@ pub struct ThreadSummary {
     /// As [`Thread::remote_children`] gives them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChild>,
-    /// Milliseconds since the Unix epoch by the daemon's clock: the later of when the thread started and when the user
-    /// last sent it a message. The daemon's to say, since no [`Thread`] holds it; absent from a daemon that does not,
-    /// and for a thread whose file keeps neither.
+    /// Milliseconds since the Unix epoch by the daemon's clock: the latest of when the thread started, when the user
+    /// last sent it a message, and when its last turn ended. The daemon's to say, since no [`Thread`] holds when the
+    /// user last sent; absent from a daemon that does not, and for a thread whose file keeps none of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<u64>,
     /// Of [`Action::LISTED`], those [`Thread::allows`], in that order.

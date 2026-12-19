@@ -117,7 +117,7 @@ impl Followers {
 impl Log {
     pub(super) fn open(stored: StoredThread, list: ListSender) -> Self {
         let StoredThread { thread, next_item, journal, activity, kept, usage, rested, .. } = stored;
-        let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
+        let summary = ThreadSummary { active: active(&thread, activity), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
         let (rests, count) = (0, 0);
@@ -246,10 +246,10 @@ impl Log {
             || thread.commands_running() != summary.commands_running
             || activity_changed()
             || thread.listed_allows() != summary.allowed
-            || self.activity.sent_or_made() != summary.active
+            || active(thread, self.activity) != summary.active
             || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
         {
-            self.summary = ThreadSummary { active: self.activity.sent_or_made(), ..thread.summary() };
+            self.summary = ThreadSummary { active: active(thread, self.activity), ..thread.summary() };
             // Before the thread's followers, any of whom may change another thread the moment they hear of this.
             self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
         }
@@ -364,6 +364,11 @@ impl Log {
         self.followers = None;
         Ok(At::of(Source::Workspace, self.listed))
     }
+}
+
+/// What [`ThreadSummary::active`] says: a thread counts from its last turn's end until the user sends it another.
+fn active(thread: &Snapshot, activity: Activity) -> Option<u64> {
+    activity.sent_or_made().max(thread.turn_ends.last().map(|end| end.at))
 }
 
 /// The clock is read here alone, as the change is recorded, so that the thread's file keeps the time and a thread read
