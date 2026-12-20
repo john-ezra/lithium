@@ -70,6 +70,13 @@ impl Items {
         }
     }
 
+    pub(super) fn user_messages(&self) -> impl Iterator<Item = &View> {
+        self.displays.iter().filter_map(|display| match display {
+            ItemDisplay::Own { column, body: Body::Plain(_), .. } => Some(column),
+            _ => None,
+        })
+    }
+
     pub(super) fn replies(&self) -> impl Iterator<Item = &Markdown> {
         self.displays.iter().filter_map(|display| match display {
             ItemDisplay::Own { body: Body::Markdown(markdown, _), .. } => Some(markdown),

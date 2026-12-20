@@ -57,6 +57,28 @@ fn side_chat_opened(app: &TestApp) {
 }
 
 #[test]
+fn marking_a_side_chat_read_acknowledges_its_reply_without_a_sidebar_entry() {
+    let (app, sent) = screen_of_height(30);
+    app.press("ctrl+alt+a");
+    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+    let chat = Thread { forked_from: Some(from), ..asked_in(2, PROJECT, "Which file?") };
+    app.proxy().send(thread_given(chat)).unwrap();
+    settled(&app);
+    sent.borrow_mut().clear();
+
+    app.press("alt+k");
+    app.type_text(">thread.toggleRead");
+    app.press("enter");
+
+    let sent = sent.borrow();
+    let marks = sent.iter().filter(|message| matches!(message, ClientMessage::Seen(_) | ClientMessage::MarkUnread(_)));
+    assert_eq!(
+        marks.cloned().collect::<Vec<_>>(),
+        [ClientMessage::Seen(request::Seen { thread: ThreadId(2), turn: ItemId(0) })]
+    );
+}
+
+#[test]
 fn a_late_command_list_cannot_switch_a_marked_side_question_to_a_handoff() {
     let (app, sent) = screen_of_height(30);
     app.type_text("/");
@@ -298,4 +320,103 @@ fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_c
     };
     let words = sent.borrow().iter().filter(|sent| reached(sent)).count();
     assert_eq!(words, 1, "only the side chat's first message, before the daemon went: {:?}", sent.borrow());
+}
+
+#[test]
+fn editing_and_steering_a_side_chats_queue_leaves_both_drafts_in_their_own_boxes() {
+    let (app, sent) = side_chat_with_a_message();
+    let side = ThreadId(2);
+    app.proxy().send(event_of(side, ThreadEvent::TurnStarted { message: ItemId(1), at: None })).unwrap();
+    app.proxy()
+        .send(event_of(
+            side,
+            ThreadEvent::MessageWaiting {
+                agent: None,
+                item: ItemId(2),
+                text: "Next".to_owned(),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+                held: false,
+                unattended: false,
+            },
+        ))
+        .unwrap();
+    settled(&app);
+    sent.borrow_mut().clear();
+    app.press("alt+o");
+    app.type_text("Parent draft");
+    app.press("alt+o");
+    app.type_text("Side draft");
+    app.press("alt+q");
+    app.type_text(" step");
+    app.press("alt+q");
+    app.press("alt+shift+enter");
+    app.press("alt+enter");
+    app.press("alt+o");
+    app.press("enter");
+
+    assert_eq!(
+        thread_requests(&unnamed(&sent.borrow())),
+        [
+            ClientMessage::EditWaiting(request::EditWaiting {
+                thread: side,
+                item: ItemId(2),
+                text: "Next step".to_owned()
+            }),
+            ClientMessage::SendNow(request::SendNow { thread: side, item: ItemId(2), turn: ItemId(1) }),
+            message(side, "Side draft"),
+            message(THREAD, "Parent draft"),
+        ]
+    );
+}
+
+#[test]
+fn a_side_chat_keeps_the_edit_and_the_draft_when_a_waiting_message_starts_running() {
+    let (app, sent) = side_chat_with_a_message();
+    let side = ThreadId(2);
+    settled(&app);
+    app.type_text("Another thought");
+    app.press("alt+q");
+    app.type_text(" Include the path.");
+    app.proxy().send(event_of(side, ThreadEvent::TurnStarted { message: ItemId(1), at: None })).unwrap();
+    settled(&app);
+    app.press("alt+enter");
+
+    assert!(sent.borrow().iter().any(|request| matches!(request, ClientMessage::Send(send)
+        if send.thread == side && send.text.contains("Include the path.") && send.text.contains("Another thought")
+    )));
+}
+
+#[test]
+fn searching_a_side_chat_never_sends_or_changes_its_draft() {
+    let (app, sent) = screen_of_height(30);
+    app.press("ctrl+alt+a");
+    side_chat_opened(&app);
+
+    app.type_text("A draft");
+    app.press("ctrl+f");
+    app.type_text("needle");
+    app.press("enter");
+    app.press("escape");
+    app.type_text(" to send");
+    app.press("enter");
+
+    let sends: Vec<_> = unnamed(&sent.borrow()).into_iter().filter(|m| matches!(m, ClientMessage::Send(_))).collect();
+    assert_eq!(sends, [message(ThreadId(2), "A draft to send")]);
+}
+
+#[test]
+fn an_unconfirmed_queue_edit_returns_to_the_side_chat_when_the_link_drops() {
+    let (app, sent) = side_chat_with_a_message();
+    settled(&app);
+    app.type_text("Old thought");
+    app.press("alt+q");
+    app.type_text(" My correction");
+    app.press("enter");
+    assert!(sent.borrow().iter().any(|m| matches!(m, ClientMessage::EditWaiting(_))));
+
+    app.proxy().send(dropped()).unwrap();
+    let frame = settled(&app);
+    assert!(frame.contains("My correction") && frame.contains("Old thought"), "{frame}");
 }

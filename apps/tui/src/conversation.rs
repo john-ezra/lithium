@@ -7,6 +7,7 @@ use crate::blocks;
 use crate::click::{Clicks, RowClick};
 use crate::dialogs::DialogOpen;
 use crate::feature::{self, Ask, Context, Feature, Keyed, Model};
+use crate::find::{self, FindLine};
 use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable_line, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
@@ -181,6 +182,7 @@ pub struct Conversation {
     waiting_messages: Vec<WaitingRow>,
     /// The waiting message the box edits, which the client library holds the edit of.
     editing: Option<ItemId>,
+    find_line: FindLine,
     replies: Replies,
     scroll: ScrollBox,
     /// The activity line stays below the scroll area even while reading earlier messages.
@@ -215,7 +217,8 @@ impl Conversation {
         scroll.add(&column).add(&zen_preview).add(&waiting);
         let review = Review::new(app, room, clicks, machine, answers);
         let around = View::new(app).column().child(&scroll).child(&activity.view);
-        let view = View::new(app).column().child(&around).child(review.view());
+        let find_line = FindLine::new(app, room);
+        let view = View::new(app).column().child(&find_line.view).child(&around).child(review.view());
         let replies = Replies::new(thread.read().folder.clone(), children.here());
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
@@ -250,6 +253,7 @@ impl Conversation {
                 waiting,
                 waiting_messages: Vec::new(),
                 editing: None,
+                find_line,
                 replies,
                 scroll: scroll.clone(),
                 around,
@@ -257,6 +261,12 @@ impl Conversation {
                 view,
             })
         });
+        conversation.borrow().find_line.on_typed(find::after_pause(
+            &conversation,
+            find::PAUSE,
+            |conversation, _| conversation.find_line.changed(),
+            Self::find_due,
+        ));
         conversation.borrow_mut().draw_afresh(app);
         scroll.scroll_to_bottom();
         let (me, proxy, told) = (Rc::downgrade(&conversation), app.proxy(), Cell::new((false, false)));
@@ -371,6 +381,10 @@ impl Conversation {
                     conversation.scroll.scroll_to(0.0, top);
                 }
             });
+        }
+        if self.finding() {
+            self.find_line.show_count(app, self.found());
+            self.find_line.lay_out(app, rows.choice);
         }
         self.has_rows = rows.conversation > 0;
         let gap = u16::from(rows.conversation >= CLEAR_FROM);
@@ -992,6 +1006,57 @@ impl Conversation {
         self.has_rows && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
+    /// As in T3 Code's timeline, count from the first user message in sight, or the one above if only its reply shows.
+    fn adjacent_turn(&self, command: Command) -> Option<f64> {
+        if !self.scrolls() || (command == Command::NextTurn && !self.away_from_end()) {
+            return None;
+        }
+        let sight = self.scroll.rect();
+        let bottom = sight.screen_y + f64::from(sight.height);
+        let mut turns = self.items.user_messages().map(|view| view.rect()).filter(|r| r.height > 0.0).peekable();
+        let (mut previous, mut current) = (None, None);
+        while let Some(turn) = turns.next_if(|turn| turn.screen_y < bottom) {
+            previous = current.replace(turn.screen_y);
+            if turn.screen_y + f64::from(turn.height) > sight.screen_y {
+                break;
+            }
+        }
+        current?;
+        let row = if command == Command::PreviousTurn { previous? } else { turns.next()?.screen_y };
+        Some(row - sight.screen_y)
+    }
+
+    fn copy_reference(&self, app: &App, cx: &mut dyn Context) {
+        let thread = self.thread.read();
+        let (reference, copied) = if let Some(link) = thread.current_pull_request() {
+            (link.url.clone(), "Copied pull request link.")
+        } else {
+            let on = cx.model().on();
+            let machine = if on == Machine::HERE {
+                cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
+            } else {
+                Some(cx.model().machine_name(on))
+            };
+            let reference = match machine.filter(|name| !name.is_empty()) {
+                Some(name) => format!("threadId {} on {name}", thread.id.0),
+                None => format!("threadId {}", thread.id.0),
+            };
+            (reference, "Copied thread reference.")
+        };
+        let note = if (self.clipboard)(app, &reference) { copied } else { "Could not copy to the clipboard." };
+        cx.note(note.to_owned());
+    }
+
+    fn toggle_read(&self, cx: &mut dyn Context) {
+        let thread = self.thread.read();
+        let Some(turn) = thread.ended else { return };
+        let at = ThreadAt::new(cx.model().on(), thread.id);
+        let sent = if thread.unseen() { cx.daemons().mark_seen(at, turn) } else { cx.daemons().mark_unread(at) };
+        if sent.is_err() {
+            cx.note("Could not reach the daemon.".to_owned());
+        }
+    }
+
     pub fn set_editing(&mut self, app: &App, editing: Option<ItemId>) {
         if self.editing != editing {
             self.editing = editing;
@@ -1044,9 +1109,23 @@ impl Feature for Conversation {
             Command::Review => self.can_review(),
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
-            Command::Find => self.on_page(model),
-            Command::Links => true,
+            Command::Find | Command::Links | Command::CopyReference => true,
+            Command::ToggleRead => {
+                let thread = self.thread.read();
+                let interrupted = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
+                self.reachable && !interrupted && (thread.unseen() || thread.allows(Action::MarkUnread))
+            }
+            Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             _ => false,
+        }
+    }
+
+    fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
+        match command {
+            Command::CopyReference if self.thread.read().current_pull_request().is_some() => "Copy pull request link",
+            Command::ToggleRead if self.thread.read().unseen() => "Mark thread read",
+            Command::ToggleRead => "Mark thread unread",
+            _ => entry_of(command).title,
         }
     }
 
@@ -1075,11 +1154,15 @@ impl Feature for Conversation {
                 }
             }
             Command::Review => self.start_review(app, cx),
-            Command::Steps => self.choose_steps(app),
-            Command::Find => {
-                self.leave_review();
-                cx.queue(Ask::Find);
+            Command::CopyReference => self.copy_reference(app, cx),
+            Command::ToggleRead => self.toggle_read(cx),
+            Command::PreviousTurn | Command::NextTurn => {
+                if let Some(by) = self.adjacent_turn(command) {
+                    self.scroll.scroll_by(0.0, by);
+                }
             }
+            Command::Steps => self.choose_steps(app),
+            Command::Find => self.open_find(app, None, None),
             Command::Links => {
                 let (was, began) = (self.chooses_links(), self.choose_links(app));
                 if !was && !began {

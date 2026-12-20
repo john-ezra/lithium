@@ -518,6 +518,14 @@ Ctrl+C quits Lithium outside a live terminal. If quitting would discard work, ev
 
 Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
+Ctrl+F searches the conversation with the keyboard, including a side chat or a subagent. Enter moves to the next match, Shift+Enter to the previous one and Esc closes Find. Each open conversation keeps its own search.
+
+In a side chat, Alt+M, Alt+Y and the typed commands `/model`, `/effort` and `/permissions` set up the next message in that chat. The header names the provider. If a different provider is still working, the header names both.
+
+Alt+Q edits the most recent waiting message. Press it again to reach earlier messages until you change the text. Enter saves, Esc cancels, Ctrl+X removes the message and Alt+Shift+Enter sends it into the running turn. If a message starts running as you edit it, the changed words go above your draft. Check the queue before resending an edit that a dropped connection left unconfirmed.
+
+In the palette, **Previous turn** and **Next turn** jump between your messages in the focused conversation. **Copy thread reference** copies the thread ID and the machine name when known. With a current pull request, the command becomes **Copy pull request link** and copies its URL. **Mark thread read** and **Mark thread unread** apply to the latest completed turn, even in a side chat with no row in Projects.
+
 An approval or question leaves the message box active in the thread or side chat. Enter still sends your message. It may steer the turn or wait in the queue while the agent needs an answer. The waiting notice stays in place until the request is resolved.
 
 Press Tab, click the notice or choose **Review approval or question** in search. An open completion menu keeps Tab. Each review starts with nothing selected. Esc returns to your draft without answering. Partial answers stay with the request while you switch threads, as long as the request has not changed.
@@ -541,12 +549,12 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page, the list and panes except terminals |
 | Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
-| Stop thread | `thread.stop` | Ctrl+Alt+X | The page |
-| Queue message | `composer.sendAlternate` | Alt+Enter | The page |
+| Stop thread | `thread.stop` | Ctrl+Alt+X | The page or a running side chat |
+| Queue message | `composer.sendAlternate` | Alt+Enter | The page and side chats |
 | Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
 | Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |
-| Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
-| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page and the list |
+| Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page and side chats |
+| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page, a side chat, and the list |
 | Show changes | `diff.toggle` | Alt+C | The page, the list and panes except terminals |
 | Show pull request | `pullRequest.toggle` | Alt+P | The page, the list and panes except terminals |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
@@ -561,9 +569,9 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Delete side chat | `sideChat.delete` | Ctrl+Alt+D | A side chat's pane |
 | Show agents | `thread.agents` | Alt+A | The page, the list and panes except terminals |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
-| Choose model | `modelPicker.toggle` | Alt+M | The page and the list |
-| Choose reasoning effort | `composer.effort` | None | The page and the list |
-| Choose permissions | `composer.mode` | Alt+Y | The page and the list |
+| Choose model | `modelPicker.toggle` | Alt+M | The page, a side chat, and the list |
+| Choose reasoning effort | `composer.effort` | None | The page, a side chat, and the list |
+| Choose permissions | `composer.mode` | Alt+Y | The page, a side chat, and the list |
 | Choose project | `composer.project` | Ctrl+Alt+K | A new thread's page and the list |
 | Choose machine | `composer.host` | Alt+H | A new thread's page and the list |
 | Switch to next machine | `composer.cycleHost` | None | A new thread's page and the list |
@@ -587,11 +595,14 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
 | Choose messages, steps, and images | `thread.calls` | Alt+V | The page, an agent's or side chat's pane, and the list |
 | Choose links | `thread.links` | Ctrl+Alt+F | The page, an agent's or side chat's pane, and the list |
+| Copy thread reference or pull request link | `thread.copyReference` | Unbound | The page, an agent's or side chat's pane, and the list |
+| Mark thread read or unread | `thread.toggleRead` | Unbound | The page, an agent's or side chat's pane, and the list |
+| Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
-| Find in current thread | `chat.find` | Ctrl+F | The page, the list and the file viewer |
+| Find in current thread | `chat.find` | Ctrl+F | The page, an agent's or side chat's pane, a file, and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
 | Previous or next thread in the list, across projects | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
 | Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |

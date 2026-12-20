@@ -134,7 +134,11 @@ impl Conversation {
     }
 
     pub fn keep_keyboard(&self) {
-        self.review.keep_keyboard(self.reachable);
+        if self.finding() {
+            self.focus_find();
+        } else {
+            self.review.keep_keyboard(self.reachable);
+        }
     }
 
     pub fn wants(&mut self, app: &App, hint: Option<Hint>) -> Option<page::RequestRows> {
