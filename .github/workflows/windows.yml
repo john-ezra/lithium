@@ -42,3 +42,41 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- --deny warnings
 
       - run: cargo test --workspace --locked --no-fail-fast
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      # Unoptimized, since the archive is only installed.
+      - run: bin/package
+        env:
+          CARGO_PROFILE_DIST_OPT_LEVEL: 0
+
+      # The archive is installed as a release at a file URL. Its task outlives the uninstall, see docs/TECHNICAL.md.
+      - name: Install with install.ps1 and run the service
+        shell: powershell
+        env:
+          LITHIUM_SERVICE: lithiumd-ci
+        run: |
+          $env:LITHIUM_VERSION = (cargo pkgid -p lithiumd) -replace '.*@', ''
+          $release = Join-Path $env:RUNNER_TEMP "release\v$env:LITHIUM_VERSION"
+          New-Item -ItemType Directory -Force $release | Out-Null
+          Copy-Item "target\dist\lithium-$env:LITHIUM_VERSION-windows-x64.tar.gz*" $release
+          $env:LITHIUM_RELEASE_BASE_URL = ([Uri](Split-Path $release)).AbsoluteUri
+          & .\install.ps1 --service
+          $lithium = Join-Path $env:USERPROFILE '.lithium\versions\current\bin\lithium.exe'
+          $ErrorActionPreference = 'Continue'
+          foreach ($i in 1..60) { & $lithium pair --list 2>$null; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 1 }
+          if ($LASTEXITCODE -ne 0) { throw 'the service did not answer' }
+          & (Join-Path (Split-Path $lithium) 'lithiumd.exe') service uninstall
+          if ($LASTEXITCODE -ne 0) { throw 'the service did not uninstall' }
+          foreach ($i in 1..30) { & $lithium pair --list 2>$null; if ($LASTEXITCODE -ne 0) { break }; Start-Sleep 1 }
+          if ($LASTEXITCODE -eq 0) { throw 'the daemon still answers after the uninstall' }
+          exit 0
+
+      - name: Install the Agent SDK
+        run: npm ci
+        working-directory: adapters/claude
+
+      - run: node --test adapters/claude/test/

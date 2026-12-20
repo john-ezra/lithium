@@ -104,17 +104,17 @@ Known gaps:
 
 - Stopping, restarting and updating the service kill the daemon and its processes rather than stop them in order. A group of processes is killed with no time to end, and a child can escape its job in the moment before it is put in it.
 - An update can report a failed restart or remove the previous version before the new daemon is running. Check the running version after updating.
-- Turning startup at login on in Settings requires a registered task. Use `lithiumd service install` for the first setup. Turning startup off disables the whole task, including restarts.
+- Turning startup at login on in Settings requires a registered task. Use `lithiumd service install` for the first setup.
 - A terminal's ConPTY blocks on writes, and its output is polled.
 - Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
 - Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
 - Windows checkouts cannot share private project files or save project secrets.
-- The Windows CI job runs Clippy and the tests. It skips notices, packaging, the install script, the service's life, and the adapter's Node tests.
+- The Windows CI job runs Clippy, the tests and the adapter's Node tests, and installs an unoptimized archive with `install.ps1` to start and uninstall the service. It skips the reach check.
+- A task installed from an elevated shell outlives `lithiumd service uninstall`: its daemon stops, but the task, run with least privilege, is refused deleting itself. Delete it with `schtasks /Delete /TN lithiumd`.
 - Signed-in providers and pairing a Windows machine are untried.
 - The service sees no tool that only a PowerShell profile puts on `PATH`.
 - After an update, the old interface waits on the new one.
 - `install.ps1` replaces `current` in two steps, so for a moment there is none.
-- A program whose name already ends in `.exe` is not found on `PATH`, and Claude's adapter looks for `node` without `PATHEXT`, so a `node.cmd` is missed.
 
 ### mise
 

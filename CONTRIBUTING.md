@@ -2,9 +2,9 @@
 
 Open pull requests against `dev`. Describe what changed, why and how you checked it. Identify any third-party material and include its source and license.
 
-## Contributor agreement, version 1
+## Contributor agreement, version 2
 
-This agreement covers your original work in the pull request where you accept it, including updates you submit to that pull request.
+This agreement covers your original work in every pull request you submit to Lithium, before or after you accept it, including the updates you submit to them.
 
 1. Copyright stays with its owner. You confirm that you own the rights to your contribution or have permission from the rights holder, including your employer where applicable, to make these grants.
 2. You license your contribution under [FSL-1.1-MIT](LICENSE.md), including its grant of MIT rights after two years.
@@ -14,8 +14,8 @@ This additional permission applies only to releasing Lithium under MIT. It does 
 
 ## How to agree
 
-Each outside contributor must accept before we merge their work. To accept, post this comment on the pull request from your own GitHub account.
+Each outside contributor accepts once, before we merge their work. To accept, post this comment on a pull request of yours from your own GitHub account.
 
-> I agree to version 1 of the Lithium contributor agreement for my contributions to this pull request.
+> I agree to version 2 of the Lithium contributor agreement for my contributions to Lithium.
 
-If you cannot make these grants, explain the situation before submitting the work. A bug report or suggestion needs no agreement.
+If you cannot make these grants for a contribution, explain the situation before submitting it. A bug report or suggestion needs no agreement.

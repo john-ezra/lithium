@@ -72,3 +72,4 @@ opt-level = 2
 # the repository.
 [profile.dist]
 inherits = "release"
+strip = "symbols"
