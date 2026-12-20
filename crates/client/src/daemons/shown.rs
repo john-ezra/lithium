@@ -133,7 +133,7 @@ impl Daemons {
     }
 
     pub(super) fn drafts_take(&mut self, id: ThreadAt) {
-        if self.shown.page == Page::Thread(id) {
+        if self.shown.page == Page::Thread(id) || self.shown.panes.contains(&id) {
             self.edit_gone(id);
         }
     }

@@ -587,7 +587,9 @@ impl LiveAdapter {
 
     /// What the adapter writes of subagents, limits, tokens used, and Claude Code's start may come at any time.
     fn observe(&mut self, line: &str) {
-        self.natives.hear(line);
+        if let Some(activity) = self.natives.hear(line) {
+            self.totals.activity(activity);
+        }
         self.usage.hear(line);
         let used = self.totals.hear(line);
         if let Some(meter) = &self.meter {
@@ -604,12 +606,11 @@ impl LiveAdapter {
         }
     }
 
-    /// Nothing waits on the answer, which comes ahead of anything of Claude's, since Claude Code reads its input in
-    /// order.
-    fn ask_totals(&mut self) {
-        self.calls += 1;
-        let call = self.totals.ask(self.calls);
-        self.adapter.send(&call);
+    fn refresh_totals(&mut self) {
+        if self.usage.enabled() {
+            self.calls += 1;
+            self.adapter.send(&self.totals.ask(self.calls));
+        }
     }
 
     /// The adapter's answer says no more, and is passed over as late.
@@ -803,6 +804,10 @@ impl LiveAdapter {
                 biased;
                 line = self.adapter.line() => line,
                 () = &mut overdue => return Next::NotStarted,
+                () = self.totals.due() => {
+                    self.refresh_totals();
+                    continue;
+                }
                 Some(task) = self.stopping.recv() => {
                     self.stop_task(task);
                     continue;
@@ -1074,7 +1079,8 @@ impl ClaudeAgent {
         };
         let mut kept = LiveAdapter::new(adapter, on, Some(told));
         if self.session.is_some() {
-            kept.ask_totals();
+            kept.calls += 1;
+            kept.adapter.send(&kept.totals.resume(kept.calls));
         }
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
@@ -1519,6 +1525,10 @@ impl Agent for ClaudeAgent {
                         Ok(Some(line)) => translate::between(line),
                         Ok(None) | Err(_) => BetweenTurns::Failed,
                     },
+                    () = kept.totals.due() => {
+                        kept.refresh_totals();
+                        continue;
+                    }
                     Some(task) = kept.stopping.recv() => {
                         kept.stop_task(task);
                         continue;

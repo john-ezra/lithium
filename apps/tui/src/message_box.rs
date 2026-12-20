@@ -442,6 +442,25 @@ impl MessageBox {
     }
 }
 
+/// A side chat and the thread's box share the queue commands. The box and the queue must belong to the same thread.
+pub fn queue_available(command: Command, model: &Model, message: &Textarea) -> bool {
+    let Some(thread) = model.thread_shown() else { return false };
+    if !model.reachable() || !thread.allows(Action::Send) {
+        return false;
+    }
+    match command {
+        Command::Queue => {
+            let draft = model.draft();
+            draft.edit.is_none() && (!message.text().trim().is_empty() || draft.carries() || thread.holds_queue())
+        }
+        Command::EditQueued | Command::SendNow => {
+            (command == Command::EditQueued || thread.running_turn.is_some())
+                && thread.waiting.iter().any(|item| thread.users_waiting(item.id))
+        }
+        _ => false,
+    }
+}
+
 impl Feature for MessageBox {
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         self.follow_page(cx) | self.offer_commands(cx.daemons()) | self.tray.misfitted(app)
@@ -465,18 +484,7 @@ impl Feature for MessageBox {
             {
                 false
             }
-            Command::Queue => {
-                takes()
-                    && !editing()
-                    && (typed_any() || model.thread_shown().is_some_and(|thread| thread.holds_queue()))
-            }
-            Command::SendNow | Command::EditQueued => {
-                takes()
-                    && model.thread_shown().is_some_and(|thread| {
-                        (command == Command::EditQueued || thread.running_turn.is_some())
-                            && thread.waiting.iter().any(|item| thread.users_waiting(item.id))
-                    })
-            }
+            Command::Queue | Command::SendNow | Command::EditQueued => queue_available(command, model, &self.message),
             Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
             Command::SendAndNew => takes() && !editing() && typed_any(),
             Command::Image => self.attaching(editing()),

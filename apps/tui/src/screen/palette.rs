@@ -3,7 +3,7 @@ use super::*;
 use crate::search::KeysOrigin;
 
 pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
-    screen.borrow().dialogs.borrow().search.on_typed(after_pause(
+    screen.borrow().dialogs.borrow().search.on_typed(crate::find::after_pause(
         screen,
         search::PAUSE,
         Screen::search_typed,
@@ -16,6 +16,7 @@ struct Origin {
     machine: Machine,
     agent: Option<String>,
     thread: Option<ThreadAt>,
+    child: Option<ThreadAt>,
     draft: Option<Arc<NewThread>>,
     focus: Layer,
     row: Option<Spot>,
@@ -26,7 +27,7 @@ pub(super) struct SearchTarget {
     destinations: HashMap<Command, Spot>,
     queued: Vec<ItemId>,
     turn: Option<ItemId>,
-    child_turn: Option<ItemId>,
+    unseen: Option<(ItemId, bool)>,
     request: Option<conversation::ReviewTarget>,
 }
 
@@ -37,7 +38,8 @@ impl SearchTarget {
                 Command::SendNow => self.turn == current.turn && self.queued == current.queued,
                 Command::EditQueued => self.queued == current.queued,
                 Command::Review => self.request == current.request,
-                Command::Stop => self.turn == current.turn && self.child_turn == current.child_turn,
+                Command::Stop => self.turn == current.turn,
+                Command::ToggleRead => self.unseen == current.unseen,
                 _ => true,
             }
     }
@@ -169,24 +171,27 @@ impl Screen {
     }
 
     fn search_target(&self, app: &App) -> SearchTarget {
-        let thread = self.model().thread_shown();
         // Search closes an active review and returns to the same conversation's box.
         let focus = match self.stack().keys() {
             Layer::Page(PageLayer::Review) => Layer::Page(PageLayer::MessageBox),
             focus => focus,
         };
         let row = (focus == Layer::Column(Column::Threads)).then(|| self.list.chosen(app)).flatten();
+        let child = match self.stack().keyed_companion() {
+            Some(Companion::Child(id)) => Some(id),
+            _ => None,
+        };
+        let model = self.model();
+        let model = child.map_or(model, |id| model.for_thread(id));
+        let thread = model.thread_shown();
         let origin = Origin {
             machine: self.on,
-            agent: self.model().agent(),
+            agent: model.agent(),
             thread: self.shown_id(),
+            child,
             draft: self.new_shown(),
             focus,
             row,
-        };
-        let child_turn = match focus {
-            Layer::Pane(Companion::Child(id)) => self.daemons.thread(id).and_then(|child| child.running_turn),
-            _ => None,
         };
         let queued = thread
             .iter()
@@ -196,10 +201,10 @@ impl Screen {
             origin,
             destinations: HashMap::new(),
             queued,
+            unseen: thread.as_ref().and_then(|t| Some((t.ended?, t.unseen()))),
             turn: thread.and_then(|thread| thread.running_turn),
-            child_turn,
-            request: match focus {
-                Layer::Pane(Companion::Child(id)) => self.child(id).and_then(|child| child.borrow().pending()),
+            request: match child {
+                Some(id) => self.child(id).and_then(|child| child.borrow().pending()),
                 _ => self.page_conversation().and_then(|page| page.borrow().pending()),
             },
         }
@@ -217,8 +222,14 @@ impl Screen {
         if entry.place != CommandPlace::Anywhere && (self.stack().dialog().is_some() || self.list.asks_the_user()) {
             return Some("Close the current dialog first");
         }
+        if let Some(child @ Companion::Child(_)) = self.stack().companion()
+            && entry.page_order.is_some()
+            && !self.companions.get(child).is_some_and(|pane| Reaches::of(pane).pane(command))
+        {
+            return Some("Focus the main conversation");
+        }
         if command.sends() && !self.context().composer {
-            return Some("Focus the thread's message box");
+            return Some("Focus the message box");
         }
         if command == Command::Review && !self.stack().keys().can_review() {
             return Some("Focus the message box or side chat");
@@ -227,7 +238,12 @@ impl Screen {
             return None;
         }
         if crate::slash::name(command).is_some() {
-            return crate::slash::reason(command, &self.model());
+            let model = self.model();
+            let target = self.instance(entry.owner, command, Seat::Keys).and_then(|instance| instance.beside());
+            let model = target.map_or(model, |id| model.for_thread(id));
+            if let Some(reason) = crate::slash::reason(command, &model) {
+                return Some(reason);
+            }
         }
         Some(match command {
             Command::Back | Command::Forward => "No further history",
@@ -247,11 +263,14 @@ impl Screen {
             Command::PullRequest => "No pull request here",
             Command::Review => "No approval or question waiting",
             Command::Stop => "No running turn",
+            Command::PreviousTurn => "No previous turn",
+            Command::NextTurn => "No next turn",
             Command::Rewind | Command::Fork => "Needs a previous turn",
             _ if entry.owner == Owner::List => "Choose a suitable row in Projects",
             _ if entry.owner == Owner::Pane => "Focus the matching pane",
             _ if self.shown_id().is_none() => "Open a thread first",
             _ if !self.reachable() => "Reconnect to the machine",
+            Command::ToggleRead => "Needs a completed turn",
             _ => "Unavailable in this thread",
         })
     }

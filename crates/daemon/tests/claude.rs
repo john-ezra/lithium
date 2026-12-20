@@ -387,8 +387,7 @@ async fn next(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
     sent(lines).await.expect("the daemon sent a line")
 }
 
-/// Passes over the daemon's calls for the account's usage limits, which go unanswered as Claude Code may leave them, so
-/// that each scripted answer is to a line the daemon would send whatever the account.
+/// The scripted conversations leave requests for limits and running totals unanswered, as Claude Code may.
 async fn sent(lines: &mut Lines<BufReader<DuplexStream>>) -> Option<Value> {
     loop {
         let line: Value = serde_json::from_str(&lines.next_line().await.unwrap()?).unwrap();
@@ -1913,6 +1912,43 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
     let week = Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
     let weekly = Limit::new(week, UsedPercent::of_percent(77.0), Some(1_767_744_000)).unwrap();
     assert_eq!(windows.iter().map(|LimitReading { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_subagents_count_before_the_parent_finishes_and_only_once_afterwards() {
+    let (finish, finishing) = tokio::sync::oneshot::channel();
+    let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
+        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        let uuid = message["uuid"].as_str().unwrap();
+        let recorded = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
+        let (result, work) = recorded.processes[0][0].split_last().unwrap();
+        write(&mut output, work, uuid).await;
+
+        let asked: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(asked["type"], "usage");
+        assert!(asked["fields"].as_array().unwrap().iter().any(|field| {
+            field["session"].as_array().is_some_and(|fields| fields.iter().any(|name| name == "model_usage"))
+        }));
+        let result_line: Value = serde_json::from_str(result).unwrap();
+        let haiku = "claude-haiku-4-5-20251001";
+        let session = json!({"model_usage": {haiku: result_line["modelUsage"][haiku]}});
+        let answer = json!({"type": "call_result", "id": asked["id"], "result": {"session": session}});
+        write(&mut output, &[answer.to_string()], uuid).await;
+        finishing.await.unwrap();
+        write(&mut output, std::slice::from_ref(result), uuid).await;
+    });
+    let path = SocketPath::new();
+    start_daemon(&path, claude);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.say(thread.id, "Delegate").await;
+    let live = client.follow_until(&mut thread, |thread| !thread.usage.is_empty());
+    tokio::time::timeout(Duration::from_secs(30), live).await.expect("no cost while the parent worked");
+    let cost = |thread: &Thread| thread.usage.iter().map(|used| used.cost.unwrap()).sum::<u64>();
+    assert_eq!(cost(&thread), 77_090_700);
+    finish.send(()).unwrap();
+    client.settle(&mut thread).await;
+    assert_eq!(cost(&thread), 322_476_600);
 }
 
 #[tokio::test(flavor = "multi_thread")]

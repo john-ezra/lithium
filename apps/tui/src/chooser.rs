@@ -1,6 +1,6 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{self, Answer, Ask, Context, Feature, SaidIn};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
@@ -13,7 +13,7 @@ use lithium_client::data::{
     RuntimeMode, Selection,
 };
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{FolderAt, Machine, ProjectAt};
+use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
@@ -186,8 +186,8 @@ pub struct Chooser {
     defaults: Option<ProjectAt>,
     /// The tickets that a project's defaults set come back under.
     setting: Vec<Ticket>,
-    /// The command that asked for the chooser, which lists what it chooses once it covers the page.
-    opening: Option<Command>,
+    /// The message box that opened the chooser. The pane no longer has the keys when a choice is made.
+    thread: Option<ThreadAt>,
 }
 
 impl Chooser {
@@ -221,7 +221,7 @@ impl Chooser {
             room: room.clone(),
             defaults: None,
             setting: Vec::new(),
-            opening: None,
+            thread: None,
         }
     }
 
@@ -644,6 +644,67 @@ fn checkouts(app: &App, model: &feature::Model) -> Vec<(Machine, String)> {
         .collect()
 }
 
+impl Chooser {
+    pub fn open(
+        &mut self,
+        app: &App,
+        command: Command,
+        thread: Option<ThreadAt>,
+        around: &mut dyn DialogSurroundings,
+    ) -> DialogOutcome {
+        let model = around.model();
+        let model = thread.map_or(model, |id| model.for_thread(id));
+        let (on, offered) = (model.on(), model.offered(model.on()));
+        let subject = match (command, choosing(&model, command)) {
+            (Command::Host, _) => {
+                let machines = checkouts(app, &model);
+                let worktree = (model.reachable() && model.offers_worktree()).then(|| wants_worktree(&model));
+                ChooserSubject::RunOn { machines, on, worktree }
+            }
+            (_, None) => return DialogOutcome::Close,
+            (Command::Mode, Some((selection, agent))) => ChooserSubject::Mode { agent, selection },
+            (_, Some((selection, agent))) => {
+                let effort = command == Command::Effort;
+                let agents = match &offered {
+                    Some(offered) if !effort => offered.offered_to_choose(Some(&agent)),
+                    _ => vec![agent.clone()],
+                };
+                let shown = model.thread_shown().filter(|thread| thread.agent == agent);
+                let reported = shown.and_then(|thread| thread.settings.model.as_deref().map(str::to_owned));
+                ChooserSubject::Model { agents, agent, selection, reported, effort }
+            }
+        };
+        let remembered = offered.as_ref().map(|offered| offered.remembered.clone()).unwrap_or_default();
+        let names = offered.as_ref().map(|offered| offered.names()).unwrap_or_default();
+        if matches!(subject, ChooserSubject::RunOn { .. }) {
+            for at in around.model().run_on() {
+                around.daemons().ask_head(at.machine, at.folder);
+            }
+        }
+        self.thread = thread;
+        self.show(app, on, None, subject, remembered, names);
+        for agent in self.agents.clone() {
+            let _ = around.daemons().refresh_models(on, agent);
+        }
+        DialogOutcome::Took
+    }
+
+    fn apply(&self, cx: &mut dyn DialogSurroundings, agent: String, selection: Selection, part: Part) {
+        let daemons = cx.daemons();
+        if let Some(id) = self.thread {
+            if daemons.thread(id).is_some() {
+                daemons.choose(id, agent, selection);
+            }
+            return;
+        }
+        match part {
+            Part::Mode => daemons.choose_new_mode(selection.mode),
+            Part::Plan => daemons.choose_new_plan(selection.plan),
+            Part::Model => daemons.choose_new_model(agent, selection),
+        }
+    }
+}
+
 impl Dialog for Chooser {
     fn view(&self) -> &View {
         &self.view
@@ -666,42 +727,6 @@ impl Dialog for Chooser {
         true
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
-        let Some(command) = self.opening.take() else { return };
-        let model = around.model();
-        let (on, offered) = (model.on(), model.offered(model.on()));
-        let subject = match (command, choosing(&model, command)) {
-            (Command::Host, _) => {
-                let machines = checkouts(app, &model);
-                let worktree = (model.reachable() && model.offers_worktree()).then(|| wants_worktree(&model));
-                ChooserSubject::RunOn { machines, on, worktree }
-            }
-            (_, None) => return,
-            (Command::Mode, Some((selection, agent))) => ChooserSubject::Mode { agent, selection },
-            (_, Some((selection, agent))) => {
-                let effort = command == Command::Effort;
-                let agents = match &offered {
-                    Some(offered) if !effort => offered.offered_to_choose(Some(&agent)),
-                    _ => vec![agent.clone()],
-                };
-                let shown = model.shown().and_then(|id| model.thread(id)).filter(|thread| thread.agent == agent);
-                let reported = shown.and_then(|thread| thread.settings.model.as_deref().map(str::to_owned));
-                ChooserSubject::Model { agents, agent, selection, reported, effort }
-            }
-        };
-        let remembered = offered.as_ref().map(|offered| offered.remembered.clone()).unwrap_or_default();
-        let names = offered.as_ref().map(|offered| offered.names()).unwrap_or_default();
-        if matches!(subject, ChooserSubject::RunOn { .. }) {
-            for at in around.model().run_on() {
-                around.daemons().ask_head(at.machine, at.folder);
-            }
-        }
-        self.show(app, on, None, subject, remembered, names);
-        for agent in self.agents.clone() {
-            let _ = around.daemons().refresh_models(on, agent);
-        }
-    }
-
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if key.matches("f")
             && !back
@@ -713,12 +738,12 @@ impl Dialog for Chooser {
         }
         match Chooser::key(self, app, key, back) {
             Some(ChooserChoice::Took { agent, selection, part }) => {
-                take(around, agent, selection, part);
+                self.apply(around, agent, selection, part);
                 around.close();
                 DialogOutcome::Took
             }
             Some(ChooserChoice::Picked { agent, selection }) => {
-                take(around, agent, selection, Part::Model);
+                self.apply(around, agent, selection, Part::Model);
                 DialogOutcome::Took
             }
             Some(ChooserChoice::Machine(machine)) => {
@@ -792,13 +817,8 @@ impl Feature for Chooser {
                     cx.queue(Ask::MoveNew { machine, folder });
                 }
             }
-            Command::Host => {
-                self.opening = Some(command);
-                cx.cover(DialogKind::Chooser);
-            }
-            _ if choosing(&cx.model(), command).is_some() => {
-                self.opening = Some(command);
-                cx.cover(DialogKind::Chooser);
+            Command::Host | Command::Model | Command::Effort | Command::Mode => {
+                cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, cx.model().shown())));
             }
             _ => {}
         }
@@ -875,19 +895,6 @@ fn wants_worktree(model: &feature::Model) -> bool {
 fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
     cx.daemons().want_new_worktree(wants);
     cx.queue(Ask::ShowWorktree(wants));
-}
-
-/// The thread shown takes the choice from its next message, or the new thread takes the part chosen.
-fn take(cx: &mut (impl Context + ?Sized), agent: String, selection: Selection, part: Part) {
-    if let Some(id) = cx.model().shown() {
-        return cx.daemons().choose(id, agent, selection);
-    }
-    let daemons = cx.daemons();
-    match part {
-        Part::Mode => daemons.choose_new_mode(selection.mode),
-        Part::Plan => daemons.choose_new_plan(selection.plan),
-        Part::Model => daemons.choose_new_model(agent, selection),
-    }
 }
 
 #[derive(Clone)]
@@ -1185,6 +1192,50 @@ mod tests {
 
         assert!(frame.contains("Reasoning"), "{frame}");
         assert!(runs_on(&frame).contains("first · Default"), "{frame}");
+    }
+
+    #[test]
+    fn the_side_chats_model_and_permissions_go_only_with_its_own_message() {
+        use lithium_protocol::{ForkedFrom, ThreadId};
+
+        let parent = Thread { selection: Some(Selection::default()), ..earlier() };
+        let (app, sent) = showing(100, 30, parent);
+        app.proxy().send(list(&["test"], PROJECT, Defaults::default())).unwrap();
+        settled(&app);
+        choose_mode(&app, RuntimeMode::ApprovalRequired);
+        app.press("ctrl+alt+a");
+        let side = ThreadId(2);
+        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Aside".to_owned(), side_chat: true };
+        let chat = Thread {
+            forked_from: Some(from),
+            selection: Some(Selection::default()),
+            ..Thread::new(side, "test", PROJECT)
+        };
+        app.proxy().send(thread_given(chat)).unwrap();
+        settled(&app);
+
+        app.type_text("/permissions");
+        app.press("enter");
+        choose_shown(&app, mode_name(RuntimeMode::AutoAcceptEdits));
+        choose_model(&app, "first");
+        choose_shown(&app, "High");
+        app.type_text("An aside");
+        app.press("enter");
+        app.press("alt+o");
+        app.type_text("Continue");
+        app.press("enter");
+
+        let sent = sent.borrow();
+        let choice = |thread| {
+            sent.iter().find_map(|message| {
+                let ClientMessage::Send(send) = message else { return None };
+                let selection = send.selection.as_ref()?;
+                let effort = selection.options.get("effort").map(|effort| effort.id.as_str());
+                (send.thread == thread).then_some((selection.mode, selection.model.as_deref(), effort))
+            })
+        };
+        assert_eq!(choice(side), Some((RuntimeMode::AutoAcceptEdits, Some("first"), Some("high"))));
+        assert_eq!(choice(THREAD), Some((RuntimeMode::ApprovalRequired, None, None)));
     }
 
     #[test]

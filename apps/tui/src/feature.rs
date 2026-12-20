@@ -172,6 +172,11 @@ impl<'a> Model<'a> {
         Self { on, ..self }
     }
 
+    /// An action in a side chat uses that thread's draft and choices while the page still shows its parent.
+    pub fn for_thread(self, id: ThreadAt) -> Self {
+        Self { on: id.machine, shown: Some(id), ..self }
+    }
+
     /// As asked of a feature with the keys where they are.
     pub fn keyed(self, has_keys: bool) -> Self {
         Self { has_keys, ..self }
@@ -459,8 +464,6 @@ pub enum Ask {
         target: Target,
         elsewhere: bool,
     },
-    /// Find opens under the page's conversation.
-    Find,
     /// The thread goes on the page's message box as a reference to read, and the page takes the keys.
     Refer {
         thread: ThreadAt,
