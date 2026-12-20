@@ -751,7 +751,11 @@ impl Screen {
             self.control_key(app, key);
             return true;
         }
-        for (layer, ahead) in self.stack().walk() {
+        let stack = self.stack();
+        if stack.keys() == Layer::Column(Column::Threads) && !matches!(key.code, KeyCode::Other(_)) {
+            self.navigation.keep_list();
+        }
+        for (layer, ahead) in stack.walk() {
             for ahead in ahead {
                 match self.command_key(app, key, |command| ahead.holds(keys::entry_of(command))) {
                     KeyResolution::Runs(_) => return true,
@@ -852,7 +856,14 @@ impl Screen {
         if self.control_mouse(app, event) {
             return None;
         }
-        if self.stack().keys() == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
+        let keys = self.stack().keys();
+        if keys == Layer::Column(Column::Threads)
+            && event.x < self.threads.width()
+            && matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+        {
+            self.navigation.keep_list();
+        }
+        if keys == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
         }
         let right =
@@ -2185,6 +2196,7 @@ impl Screen {
         }
         app.blur();
         if column == Column::Threads {
+            self.navigation.keep_list();
             let (folder, _, project) = self.here();
             let here = self.list_here(&folder, project);
             self.list.show(&here);

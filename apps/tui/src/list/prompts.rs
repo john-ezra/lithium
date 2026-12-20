@@ -71,13 +71,15 @@ impl List {
 
     pub(super) fn open_menu(&mut self, app: &App, row: Spot) {
         if let Some(on) = self.actions(app).first().copied() {
+            // The wheel can leave the menu's anchor outside the visible rows.
+            self.window.follow();
             self.asking = Some(ListPrompt::Actions(ThreadActionsMenu { row, on }));
         }
     }
 
-    pub(super) fn check_menu(&mut self) {
+    pub(super) fn check_menu(&mut self, app: &App) {
         if let Some(ListPrompt::Actions(actions)) = &self.asking
-            && self.cursor() != Some(actions.row)
+            && self.chosen(app) != Some(actions.row)
         {
             self.asking = None;
         }

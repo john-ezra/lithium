@@ -80,6 +80,25 @@ fn the_list_updates_a_threads_state_and_includes_new_requests_for_attention() {
 }
 
 #[test]
+fn dismissing_actions_after_scrolling_leaves_enter_to_open_the_marked_thread() {
+    let mut threads: Vec<_> = (1..40).map(|id| summary(id, PROJECT, "Other", ThreadState::Idle)).collect();
+    threads.push(summary(40, PROJECT, "Needs attention", ThreadState::Asking));
+    let (app, sent) = listing(120, 24, threads);
+    app.press("alt+l");
+    settled(&app);
+    for _ in 0..12 {
+        app.scroll(5, 5, true);
+    }
+    settled(&app);
+    app.press(".");
+    settled(&app);
+    app.click(0, 0);
+    app.press("enter");
+
+    assert_eq!(besides_visits(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(40) })]);
+}
+
+#[test]
 fn archiving_the_settled_threads_archives_every_settled_thread_and_no_other_whatever_row_is_marked() {
     let mut threads = threads();
     let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Idle) };
