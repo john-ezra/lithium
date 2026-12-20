@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, SocketPath, start_daemon};
+use crate::client::{Client, SocketPath, start_daemon};
 use lithium_protocol::{SendId, Thread, request};
 use lithiumd::{Agents, TestAgent};
 use std::path::{Path, PathBuf};

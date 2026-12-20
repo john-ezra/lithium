@@ -136,6 +136,7 @@ jobs:
           cargo update --workspace
 
       - name: Build the release archive
+        timeout-minutes: ${{ fromJSON(env.BUILD_MINUTES || '360') }}
         run: bin/package
 
       - name: Check the archive and run both programs
@@ -174,6 +175,9 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       PLATFORM: windows-x64
       RUSTUP_TOOLCHAIN: *toolchain
+      # About when the others publish. A published release takes no more files, so a build still running then could
+      # only keep this run open and the next release waiting behind it.
+      BUILD_MINUTES: 7
     steps: *build
 
   # The build runs candidate code. Only a fresh runner may write its files to the draft.

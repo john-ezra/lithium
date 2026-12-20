@@ -1,10 +1,8 @@
 //! Recorded `agy acp` sessions replay through stand-ins; scripted stand-ins play what a recording cannot show.
 
-mod client;
-
+use crate::client::{Client, Heard, Run, SocketPath, conversation, supervised, temp_folder};
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
-use client::{Client, Heard, Run, SocketPath, conversation, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, Choice, CommandList, ItemId, ItemKind, ItemState, Limits, OptionValue,
@@ -164,7 +162,7 @@ async fn converse(path: &Path, prompts: &[String]) -> Thread {
 
 async fn conversed(antigravity: &Antigravity, prompts: &[&str]) -> Thread {
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(antigravity));
+    crate::client::start_daemon(&path, agents(antigravity));
     let prompts: Vec<_> = prompts.iter().map(|&prompt| prompt.to_owned()).collect();
     converse(&path.0, &prompts).await
 }
@@ -177,7 +175,7 @@ async fn a_recorded_turn_streams_antigravitys_reply_in_a_session_opened_in_the_t
     let (antigravity, given) = scripted(vec![first]);
 
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let thread = converse(&path.0, &prompts).await;
 
     assert_eq!(
@@ -197,7 +195,7 @@ async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_i
         .listing_commands("antigravity", antigravity.commander())
         .telling_commands("antigravity", antigravity.changed_commands());
     let path = SocketPath::new();
-    client::start_daemon(&path, agents);
+    crate::client::start_daemon(&path, agents);
     let mut following = Client::join(&path.0).await;
     following.list().await;
 
@@ -225,7 +223,7 @@ async fn lithium_offers_antigravity_neither_the_users_files_nor_a_terminal() {
     let (antigravity, given) = scripted(vec![first]);
 
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     converse(&path.0, &prompts).await;
 
     let initialize = &given.lock().unwrap()[0].sent[0];
@@ -247,7 +245,7 @@ async fn a_fork_opens_a_session_of_its_own_given_the_conversation_it_carries_on(
     let (asked, expected) = (prompts(&first).remove(0), expected(&forked));
     let (antigravity, given) = scripted(vec![first, forked]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut source) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client.exchange(&mut source, &asked).await;
 
@@ -349,7 +347,7 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     let expected = expected(&process);
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.say(thread.id, &prompt).await;
@@ -380,7 +378,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
     let (prompts, expected) = (prompts(&process), expected(&process));
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     for (turn, (prompt, answer)) in prompts.into_iter().zip(answers).enumerate() {
@@ -438,7 +436,7 @@ async fn a_recorded_call_shows_what_it_returned_and_a_command_that_exited_badly_
     let (prompts, expected) = (prompts(&process), expected(&process));
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
 
     let thread = converse(&path.0, &prompts).await;
 
@@ -475,7 +473,7 @@ async fn recorded_questions_asked_together_are_put_to_the_user_and_the_replies_r
     let (prompts, expected) = (prompts(&process), expected(&process));
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.say_on(thread.id, &prompts[0], supervised()).await;
@@ -538,7 +536,7 @@ async fn antigravitys_subagents_run_as_children_that_end_with_the_turn_that_star
     let prompts = prompts(&process);
     let (antigravity, _) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
 
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client.exchange(&mut thread, &prompts[0]).await;
@@ -834,7 +832,7 @@ async fn what_agy_writes_that_lithium_does_not_know_is_passed_over_and_an_unknow
     .concat();
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.exchange_on(&mut thread, "First", supervised()).await;
@@ -868,7 +866,7 @@ async fn a_subagent_running_as_the_user_stops_its_turn_ends_stopped() {
         let process = [ready(false), vec![Step::Take, Step::Write(launch.clone()), Step::Take], answer].concat();
         let (antigravity, _) = scripted(vec![process]);
         let path = SocketPath::new();
-        client::start_daemon(&path, agents(&antigravity));
+        crate::client::start_daemon(&path, agents(&antigravity));
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
         client.say_on(thread.id, "First", supervised()).await;
@@ -900,7 +898,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     .concat();
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.say_on(thread.id, "First", supervised()).await;
@@ -948,7 +946,7 @@ async fn the_model_mode_and_thinking_a_message_is_sent_on_are_set_on_the_session
     .concat();
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     let model = "gemini-b".to_owned();
@@ -997,7 +995,7 @@ async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
     .concat();
     let (antigravity, _) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     let model = "gemini-b".to_owned();
@@ -1046,7 +1044,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
     .concat();
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.say_on(thread.id, "First", supervised()).await;
@@ -1105,7 +1103,7 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
         });
         let (antigravity, given) = scripted(vec![process]);
         let path = SocketPath::new();
-        client::start_daemon(&path, agents(&antigravity));
+        crate::client::start_daemon(&path, agents(&antigravity));
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
         let id = thread.id;
         let send = |text: &str, steer| request::Send {
@@ -1156,7 +1154,7 @@ async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
     let path = SocketPath::new();
     let (antigravity, given) = scripted(vec![[ready(false), turn(2, "Compacted")].concat()]);
     let bridge = Bridge::new(Agents::new().tools(), env!("CARGO_BIN_EXE_lithiumd").into(), path.0.clone()).unwrap();
-    client::start_daemon(&path, agents(&antigravity.offering(bridge)));
+    crate::client::start_daemon(&path, agents(&antigravity.offering(bridge)));
 
     converse(&path.0, &["/compact".to_owned()]).await;
 
@@ -1178,7 +1176,7 @@ async fn an_agy_that_adds_to_a_sessions_prompt_is_opened_with_lithiums_guidance(
     let (antigravity, given) = scripted(vec![first, second]);
     let path = SocketPath::new();
     let bridge = Bridge::new(Agents::new().tools(), env!("CARGO_BIN_EXE_lithiumd").into(), path.0.clone()).unwrap();
-    client::start_daemon(&path, agents(&antigravity.offering(bridge)));
+    crate::client::start_daemon(&path, agents(&antigravity.offering(bridge)));
 
     converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
@@ -1205,7 +1203,7 @@ async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waitin
     let (antigravity, given) = scripted(vec![process]);
 
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client.exchange_on(&mut thread, "First", supervised()).await;
 
@@ -1229,7 +1227,7 @@ async fn a_request_agy_makes_between_turns_is_answered_at_once() {
     .concat();
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.exchange(&mut thread, "First").await;
@@ -1282,7 +1280,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
     .concat();
     let (antigravity, given) = scripted(vec![process]);
     let path = SocketPath::new();
-    client::start_daemon(&path, agents(&antigravity));
+    crate::client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client.say_on(thread.id, "First", supervised()).await;
@@ -1476,7 +1474,7 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
 async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_goes_to_a_new_one() {
     let path = SocketPath::new();
     let out = path.folder().join("started");
-    client::start_daemon(&path, agents(&stand_in(&out)));
+    crate::client::start_daemon(&path, agents(&stand_in(&out)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;

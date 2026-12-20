@@ -4,7 +4,7 @@
 #[cfg_attr(windows, path = "windows.rs")]
 mod platform;
 
-pub use platform::{kill, program, runnable, running, sh, shell, slashed, stop, stoppable, tool};
+pub use platform::{exited, kill, program, runnable, running, sh, shell, slashed, stop, stoppable, tool, tools_path};
 
 use lithium_protocol::{
     At, DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, make_private, private_folder,

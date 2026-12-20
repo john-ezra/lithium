@@ -8,9 +8,10 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded PR and dev runs so rapid merges do not queue Windows builds.
 concurrency:
   group: windows-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Release follows Check. A queued Windows runner must not delay that signal.
 jobs:
@@ -20,6 +21,8 @@ jobs:
     continue-on-error: true
     env:
       RUST_VERSION: 1.99.1
+      # Trim PDB debuginfo shared by clippy and test while keeping file and line numbers in panics.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     # Git's bash, as bin/fetch-opentui is sh.
     defaults:
       run:

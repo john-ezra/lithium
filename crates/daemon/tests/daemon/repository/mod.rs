@@ -1,5 +1,3 @@
-#![allow(dead_code, reason = "each test file uses its own part")]
-
 use crate::client::SocketPath;
 use lithiumd::GIT_SETTINGS;
 use std::path::{Path, PathBuf};

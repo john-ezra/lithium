@@ -1,11 +1,9 @@
 //! Recorded sessions replay through stand-ins for the adapter; shell scripts stand in for an adapter process that dies.
 
-mod client;
-
+use crate::client::{Client, Run, SocketPath, conversation, ending, subagents, temp_folder};
 use ItemKind::{
     AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage, Wake,
 };
-use client::{Client, Run, SocketPath, conversation, ending, subagents, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, AccountChange, Answer, Attachment, Bytes, CommandList, DaemonLine, Item, ItemId, ItemKind,
@@ -29,7 +27,7 @@ use tokio::process::Command;
 const PROGRAM: &str = "/opt/claude/bin/claude";
 
 fn start_daemon(path: &SocketPath, claude: Claude) {
-    client::start_daemon(
+    crate::client::start_daemon(
         path,
         Agents::new().register_choosing(
             "claude",
@@ -1215,7 +1213,10 @@ while read -r message; do
     if first shields || first ignores; then while :; do sleep 1; done; fi
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" reply"}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
-    if first exits; then exec 0<&-; fi
+    if first exits; then
+        pid "$$" > "$LAUNCHES.pid.part"
+        mv "$LAUNCHES.pid.part" "$LAUNCHES.pid"
+    fi
     printf '{"type":"result","subtype":"success","is_error":false,"result":"Partial reply","user_message_uuid":"%s"}\n' "$uuid"
     if first exits || first bequeaths; then exit 0; fi
 done
@@ -1261,7 +1262,14 @@ async fn an_adapter_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_session() {
-    let (thread, options_given) = two_turns_through_processes("exits").await;
+    let path = SocketPath::new();
+    let launches: PathBuf = path.folder().join("launches");
+    start_daemon(&path, stand_in(&launches, "exits"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+    assert!(exited(recorded_pid(&launches)).await, "the adapter did not exit");
+
+    client.exchange(&mut thread, "Second").await;
 
     assert_eq!(
         conversation(&thread),
@@ -1272,26 +1280,21 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
-/// `pid` is a child of this process, and is left to be reaped.
-#[cfg(unix)]
-async fn exited(pid: libc::pid_t) -> bool {
-    for _ in 0..50 {
-        // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        // SAFETY: info is a siginfo_t that lives across the call.
-        let asked = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) };
-        // Failing, it has been reaped already. macOS also reports a process that was stopped, though only exits were
-        // asked for.
-        if asked != 0 || matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED) {
+async fn exited(pid: u32) -> bool {
+    for _ in 0..100 {
+        if lithium_testing::exited(pid) {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     false
+}
+
+fn recorded_pid(launches: &Path) -> u32 {
+    std::fs::read_to_string(format!("{}.pid", launches.display())).unwrap().trim().parse().unwrap()
 }
 
 /// A process the adapter leaves behind holds its pipes open, standing in for a program started for another thread.
@@ -1304,7 +1307,7 @@ async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_he
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.exchange(&mut thread, "First").await;
     let started = started_by(&launches);
-    assert!(exited(started.group).await, "the adapter did not exit");
+    assert!(exited(started.group as u32).await, "the adapter did not exit");
 
     client.exchange(&mut thread, "Second").await;
 
@@ -1778,7 +1781,7 @@ async fn a_recorded_request_of_a_background_agent_between_turns_opens_a_turn_and
         thread: thread.id,
         text: prompt.clone(),
         send_id: SendId::new().unwrap(),
-        selection: client::supervised(),
+        selection: crate::client::supervised(),
         attachments: Vec::new(),
     };
     let reported = "The subagent finished: it reports creating `c.txt` with \"alpha\" on the first line and \"beta\" on \
@@ -2047,7 +2050,8 @@ async fn a_line_that_is_not_utf8_in_a_turn_is_passed_over_and_the_turn_goes_on()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_interrupt_once_it_reads() {
-    let pieces = 1000;
+    // Still thousands of times the 8-byte pipe buffer, while finishing well within `STOP_WITHIN` under parallel tests.
+    let pieces = 200;
     let (go, told) = tokio::sync::oneshot::channel::<()>();
     let claude = through_small_pipes(8, move |mut lines, mut output| async move {
         let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
@@ -2335,7 +2339,8 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
         return;
     }
 
-    let name = "an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log";
+    let current = std::thread::current();
+    let name = current.name().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(LOGGING, "1")
@@ -2384,7 +2389,8 @@ fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_ne
         return;
     }
 
-    let name = "a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_never_by_what_it_holds";
+    let current = std::thread::current();
+    let name = current.name().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(LOGGING, "1")
@@ -2405,8 +2411,17 @@ fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_ne
 fn stand_in(launches: &Path, first: &str) -> Claude {
     let (launches, first, sent) = (launches.to_owned(), first.to_owned(), sent_beside(launches));
     let command = move || {
-        let mut command = Command::new(lithium_testing::sh());
-        command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first).arg(&sent);
+        // `tool("sh")` runs Git's shell directly on Windows, without the `bin\sh.exe` wrapper that otherwise keeps
+        // the pipes open and hides the shell's own process id.
+        let mut command = Command::new(lithium_testing::tool("sh"));
+        command
+            .env("PATH", lithium_testing::tools_path())
+            .arg("-c")
+            .arg(format!("{}{STAND_IN}", lithium_testing::NAMING))
+            .arg("stand-in")
+            .arg(&launches)
+            .arg(&first)
+            .arg(&sent);
         Ok(command)
     };
     Claude::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())], Some(PROGRAM.to_owned()))
@@ -2440,7 +2455,7 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
             ProviderParts { constructor, lister, commander, asker: None, changed: None, live: false, writer: None }
         }),
     };
-    client::start_daemon(&path, Agents::new().provide("claude", provider));
+    crate::client::start_daemon(&path, Agents::new().provide("claude", provider));
     let mut client = Client::join(&path.0).await;
     let change = AccountChange::SetProviderEnabled { provider: "claude".to_owned(), enabled: true };
     client.call(request::ChangeAccount { change }).await.unwrap_or_else(|failure| panic!("{}", failure.message));

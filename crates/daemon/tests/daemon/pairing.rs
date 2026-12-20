@@ -1,10 +1,7 @@
 //! Each daemon is a process of its own. Pairing over Tailscale asks a stand-in for `tailscale` on each daemon's `PATH`,
 //! which answers for loopback as the test writes.
 
-mod client;
-mod repository;
-
-use client::{Client, SocketPath, temp_folder};
+use crate::client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
     Availability, MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
 };
@@ -620,9 +617,9 @@ async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_
 #[tokio::test]
 async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_across_reconnects() {
     let checkout = |path: &SocketPath| {
-        let folder = repository::repository(path, "atlas");
-        repository::git(&folder, &["remote", "add", "origin", "https://example.com/org/atlas.git"]);
-        repository::text(&folder).to_owned()
+        let folder = crate::repository::repository(path, "atlas");
+        crate::repository::git(&folder, &["remote", "add", "origin", "https://example.com/org/atlas.git"]);
+        crate::repository::text(&folder).to_owned()
     };
     let (left, taking) = (SocketPath::new(), SocketPath::new());
     let (from, to) = (Daemon::start(&left, "127.0.0.1:0"), Daemon::start(&taking, "127.0.0.1:0"));
@@ -646,7 +643,7 @@ async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_acros
     home.call(edit(ProjectChange::Actions(vec![setup.clone()]))).await.unwrap();
     let (code, address) = code_for(&from, "Laptop");
     assert_eq!(to.ask(&MachinesRequest::Pair { name: "Desk".to_owned(), address, code }), MachinesAnswer::Done);
-    tokio::time::timeout(client::HUNG, async {
+    tokio::time::timeout(crate::client::HUNG, async {
         while home.call(edit(ProjectChange::Rename("Atlas".to_owned()))).await.is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -664,7 +661,7 @@ async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_acros
     other.call(local).await.unwrap();
     assert_eq!(Client::project(&taking.0, there).await.title, "Local copy");
     switch(true);
-    let matched = tokio::time::timeout(client::HUNG, async {
+    let matched = tokio::time::timeout(crate::client::HUNG, async {
         loop {
             let shared = Client::project(&taking.0, there).await;
             if shared.checkout {
@@ -688,7 +685,7 @@ async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_acros
     assert_eq!((&original.folder, original.checkout), (&folder, true));
     let again = Daemon::start(&taking, "127.0.0.1:0");
     again.ask(&MachinesRequest::Reachability);
-    let current = tokio::time::timeout(client::HUNG, async {
+    let current = tokio::time::timeout(crate::client::HUNG, async {
         loop {
             let shared = Client::project(&taking.0, there).await;
             if shared.title == "Atlas revised" {
@@ -786,10 +783,10 @@ async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_
     }
 
     let checkout = async |path: &SocketPath| {
-        let root = repository::repository(path, "atlas");
-        repository::git(&root, &["remote", "add", "origin", "https://example.test/org/atlas.git"]);
+        let root = crate::repository::repository(path, "atlas");
+        crate::repository::git(&root, &["remote", "add", "origin", "https://example.test/org/atlas.git"]);
         std::fs::write(root.join(".gitignore"), "shared.private\nconflict.private\n").unwrap();
-        let folder = repository::text(&root).to_owned();
+        let folder = crate::repository::text(&root).to_owned();
         let project = Client::join(&path.0).await.call(request::AddProject { folder }).await.unwrap();
         (root, project)
     };

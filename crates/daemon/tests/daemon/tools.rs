@@ -1,10 +1,8 @@
 //! Small shell scripts stand in for Claude's adapter, Codex's app-server, and `agy acp`, so that each program the
 //! daemon starts is a process whose group it ends.
 
-mod client;
-mod repository;
-
-use client::{Client, HUNG, Run, SocketPath, code_from, temp_folder, until};
+use crate::client::{Client, HUNG, Run, SocketPath, code_from, temp_folder, until};
+use crate::repository::{folder_beside, git, repository, text};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
@@ -12,7 +10,6 @@ use lithium_protocol::{
     OptionValue, Project, RemoteChild, RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode, request,
 };
 use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, Provider, ProviderParts, REPLY, TestAgent};
-use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -151,7 +148,7 @@ fn path_variable() -> (std::ffi::OsString, std::ffi::OsString) {
 
 fn start_daemon(path: &SocketPath) -> Claude {
     let (agents, claude) = agents(path, Duration::from_millis(5));
-    client::start_daemon(path, agents);
+    crate::client::start_daemon(path, agents);
     claude
 }
 
@@ -339,7 +336,10 @@ async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let codex = Codex::spawning(stand_in(CODEX, &path), [path_variable()]).offering(bridge);
-    client::start_daemon(&path, agents.register("codex", move |folder, kept| Box::new(codex.agent(folder, kept))));
+    crate::client::start_daemon(
+        &path,
+        agents.register("codex", move |folder, kept| Box::new(codex.agent(folder, kept))),
+    );
     let (mut client, mut thread) = sent_to(&path.0, "codex", HOLD).await;
     let started = options(&path).await;
     let config = started["params"]["config"].as_object().unwrap();
@@ -376,7 +376,7 @@ async fn antigravity_is_given_the_daemons_tools_and_a_call_from_it_is_answered()
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let antigravity = Antigravity::spawning(stand_in(AGY, &path)).offering(bridge);
     let agents = agents.register("antigravity", move |folder, kept| Box::new(antigravity.agent(folder, kept)));
-    client::start_daemon(&path, agents);
+    crate::client::start_daemon(&path, agents);
     let (mut client, mut thread) = sent_to(&path.0, "antigravity", HOLD).await;
     let opened = options(&path).await;
 
@@ -436,7 +436,8 @@ fn the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log() {
     }
 
     let state = SocketPath::new();
-    let name = "the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log";
+    let current = std::thread::current();
+    let name = current.name().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(CONVERSING, state.state())
@@ -627,7 +628,7 @@ async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Proje
 
 async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
-    client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
+    crate::client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
     let (code, address) = code_from(far, "Framework").await;
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
@@ -663,7 +664,7 @@ async fn a_linked_checkout_keeps_the_source_machines_sign_in_out_of_the_clone() 
     let _claude = start_daemon(&home);
     let (worker, _worker) = agents(&far, Duration::from_millis(5));
     let listening = "127.0.0.1:0".parse().unwrap();
-    client::start_daemon_listening_with(&far, worker, listening, lithiumd::Git::with_settings(settings));
+    crate::client::start_daemon_listening_with(&far, worker, listening, lithiumd::Git::with_settings(settings));
     let (code, address) = code_from(&far, "Framework").await;
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
     assert_eq!(Client::ask_machines(&home.0, &pair).await, MachinesAnswer::Done);
@@ -697,8 +698,8 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
     // Both listen, so that the worker's agent is refused by its kind and not for want of somewhere to dial.
     let (agents_here, _claude) = agents(&here, Duration::from_millis(5));
-    client::start_daemon_listening(&here, agents_here, loopback);
-    client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
+    crate::client::start_daemon_listening(&here, agents_here, loopback);
+    crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
     let (code, far_at) = code_from(&far, "Framework").await;
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, code };
     assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
@@ -798,8 +799,8 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     let (path, far) = (SocketPath::new(), SocketPath::new());
     let hub = SocketPath::new();
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    client::start_daemon_listening(&hub, agents(&hub, Duration::from_millis(5)).0, loopback);
-    client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
+    crate::client::start_daemon_listening(&hub, agents(&hub, Duration::from_millis(5)).0, loopback);
+    crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
     let _claude = start_daemon(&path);
     for (member, name) in [(&far, "Mac mini"), (&path, "Framework")] {
         let (code, address) = code_from(&hub, name).await;
@@ -992,7 +993,7 @@ async fn a_child_of_a_thread_in_fast_mode_runs_at_standard_speed_until_the_user_
             }
         }),
     };
-    client::start_daemon(&path, registered.provide("anthropic", provider));
+    crate::client::start_daemon(&path, registered.provide("anthropic", provider));
     let mut client = Client::join(&path.0).await;
     let change = AccountChange::SetProviderEnabled { provider: "anthropic".to_owned(), enabled: true };
     client.call(request::ChangeAccount { change }).await.unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -1572,7 +1573,7 @@ async fn a_program_is_told_of_linears_tools_only_once_its_threads_project_has_a_
     let (url, _) = linear_stand_in().await;
     let path = SocketPath::new();
     let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
+    crate::client::start_daemon(&path, agents.reaching_linear_at(url));
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     let mut bridge = Bridged::start(&server(&path).await);
@@ -1624,7 +1625,7 @@ async fn a_comment_edit_only_reaches_linear_for_its_own_issue_in_a_selected_team
     let (url, asked) = linear_stand_in().await;
     let path = SocketPath::new();
     let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
+    crate::client::start_daemon(&path, agents.reaching_linear_at(url));
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
@@ -1652,7 +1653,7 @@ async fn a_comment_edit_only_reaches_linear_for_its_own_issue_in_a_selected_team
 async fn linear_tools(path: &SocketPath) -> (Bridged, LinearRequests) {
     let (url, asked) = linear_stand_in().await;
     let (agents, _claude) = agents(path, Duration::from_millis(5));
-    client::start_daemon(path, agents.reaching_linear_at(url));
+    crate::client::start_daemon(path, agents.reaching_linear_at(url));
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
@@ -1719,7 +1720,7 @@ async fn planning_tools_keep_team_projects_and_workspace_initiatives_distinct_an
     let (url, asked) = linear_stand_in().await;
     let path = SocketPath::new();
     let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
+    crate::client::start_daemon(&path, agents.reaching_linear_at(url));
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
@@ -1822,7 +1823,7 @@ async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_w
     let (url, asked) = linear_stand_in().await;
     let path = SocketPath::new();
     let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
+    crate::client::start_daemon(&path, agents.reaching_linear_at(url));
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     // The asks below pass over the thread's events, and the tools that write need its turn running.
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
@@ -1898,8 +1899,8 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     let loopback = "127.0.0.1:0".parse().unwrap();
     let (owner, _owner) = agents(&home, Duration::from_millis(5));
     let (other, _other) = agents(&worker, Duration::from_millis(5));
-    client::start_daemon_listening(&home, owner.reaching_linear_at(url.clone()), loopback);
-    client::start_daemon_listening(&worker, other.reaching_linear_at(url), loopback);
+    crate::client::start_daemon_listening(&home, owner.reaching_linear_at(url.clone()), loopback);
+    crate::client::start_daemon_listening(&worker, other.reaching_linear_at(url), loopback);
     let mut client = Client::join(&home.0).await;
     let first = client.call(request::AddProject { folder: temp_folder() }).await.unwrap();
     let clone = |path: &SocketPath| {
@@ -1954,8 +1955,8 @@ async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_te
     let (home, away) = (SocketPath::new(), SocketPath::new());
     let (url, _) = linear_stand_in().await;
     let loopback = "127.0.0.1:0".parse().unwrap();
-    client::start_daemon_listening(&home, Agents::new().reaching_linear_at(url.clone()), loopback);
-    client::start_daemon(&away, Agents::new().reaching_linear_at(url));
+    crate::client::start_daemon_listening(&home, Agents::new().reaching_linear_at(url.clone()), loopback);
+    crate::client::start_daemon(&away, Agents::new().reaching_linear_at(url));
     let mut here = Client::join(&home.0).await;
     let mut there = Client::join(&away.0).await;
     let project = there.call(request::AddProject { folder: temp_folder() }).await.unwrap();
@@ -1985,7 +1986,7 @@ async fn changing_a_parent_requires_the_old_and_new_parents_teams() {
     let (url, asked) = linear_stand_in().await;
     let path = SocketPath::new();
     let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
+    crate::client::start_daemon(&path, agents.reaching_linear_at(url));
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
@@ -2020,7 +2021,7 @@ async fn editing_an_issue_changes_only_the_requested_fields_and_keeps_the_linear
     let (url, asked) = linear_stand_in().await;
     let path = SocketPath::new();
     let (agents, _claude) = agents(&path, Duration::from_millis(5));
-    client::start_daemon(&path, agents.reaching_linear_at(url));
+    crate::client::start_daemon(&path, agents.reaching_linear_at(url));
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;

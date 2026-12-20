@@ -1,11 +1,8 @@
-mod client;
-mod repository;
-
-use client::{Client, SocketPath, start_daemon};
+use crate::client::{Client, SocketPath, start_daemon};
+use crate::repository::{git, repository, text};
 use lithium_protocol::request;
 use lithium_protocol::{Diff, ItemId, ItemKind, NewWorktree, SendId, Thread};
 use lithiumd::{Agent, Agents, Git, NotRewound, RewindFuture, Turn, TurnFuture, TurnStart};
-use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -222,7 +219,7 @@ struct HeldCheckpoint {
 
 impl HeldCheckpoint {
     fn beside(path: &SocketPath) -> Self {
-        let folder = repository::folder_beside(path, "held");
+        let folder = crate::repository::folder_beside(path, "held");
         let at = lithium_testing::slashed(text(&folder));
         let filter = format!(
             "if [ -n \"$GIT_INDEX_FILE\" ] && rmdir '{at}/armed' 2>/dev/null; then\n  : > '{at}/entered'\n  \
@@ -237,7 +234,7 @@ impl HeldCheckpoint {
     }
 
     fn git(&self) -> Git {
-        Git::with_settings(self.folder.join("settings")).with_limit(client::HUNG)
+        Git::with_settings(self.folder.join("settings")).with_limit(crate::client::HUNG)
     }
 
     /// Only the next checkpoint waits.
@@ -247,7 +244,7 @@ impl HeldCheckpoint {
 
     async fn entered(&self) {
         let entered = self.folder.join("entered");
-        let waited = tokio::time::timeout(client::HUNG, async {
+        let waited = tokio::time::timeout(crate::client::HUNG, async {
             while !entered.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -267,7 +264,7 @@ async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent
     let agents = Agents::new().register("writer", |folder, _| -> Box<dyn Agent> {
         Box::new(Writer { folder: folder.to_owned(), rewound: Arc::default(), refuses: false })
     });
-    client::start_daemon_with(&path, agents, held.git());
+    crate::client::start_daemon_with(&path, agents, held.git());
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
     let start = request::Start {

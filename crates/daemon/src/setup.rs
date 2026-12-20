@@ -317,7 +317,8 @@ mod tests {
     }
 
     fn until(what: &str, holds: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Windows runs PowerShell for a setup command, which can exceed ten seconds under parallel unit tests.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !holds() {
             assert!(Instant::now() < deadline, "{what} never came");
             std::thread::sleep(Duration::from_millis(10));

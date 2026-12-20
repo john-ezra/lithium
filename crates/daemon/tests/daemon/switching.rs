@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, HUNG, Run, SocketPath, temp_folder};
+use crate::client::{Client, HUNG, Run, SocketPath, temp_folder};
 use lithium_protocol::{ItemId, ItemKind, SendId, Switch, Thread, ThreadId, request};
 use lithiumd::{Agent, Agents, Conversation, FromUser, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};

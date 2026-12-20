@@ -1,7 +1,5 @@
-mod client;
-
+use crate::client::{Client, Heard, Run, SocketPath, start_daemon, temp_folder};
 use ItemState::{Complete, Failed};
-use client::{Client, Heard, Run, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, Attachment, Bytes, Choice, ClientMessage, Ended, Hello, Item, ItemId, ItemKind,
     ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent, ThreadId,
@@ -115,7 +113,7 @@ fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
     use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 
     let [hub, owner, viewer] = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
-    client::start_daemon_listening(&hub, Agents::new(), "127.0.0.1:0".parse().unwrap());
+    crate::client::start_daemon_listening(&hub, Agents::new(), "127.0.0.1:0".parse().unwrap());
     let worker = Run::start(&owner, agents(Duration::ZERO));
     let view = || Run::start(&viewer, Agents::new());
     let first = view();
@@ -124,7 +122,7 @@ fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
         client.say(thread.id, "Take notes").await;
         asking(&mut client, &mut thread).await;
         for (path, name) in [(&owner, "Owner"), (&viewer, "Viewer")] {
-            let (code, address) = client::code_from(&hub, name).await;
+            let (code, address) = crate::client::code_from(&hub, name).await;
             let pair = MachinesRequest::Pair { name: "Hub".into(), address, code };
             assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
         }

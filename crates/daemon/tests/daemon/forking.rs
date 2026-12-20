@@ -1,7 +1,5 @@
-mod client;
-
+use crate::client::{Client, Run, SocketPath, supervised, temp_folder};
 use ItemKind::{AssistantText, UserMessage};
-use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{ItemKind, Thread};
 use lithiumd::{Agents, REPLY, TestAgent};
 use std::time::Duration;

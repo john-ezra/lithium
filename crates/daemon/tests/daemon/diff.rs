@@ -1,12 +1,9 @@
-mod client;
-mod repository;
-
-use client::{Client, Run, SocketPath, start_daemon};
+use crate::client::{Client, Run, SocketPath, start_daemon};
+use crate::repository::{empty_repository, folder_beside, git, repository, text};
 use lithium_protocol::{
     Change, Contents, Cut, Diff, FailureKind, FileDiff, Lines, NewWorktree, SendId, Since, Thread, ThreadId, request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
-use repository::{empty_repository, folder_beside, git, repository, text};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
