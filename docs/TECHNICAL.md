@@ -15,7 +15,7 @@ This page does not describe what each view does. The interface does that itself:
 
 ## Installing
 
-The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon), and for [Windows](#windows) (x86-64) when its experimental build succeeds.
+The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon). No release carries one for [Windows](#windows) (x86-64) yet.
 
 Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
 
@@ -82,7 +82,7 @@ Set one for the script, not for `curl`, as `curl ... | LITHIUM_VERSION=1.2.3 sh`
 
 ### Windows
 
-Windows (x86-64) is experimental. It is tested on Windows 11 and may lag behind Linux and macOS.
+Windows (x86-64) is experimental. It is tested on Windows 11 and may lag behind Linux and macOS. No release carries its archive yet, so `install.ps1` finds nothing to download: until one does, [build the archive](#building) on Windows and unpack it where you want Lithium.
 
 `install.ps1` needs PowerShell 5.1 or later and Windows' own `tar`. It downloads and checks the archive as `install.sh` does, and unpacks it into the same home:
 
@@ -918,7 +918,7 @@ Release runs from `main` so the release environment stays restricted to that bra
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A fourth read-only runner builds the experimental `windows-x64` archive in parallel. After macOS signing, the publishing runner includes the Windows archive and checksum if they are ready. It does not wait for the Windows build. A Windows build still running after seven minutes is stopped, because a published release takes no more files. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
+Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
