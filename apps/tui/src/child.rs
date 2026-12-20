@@ -9,6 +9,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
+use crate::dialogs::DialogOpen;
 use crate::feature::{Answer, Ask, At, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::{Lane, Room};
@@ -338,6 +339,9 @@ impl Feature for ChildPane {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
             Command::Review if !self.side_chat => false,
+            Command::Model | Command::Effort | Command::Mode => {
+                self.side_chat && crate::chooser::can_choose(&model.for_thread(self.id), command)
+            }
             Command::Image => self.side_chat && self.writing.is_focused(),
             Command::OpenImage => {
                 self.side_chat && self.writing_box.is_visible() && Tray::has_images(&self.draft(model))
@@ -368,6 +372,9 @@ impl Feature for ChildPane {
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         match command {
+            Command::Model | Command::Effort | Command::Mode => {
+                cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, Some(self.id))));
+            }
             Command::Image => attach::clip(app, DraftOf::Thread(self.id)),
             Command::OpenImage => {
                 let draft = self.draft(&cx.model());

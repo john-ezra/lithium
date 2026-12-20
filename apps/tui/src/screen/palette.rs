@@ -231,7 +231,12 @@ impl Screen {
             return None;
         }
         if crate::slash::name(command).is_some() {
-            return crate::slash::reason(command, &self.model());
+            let model = self.model();
+            let target = self.instance(entry.owner, command, Seat::Keys).and_then(|instance| instance.beside());
+            let model = target.map_or(model, |id| model.for_thread(id));
+            if let Some(reason) = crate::slash::reason(command, &model) {
+                return Some(reason);
+            }
         }
         Some(match command {
             Command::Back | Command::Forward => "No further history",

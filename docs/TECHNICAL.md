@@ -557,9 +557,9 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Delete side chat | `sideChat.delete` | Ctrl+Alt+D | A side chat's pane |
 | Show agents | `thread.agents` | Alt+A | The page, the list and panes except terminals |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
-| Choose model | `modelPicker.toggle` | Alt+M | The page and the list |
-| Choose reasoning effort | `composer.effort` | None | The page and the list |
-| Choose permissions | `composer.mode` | Alt+Y | The page and the list |
+| Choose model | `modelPicker.toggle` | Alt+M | The page, a side chat, and the list |
+| Choose reasoning effort | `composer.effort` | None | The page, a side chat, and the list |
+| Choose permissions | `composer.mode` | Alt+Y | The page, a side chat, and the list |
 | Choose project | `composer.project` | Ctrl+Alt+K | A new thread's page and the list |
 | Choose machine | `composer.host` | Alt+H | A new thread's page and the list |
 | Switch to next machine | `composer.cycleHost` | None | A new thread's page and the list |

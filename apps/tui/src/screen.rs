@@ -1381,6 +1381,11 @@ impl Screen {
                 pane().or(Some(Instance::MessageBox))
             }
             (Owner::MessageBox, _) => Some(Instance::MessageBox),
+            (Owner::Dialog(DialogKind::Chooser), Seat::Keys)
+                if matches!(self.stack().keyed_companion(), Some(Companion::Child(_))) =>
+            {
+                pane()
+            }
             (Owner::Dialog(kind), _) => Some(Instance::Dialog(kind)),
         }
     }
@@ -1573,7 +1578,7 @@ impl Screen {
                     if self.stack().dialog() != Some(kind) {
                         self.cover(app, kind);
                     }
-                    self.drive(app, kind, |dialogs, _| dialogs.open(open));
+                    self.drive(app, kind, |dialogs, around| dialogs.open(app, open, around));
                 }
                 Ask::Leave { thread, to } => self.go_on(app, thread, to),
                 Ask::Tell(thread, said) => {
