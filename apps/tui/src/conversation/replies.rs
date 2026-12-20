@@ -189,10 +189,58 @@ impl Conversation {
         }
     }
 
+    pub fn finding(&self) -> bool {
+        self.find_line.is_open()
+    }
+
+    pub fn focus_find(&self) {
+        self.find_line.focus();
+    }
+
+    pub fn open_find(&mut self, app: &App, query: Option<&str>, from: Option<ItemId>) {
+        self.leave_review();
+        self.find_line.open(query);
+        self.run_find(app, from);
+    }
+
+    fn run_find(&mut self, app: &App, from: Option<ItemId>) {
+        let found = self.find(app, &self.find_line.query(), from);
+        self.find_line.show_count(app, found);
+        self.find_line.ran();
+    }
+
+    pub fn find_key(&mut self, app: &App, key: &KeyEvent, writing: Option<&Textarea>) -> Keyed {
+        let forward = match () {
+            () if key.matches("escape") => {
+                self.find_line.close();
+                self.end_find(app);
+                if let Some(writing) = writing.filter(|_| !self.holds_keys()) {
+                    writing.focus();
+                }
+                return Keyed::Took;
+            }
+            () if key.matches("enter") => true,
+            () if key.matches("shift+enter") => false,
+            () => return Keyed::of(self.scroll_key(key)),
+        };
+        if self.find_line.looked() {
+            self.find_step(app, forward);
+        } else {
+            self.run_find(app, None);
+        }
+        Keyed::Took
+    }
+
+    pub(super) fn find_due(&mut self, app: &App, typed: u64) {
+        if self.find_line.due(typed) {
+            self.run_find(app, None);
+        }
+    }
+
     /// Says which match it stepped to of how many, or nothing where nothing is looked for. What it found stays as found
     /// until it is asked again. Code blocks are not searched, since they are drawn without a way to mark what they
     /// hold.
-    pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
+    pub(super) fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
         let theme = self.theme(app);
         self.stop_find();
         let sought = find::sought(query);
@@ -247,7 +295,7 @@ impl Conversation {
         Some((at, total))
     }
 
-    pub fn find_step(&mut self, app: &App, forward: bool) -> Option<(usize, usize)> {
+    fn find_step(&mut self, app: &App, forward: bool) -> Option<(usize, usize)> {
         let finding = self.replies.finding.as_ref()?;
         let total = finding.matches.len();
         let Some(at) = finding.at else { return Some((0, total)) };
@@ -256,11 +304,11 @@ impl Conversation {
         Some((at, total))
     }
 
-    pub fn found(&self) -> Option<(usize, usize)> {
+    pub(super) fn found(&self) -> Option<(usize, usize)> {
         self.replies.finding.as_ref().map(|finding| (finding.at.unwrap_or(0), finding.matches.len()))
     }
 
-    pub fn end_find(&mut self, app: &App) {
+    fn end_find(&mut self, app: &App) {
         self.stop_find();
         self.lay_out_for_find(app);
     }

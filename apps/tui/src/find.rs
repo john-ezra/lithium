@@ -1,13 +1,16 @@
 use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
+use crate::keys::Hint;
 use crate::theme::{BAR, RIGHT, Themed, in_room, mixed};
 use lithium_client::data::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 const QUERY_MOST: usize = 200;
@@ -98,6 +101,31 @@ pub fn marked<P: Clone>(
     marked
 }
 
+/// `due` acts on a change only if it is the last, once typing has paused for `pause`.
+pub fn after_pause<T: 'static>(
+    owner: &Rc<RefCell<T>>,
+    pause: Duration,
+    typed: impl Fn(&mut T, &App) -> u64 + 'static,
+    due: fn(&mut T, &App, u64),
+) -> impl FnMut(&mut Cx<'_>) + 'static {
+    let owner = Rc::downgrade(owner);
+    move |cx| {
+        let Some(held) = owner.upgrade() else { return };
+        let Ok(mut held) = held.try_borrow_mut() else { return };
+        let change = typed(&mut held, cx.app());
+        let owner = owner.clone();
+        cx.app().set_timeout(pause, move |cx| {
+            if let Some(owner) = owner.upgrade() {
+                due(&mut owner.borrow_mut(), cx.app(), change);
+            }
+        });
+    }
+}
+
+pub fn hints() -> Vec<Hint> {
+    vec![Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")]
+}
+
 pub struct FindLine {
     pub view: View,
     panel: View,
@@ -145,7 +173,7 @@ impl FindLine {
     }
 
     pub fn focus(&self) {
-        if self.open {
+        if self.open && !self.input.is_focused() {
             self.input.focus();
         }
     }
@@ -170,10 +198,6 @@ impl FindLine {
         self.ran == self.typed
     }
 
-    pub fn latest(&self) -> u64 {
-        self.typed
-    }
-
     /// Find has looked for what was last typed.
     pub fn ran(&mut self) {
         self.ran = self.typed;
@@ -191,7 +215,13 @@ impl FindLine {
             Some((_, 0)) => (" 0/0".to_owned(), theme.error),
             Some((at, total)) => (format!(" {}/{total}", at + 1), theme.muted),
         };
-        self.count.fg(color).set_text(said);
+        let room = usize::from(self.width().saturating_sub(2 * SIDES));
+        // The input keeps a column at least.
+        self.count.visible(columns(app, "Find ") + columns(app, &said) < room).fg(color).set_text(said);
+    }
+
+    fn width(&self) -> u16 {
+        WIDTH.min(self.room.width().saturating_sub(BAR + RIGHT))
     }
 
     /// Given fewer than [`ROWS`], it keeps its line and gives up the rows clear around it.
@@ -200,12 +230,7 @@ impl FindLine {
         dialog::fill(&theme, &self.panel);
         self.says.fg(theme.muted);
         self.input.in_theme(&theme);
-        let width = WIDTH.min(self.room.width().saturating_sub(BAR + RIGHT));
-        let room = usize::from(width.saturating_sub(2 * SIDES));
-        let count = self.count.text();
-        // The input keeps a column at least.
-        self.count.visible(columns(app, "Find ") + columns(app, &count) < room);
-        self.panel.width(width).padding_y(u16::from(rows >= ROWS));
+        self.panel.width(self.width()).padding_y(u16::from(rows >= ROWS));
         self.view.height(rows).visible(self.open && rows > 0);
     }
 }

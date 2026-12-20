@@ -22,7 +22,6 @@ use crate::details::{self, Details};
 use crate::dialog;
 use crate::dialogs::{DialogKind, Dialogs};
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, SaidIn, Standing};
-use crate::find;
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{Ahead, Cover, Layer, PageLayer, Reaches, Stack, ThreadPane, keeps_the_list, runs_over_the_list};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -472,12 +471,6 @@ pub fn build(
         move |_, branch| screen.borrow_mut().daemons.name_new_branch(branch.to_owned())
     });
     palette::listen(&screen);
-    screen.borrow().page.find.on_typed(after_pause(
-        &screen,
-        find::PAUSE,
-        |screen, _| screen.page.find.changed(),
-        Screen::find_due,
-    ));
     dialogs::listen(&screen);
     screen.borrow().list.on_typed({
         let screen = Rc::downgrade(&screen);
@@ -494,27 +487,6 @@ pub fn build(
         screen.borrow_mut().box_acts(app, |message_box, cx| message_box.send(SendMode::Steering, cx));
     });
     message.focus();
-}
-
-/// `due` acts on a change only if it is the last, once typing has paused for `pause`.
-fn after_pause(
-    screen: &Rc<RefCell<Screen>>,
-    pause: Duration,
-    typed: impl Fn(&mut Screen, &App) -> u64 + 'static,
-    due: fn(&mut Screen, &App, u64),
-) -> impl FnMut(&mut Cx<'_>) + 'static {
-    let screen: Weak<RefCell<Screen>> = Rc::downgrade(screen);
-    move |cx| {
-        let Some(held) = screen.upgrade() else { return };
-        let Ok(mut held) = held.try_borrow_mut() else { return };
-        let change = typed(&mut held, cx.app());
-        let screen = screen.clone();
-        cx.app().set_timeout(pause, move |cx| {
-            if let Some(screen) = screen.upgrade() {
-                due(&mut screen.borrow_mut(), cx.app(), change);
-            }
-        });
-    }
 }
 
 /// Which of a feature's kind answers: where the keys are, or what the page itself shows.
@@ -1542,7 +1514,6 @@ impl Screen {
                     }
                 }
                 Ask::Follow { target, elsewhere } => self.follow(app, target, elsewhere, from.beside()),
-                Ask::Find => self.open_find(app, None, None),
                 Ask::Refer { thread, title } => {
                     self.daemons.refer_to_thread(self.page.draft_of(self.on), thread.id, title);
                     self.keys_to(app, Pane::Thread);
@@ -2418,15 +2389,15 @@ impl Screen {
     }
 
     fn stack(&self) -> Stack {
-        let (choosing, reviewing) = match &*self.page.shown {
+        let (finding, choosing, reviewing) = match &*self.page.shown {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
-                (conversation.ending(), conversation.holds_keys())
+                (conversation.finding(), conversation.ending(), conversation.holds_keys())
             }
-            PageContents::New(_) => (None, false),
+            PageContents::New(_) => (false, None, false),
         };
         let menu = self.page.message_box.menu_shown().is_some();
-        let thread = ThreadPane { finding: self.page.find.is_open(), menu, choosing, reviewing };
+        let thread = ThreadPane { finding, menu, choosing, reviewing };
         self.cover.stack(self.panes.keys(), thread)
     }
 
@@ -2458,7 +2429,11 @@ impl Screen {
         let keys = self.stack().keys();
         self.tell_showing(app);
         match keys {
-            Layer::Page(PageLayer::Find) => self.page.find.focus(),
+            Layer::Page(PageLayer::Find) => {
+                if let Some(conversation) = self.page_conversation() {
+                    conversation.borrow().focus_find();
+                }
+            }
             Layer::Pane(companion) => {
                 // A pane with a box of its own gives it the keyboard. While it opens a terminal has no widget to take
                 // the keyboard, so the screen keeps its keys.
@@ -2753,20 +2728,6 @@ impl Screen {
         }
         self.reconnect_panes(app, machine);
         self.redraw(app);
-    }
-
-    fn open_find(&mut self, app: &App, query: Option<&str>, from: Option<ItemId>) {
-        let PageContents::Thread(conversation) = &*self.page.shown else { return };
-        self.page.find.open(query);
-        conversation.borrow_mut().find(app, &self.page.find.query(), from);
-        self.page.find.ran();
-        self.marks.page(app);
-    }
-
-    fn find_due(&mut self, app: &App, typed: u64) {
-        if self.page.find_due(app, typed) {
-            self.marks.page(app);
-        }
     }
 
     fn list_changed(&mut self, app: &App) {

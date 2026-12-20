@@ -7,7 +7,7 @@ use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
 use crate::conversation;
 use crate::feature::{self, Ask, Context, Lent, Model, Tone};
-use crate::find::{self, FindLine};
+use crate::find;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::focus::PageLayer;
 use crate::frame::{Lane, Room};
@@ -176,7 +176,6 @@ impl Left {
 pub struct Page {
     pub shown: Shown,
     pub message_box: MessageBox,
-    pub find: FindLine,
     pub choice: WorktreeChoice,
     /// Said under the bar until cleared.
     pub notes: Vec<Note>,
@@ -531,7 +530,6 @@ impl Page {
         let goal = Text::new(app, "").wrap(WrapMode::None);
         let goal_row = margins(View::new(app)).child(&goal).visible(false);
         let choice = WorktreeChoice::new(app, &lane, &message);
-        let find = FindLine::new(app, &lane);
         let body = View::new(app).column();
         let wheeled = Rc::new(Cell::new(0));
         let across = View::new(app).child(&body);
@@ -554,7 +552,6 @@ impl Page {
             .child(&bar)
             .child(&session)
             .child(&refusal_row)
-            .child(&find.view)
             .child(&across)
             .child(&foot);
         let named_page = named();
@@ -564,11 +561,10 @@ impl Page {
         let asks_keys = keys_line::NamedKeys::new(clicks);
         asks_keys.clicked_in(&asks);
         fill(&body, &hero, &shown);
-        let lane = Lane::new(lane, &[&find.view, &body, &foot]);
+        let lane = Lane::new(lane, &[&body, &foot]);
         Self {
             shown: Shown::new(shown),
             message_box,
-            find,
             choice,
             notes: Vec::new(),
             named: named_page,
@@ -814,24 +810,20 @@ impl Page {
         };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
-        let finding = self.find.is_open() && matches!(*self.shown, PageContents::Thread(_));
+        let finding = matches!(&*self.shown, PageContents::Thread(conversation) if conversation.borrow().finding());
         let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
-            (Some(cue), _) => (cue.clone(), cue),
-            (None, true) => {
+            (_, true) => {
                 let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll"));
-                let cue =
-                    vec![Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")];
+                let cue = find::hints();
                 (cue.iter().cloned().chain(scroll).collect(), cue)
             }
+            (Some(cue), false) => (cue.clone(), cue),
             (None, false) => {
                 let cue: Vec<Hint> = cue.into_iter().flatten().filter(untaken).collect();
                 let menu = self.message_box.menu_hints().iter().cloned();
                 (menu.chain(cue.iter().cloned()).chain(hints.into_iter().flatten().filter(untaken)).collect(), cue)
             }
         };
-        if let PageContents::Thread(conversation) = &*self.shown {
-            self.find.show_count(app, conversation.borrow().found());
-        }
         let (hints, cue, aside) = match &facts.keyed {
             Keyed::Here => (hints, cue, aside),
             Keyed::Elsewhere(named) => (named.clone(), named.clone(), None),
@@ -1115,7 +1107,8 @@ impl Page {
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         // While the menu shows, what asks neither shows nor answers, since its keys must be seen to act. The menu takes
         // no key while find is open, so it does not show then.
-        let menu = if self.find.is_open() { 0 } else { self.message_box.menu.wants() };
+        let finding = conversation.is_some_and(|conversation| conversation.borrow().finding());
+        let menu = if finding { 0 } else { self.message_box.menu.wants() };
         let wants = WantedRows {
             session,
             request: conversation
@@ -1127,7 +1120,7 @@ impl Page {
             cue: cue && !conversation.is_some_and(|shown| shown.borrow().reviewing_approval()),
             choice: match conversation {
                 None => u16::from(self.wants_worktree(unsent) && model.offers_worktree()),
-                Some(_) if self.find.is_open() => find::ROWS,
+                Some(_) if finding => find::ROWS,
                 Some(_) => 0,
             },
             message: if subagent { 1 } else { typed + tray },
@@ -1159,7 +1152,7 @@ impl Page {
             Some(_) => {
                 let padding = u16::from(given.message > 0 && given.conversation > CONVERSATION_LEAST);
                 given.conversation -= padding;
-                (0, given.conversation + given.gap + given.line + given.glance + given.keys, padding)
+                (0, given.choice + given.conversation + given.gap + given.line + given.glance + given.keys, padding)
             }
             None => around_box(given.conversation - strip),
         };
@@ -1181,7 +1174,6 @@ impl Page {
         self.cue_row.height(given.cue).visible(given.cue > 0);
         let branch = self.new_shown(unsent).map(|new| new.branch.clone()).unwrap_or_default();
         self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 }, &branch);
-        self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
         let composer = if given.message > 0 { given.message + BOX_ROWS + given.footer } else { 0 };
         let over = height.saturating_sub(given.bar + composer + strip + below);
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
@@ -1192,10 +1184,10 @@ impl Page {
         self.composer.visible(given.message > 0 && !unplaced);
         let shows = !subagent && !unplaced;
         let naming = self.choice.has_keyboard();
-        let keys = matches!(facts.keyed, Keyed::Here) && !self.find.is_open();
-        let keyboard = given.message > 0 && keys && !naming && shows;
+        let keyed = matches!(facts.keyed, Keyed::Here);
+        let keyboard = given.message > 0 && keyed && !finding && !naming && shows;
         self.message_box.lay_out(app, &page, inside, given.message, tray, shows, keyboard, given.footer);
-        if let Some(conversation) = conversation.filter(|_| keys) {
+        if let Some(conversation) = conversation.filter(|_| keyed) {
             conversation.borrow().keep_keyboard();
         }
     }
@@ -1260,39 +1252,7 @@ impl Page {
 
     fn find_key(&mut self, app: &App, key: &KeyEvent) -> feature::Keyed {
         let PageContents::Thread(conversation) = &*self.shown else { return feature::Keyed::Passed };
-        let conversation = conversation.clone();
-        let forward = match () {
-            () if key.matches("escape") => {
-                self.find.close();
-                conversation.borrow_mut().end_find(app);
-                if !conversation.borrow().holds_keys() {
-                    self.message_box.focus();
-                }
-                return feature::Keyed::Took;
-            }
-            () if key.matches("enter") => true,
-            () if key.matches("shift+enter") => false,
-            () if conversation.borrow().scroll_key(key) => return feature::Keyed::Took,
-            () => return feature::Keyed::Passed,
-        };
-        if self.find.looked() {
-            conversation.borrow_mut().find_step(app, forward);
-        } else {
-            self.find_due(app, self.find.latest());
-        }
-        feature::Keyed::Took
-    }
-
-    /// Looks for what find holds, once what was typed last is due. Says whether it looked.
-    pub fn find_due(&mut self, app: &App, typed: u64) -> bool {
-        if !self.find.due(typed) {
-            return false;
-        }
-        if let PageContents::Thread(conversation) = &*self.shown {
-            conversation.borrow_mut().find(app, &self.find.query(), None);
-        }
-        self.find.ran();
-        true
+        conversation.borrow_mut().find_key(app, key, Some(&self.message_box.message))
     }
 
     fn menu_key(&mut self, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {

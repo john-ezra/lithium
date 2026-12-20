@@ -3,7 +3,7 @@ use super::*;
 use crate::search::KeysOrigin;
 
 pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
-    screen.borrow().dialogs.borrow().search.on_typed(after_pause(
+    screen.borrow().dialogs.borrow().search.on_typed(crate::find::after_pause(
         screen,
         search::PAUSE,
         Screen::search_typed,

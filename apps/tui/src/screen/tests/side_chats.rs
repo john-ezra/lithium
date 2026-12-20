@@ -364,3 +364,21 @@ fn a_side_chat_keeps_the_edit_and_the_draft_when_a_waiting_message_starts_runnin
         if send.thread == side && send.text.contains("Include the path.") && send.text.contains("Another thought")
     )));
 }
+
+#[test]
+fn searching_a_side_chat_never_sends_or_changes_its_draft() {
+    let (app, sent) = screen_of_height(30);
+    app.press("ctrl+alt+a");
+    side_chat_opened(&app);
+
+    app.type_text("A draft");
+    app.press("ctrl+f");
+    app.type_text("needle");
+    app.press("enter");
+    app.press("escape");
+    app.type_text(" to send");
+    app.press("enter");
+
+    let sends: Vec<_> = unnamed(&sent.borrow()).into_iter().filter(|m| matches!(m, ClientMessage::Send(_))).collect();
+    assert_eq!(sends, [message(ThreadId(2), "A draft to send")]);
+}
