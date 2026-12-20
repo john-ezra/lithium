@@ -47,38 +47,38 @@ const METER_LEAST: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
-    Cost,
-    Tokens,
     /// T3 Code's default.
     #[default]
     Limits,
+    Cost,
+    Tokens,
 }
 
 impl Tab {
-    const ALL: [Self; 3] = [Self::Cost, Self::Tokens, Self::Limits];
+    const ALL: [Self; 3] = [Self::Limits, Self::Cost, Self::Tokens];
 
     fn name(self) -> &'static str {
         match self {
+            Self::Limits => "Limits",
             Self::Cost => "Cost",
             Self::Tokens => "Tokens",
-            Self::Limits => "Limits",
         }
     }
 
     /// What the key that goes to it is named.
     fn hint(self) -> &'static str {
         match self {
+            Self::Limits => "limits",
             Self::Cost => "cost",
             Self::Tokens => "tokens",
-            Self::Limits => "limits",
         }
     }
 
     fn measure(self) -> Option<Measure> {
         match self {
+            Self::Limits => None,
             Self::Cost => Some(Measure::Cost),
             Self::Tokens => Some(Measure::Tokens),
-            Self::Limits => None,
         }
     }
 }
