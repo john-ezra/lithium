@@ -19,6 +19,13 @@ const EARLY_MESSAGES: usize = 256;
 /// The Agent tool's model for a subagent that is to run on its parent's.
 const INHERIT: &str = "inherit";
 
+/// Signs of model work from the parent or its subagents, including between the parent's turns.
+pub(super) enum Activity {
+    Reply,
+    SubagentProgress,
+    SubagentFinished,
+}
+
 pub(super) struct Natives {
     /// None for an adapter that only answers a question rather than running a thread's session.
     told: Option<Subagents>,
@@ -74,15 +81,14 @@ impl Natives {
         self.titles.get(native).map(|title| title.trim()).filter(|title| !title.is_empty())
     }
 
-    pub(super) fn hear(&mut self, line: &str) {
-        if self.told.is_none() {
-            return;
-        }
-        let Ok(mut heard) = serde_json::from_str::<Line>(line) else { return };
+    pub(super) fn hear(&mut self, line: &str) -> Option<Activity> {
+        self.told.as_ref()?;
+        let mut heard = serde_json::from_str::<Line>(line).ok()?;
         let (blocks, model) = heard.message.take().map_or((None, None), |message| (message.content, message.model));
         let blocks = blocks.unwrap_or_default();
         let owner = heard.parent_tool_use_id.take();
-        let message = matches!(heard.kind.as_str(), "assistant" | "user");
+        let reply = heard.kind == "assistant";
+        let message = reply || heard.kind == "user";
         // A forked skill's messages all come before Claude's own turn goes on, or ends.
         if heard.kind == "result" || (message && owner.is_none()) {
             self.forked_ended();
@@ -112,27 +118,28 @@ impl Natives {
             }
             ("system", Some("task_started")) if heard.starts_a_subagent() => self.started(heard),
             ("system", Some("task_progress")) => {
-                let native = heard.task_id.and_then(|task| self.started.get(&task));
-                if let (Some(native), Some(progress)) = (native.filter(|native| !native.ended), heard.description)
-                    && !progress.trim().is_empty()
-                {
+                let native = self.started.get(&heard.task_id?).filter(|native| !native.ended)?;
+                if let Some(progress) = heard.description.filter(|text| !text.trim().is_empty()) {
                     native.told.progress(progress);
                 }
+                return Some(Activity::SubagentProgress);
             }
             ("system", Some("task_notification")) => {
-                let Some(task) = heard.task_id else { return };
+                let task = heard.task_id?;
                 let status = match heard.status.as_deref() {
                     Some("completed") => TaskStatus::Completed,
                     Some("stopped") => TaskStatus::Cancelled,
                     _ => TaskStatus::Failed,
                 };
                 self.notified(&task, status, heard.summary.unwrap_or_default());
+                return self.started.contains_key(&task).then_some(Activity::SubagentFinished);
             }
             _ => {}
         }
         if let (Some(owner), true) = (owner, message) {
             self.show(&owner, line);
         }
+        reply.then_some(Activity::Reply)
     }
 
     fn launch(&mut self, id: &str, input: &Value, owner: Option<&str>) {
