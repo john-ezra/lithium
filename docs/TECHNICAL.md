@@ -37,7 +37,7 @@ On a new machine, all providers start off. A controller skips provider setup and
 
 In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 
-![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.png)
+![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.svg)
 
 **Detected** means the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
 
@@ -451,7 +451,7 @@ Press Alt+K and search for **Usage** to see token totals and estimated cost acro
 
 Each member sends hourly figures to the hub. Cost and Tokens include the last confirmed figures for an offline member and show when it reported. A fresh report replaces that machine's earlier figures, so work counts once. The view names machines for which it has no figures. Work since the last report appears when the machine catches up.
 
-![The Cost view of /usage over 30 days, with made-up figures](USAGE.png)
+![The Cost view of /usage over 30 days, with made-up figures](USAGE.svg)
 
 Days and weeks follow the clock of the machine you are looking from. Each machine counts by the hour, and a thread that was used on several days counts once. **Cache savings** is how much more the tokens read from the cache would have cost as new input.
 
