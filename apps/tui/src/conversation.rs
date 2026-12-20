@@ -124,7 +124,7 @@ impl Did {
             Did::Opens(thread) => cx.open(thread),
             Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
             Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
-            Did::Enlarges(set) => cx.queue(Ask::OpenDialog(DialogOpen::Large(set))),
+            Did::Enlarges(set) => cx.queue(Ask::OpenDialog(DialogOpen::Large(set, None))),
         }
         true
     }

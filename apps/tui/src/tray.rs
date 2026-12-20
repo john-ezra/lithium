@@ -10,24 +10,61 @@ use crate::large;
 use crate::picture::{self, Picture, Shape};
 use lithium_client::comments::MessageContext;
 use lithium_client::data::Upload;
-use lithium_client::unsent::Draft;
+use lithium_client::unsent::{Draft, DraftOf};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::{Image, WrapMode};
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 /// As T3 Code shows each 4rem square, which is three of its lines of text.
 const THUMBNAIL_ROWS: u16 = 3;
 
 const GAP: u16 = 1;
 
-/// Beside what backspace takes, while it takes one.
 const MARK: &str = "×";
+const REMOVE: &str = " × ";
+
+/// The viewer can outlive a change to the draft, such as a failed send returning its files.
+pub struct DraftImages {
+    of: DraftOf,
+    draft: Arc<Draft>,
+}
+
+impl DraftImages {
+    fn new(of: DraftOf, cx: &dyn Context) -> Self {
+        Self { of, draft: cx.model().unsent().draft(of) }
+    }
+
+    fn images(&self) -> impl Iterator<Item = (usize, &Upload)> {
+        self.draft.files.iter().enumerate().filter(|(_, file)| file.is_image())
+    }
+
+    fn file_index(self, at: usize, current: &Draft) -> Option<usize> {
+        let (index, file) = self.images().nth(at)?;
+        if current.files.get(index) == Some(file) {
+            return Some(index);
+        }
+        current.files.iter().position(|candidate| candidate == file)
+    }
+
+    pub fn remove(self, at: usize, cx: &mut dyn Context) {
+        let of = self.of;
+        // Release both snapshots before the edit so it can reuse the files in place.
+        let index = self.file_index(at, &cx.model().unsent().draft(of));
+        if let Some(index) = index {
+            cx.daemons().remove_file(of, index);
+        }
+    }
+}
 
 struct Thumbnail {
     /// A copy, which tells whether a file of the draft is the one it shows.
     file: Upload,
     picture: Picture,
+    remove: Text,
+    /// Position among all the draft's files, including those with no thumbnail.
+    index: usize,
     /// What a click on it says, which no other thumbnail made has said.
     row: usize,
 }
@@ -42,7 +79,7 @@ pub struct Tray {
     /// The set of rows its thumbnails are, and how many it has made.
     among: u64,
     made: Cell<usize>,
-    strip_mark: Text,
+    removals: u64,
     chips: Text,
     chips_mark: Text,
     chips_row: View,
@@ -52,25 +89,22 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(app: &App, clicks: &Clicks) -> Self {
-        let mark = || {
-            let mark = Text::new(app, MARK).shrink(0.0).visible(false);
-            clicks.on(&mark, Click::Key(KeyEvent::new(KeyCode::Backspace, Modifiers::NONE)));
-            mark
-        };
-        let (strip_mark, chips_mark) = (mark(), mark());
-        let earlier = Text::new(app, "").shrink(0.0).visible(false);
-        let strip = View::new(app).row().column_gap(GAP).height(THUMBNAIL_ROWS).overflow(Overflow::Hidden);
+        let chips_mark = Text::new(app, MARK).shrink(0.0).visible(false);
+        clicks.on(&chips_mark, Click::Key(KeyEvent::new(KeyCode::Backspace, Modifiers::NONE)));
+        let removals = clicks.rows();
+        let earlier = Text::new(app, "").shrink(0.0).margin_edge(Edge::Right, GAP).visible(false);
+        let strip = View::new(app).row().height(THUMBNAIL_ROWS).overflow(Overflow::Hidden);
         let chips = Text::new(app, "").wrap(WrapMode::None);
         let chips_row = View::new(app).row().column_gap(GAP).height(1).child(&chips).child(&chips_mark);
         let view = View::new(app).column().shrink(0.0).child(&strip).child(&chips_row).visible(false);
         let thumbnails = RefCell::default();
         let cells = Cell::new(app.session().cell_aspect());
         let (clicks, among, made) = (clicks.clone(), clicks.rows(), Cell::new(0));
-        Self { view, strip, earlier, thumbnails, clicks, among, made, strip_mark, chips, chips_mark, chips_row, cells }
+        Self { view, strip, earlier, thumbnails, clicks, among, made, removals, chips, chips_mark, chips_row, cells }
     }
 
     pub fn has_images(draft: &Draft) -> bool {
-        draft.files.iter().any(thumbnailed)
+        draft.files.iter().any(Upload::is_image)
     }
 
     pub fn unattaches(draft: &Draft, message: &Textarea) -> bool {
@@ -84,45 +118,41 @@ impl Tray {
         message.height(rows - tray);
     }
 
-    /// The draft's images shown large, at the one given, or else at the last.
-    pub fn enlarge(&self, app: &App, draft: &Draft, at: Option<usize>, cx: &mut dyn Context) {
-        let pictures = self.enlarged(app, draft);
-        let at = at.unwrap_or(pictures.len().saturating_sub(1));
-        cx.queue(Ask::OpenDialog(DialogOpen::Large(large::Set { pictures, at })));
-    }
-
-    pub fn point(&self, app: &App, row: RowClick, draft: &Draft, cx: &mut dyn Context) -> bool {
-        let Some(at) = self.pointed(row, draft) else { return false };
-        self.enlarge(app, draft, Some(at), cx);
-        true
-    }
-
-    /// The images of `draft`, each anew for whoever shows them large, with what a thumbnail already holds decoded.
-    fn enlarged(&self, app: &App, draft: &Draft) -> Vec<Picture> {
+    /// Open the clicked file, or the last image for the keyboard.
+    pub fn enlarge(&self, app: &App, of: DraftOf, index: Option<usize>, cx: &mut dyn Context) {
+        let draft = DraftImages::new(of, cx);
         let thumbnails = self.thumbnails.borrow();
-        let anew = |file: &Upload| {
-            let held = thumbnails.iter().find(|thumbnail| thumbnail.file == *file);
-            pictured(
-                app,
-                file,
-                &attach::upload_label(file),
-                Shape::whole(app),
-                held.and_then(|held| held.picture.image()),
-            )
+        let at = index.and_then(|index| draft.images().position(|(i, _)| i == index));
+        let enlarge = |(index, file): (usize, &Upload)| {
+            let held = thumbnails.iter().find(|thumbnail| thumbnail.index == index && thumbnail.file == *file);
+            let image = held.and_then(|held| held.picture.image());
+            pictured(app, file, &attach::upload_label(file), Shape::whole(app), image)
         };
-        draft.files.iter().filter(|file| thumbnailed(file)).map(anew).collect()
+        let pictures: Vec<_> = draft.images().map(enlarge).collect();
+        let at = at.unwrap_or(pictures.len().saturating_sub(1));
+        cx.queue(Ask::OpenDialog(DialogOpen::Large(large::Set { pictures, at }, Some(draft))));
     }
 
-    /// Which of the images of `draft` the thumbnail clicked shows.
-    fn pointed(&self, row: RowClick, draft: &Draft) -> Option<usize> {
+    pub fn point(&self, app: &App, row: RowClick, of: DraftOf, cx: &mut dyn Context) -> bool {
+        if row.among != self.among && row.among != self.removals {
+            return false;
+        }
         let thumbnails = self.thumbnails.borrow();
-        let clicked = thumbnails.iter().find(|thumbnail| row.among == self.among && row.at == thumbnail.row)?;
-        draft.files.iter().filter(|file| thumbnailed(file)).position(|file| *file == clicked.file)
+        let Some(clicked) = thumbnails.iter().find(|thumbnail| thumbnail.row == row.at) else { return false };
+        if cx.model().unsent().draft(of).files.get(clicked.index) != Some(&clicked.file) {
+            return false;
+        }
+        if row.among == self.removals {
+            cx.daemons().remove_file(of, clicked.index);
+        } else {
+            self.enlarge(app, of, Some(clicked.index), cx);
+        }
+        true
     }
 
     /// The rows it shows all of what `draft` carries in.
     pub fn rows_wanted(draft: &Draft) -> u16 {
-        let strip = if Self::has_images(draft) { THUMBNAIL_ROWS } else { 0 };
+        let strip = if draft.files.iter().any(thumbnailed) { THUMBNAIL_ROWS + GAP } else { 0 };
         let chips = draft.files.iter().any(|file| !thumbnailed(file)) || !draft.contexts.is_empty();
         strip + u16::from(chips)
     }
@@ -137,13 +167,12 @@ impl Tray {
     fn show(&self, app: &App, draft: &Draft, inside: u16, rows: u16, unattaches: bool) -> u16 {
         let pictures = rows >= Self::rows_wanted(draft);
         let rows = if pictures { Self::rows_wanted(draft) } else { rows.min(1) };
-        let (pictured, chipped): (Vec<&Upload>, Vec<&Upload>) =
-            draft.files.iter().partition(|file| pictures && thumbnailed(file));
+        let (pictured, chipped): (Vec<_>, Vec<_>) =
+            draft.files.iter().enumerate().partition(|(_, file)| pictures && thumbnailed(file));
         // The contexts show after the files, and the last shown is the first to go.
         let last_pictured = draft.contexts.is_empty() && pictures && draft.files.last().is_some_and(thumbnailed);
         self.show_strip(app, &pictured, usize::from(inside));
-        self.strip_mark.visible(unattaches && last_pictured);
-        let files = chipped.into_iter().map(attach::upload_label);
+        let files = chipped.into_iter().map(|(_, file)| attach::upload_label(file));
         let contexts = draft.contexts.iter().map(MessageContext::chip);
         let chips: Vec<String> = files.chain(contexts).map(|label| format!("[{label}]")).collect();
         // The mark keeps its column whether or not it shows, so that typing moves nothing.
@@ -156,11 +185,11 @@ impl Tray {
     }
 
     /// The latest of `pictured` that fit in `room` columns, after the count of those before them.
-    fn show_strip(&self, app: &App, pictured: &[&Upload], room: usize) {
+    fn show_strip(&self, app: &App, pictured: &[(usize, &Upload)], room: usize) {
         self.cells.set(app.session().cell_aspect());
         let shape = Shape::square(app, THUMBNAIL_ROWS);
-        let each = usize::from(shape.columns() + GAP);
-        let room = room.saturating_sub(columns(app, MARK));
+        let each = usize::from(shape.columns() + GAP) + columns(app, REMOVE);
+        let room = room + usize::from(GAP);
         let fits = |room: usize| (room / each).clamp(1, pictured.len().max(1));
         let mut shown = fits(room);
         if shown < pictured.len() {
@@ -171,10 +200,13 @@ impl Tray {
         let mut kept = self.thumbnails.take();
         let mut moved = false;
         let mut thumbnails = Vec::with_capacity(shown);
-        for file in &pictured[earlier..] {
-            let was = kept.iter().position(|thumbnail| thumbnail.file == **file);
+        for &(index, file) in &pictured[earlier..] {
+            let was = kept.iter().position(|thumbnail| thumbnail.file == *file);
             moved |= was != Some(0);
-            let thumbnail = was.map(|at| kept.remove(at)).unwrap_or_else(|| self.thumbnail(app, file, shape));
+            let thumbnail = match was {
+                Some(at) => Thumbnail { index, ..kept.remove(at) },
+                None => self.thumbnail(app, file, shape, index),
+            };
             thumbnail.picture.reshape(shape);
             thumbnails.push(thumbnail);
         }
@@ -183,26 +215,30 @@ impl Tray {
             self.strip.clear();
             self.strip.add(&self.earlier);
             for thumbnail in &thumbnails {
-                self.strip.add(thumbnail.picture.view());
+                self.strip.add(thumbnail.picture.view()).add(&thumbnail.remove);
             }
-            self.strip.add(&self.strip_mark);
         }
         self.earlier.set_text(format!("+{earlier}")).visible(earlier > 0);
         self.strip.visible(!thumbnails.is_empty());
         *self.thumbnails.borrow_mut() = thumbnails;
     }
 
-    fn thumbnail(&self, app: &App, file: &Upload, shape: Shape) -> Thumbnail {
+    fn thumbnail(&self, app: &App, file: &Upload, shape: Shape, index: usize) -> Thumbnail {
         let picture = pictured(app, file, &format!("[{}]", attach::upload_label(file)), shape, None);
         let row = self.made.replace(self.made.get() + 1);
         self.clicks.on(picture.view(), Click::Row(RowClick { among: self.among, at: row }));
-        Thumbnail { file: file.clone(), picture, row }
+        let remove =
+            Text::new(app, REMOVE).height(1).shrink(0.0).margin_edge(Edge::Right, GAP).fg(app.theme().foreground);
+        self.clicks.on(&remove, Click::Row(RowClick { among: self.removals, at: row }));
+        Thumbnail { file: file.clone(), picture, remove, index, row }
     }
 
     pub fn apply_theme(&self, theme: &Theme) {
         self.earlier.fg(theme.muted);
         self.chips.fg(theme.muted);
-        self.strip_mark.fg(theme.foreground);
+        for thumbnail in self.thumbnails.borrow().iter() {
+            thumbnail.remove.fg(theme.foreground);
+        }
         self.chips_mark.fg(theme.foreground);
     }
 }

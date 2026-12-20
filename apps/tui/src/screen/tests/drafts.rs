@@ -46,6 +46,26 @@ fn a_pasted_path_and_a_long_paste_are_attached_to_the_message_sent() {
 }
 
 #[test]
+fn removing_a_draft_image_sends_only_the_other_files_with_the_text() {
+    let (app, sent) = screen();
+    let directory = TestDirectory::new("remove-image");
+    for (name, contents) in [("notes.txt", "notes"), ("private.png", "private"), ("share.png", "share")] {
+        let file = directory.0.join(name);
+        std::fs::write(&file, contents).unwrap();
+        app.paste(&format!("\"{}\"", file.display()));
+    }
+    app.type_text("Look");
+    for key in ["ctrl+alt+v", "left", "backspace", "enter"] {
+        app.press(key);
+    }
+
+    let sent = sent.borrow();
+    let [ClientMessage::Send(send)] = sent.as_slice() else { panic!("{sent:?}") };
+    let files: Vec<_> = send.attachments.iter().map(|file| file.bytes.0.as_slice()).collect();
+    assert_eq!((send.text.as_str(), files), ("Look", vec![b"notes".as_slice(), b"share".as_slice()]));
+}
+
+#[test]
 fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
     let mut thread = earlier();
     thread.apply(&ThreadEvent::MessageWaiting {

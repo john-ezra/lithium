@@ -25,6 +25,7 @@ use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::thread_edit::ThreadEdit;
+use crate::tray::DraftImages;
 use crate::usage::Usage;
 use crate::welcome::Welcome;
 use crate::writer::WriterPage;
@@ -101,7 +102,7 @@ pub enum DialogOpen {
     /// At the section.
     Settings(Section),
     Private(ThreadAt, SendId),
-    Large(large::Set),
+    Large(large::Set, Option<DraftImages>),
 }
 
 impl DialogOpen {
@@ -109,7 +110,7 @@ impl DialogOpen {
         match self {
             Self::Settings(_) => DialogKind::Settings,
             Self::Private(..) => DialogKind::Private,
-            Self::Large(_) => DialogKind::Large,
+            Self::Large(..) => DialogKind::Large,
         }
     }
 }
@@ -313,7 +314,7 @@ impl Dialogs {
                 let chosen = self.settings.enter(section);
                 self.settings.chose(chosen)
             }
-            DialogOpen::Large(set) => self.large.open(set),
+            DialogOpen::Large(set, draft) => self.large.open(set, draft),
             DialogOpen::Private(thread, id) => self.private.open(thread, id),
         }
     }

@@ -104,7 +104,7 @@ impl MessageBox {
     }
 
     pub fn point(&self, app: &App, row: RowClick, cx: &mut dyn Context) -> bool {
-        self.tray.point(app, row, &cx.model().draft(), cx)
+        self.tray.point(app, row, cx.model().page(), cx)
     }
 
     /// Whether backspace takes the last of what `draft` carries, as the box holds no text.
@@ -480,7 +480,7 @@ impl Feature for MessageBox {
             Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
             Command::SendAndNew => takes() && !editing() && typed_any(),
             Command::Image => self.attaching(editing()),
-            Command::OpenImage => Tray::has_images(&model.draft()),
+            Command::OpenImage => !editing() && Tray::has_images(&model.draft()),
             command if slash::name(command).is_some() => slash::reason(command, model).is_none(),
             Command::NewLocal => model.shown().is_some(),
             _ => false,
@@ -503,7 +503,7 @@ impl Feature for MessageBox {
                 }
             }
             Command::Image => attach::clip(app, cx.model().page()),
-            Command::OpenImage => self.tray.enlarge(app, &cx.model().draft(), None, cx),
+            Command::OpenImage => self.tray.enlarge(app, cx.model().page(), None, cx),
             Command::NewLocal => cx.queue(Ask::NewHere),
             Command::SideChat => self.side_chat(None, cx),
             Command::Usage => cx.cover(DialogKind::Usage),

@@ -490,6 +490,8 @@ Press Alt+K to search actions, projects, threads and messages. Start with `>` to
 
 Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits. In the message box, `/` opens conversation commands. Use `$` for the agent’s skills and `@` for files.
 
+Click the × beside a thumbnail to remove that image from the draft. To check it first, click the thumbnail or press Ctrl+Alt+V. Use Left and Right to choose an image, then Backspace or Delete to remove it, or Esc to keep it. This works in side chats too.
+
 While an agent works, Enter sends your message into its turn and Alt+Enter queues it for the next one. A message sent into the turn shows **waiting to be read** until the agent takes it in. Claude reads between steps, once a running command has finished. It doesn’t wait for its subagents: they continue in the background. If the turn ends before the agent reads your message, the message goes back in the queue. After you stop a turn the queue is paused, and Enter in an empty message box resumes it.
 
 | Type | What happens |
@@ -586,7 +588,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
-| Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
+| Preview or remove an attached image | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
 | Previous or next thread in the list, across projects | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
