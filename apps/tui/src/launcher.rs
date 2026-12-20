@@ -97,25 +97,27 @@ impl Launcher {
         self.offered = offers.into_iter().map(|offer| (offer.companion, offer.aside)).collect();
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Option<LauncherChoice> {
+    pub fn key(&mut self, key: &KeyEvent) -> (bool, Option<LauncherChoice>) {
         if key.matches("escape") {
-            return Some(LauncherChoice::Back);
+            return (true, Some(LauncherChoice::Back));
         }
         if key.matches("enter") {
-            return self.offered.get(self.mark).map(|(chosen, _)| LauncherChoice::Chose(*chosen));
+            return (true, self.offered.get(self.mark).map(|(chosen, _)| LauncherChoice::Chose(*chosen)));
         }
         let lettered =
             self.offered.iter().find(|(_, aside)| matches!(aside, Aside::Letter(letter) if key.matches(*letter)));
         if let Some((companion, _)) = lettered {
-            return Some(LauncherChoice::Chose(*companion));
+            return (true, Some(LauncherChoice::Chose(*companion)));
         }
         let count = self.offered.len().max(1);
         if key.matches("down") || key.matches("tab") {
             self.mark = (self.mark + 1) % count;
         } else if key.matches("up") || key.matches("shift+tab") {
             self.mark = (self.mark + count - 1) % count;
+        } else {
+            return (false, None);
         }
-        None
+        (true, None)
     }
 
     pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
@@ -142,14 +144,15 @@ impl CompanionPane for Launcher {
     }
 
     fn key(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
-        match Launcher::key(self, key) {
+        let (took, choice) = Launcher::key(self, key);
+        match choice {
             Some(LauncherChoice::Back) => around.close(),
             Some(LauncherChoice::Chose(chosen)) => {
                 around.queue(Ask::OpenPane(chosen));
             }
             _ => {}
         }
-        Keyed::of(!key.matches("ctrl+c"))
+        Keyed::of(took)
     }
 
     fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {

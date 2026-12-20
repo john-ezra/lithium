@@ -529,6 +529,8 @@ For Claude, **Allow for session** applies all the changes shown. Those can inclu
 
 When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its details. If the prompt shows a preview, Ctrl+PageDown first loads the full request from the thread’s daemon.
 
+Page shortcuts also work from Changes, a pull request, a file or an empty pane. The pane uses its own keys first. For example, Ctrl+F searches the file in the file viewer and the thread from Changes. A thread command gives the conversation the keyboard, and it keeps it when you close the dialog. Sending, pasting and reviewing a request stay with the message box. A side chat or subagent has its own conversation. A terminal keeps the shell’s keys.
+
 The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `apps/tui/src/keys.rs`, so a change to a command there changes its row here.
 
 | Command | Name | Default key | Where |
@@ -587,7 +589,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
-| Find in current thread | `chat.find` | Ctrl+F | The page and the list |
+| Find in current thread | `chat.find` | Ctrl+F | The page, the list and the file viewer |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
 | Previous or next thread in the list, across projects | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
 | Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |

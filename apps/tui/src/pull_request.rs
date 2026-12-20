@@ -500,8 +500,7 @@ impl PullRequestPane {
             );
         }
         if self.face == Face::Changes {
-            self.changes.key(app, key);
-            return (!key.matches("ctrl+c"), None);
+            return (self.changes.key(app, key), None);
         }
         let offered = self.offered(watch);
         let read = self.read.as_ref();
@@ -540,9 +539,9 @@ impl PullRequestPane {
                 let discussion = self.marked.clone().expect("a review thread is marked");
                 return act(PullRequestAct::Resolve { discussion, resolved });
             }
-            () => self.scroll_key(key),
+            () => return (self.scroll_key(key), None),
         }
-        (!key.matches("ctrl+c"), None)
+        (true, None)
     }
 
     fn asking_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<PullRequestPaneRequest>) {
@@ -747,7 +746,7 @@ impl PullRequestPane {
         }
     }
 
-    fn scroll_key(&self, key: &KeyEvent) {
+    fn scroll_key(&self, key: &KeyEvent) -> bool {
         let rows = f64::from(self.scroll.rect().height.max(1.0));
         let page = (rows - 2.0).max(1.0);
         match () {
@@ -757,8 +756,9 @@ impl PullRequestPane {
             () if key.matches("down") || key.matches("ctrl+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
             () if key.matches("home") || key.matches("ctrl+home") => drop(self.scroll.scroll_to(0.0, 0.0)),
             () if key.matches("end") || key.matches("ctrl+end") => drop(self.scroll.scroll_to_bottom()),
-            () => {}
+            () => return false,
         }
+        true
     }
 
     fn scrolls(&self) -> bool {
@@ -1330,6 +1330,10 @@ impl CompanionPane for PullRequestPane {
 
     fn kind(&self) -> Reach {
         Reach::PULL_REQUEST
+    }
+
+    fn holds_keys(&self) -> bool {
+        self.asking.is_some()
     }
 
     /// Read anew as it opens, it draws what the thread holds then.

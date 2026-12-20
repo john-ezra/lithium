@@ -104,6 +104,11 @@ impl Command {
     pub fn cycles(self) -> bool {
         matches!(self, Self::PreviousThread | Self::NextThread | Self::PreviousProject | Self::NextProject)
     }
+
+    /// Sending can submit unsent text, including an edit of a waiting message.
+    pub fn sends(self) -> bool {
+        matches!(self, Self::Queue | Self::SendNow | Self::SendAndNew | Self::SendInBackground)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,8 +213,6 @@ pub struct CommandEntry {
     pub page_order: Option<PageOrder>,
     pub placed: Placed,
     pub reach: Reach,
-    /// Running it gives its owner the keyboard, as a find bar or a choosing does.
-    pub takes_keys: bool,
 }
 
 impl CommandEntry {
@@ -243,7 +246,6 @@ const fn entry(
         page_order: None,
         placed: Placed::Nowhere,
         reach: Reach::NOWHERE,
-        takes_keys: false,
     }
 }
 
@@ -253,10 +255,6 @@ const fn unlisted(entry: CommandEntry) -> CommandEntry {
 
 const fn from_page(entry: CommandEntry) -> CommandEntry {
     CommandEntry { from_page: true, ..entry }
-}
-
-const fn takes_keys(entry: CommandEntry) -> CommandEntry {
-    CommandEntry { takes_keys: true, ..entry }
 }
 
 const fn first(entry: CommandEntry) -> CommandEntry {
@@ -288,7 +286,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     in_list(entry(Command::NewThread, Owner::List, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::NewLocal, Owner::MessageBox, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
     in_list(entry(Command::NewWithoutProject, Owner::List, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
-    reaching(Reach::SIDE_CHAT, takes_keys(after_find(entry(Command::Review, Owner::Conversation, "thread.review", &["tab"], CommandPlace::Page, "review", "Review approval or question", &["review", "answer", "request", "permission", "approval", "question", "respond"])))),
+    reaching(Reach::SIDE_CHAT, after_find(entry(Command::Review, Owner::Conversation, "thread.review", &["tab"], CommandPlace::Page, "review", "Review approval or question", &["review", "answer", "request", "permission", "approval", "question", "respond"]))),
     reaching(Reach::SIDE_CHAT, on_button(after_find(entry(Command::Stop, Owner::Conversation, "thread.stop", &["ctrl+alt+x"], CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"])))),
     after_find(entry(Command::Queue, Owner::MessageBox, "composer.sendAlternate", &["alt+enter"], CommandPlace::Page, "queue", "Queue message", &["queue", "send later"])),
     after_find(entry(Command::SendInBackground, Owner::MessageBox, "composer.sendBackground", &["ctrl+alt+enter", "alt+enter"], CommandPlace::Page, "background", "Start in background", &["background", "send", "start"])),
@@ -343,13 +341,13 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Down), Owner::Shell, "workspace.focusDown", &["alt+down"], CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"]))),
     reaching(Reach::PANES, first(entry(Command::NextPane, Owner::Shell, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]))),
     reaching(Reach::PANES, first(entry(Command::PreviousPane, Owner::Shell, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), takes_keys(after_find(entry(Command::Steps, Owner::Conversation, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages, steps, and images", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard", "images", "pictures", "large", "expand"])))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), takes_keys(after_find(entry(Command::Links, Owner::Conversation, "thread.links", &["ctrl+alt+f"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"])))),
+    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), after_find(entry(Command::Steps, Owner::Conversation, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages, steps, and images", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard", "images", "pictures", "large", "expand"]))),
+    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), after_find(entry(Command::Links, Owner::Conversation, "thread.links", &["ctrl+alt+f"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]))),
     first(entry(Command::Git, Owner::Dialog(DialogKind::Actions), "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"])),
     first(entry(Command::Issues, Owner::Dialog(DialogKind::Issues), "issues.open", &["alt+i"], CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::Image, Owner::MessageBox, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]))),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::OpenImage, Owner::MessageBox, "composer.openImage", &["ctrl+alt+v"], CommandPlace::Page, "open image", "Open attached image large", &["image", "picture", "attached", "large", "expand", "preview", "view"]))),
-    reaching(Reach::FILE, takes_keys(first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"])))),
+    reaching(Reach::FILE, first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]))),
     first(entry(Command::SettleCurrent, Owner::List, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"])),
     reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", &["alt+pageup"], CommandPlace::PageOrList, "previous thread", "Previous thread", &["cycle", "switch", "thread", "previous"]))),
     reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", &["alt+pagedown"], CommandPlace::PageOrList, "next thread", "Next thread", &["cycle", "switch", "thread", "next"]))),

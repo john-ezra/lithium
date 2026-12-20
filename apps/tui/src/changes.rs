@@ -198,7 +198,7 @@ impl Changes {
             Some(None) => return (true, None),
             None => {}
         }
-        (true, self.move_key(app, key))
+        self.move_key(app, key)
     }
 
     fn write_key(&mut self, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
@@ -220,9 +220,9 @@ impl Changes {
         (true, Some(ChangesRequest::Comment(comment)))
     }
 
-    fn move_key(&mut self, app: &App, key: &KeyEvent) -> Option<ChangesRequest> {
+    fn move_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
         if key.matches("r") {
-            return Some(ChangesRequest::Read);
+            return (true, Some(ChangesRequest::Read));
         }
         if key.matches("left") || key.matches("right") {
             let at = self.turn.and_then(|turn| self.turns.iter().position(|opened| *opened == turn));
@@ -233,14 +233,13 @@ impl Changes {
                 (false, None) => None,
             };
             if chosen == self.turn {
-                return None;
+                return (true, None);
             }
             self.turn = chosen;
             self.diff.forget();
-            return Some(ChangesRequest::Read);
+            return (true, Some(ChangesRequest::Read));
         }
-        self.diff.key(app, key);
-        None
+        (self.diff.key(app, key), None)
     }
 
     /// While a comment is written the change holds still, so that the comment stays on the lines it is written on.
@@ -362,6 +361,10 @@ impl CompanionPane for Changes {
         Reach::CHANGES
     }
 
+    fn holds_keys(&self) -> bool {
+        self.writes()
+    }
+
     fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
         if let Some(thread) = around.model().shown() {
             self.read(app, thread, false, around);
@@ -389,7 +392,7 @@ impl CompanionPane for Changes {
             }
             None => {}
         }
-        Keyed::of(took && !key.matches("ctrl+c"))
+        Keyed::of(took)
     }
 
     fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {
