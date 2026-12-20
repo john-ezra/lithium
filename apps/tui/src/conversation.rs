@@ -494,8 +494,8 @@ impl Conversation {
         let muted = theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
-            let label = Text::new(app, "").fg(muted).italic();
-            let view = said(app, &theme, muted).child(&text);
+            let label = Text::new(app, "").fg(muted).italic().padding_edge(Edge::Left, INDENT);
+            let block = said(app, &theme, muted).child(&text);
             let mut gallery = None;
             for attachment in &message.attachments {
                 let line = attachment_text(attachment);
@@ -503,18 +503,18 @@ impl Conversation {
                     Some(kept) => {
                         let gallery = gallery.get_or_insert_with(|| {
                             let gallery = Gallery::waiting(app);
-                            view.add(&gallery.view);
+                            block.add(&gallery.view);
                             gallery
                         });
                         gallery.add(app, &mut self.pictures, kept, &line, picture_room);
                     }
-                    None => _ = view.add(&Text::new(app, line).fg(muted)),
+                    None => _ = block.add(&Text::new(app, line).fg(muted)),
                 }
             }
-            view.add(&label);
+            let view = View::new(app).column().child(&block).child(&label);
             self.waiting.add(&view);
             let hung = 0..gallery.as_ref().map_or(0, Gallery::len);
-            self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, gallery, shown: None });
+            self.waiting_messages.push(WaitingRow { id: message.id, view, block, text, label, gallery, shown: None });
             self.choosable(app, Hangs::Waiting(message.id), hung);
         }
         self.draw_waiting(app);
@@ -551,7 +551,7 @@ impl Conversation {
                 let color = if edited { theme.accent } else { muted };
                 row.text.set_text(shown.0.clone());
                 row.label.set_text(label).visible(!label.is_empty());
-                row.view.border_color(color);
+                row.block.border_color(color);
                 row.shown = Some(shown);
             }
         }
@@ -1398,6 +1398,8 @@ impl Activity {
 struct WaitingRow {
     id: ItemId,
     view: View,
+    /// The message, which the label stands under and not inside: inside, it read as more of what the user wrote.
+    block: View,
     text: Text,
     label: Text,
     /// Its images, where it has any.
