@@ -10,6 +10,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, key_named};
 use crate::keys_line::KeysLine;
 use crate::picture::{Picture, Shape};
+use crate::tray::DraftImages;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -40,6 +41,7 @@ pub struct Large {
     /// The set of rows its pictures are, each of which takes a click on it and does nothing with it.
     among: u64,
     set: Vec<Picture>,
+    draft: Option<DraftImages>,
     at: usize,
     /// The shape of the terminal's cells as the picture was last fitted by.
     cells: f64,
@@ -68,12 +70,13 @@ impl Large {
         named.clicked_in(&keys);
         let view = View::new(app).column().child(&header).child(&stage).child(&keys).visible(false);
         let (room, clicks, among) = (room.clone(), clicks.clone(), clicks.rows());
-        let (set, cells) = (Vec::new(), app.session().cell_aspect());
-        Self { view, title, steps, marks, count, stage, keys, named, room, clicks, among, set, at: 0, cells }
+        let (set, draft, cells) = (Vec::new(), None, app.session().cell_aspect());
+        Self { view, title, steps, marks, count, stage, keys, named, room, clicks, among, set, draft, at: 0, cells }
     }
 
     /// Shows `set` in place of what it showed.
-    pub fn open(&mut self, set: Set) -> DialogOutcome {
+    pub fn open(&mut self, set: Set, draft: Option<DraftImages>) -> DialogOutcome {
+        self.draft = draft;
         self.stage.clear();
         for (at, picture) in set.pictures.iter().enumerate() {
             let on = Click::Row(RowClick { among: self.among, at });
@@ -95,7 +98,8 @@ impl Large {
         self.view.size(width, height);
         let several = self.set.len() > 1;
         let step = several.then_some(Hint::own("←→", "previous or next"));
-        let hints = step.into_iter().chain([Hint::own("esc", "close")]).collect();
+        let remove = self.draft.as_ref().map(|_| Hint::own("backspace", "remove image"));
+        let hints = step.into_iter().chain(remove).chain([Hint::own("esc", "close")]).collect();
         self.keys.set_text(self.named.row(app, hints, usize::from(width)));
         let count = format!("{} of {}", self.at + 1, self.set.len());
         let beside = if several { columns(app, &count) + columns(app, PREVIOUS) + columns(app, NEXT) + 3 } else { 0 };
@@ -139,13 +143,20 @@ impl Dialog for Large {
         self.view.visible(false);
         self.stage.clear();
         self.set.clear();
+        self.draft = None;
     }
 
     /// The set goes round, as T3 Code's does.
-    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, cx: &mut dyn DialogSurroundings) -> DialogOutcome {
         let count = self.set.len();
         match () {
             () if back || key.matches("escape") => return DialogOutcome::Close,
+            () if key.matches("backspace") || key.matches("delete") => {
+                if let Some(draft) = self.draft.take() {
+                    draft.remove(self.at, cx);
+                    return DialogOutcome::Close;
+                }
+            }
             () if key.matches("left") && count > 1 => self.at = (self.at + count - 1) % count,
             () if key.matches("right") && count > 1 => self.at = (self.at + 1) % count,
             () => {}

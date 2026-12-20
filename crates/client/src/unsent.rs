@@ -201,6 +201,14 @@ impl Unsent {
         self.change(of, |draft| draft.files.extend(files));
     }
 
+    pub(crate) fn remove_file(&mut self, of: DraftOf, index: usize) {
+        self.change(of, |draft| {
+            if index < draft.files.len() {
+                draft.files.remove(index);
+            }
+        });
+    }
+
     /// The last chip shown goes, and the contexts show after the files.
     pub(crate) fn unattach(&mut self, of: DraftOf) {
         self.change(of, |draft| {

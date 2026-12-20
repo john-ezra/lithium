@@ -1552,6 +1552,10 @@ impl Daemons {
         self.unsent.attach(of, files);
     }
 
+    pub fn remove_file(&mut self, of: DraftOf, index: usize) {
+        self.unsent.remove_file(of, index);
+    }
+
     /// The last chip shown goes, and the contexts show after the files.
     pub fn remove_last_attachment(&mut self, of: DraftOf) {
         self.unsent.unattach(of);

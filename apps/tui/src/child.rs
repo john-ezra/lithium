@@ -281,7 +281,7 @@ impl CompanionPane for ChildPane {
     }
 
     fn point(&mut self, app: &App, row: RowClick, around: &mut PaneSurroundings) -> Option<PointerAction> {
-        if self.side_chat && self.tray.point(app, row, &self.draft(&around.model()), around) {
+        if self.side_chat && self.tray.point(app, row, DraftOf::Thread(self.id), around) {
             return Some(PointerAction::Marked);
         }
         let conversation = self.conversation().cloned()?;
@@ -435,10 +435,7 @@ impl Feature for ChildPane {
                 cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, Some(self.id))));
             }
             Command::Image => attach::clip(app, DraftOf::Thread(self.id)),
-            Command::OpenImage => {
-                let draft = self.draft(&cx.model());
-                self.tray.enlarge(app, &draft, None, cx);
-            }
+            Command::OpenImage => self.tray.enlarge(app, DraftOf::Thread(self.id), None, cx),
             // As T3 Code's side chat pane asks before it deletes one, in its words. One never used has nothing to lose,
             // and closing its pane deletes it.
             Command::DeleteSideChat if self.unused(&cx.model()) => cx.close(),
