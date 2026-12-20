@@ -23,7 +23,7 @@ use crate::tray::Tray;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::unsent::{Draft, DraftOf};
+use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -128,7 +128,7 @@ impl ChildPane {
         model.thread(self.id).is_some_and(|thread| unused(&thread))
             && !model.unsettled(self.id)
             && self.writing.text().trim().is_empty()
-            && !self.draft(model).carries()
+            && self.draft(model).is_empty()
     }
 
     /// From then on it shows its message box.
@@ -189,7 +189,7 @@ impl ChildPane {
         self.keys.fg(theme.muted).set_text(keys);
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.keys.height(keys);
-        let tray = Tray::rows_wanted(draft);
+        let tray = if draft.edit.is_some() { 0 } else { Tray::rows_wanted(draft) };
         let inside = lane.saturating_sub(theme::BLOCK_SIDES);
         let rows = match self.side_chat {
             // Shared out as the page's are, so that what the side chat asks shows with the keys that answer it.
@@ -272,6 +272,12 @@ impl CompanionPane for ChildPane {
     /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
         let theme = app.theme();
+        let draft = self.draft(model);
+        if self.side_chat
+            && let Some(conversation) = self.conversation()
+        {
+            conversation.borrow_mut().set_editing(app, draft.edit.as_ref().map(|edit| edit.message));
+        }
         let conversation = self.conversation().map(|conversation| conversation.borrow());
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
         let (title, agent) =
@@ -289,7 +295,6 @@ impl CompanionPane for ChildPane {
             (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0.to_owned(),
             (None, None) => String::new(),
         };
-        let draft = self.draft(model);
         let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());
         let hints = match conversation.as_deref().and_then(choosing) {
             Some(choosing) => choosing,
@@ -311,11 +316,20 @@ impl CompanionPane for ChildPane {
                 let held = conversation
                     .as_ref()
                     .is_some_and(|conversation| conversation.reviewing_approval() || conversation.holds_keys());
+                let editing = side_chat && draft.edit.is_some();
+                let enter = match () {
+                    () if editing => "save",
+                    () if running => "steer",
+                    () => "send",
+                };
                 let hints = [
                     opens.then(|| Hint::own("enter", "open thread")),
-                    (side_chat && !held).then(|| Hint::own("enter", if running { "steer" } else { "send" })),
-                    (!held && Tray::unattaches(&draft, &self.writing)).then(|| Hint::own("backspace", "unattach")),
-                    (!held).then(|| Hint::own("esc", "close")),
+                    (side_chat && !held).then(|| Hint::own("enter", enter)),
+                    (side_chat && !held && running && !editing).then(|| key(Command::Queue)).flatten(),
+                    (!held && editing).then(|| Hint::own("ctrl+x", "remove")),
+                    (!held && !editing && Tray::unattaches(&draft, &self.writing))
+                        .then(|| Hint::own("backspace", "unattach")),
+                    (!held).then(|| Hint::own("esc", if editing { "cancel" } else { "close" })),
                     stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
                     side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
@@ -342,9 +356,15 @@ impl Feature for ChildPane {
             Command::Model | Command::Effort | Command::Mode => {
                 self.side_chat && crate::chooser::can_choose(&model.for_thread(self.id), command)
             }
-            Command::Image => self.side_chat && self.writing.is_focused(),
+            Command::Queue | Command::SendNow | Command::EditQueued => {
+                self.side_chat
+                    && self.writing_box.is_visible()
+                    && message_box::queue_available(command, &model.for_thread(self.id), &self.writing)
+            }
+            Command::Image => self.side_chat && self.writing.is_focused() && self.draft(model).edit.is_none(),
             Command::OpenImage => {
-                self.side_chat && self.writing_box.is_visible() && Tray::has_images(&self.draft(model))
+                let draft = self.draft(model);
+                self.side_chat && self.writing_box.is_visible() && draft.edit.is_none() && Tray::has_images(&draft)
             }
             Command::DeleteSideChat => self.side_chat && model.up(self.id.machine) && model.follows(self.id),
             Command::AddToChat => self.added(model).is_some(),
@@ -372,6 +392,17 @@ impl Feature for ChildPane {
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         match command {
+            Command::Queue => self.send(&self.writing.text(), None, cx),
+            Command::EditQueued | Command::SendNow => {
+                let text = if command == Command::EditQueued {
+                    cx.daemons().edit_next(self.id)
+                } else {
+                    cx.daemons().send_now(self.id)
+                };
+                if let Some(text) = text {
+                    self.writing.set_text(text);
+                }
+            }
             Command::Model | Command::Effort | Command::Mode => {
                 cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, Some(self.id))));
             }
@@ -466,9 +497,24 @@ impl ChildPane {
             conversation.as_ref().map_or(Keyed::Passed, |conversation| conversation.borrow_mut().key(app, key, cx));
         let steer = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
         let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
+        let draft = self.draft(&cx.model());
         match () {
             () if keyed.took() => {}
-            () if key.matches("backspace") && Tray::unattaches(&self.draft(&cx.model()), &self.writing) => {
+            () if draft.edit.is_some() => {
+                let how = match () {
+                    () if key.matches("escape") => EditEnd::Cancelled,
+                    () if key.matches("ctrl+x") => EditEnd::Removed,
+                    () if key.matches("enter") && text.trim().is_empty() => return Keyed::Took,
+                    () if key.matches("enter") => EditEnd::Saved,
+                    () => return keyed,
+                };
+                if (how == EditEnd::Cancelled || cx.model().for_thread(self.id).reachable())
+                    && let Some(text) = cx.daemons().end_edit(self.id, how)
+                {
+                    self.writing.set_text(text);
+                }
+            }
+            () if key.matches("backspace") && Tray::unattaches(&draft, &self.writing) => {
                 cx.daemons().remove_last_attachment(DraftOf::Thread(self.id));
             }
             () if key.matches("enter") => self.send(&text, steer, cx),

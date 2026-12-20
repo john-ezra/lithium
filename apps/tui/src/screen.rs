@@ -1137,7 +1137,10 @@ impl Screen {
             PageContents::New(_) => None,
         };
         let terminal_open = thread.as_ref().is_some_and(|conversation| !conversation.thread().terminals.is_empty());
-        let turn = thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some());
+        let turn = match self.stack().companion() {
+            Some(Companion::Child(id)) => self.daemons.thread(id).is_some_and(|child| child.running_turn.is_some()),
+            _ => thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some()),
+        };
         let focused = match self.stack().pane() {
             Some(Pane::Thread) if self.page.message_box.is_focused() => Some(self.page.draft_of(self.on)),
             Some(Pane::Companion(Companion::Child(id))) => self
@@ -1377,15 +1380,13 @@ impl Screen {
             (Owner::Conversation, Seat::Page) => page(),
             (Owner::Pane, _) => pane(),
             (Owner::List, _) => Some(Instance::List),
-            (Owner::MessageBox, Seat::Keys) if matches!(command, Command::Image | Command::OpenImage) => {
-                pane().or(Some(Instance::MessageBox))
-            }
-            (Owner::MessageBox, _) => Some(Instance::MessageBox),
-            (Owner::Dialog(DialogKind::Chooser), Seat::Keys)
-                if matches!(self.stack().keyed_companion(), Some(Companion::Child(_))) =>
+            (Owner::MessageBox | Owner::Dialog(DialogKind::Chooser), Seat::Keys)
+                if matches!(self.stack().keyed_companion(), Some(Companion::Child(_)))
+                    && !keys::entry_of(command).reach.holds(Reach::BUT_TERMINAL) =>
             {
                 pane()
             }
+            (Owner::MessageBox, _) => Some(Instance::MessageBox),
             (Owner::Dialog(kind), _) => Some(Instance::Dialog(kind)),
         }
     }

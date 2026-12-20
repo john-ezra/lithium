@@ -299,3 +299,68 @@ fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_c
     let words = sent.borrow().iter().filter(|sent| reached(sent)).count();
     assert_eq!(words, 1, "only the side chat's first message, before the daemon went: {:?}", sent.borrow());
 }
+
+#[test]
+fn editing_and_steering_a_side_chats_queue_leaves_both_drafts_in_their_own_boxes() {
+    let (app, sent) = side_chat_with_a_message();
+    let side = ThreadId(2);
+    app.proxy().send(event_of(side, ThreadEvent::TurnStarted { message: ItemId(1), at: None })).unwrap();
+    app.proxy()
+        .send(event_of(
+            side,
+            ThreadEvent::MessageWaiting {
+                agent: None,
+                item: ItemId(2),
+                text: "Next".to_owned(),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+                held: false,
+                unattended: false,
+            },
+        ))
+        .unwrap();
+    settled(&app);
+    sent.borrow_mut().clear();
+    app.press("alt+o");
+    app.type_text("Parent draft");
+    app.press("alt+o");
+    app.type_text("Side draft");
+    app.press("alt+q");
+    app.type_text(" step");
+    app.press("alt+shift+enter");
+    app.press("alt+enter");
+    app.press("alt+o");
+    app.press("enter");
+
+    assert_eq!(
+        thread_requests(&unnamed(&sent.borrow())),
+        [
+            ClientMessage::EditWaiting(request::EditWaiting {
+                thread: side,
+                item: ItemId(2),
+                text: "Next step".to_owned()
+            }),
+            ClientMessage::SendNow(request::SendNow { thread: side, item: ItemId(2), turn: ItemId(1) }),
+            message(side, "Side draft"),
+            message(THREAD, "Parent draft"),
+        ]
+    );
+}
+
+#[test]
+fn a_side_chat_keeps_the_edit_and_the_draft_when_a_waiting_message_starts_running() {
+    let (app, sent) = side_chat_with_a_message();
+    let side = ThreadId(2);
+    settled(&app);
+    app.type_text("Another thought");
+    app.press("alt+q");
+    app.type_text(" Include the path.");
+    app.proxy().send(event_of(side, ThreadEvent::TurnStarted { message: ItemId(1), at: None })).unwrap();
+    settled(&app);
+    app.press("alt+enter");
+
+    assert!(sent.borrow().iter().any(|request| matches!(request, ClientMessage::Send(send)
+        if send.thread == side && send.text.contains("Include the path.") && send.text.contains("Another thought")
+    )));
+}

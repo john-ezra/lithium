@@ -537,12 +537,12 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page, the list and panes except terminals |
 | Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
-| Stop thread | `thread.stop` | Ctrl+Alt+X | The page |
-| Queue message | `composer.sendAlternate` | Alt+Enter | The page |
+| Stop thread | `thread.stop` | Ctrl+Alt+X | The page or a running side chat |
+| Queue message | `composer.sendAlternate` | Alt+Enter | The page and side chats |
 | Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
 | Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |
-| Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
-| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page and the list |
+| Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page and side chats |
+| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page, a side chat, and the list |
 | Show changes | `diff.toggle` | Alt+C | The page, the list and panes except terminals |
 | Show pull request | `pullRequest.toggle` | Alt+P | The page, the list and panes except terminals |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |

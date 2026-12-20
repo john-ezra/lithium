@@ -770,7 +770,10 @@ impl Screen {
         let takes = side_chat && self.companions.children().get(&id).is_some_and(|pane| !pane.is_side_chat());
         // As the page's box takes the draft of the thread it shows.
         let draft = takes.then(|| {
-            (self.daemons.unsent().draft(DraftOf::Thread(id)).text.clone(), self.page.message_box.take_notes(id))
+            if self.daemons.take_up_edit(id) == Some(EditTakenUp::InBox) {
+                self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
+            }
+            (self.daemons.unsent().draft(DraftOf::Thread(id)).shown(), self.page.message_box.take_notes(id))
         });
         let Some(pane) = self.companions.child_mut(id) else { return };
         if let Some((text, notes)) = draft {

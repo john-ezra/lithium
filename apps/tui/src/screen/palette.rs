@@ -26,7 +26,6 @@ pub(super) struct SearchTarget {
     destinations: HashMap<Command, Spot>,
     queued: Vec<ItemId>,
     turn: Option<ItemId>,
-    child_turn: Option<ItemId>,
     request: Option<conversation::ReviewTarget>,
 }
 
@@ -37,7 +36,7 @@ impl SearchTarget {
                 Command::SendNow => self.turn == current.turn && self.queued == current.queued,
                 Command::EditQueued => self.queued == current.queued,
                 Command::Review => self.request == current.request,
-                Command::Stop => self.turn == current.turn && self.child_turn == current.child_turn,
+                Command::Stop => self.turn == current.turn,
                 _ => true,
             }
     }
@@ -169,24 +168,24 @@ impl Screen {
     }
 
     fn search_target(&self, app: &App) -> SearchTarget {
-        let thread = self.model().thread_shown();
         // Search closes an active review and returns to the same conversation's box.
         let focus = match self.stack().keys() {
             Layer::Page(PageLayer::Review) => Layer::Page(PageLayer::MessageBox),
             focus => focus,
         };
         let row = (focus == Layer::Column(Column::Threads)).then(|| self.list.chosen(app)).flatten();
+        let model = match focus {
+            Layer::Pane(Companion::Child(id)) => self.model().for_thread(id),
+            _ => self.model(),
+        };
+        let thread = model.thread_shown();
         let origin = Origin {
             machine: self.on,
-            agent: self.model().agent(),
+            agent: model.agent(),
             thread: self.shown_id(),
             draft: self.new_shown(),
             focus,
             row,
-        };
-        let child_turn = match focus {
-            Layer::Pane(Companion::Child(id)) => self.daemons.thread(id).and_then(|child| child.running_turn),
-            _ => None,
         };
         let queued = thread
             .iter()
@@ -197,7 +196,6 @@ impl Screen {
             destinations: HashMap::new(),
             queued,
             turn: thread.and_then(|thread| thread.running_turn),
-            child_turn,
             request: match focus {
                 Layer::Pane(Companion::Child(id)) => self.child(id).and_then(|child| child.borrow().pending()),
                 _ => self.page_conversation().and_then(|page| page.borrow().pending()),
@@ -217,12 +215,18 @@ impl Screen {
         if entry.place != CommandPlace::Anywhere && (self.stack().dialog().is_some() || self.list.asks_the_user()) {
             return Some("Close the current dialog first");
         }
+        if let Some(child @ Companion::Child(_)) = self.stack().companion()
+            && entry.page_order.is_some()
+            && !self.companions.get(child).is_some_and(|pane| Reaches::of(pane).pane(command))
+        {
+            return Some("Focus the main conversation");
+        }
         if matches!(
             command,
             Command::Queue | Command::SendNow | Command::EditQueued | Command::SendAndNew | Command::SendInBackground
-        ) && !(self.stack().pane() == Some(Pane::Thread) && self.page.message_box.is_focused())
+        ) && !self.context().composer
         {
-            return Some("Focus the thread's message box");
+            return Some("Focus the message box");
         }
         if command == Command::Review && !self.stack().keys().can_review() {
             return Some("Focus the message box or side chat");

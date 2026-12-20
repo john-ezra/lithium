@@ -1663,26 +1663,19 @@ impl Daemons {
         Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
     }
 
-    /// An edit whose message no longer waits ends, and the box holds the text returned: what it held before the edit,
-    /// unless that was nothing and the edit was changed. `None` while the edit's message waits, or with no edit.
+    /// A delivery while the box is open recovers the same words as reopening it after delivery.
     pub fn edit_gone(&mut self, id: ThreadAt) -> Option<String> {
-        let message = self.unsent.edit(id)?.message;
-        if self.thread(id).is_none_or(|thread| thread.users_waiting(message)) {
+        if matches!(self.take_up_edit(id)?, EditTakenUp::Editing(_)) {
             return None;
         }
-        let Edit { original, typed, .. } = self.unsent.set_edit(id, None)?;
-        let of = DraftOf::Thread(id);
-        if self.unsent.draft(of).text.is_empty() && typed != comments::split(&original).0 {
-            self.unsent.type_in(of, &typed);
-        }
-        Some(self.unsent.draft(of).text.clone())
+        Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
     }
 
     /// As a box comes back on screen holding an edit begun before: the edit goes on while its message waits, and
     /// otherwise ends, its words above the draft where they changed anything.
     pub fn take_up_edit(&mut self, id: ThreadAt) -> Option<EditTakenUp> {
-        let Edit { message, .. } = self.unsent.edit(id)?.clone();
-        if self.thread(id).is_some_and(|thread| thread.users_waiting(message)) {
+        let message = self.unsent.edit(id)?.message;
+        if self.thread(id)?.users_waiting(message) {
             return Some(EditTakenUp::Editing(message));
         }
         let edit = self.unsent.set_edit(id, None)?;
