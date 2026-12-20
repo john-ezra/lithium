@@ -81,6 +81,7 @@ impl Screen {
     pub(super) fn pane_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
         let Some(pane) = self.companions.get(companion) else { return false };
         let reaches = Reaches::of(pane);
+        let holds = pane.holds_keys();
         let pressed = self.command_key(app, key, |command| reaches.pane(command));
         match pressed {
             KeyResolution::Runs(_) => return true,
@@ -95,7 +96,10 @@ impl Screen {
         if keyed.changed() {
             self.marks.pane(app, companion);
         }
-        keyed.took()
+        if keyed.took() || holds {
+            return keyed.took();
+        }
+        matches!(self.command_key(app, key, |command| reaches.thread(command)), KeyResolution::Runs(_))
     }
 
     pub(super) fn pane_at(&self, event: &MouseEvent) -> Option<Pane> {

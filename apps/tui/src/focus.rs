@@ -14,7 +14,7 @@ use opentui::prelude::AnyWidget;
 pub enum Layer {
     Dialog(DialogKind),
     Column(Column),
-    /// A pane beside the thread's, which takes every key it is offered.
+    /// A pane beside the thread's, which gets first use of the thread's shortcuts.
     Pane(Companion),
     /// One of the thread's pane's own, which the page hears.
     Page(PageLayer),
@@ -316,5 +316,15 @@ impl Reaches {
         let entry = keys::entry_of(command);
         let held = self.ending.is_some_and(|ending| command != ending && entry.page_order != Some(PageOrder::First));
         !held && entry.reach.holds(self.kind)
+    }
+
+    /// Other conversations and shells own their input. The remaining panes give the thread its commands
+    /// after their own, including commands added to the page without a pane binding.
+    pub fn thread(&self, command: Command) -> bool {
+        let entry = keys::entry_of(command);
+        !matches!(self.kind, Reach::TERMINAL | Reach::CHILD | Reach::SIDE_CHAT)
+            && entry.page_order.is_some()
+            && !entry.reach.holds(self.kind)
+            && !command.sends()
     }
 }

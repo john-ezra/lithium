@@ -228,11 +228,7 @@ impl Screen {
         {
             return Some("Focus the main conversation");
         }
-        if matches!(
-            command,
-            Command::Queue | Command::SendNow | Command::EditQueued | Command::SendAndNew | Command::SendInBackground
-        ) && !self.context().composer
-        {
+        if command.sends() && !self.context().composer {
             return Some("Focus the message box");
         }
         if command == Command::Review && !self.stack().keys().can_review() {
@@ -296,8 +292,16 @@ impl Screen {
                     Layer::Pane(id) => {
                         let Some(pane) = self.companions.get(id) else { return false };
                         let reaches = Reaches::of(pane);
-                        return self.pressed(key, |other| reaches.pane(other).then(|| self.works(app, other)))
-                            == KeyResolution::Runs(command);
+                        let local = self.pressed(key, |other| reaches.pane(other).then(|| self.works(app, other)));
+                        return match local {
+                            KeyResolution::Runs(found) => found == command,
+                            KeyResolution::Idle if self.moves(key) => false,
+                            _ if pane.holds_keys() => false,
+                            _ => {
+                                self.pressed(key, |other| reaches.thread(other).then(|| self.works(app, other)))
+                                    == KeyResolution::Runs(command)
+                            }
+                        };
                     }
                     Layer::Column(Column::Threads) => {
                         return self.pressed(key, |other| Some(self.works(app, other))) == KeyResolution::Runs(command);
