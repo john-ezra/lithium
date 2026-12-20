@@ -299,3 +299,21 @@ fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_c
     let words = sent.borrow().iter().filter(|sent| reached(sent)).count();
     assert_eq!(words, 1, "only the side chat's first message, before the daemon went: {:?}", sent.borrow());
 }
+
+#[test]
+fn searching_a_side_chat_never_sends_or_changes_its_draft() {
+    let (app, sent) = screen_of_height(30);
+    app.press("ctrl+alt+a");
+    side_chat_opened(&app);
+
+    app.type_text("A draft");
+    app.press("ctrl+f");
+    app.type_text("needle");
+    app.press("enter");
+    app.press("escape");
+    app.type_text(" to send");
+    app.press("enter");
+
+    let sends: Vec<_> = unnamed(&sent.borrow()).into_iter().filter(|m| matches!(m, ClientMessage::Send(_))).collect();
+    assert_eq!(sends, [message(ThreadId(2), "A draft to send")]);
+}

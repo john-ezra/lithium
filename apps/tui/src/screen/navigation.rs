@@ -366,7 +366,6 @@ impl Screen {
         self.page.fit_lane();
         self.on = machine;
         self.see_new();
-        self.page.find.close();
         self.visited = None;
         self.arrived(app);
         let changed = had_panes || self.panes.has_companions();
@@ -459,15 +458,20 @@ impl Screen {
     /// A side chat's hit is lit in its pane, as the thread shown's is on the page.
     pub(super) fn find_waiting(&mut self, app: &App) {
         let Some((thread, query, item)) = self.navigation.find_after.take() else { return };
-        let beside = self.child(thread).filter(|_| self.is_side_chat_pane(thread)).cloned();
-        match beside {
-            _ if self.stack().covered() => {}
-            _ if self.shown_id() == Some(thread) => return self.open_find(app, Some(&query), Some(item)),
-            Some(conversation) => {
-                conversation.borrow_mut().find(app, &query, Some(item));
-                return self.marks.pane(app, Companion::Child(thread));
+        if !self.stack().covered() {
+            if self.shown_id() == Some(thread)
+                && let Some(conversation) = self.page_conversation()
+            {
+                self.keys_to(app, Pane::Thread);
+                conversation.borrow_mut().open_find(app, Some(&query), Some(item));
+                return self.marks.page(app);
             }
-            None => {}
+            if let Some(conversation) = self.child(thread).filter(|_| self.is_side_chat_pane(thread)).cloned() {
+                let pane = Companion::Child(thread);
+                self.keys_to(app, Pane::Companion(pane));
+                conversation.borrow_mut().open_find(app, Some(&query), Some(item));
+                return self.marks.pane(app, pane);
+            }
         }
         let opening =
             self.navigation.side_chat_wanted == Some(thread) || self.companions.children().contains_key(&thread);

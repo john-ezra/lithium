@@ -10,6 +10,7 @@ use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
 use crate::feature::{Answer, Ask, At, Confirmation, Context, Feature, Keyed, Model};
+use crate::find;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::{Lane, Room};
 use crate::keys::{Command, Hint, Reach, entry_of};
@@ -147,6 +148,10 @@ impl ChildPane {
         self.conversation.as_ref()
     }
 
+    fn finding(&self) -> Option<&Rc<RefCell<Conversation>>> {
+        self.conversation().filter(|shown| shown.borrow().finding())
+    }
+
     pub fn show(&mut self, conversation: Rc<RefCell<Conversation>>) {
         self.body.clear();
         self.body.add(&conversation.borrow().view);
@@ -190,6 +195,8 @@ impl ChildPane {
         self.keys.height(keys);
         let tray = Tray::rows_wanted(draft);
         let inside = lane.saturating_sub(theme::BLOCK_SIDES);
+        let finding = self.finding().is_some();
+        let choice = if finding { find::ROWS } else { 0 };
         let rows = match self.side_chat {
             // Shared out as the page's are, so that what the side chat asks shows with the keys that answer it.
             true => {
@@ -198,10 +205,15 @@ impl ChildPane {
                 let typed = typed.clamp(1, WRITING_LINES);
                 let review = drawing.review.clone();
                 let wants = self.conversation().and_then(|conversation| conversation.borrow_mut().wants(app, review));
-                let wants = page::WantedRows { request: wants, message: typed + tray, ..page::WantedRows::default() };
+                let wants =
+                    page::WantedRows { request: wants, choice, message: typed + tray, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
             }
-            false => page::Rows { conversation: height.saturating_sub(1 + keys), ..page::Rows::default() },
+            false => {
+                let room = height.saturating_sub(1 + keys);
+                let choice = choice.min(room);
+                page::Rows { conversation: room - choice, choice, ..page::Rows::default() }
+            }
         };
         self.writing.in_theme(&theme);
         self.tray.apply_theme(&theme);
@@ -217,7 +229,7 @@ impl ChildPane {
                 conversation.borrow().keep_keyboard();
             }
         }
-        if writes && lit && !self.writing.is_focused() {
+        if writes && lit && !finding && !self.writing.is_focused() {
             self.writing.focus();
         }
         self.tray.fit(app, draft, &self.writing, inside, rows.message, tray);
@@ -242,16 +254,23 @@ impl CompanionPane for ChildPane {
     }
 
     fn ending(&self) -> Option<Command> {
-        self.conversation()?.borrow().ending()
+        let conversation = self.conversation()?.borrow();
+        // As on the page, only commands that precede Find reach the pane while its input has the keys.
+        if conversation.finding() { Some(Command::Find) } else { conversation.ending() }
     }
 
     fn focus(&self, _app: &App) {
-        if self.side_chat {
+        if let Some(conversation) = self.finding() {
+            conversation.borrow().focus_find();
+        } else if self.side_chat {
             self.writing.focus();
         }
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
+        if let Some(conversation) = self.finding() {
+            return conversation.borrow_mut().find_key(app, key, self.side_chat.then_some(&self.writing));
+        }
         let mut cx = At::new(around, self.id.machine);
         match self.side_chat {
             true => self.side_chat_key(app, key, &mut cx),
@@ -291,6 +310,7 @@ impl CompanionPane for ChildPane {
         let draft = self.draft(model);
         let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());
         let hints = match conversation.as_deref().and_then(choosing) {
+            _ if conversation.as_ref().is_some_and(|shown| shown.finding()) => find::hints(),
             Some(choosing) => choosing,
             None => {
                 let named = |command, word| drawing.hint(command, word);
@@ -458,17 +478,13 @@ impl ChildPane {
         let keyed =
             conversation.as_ref().map_or(Keyed::Passed, |conversation| conversation.borrow_mut().key(app, key, cx));
         let steer = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
-        let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
         match () {
             () if keyed.took() => {}
             () if key.matches("backspace") && Tray::unattaches(&self.draft(&cx.model()), &self.writing) => {
                 cx.daemons().remove_last_attachment(DraftOf::Thread(self.id));
             }
             () if key.matches("enter") => self.send(&text, steer, cx),
-            () if key.matches("escape") => match finding {
-                Some(finding) => finding.borrow_mut().end_find(app),
-                None => cx.close(),
-            },
+            () if key.matches("escape") => cx.close(),
             () => return keyed,
         }
         Keyed::Took

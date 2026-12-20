@@ -587,7 +587,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
 | Open attached image large | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
-| Find in current thread | `chat.find` | Ctrl+F | The page and the list |
+| Find in current thread | `chat.find` | Ctrl+F | The page, an agent's or side chat's pane, a file, and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
 | Previous or next thread in the list, across projects | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
 | Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |

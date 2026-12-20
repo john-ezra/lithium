@@ -7,6 +7,7 @@ use crate::blocks;
 use crate::click::{Clicks, RowClick};
 use crate::dialogs::DialogOpen;
 use crate::feature::{self, Ask, Context, Feature, Keyed, Model};
+use crate::find::{self, FindLine};
 use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable_line, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
@@ -181,6 +182,7 @@ pub struct Conversation {
     waiting_messages: Vec<WaitingRow>,
     /// The waiting message the box edits, which the client library holds the edit of.
     editing: Option<ItemId>,
+    find_line: FindLine,
     replies: Replies,
     scroll: ScrollBox,
     /// The activity line stays below the scroll area even while reading earlier messages.
@@ -215,7 +217,8 @@ impl Conversation {
         scroll.add(&column).add(&zen_preview).add(&waiting);
         let review = Review::new(app, room, clicks, machine, answers);
         let around = View::new(app).column().child(&scroll).child(&activity.view);
-        let view = View::new(app).column().child(&around).child(review.view());
+        let find_line = FindLine::new(app, room);
+        let view = View::new(app).column().child(&find_line.view).child(&around).child(review.view());
         let replies = Replies::new(thread.read().folder.clone(), children.here());
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
@@ -250,6 +253,7 @@ impl Conversation {
                 waiting,
                 waiting_messages: Vec::new(),
                 editing: None,
+                find_line,
                 replies,
                 scroll: scroll.clone(),
                 around,
@@ -257,6 +261,12 @@ impl Conversation {
                 view,
             })
         });
+        conversation.borrow().find_line.on_typed(find::after_pause(
+            &conversation,
+            find::PAUSE,
+            |conversation, _| conversation.find_line.changed(),
+            Self::find_due,
+        ));
         conversation.borrow_mut().draw_afresh(app);
         scroll.scroll_to_bottom();
         let (me, proxy, told) = (Rc::downgrade(&conversation), app.proxy(), Cell::new((false, false)));
@@ -371,6 +381,10 @@ impl Conversation {
                     conversation.scroll.scroll_to(0.0, top);
                 }
             });
+        }
+        if self.finding() {
+            self.find_line.show_count(app, self.found());
+            self.find_line.lay_out(app, rows.choice);
         }
         self.has_rows = rows.conversation > 0;
         let gap = u16::from(rows.conversation >= CLEAR_FROM);
@@ -1044,8 +1058,7 @@ impl Feature for Conversation {
             Command::Review => self.can_review(),
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
-            Command::Find => self.on_page(model),
-            Command::Links => true,
+            Command::Find | Command::Links => true,
             _ => false,
         }
     }
@@ -1076,10 +1089,7 @@ impl Feature for Conversation {
             }
             Command::Review => self.start_review(app, cx),
             Command::Steps => self.choose_steps(app),
-            Command::Find => {
-                self.leave_review();
-                cx.queue(Ask::Find);
-            }
+            Command::Find => self.open_find(app, None, None),
             Command::Links => {
                 let (was, began) = (self.chooses_links(), self.choose_links(app));
                 if !was && !began {
