@@ -34,3 +34,13 @@ fn an_empty_pane_offers_the_agent_and_the_pull_request_its_thread_gains_while_it
 
     assert!(offered.contains("#7") && offered.contains("Write the notes"), "{offered}");
 }
+
+#[test]
+fn a_pane_cannot_submit_a_draft_while_the_user_is_reading_changes() {
+    let (app, sent) = showing(140, 25, earlier());
+    app.type_text("unsent draft");
+    app.press("alt+c");
+    settled(&app);
+    app.press("alt+enter");
+    assert!(!sent.borrow().iter().any(|request| matches!(request, ClientMessage::Send(_))));
+}

@@ -45,6 +45,11 @@ pub trait CompanionPane: Feature {
         None
     }
 
+    /// An input or confirmation keeps even keys it leaves to its widget.
+    fn holds_keys(&self) -> bool {
+        false
+    }
+
     /// Once it is among the panes, as it reads what it shows.
     fn engaged(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
 

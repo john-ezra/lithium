@@ -1195,6 +1195,14 @@ impl Screen {
         self.stack().keys() == Layer::Column(Column::Threads) && either && !keeps_the_list(keys::entry_of(command))
     }
 
+    /// A command of the thread takes focus with it, including when chosen from search.
+    fn returns_to_thread(&self, command: Command) -> bool {
+        self.stack()
+            .keyed_companion()
+            .and_then(|pane| self.companions.get(pane))
+            .is_some_and(|pane| Reaches::of(pane).thread(command))
+    }
+
     /// The pane across that edge of the one that has the keys, and past the panes' own edge the column on that side:
     /// the projects list, which shows for it, and the details, which take the keys only where a row of theirs does
     /// something.
@@ -1230,6 +1238,9 @@ impl Screen {
         let had_keys = self.stack().companion();
         if self.leaves_the_list(command) {
             self.reveal(app);
+        }
+        if self.returns_to_thread(command) {
+            self.keys_to(app, Pane::Thread);
         }
         if self.shows_list_first(command) {
             self.show_list(app);
@@ -1369,12 +1380,10 @@ impl Screen {
         };
         match (owner, seat) {
             (Owner::Shell, _) => None,
-            // The page's conversation takes one that takes the keyboard only where the page will have the keys.
-            (Owner::Conversation, Seat::Keys) => {
-                let page_keyed = self.stack().keyed_companion().is_none() || !keys::entry_of(command).takes_keys;
-                pane().or_else(|| page().filter(|_| page_keyed))
+            (Owner::Conversation, Seat::Keys) if self.stack().keyed_companion().is_some() => {
+                if self.returns_to_thread(command) { page() } else { pane() }
             }
-            (Owner::Conversation, Seat::Page) => page(),
+            (Owner::Conversation, _) => page(),
             (Owner::Pane, _) => pane(),
             (Owner::List, _) => Some(Instance::List),
             (Owner::MessageBox, Seat::Keys) if matches!(command, Command::Image | Command::OpenImage) => {
