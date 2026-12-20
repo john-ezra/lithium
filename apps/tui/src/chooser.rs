@@ -1214,7 +1214,9 @@ mod tests {
         app.proxy().send(thread_given(chat)).unwrap();
         settled(&app);
 
-        choose_mode(&app, RuntimeMode::AutoAcceptEdits);
+        app.type_text("/permissions");
+        app.press("enter");
+        choose_shown(&app, mode_name(RuntimeMode::AutoAcceptEdits));
         choose_model(&app, "first");
         choose_shown(&app, "High");
         app.type_text("An aside");

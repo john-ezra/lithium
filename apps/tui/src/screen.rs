@@ -2605,7 +2605,7 @@ impl Screen {
         match not_changed {
             NotChanged::Edit(reason) => {
                 self.show_draft(app, DraftOf::Thread(id));
-                self.tell(id, &format!("Not edited: {}. The edit is in the box.", shown_reason(app, &reason)));
+                self.tell(id, &format!("{}. The edit is back in the box.", shown_reason(app, &reason)));
             }
             NotChanged::Removal(reason) => self.tell(id, &format!("Not removed: {}.", shown_reason(app, &reason))),
         }

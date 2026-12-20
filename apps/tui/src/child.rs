@@ -19,6 +19,7 @@ use crate::keys_line::KeysLine;
 use crate::list::{List, ThreadStanding};
 use crate::message_box;
 use crate::page;
+use crate::slash::{self, Typed};
 use crate::theme::{self, BAR, RIGHT, Themed};
 use crate::tray::Tray;
 use lithium_client::daemons::Ticket;
@@ -129,7 +130,7 @@ impl ChildPane {
         model.thread(self.id).is_some_and(|thread| unused(&thread))
             && !model.unsettled(self.id)
             && self.writing.text().trim().is_empty()
-            && self.draft(model).is_empty()
+            && !self.draft(model).carries()
     }
 
     /// From then on it shows its message box.
@@ -301,8 +302,15 @@ impl CompanionPane for ChildPane {
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
         let (title, agent) =
             drawing.named.get(&self.id).map(|(title, agent)| (title.as_str(), agent.as_str())).unwrap_or_default();
-        let agent =
-            model.offered(self.id.machine).map_or(agent.to_owned(), |offered| offered.name_of(agent).to_owned());
+        let offer = model.offered(self.id.machine);
+        let name = |id: &str| offer.as_ref().map_or(id.to_owned(), |offered| offered.name_of(id).to_owned());
+        let next = self.side_chat.then(|| model.for_thread(self.id).agent()).flatten();
+        let agent = match next.as_deref() {
+            Some(next) if next != agent && thread.as_ref().is_some_and(|t| t.running_turn.is_some()) => {
+                format!("{} · next {}", name(agent), name(next))
+            }
+            _ => name(next.as_deref().unwrap_or(agent)),
+        };
         let named = [one_line(app, title), one_line(app, &agent)].into_iter().filter(|part| !part.is_empty());
         let named = named.collect::<Vec<_>>().join(" · ");
         let status = match (model.down(self.id.machine), thread.as_deref()) {
@@ -490,9 +498,20 @@ impl ChildPane {
     }
 
     fn send(&self, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) {
-        let model = cx.model();
-        if !model.up(self.id.machine) || !model.follows(self.id) {
+        let model = cx.model().for_thread(self.id);
+        if !model.reachable() {
             return;
+        }
+        match slash::typed(text, &model) {
+            Typed::Sent => {}
+            Typed::Carried(command, rest) if entry_of(command).reach.holds(Reach::SIDE_CHAT) => {
+                cx.daemons().type_into(DraftOf::Thread(self.id), rest.to_owned());
+                self.writing.set_text(rest);
+                return cx.queue(Ask::Run(command));
+            }
+            Typed::Carried(..) => return cx.note("This command needs the main conversation.".to_owned()),
+            Typed::Unavailable(why) => return cx.note(why.to_owned()),
+            Typed::Refused(name) => return cx.note(format!("Lithium has no /{name} command")),
         }
         if text.trim().is_empty() && !self.draft(&model).carries() {
             if model.thread(self.id).is_some_and(|thread| thread.holds_queue()) {

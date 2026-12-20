@@ -81,14 +81,9 @@ impl Screen {
     pub(super) fn pane_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
         let Some(pane) = self.companions.get(companion) else { return false };
         let reaches = Reaches::of(pane);
-        let pressed = self.pressed(key, |command| reaches.pane(command).then(|| self.works(app, command)));
+        let pressed = self.command_key(app, key, |command| reaches.pane(command));
         match pressed {
-            KeyResolution::Runs(command) => {
-                if command != Command::Review || key.kind == KeyEventKind::Press {
-                    self.run(app, command);
-                }
-                return true;
-            }
+            KeyResolution::Runs(_) => return true,
             // A move with nowhere to go is not the pane's key either, which in the terminal would be its shell's.
             KeyResolution::Idle if self.moves(key) => return true,
             _ => {}

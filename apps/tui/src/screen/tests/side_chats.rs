@@ -350,6 +350,7 @@ fn editing_and_steering_a_side_chats_queue_leaves_both_drafts_in_their_own_boxes
     app.type_text("Side draft");
     app.press("alt+q");
     app.type_text(" step");
+    app.press("alt+q");
     app.press("alt+shift+enter");
     app.press("alt+enter");
     app.press("alt+o");
@@ -403,4 +404,19 @@ fn searching_a_side_chat_never_sends_or_changes_its_draft() {
 
     let sends: Vec<_> = unnamed(&sent.borrow()).into_iter().filter(|m| matches!(m, ClientMessage::Send(_))).collect();
     assert_eq!(sends, [message(ThreadId(2), "A draft to send")]);
+}
+
+#[test]
+fn an_unconfirmed_queue_edit_returns_to_the_side_chat_when_the_link_drops() {
+    let (app, sent) = side_chat_with_a_message();
+    settled(&app);
+    app.type_text("Old thought");
+    app.press("alt+q");
+    app.type_text(" My correction");
+    app.press("enter");
+    assert!(sent.borrow().iter().any(|m| matches!(m, ClientMessage::EditWaiting(_))));
+
+    app.proxy().send(dropped()).unwrap();
+    let frame = settled(&app);
+    assert!(frame.contains("My correction") && frame.contains("Old thought"), "{frame}");
 }

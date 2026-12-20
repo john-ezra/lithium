@@ -516,6 +516,12 @@ Ctrl+C quits Lithium outside a live terminal. If quitting would discard work, ev
 
 Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
+Ctrl+F searches the conversation with the keyboard, including a side chat or a subagent. Enter moves to the next match, Shift+Enter to the previous one and Esc closes Find. Each open conversation keeps its own search.
+
+In a side chat, Alt+M, Alt+Y and the typed commands `/model`, `/effort` and `/permissions` set up the next message in that chat. The header names the provider. If a different provider is still working, the header names both.
+
+Alt+Q edits the most recent waiting message. Press it again to reach earlier messages until you change the text. Enter saves, Esc cancels, Ctrl+X removes the message and Alt+Shift+Enter sends it into the running turn. If a message starts running as you edit it, the changed words go above your draft. Check the queue before resending an edit that a dropped connection left unconfirmed.
+
 In the palette, **Previous turn** and **Next turn** jump between your messages in the focused conversation. **Copy thread reference** copies the thread ID and the machine name when known. With a current pull request, the command becomes **Copy pull request link** and copies its URL. **Mark thread read** and **Mark thread unread** apply to the latest completed turn, even in a side chat with no row in Projects.
 
 An approval or question leaves the message box active in the thread or side chat. Enter still sends your message. It may steer the turn or wait in the queue while the agent needs an answer. The waiting notice stays in place until the request is resolved.

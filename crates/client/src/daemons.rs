@@ -283,6 +283,12 @@ type Reader = Box<dyn FnOnce(&mut Daemons, Ticket, Replied) -> Option<Response>>
 enum Awaited {
     /// The reply to a call, which the reader reads.
     Call(Reader),
+    /// Keep the user's words until the daemon confirms the change, even if the link drops first.
+    EditWaiting {
+        thread: ThreadId,
+        item: ItemId,
+        typed: String,
+    },
     /// A switch of the folder, answered by where the folder then stands.
     Switch {
         folder: String,
@@ -816,6 +822,10 @@ impl Daemons {
         let machine = ticket.machine;
         match awaited {
             Awaited::Call(read) => read(self, ticket, replied),
+            Awaited::EditWaiting { thread, item, typed } => {
+                self.edit_answered(ThreadAt::new(machine, thread), item, typed, Some(replied));
+                None
+            }
             Awaited::Head(folder) => {
                 let standing: GitStanding = replied.read().ok()?;
                 let heads = &mut self.daemon(machine).heads;
@@ -1001,12 +1011,15 @@ impl Daemons {
         let mut unanswered = Vec::new();
         let read = streams.into_iter().filter(|(_, following)| following.told);
         unanswered.extend(read.map(|(stream, _)| Ticket::of(machine, stream)));
-        for (id, Asked { awaited, told, .. }) in asked {
+        for (id, Asked { awaited, told, held }) in asked {
             if told {
                 unanswered.push(Ticket::of(machine, id));
             }
             match awaited {
                 Awaited::Models(agent) => models.unask(machine, &agent),
+                Awaited::EditWaiting { thread, item, typed } => {
+                    self.edit_answered(ThreadAt::new(machine, thread), item, typed, held);
+                }
                 Awaited::Call(_)
                 | Awaited::Switch { .. }
                 | Awaited::Head(_)
@@ -1606,12 +1619,13 @@ impl Daemons {
         users.map(|waiting| (waiting.id, waiting.text.clone())).collect()
     }
 
-    /// The user's last waiting message, or while one is edited the one before it, is edited in the thread's box, which
+    /// The user's last waiting message, or while an unchanged edit is open the one before it, is edited in the box, which
     /// then holds the text returned; past the first, the edit ends, and the box holds again what it held before the
     /// edit. `None` where no message of the user's waits.
     pub fn edit_next(&mut self, id: ThreadAt) -> Option<String> {
         let users = self.users_waiting(id);
         let at = match self.unsent.edit(id) {
+            Some(edit) if edit.changed() => return None,
             Some(edit) => {
                 users.iter().position(|(message, _)| *message == edit.message).and_then(|at| at.checked_sub(1))
             }
@@ -1636,14 +1650,12 @@ impl Daemons {
         // The contexts it was sent with stay with it.
         let text = typed.clone() + comments::split(&original).1;
         if matches!(how, EditEnd::Saved | EditEnd::SentNow) && text != original && !typed.trim().is_empty() {
-            let back = text.clone();
-            let edited = move |daemons: &mut Daemons, _, edited: Result<(), Failure>| {
-                let Err(not_edited) = edited else { return };
-                // Its contexts went with the message as first sent.
-                daemons.put_back(DraftOf::Thread(id), comments::typed(&back));
-                daemons.refused_change(id, item, NotChanged::Edit(not_edited.message));
-            };
-            let _ = self.call_quietly(id.machine, request::EditWaiting { thread, item, text }, edited);
+            let request = request::EditWaiting { thread, item, text };
+            let waiting = Awaited::EditWaiting { thread, item, typed: typed.clone() };
+            if self.await_answer(id.machine, request.into(), waiting).is_none() {
+                self.edit_answered(id, item, typed, None);
+                return Some(self.unsent.draft(DraftOf::Thread(id)).text.clone());
+            }
         }
         match how {
             EditEnd::Removed => {
@@ -1661,6 +1673,17 @@ impl Daemons {
             EditEnd::Saved | EditEnd::Cancelled => {}
         }
         Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
+    }
+
+    fn edit_answered(&mut self, id: ThreadAt, item: ItemId, typed: String, reply: Option<Replied>) {
+        let reason = match reply.map(|reply| reply.read::<()>()) {
+            Some(Ok(())) => return,
+            Some(Err(refused)) => refused.message,
+            None => "The connection ended before the edit was confirmed".to_owned(),
+        };
+        // Its contexts went with the message as first sent. An unconfirmed edit is never sent again automatically.
+        self.put_back(DraftOf::Thread(id), typed);
+        self.refused_change(id, item, NotChanged::Edit(reason));
     }
 
     /// A delivery while the box is open recovers the same words as reopening it after delivery.

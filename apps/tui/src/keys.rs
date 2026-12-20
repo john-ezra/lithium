@@ -165,6 +165,7 @@ impl Reach {
     /// A subagent's own conversation.
     pub const CHILD: Self = Self(1 << 5);
     pub const SIDE_CHAT: Self = Self(1 << 6);
+    pub const CONVERSATIONS: Self = Self::CHILD.and(Self::SIDE_CHAT);
     pub const PULL_REQUEST: Self = Self(1 << 7);
     pub const FILE: Self = Self(1 << 8);
     /// Every pane, the terminal's too.
@@ -347,17 +348,17 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Down), Owner::Shell, "workspace.focusDown", &["alt+down"], CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"]))),
     reaching(Reach::PANES, first(entry(Command::NextPane, Owner::Shell, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]))),
     reaching(Reach::PANES, first(entry(Command::PreviousPane, Owner::Shell, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), takes_keys(after_find(entry(Command::Steps, Owner::Conversation, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages, steps, and images", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard", "images", "pictures", "large", "expand"])))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), takes_keys(after_find(entry(Command::Links, Owner::Conversation, "thread.links", &["ctrl+alt+f"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"])))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), first(entry(Command::CopyReference, Owner::Conversation, "thread.copyReference", &[], CommandPlace::PageOrList, "copy reference", "Copy thread reference", &["thread", "id", "link", "pull request", "clipboard"]))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), first(entry(Command::ToggleRead, Owner::Conversation, "thread.toggleRead", &[], CommandPlace::PageOrList, "mark read or unread", "Mark thread read or unread", &["read", "unread"]))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), first(entry(Command::PreviousTurn, Owner::Conversation, "thread.previousTurn", &[], CommandPlace::PageOrList, "previous turn", "Previous turn", &["previous", "message", "scroll"]))),
-    reaching(Reach::CHILD.and(Reach::SIDE_CHAT), first(entry(Command::NextTurn, Owner::Conversation, "thread.nextTurn", &[], CommandPlace::PageOrList, "next turn", "Next turn", &["next", "message", "scroll"]))),
+    reaching(Reach::CONVERSATIONS, takes_keys(after_find(entry(Command::Steps, Owner::Conversation, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages, steps, and images", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard", "images", "pictures", "large", "expand"])))),
+    reaching(Reach::CONVERSATIONS, takes_keys(after_find(entry(Command::Links, Owner::Conversation, "thread.links", &["ctrl+alt+f"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"])))),
+    reaching(Reach::CONVERSATIONS, first(entry(Command::CopyReference, Owner::Conversation, "thread.copyReference", &[], CommandPlace::PageOrList, "copy reference", "Copy thread reference", &["thread", "id", "link", "pull request", "clipboard"]))),
+    reaching(Reach::CONVERSATIONS, first(entry(Command::ToggleRead, Owner::Conversation, "thread.toggleRead", &[], CommandPlace::PageOrList, "mark read or unread", "Mark thread read or unread", &["read", "unread"]))),
+    reaching(Reach::CONVERSATIONS, first(entry(Command::PreviousTurn, Owner::Conversation, "thread.previousTurn", &[], CommandPlace::PageOrList, "previous turn", "Previous turn", &["previous", "message", "scroll"]))),
+    reaching(Reach::CONVERSATIONS, first(entry(Command::NextTurn, Owner::Conversation, "thread.nextTurn", &[], CommandPlace::PageOrList, "next turn", "Next turn", &["next", "message", "scroll"]))),
     first(entry(Command::Git, Owner::Dialog(DialogKind::Actions), "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"])),
     first(entry(Command::Issues, Owner::Dialog(DialogKind::Issues), "issues.open", &["alt+i"], CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::Image, Owner::MessageBox, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]))),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::OpenImage, Owner::MessageBox, "composer.openImage", &["ctrl+alt+v"], CommandPlace::Page, "open image", "Open attached image large", &["image", "picture", "attached", "large", "expand", "preview", "view"]))),
-    reaching(Reach::FILE.and(Reach::CHILD).and(Reach::SIDE_CHAT), takes_keys(first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"])))),
+    reaching(Reach::FILE.and(Reach::CONVERSATIONS), takes_keys(first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"])))),
     first(entry(Command::SettleCurrent, Owner::List, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"])),
     reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", &["alt+pageup"], CommandPlace::PageOrList, "previous thread", "Previous thread", &["cycle", "switch", "thread", "previous"]))),
     reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", &["alt+pagedown"], CommandPlace::PageOrList, "next thread", "Next thread", &["cycle", "switch", "thread", "next"]))),
