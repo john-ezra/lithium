@@ -1,6 +1,8 @@
 //! Bars drawn in text.
 
 use super::Line;
+use super::figures::Sum;
+use super::spent::Measure;
 use crate::fit::columns;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -17,33 +19,58 @@ const BLOCKS: [&str; EIGHTHS] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇"
 /// Along the top of its row.
 const LINE: &str = "▔";
 
-pub struct Chart<S: Fn(u64) -> String> {
+/// In billionths of a dollar.
+const CENT: u64 = 10_000_000;
+
+pub struct Chart {
     /// Left to right, each from the bottom up.
-    pub bars: Vec<Vec<(u64, Color)>>,
+    pub bars: Vec<Vec<(Sum, Color)>>,
     /// Under the first bar, the middle one, and the last.
     pub labels: [String; 3],
-    /// The least the scale counts in.
-    pub unit: u64,
-    /// An amount on the scale.
-    pub said: S,
 }
 
-impl<S: Fn(u64) -> String> Chart<S> {
+#[derive(Default)]
+struct Axis {
+    top: u64,
+    most: String,
+    half: String,
+}
+
+impl Axis {
+    fn width(&self, app: &App) -> usize {
+        columns(app, &self.most).max(columns(app, &self.half))
+    }
+}
+
+impl Chart {
+    fn axis(&self, measure: Measure) -> Axis {
+        let tallest = self.bars.iter().map(|bar| bar.iter().map(|(sum, _)| measure.of(sum)).sum()).max().unwrap_or(0);
+        if tallest == 0 {
+            return Axis::default();
+        }
+        let top = scale(tallest, if measure == Measure::Cost { CENT } else { 1 });
+        let label = |amount| measure.said(amount).trim_end_matches(".00").to_owned();
+        Axis { top, most: label(top), half: label(top / 2) }
+    }
+
     /// Nothing where there is nothing to show or the bars do not fit.
-    pub fn lines(&self, app: &App, width: usize) -> Vec<Line> {
+    pub fn lines(&self, app: &App, width: usize, measure: Measure) -> Vec<Line> {
         let theme = app.theme();
-        let tallest = self.bars.iter().map(|bar| bar.iter().map(|(amount, _)| amount).sum()).max().unwrap_or(0);
-        let top = scale(tallest, self.unit);
-        let (most, half) = ((self.said)(top), (self.said)(top / 2));
-        let side = columns(app, &most).max(columns(app, &half));
+        let cost = self.axis(Measure::Cost);
+        let tokens = self.axis(Measure::Tokens);
+        let side = cost.width(app).max(tokens.width(app));
+        let Axis { top, most, half } = match measure {
+            Measure::Cost => cost,
+            Measure::Tokens => tokens,
+        };
         let slot = width.saturating_sub(side + 1) / self.bars.len().max(1);
-        if slot == 0 || tallest == 0 {
+        if slot == 0 || top == 0 {
             return Vec::new();
         }
         let gap = (slot / 4).max(usize::from(slot > 1));
         let plot = slot * self.bars.len() - gap;
         let named = |name: &str| format!("{name:>side$} ").fg(theme.muted);
-        let tops: Vec<Vec<(usize, Color)>> = self.bars.iter().map(|bar| tops(bar, top)).collect();
+        let tops: Vec<Vec<(usize, Color)>> = self.bars.iter().map(|bar| tops(bar, top, measure)).collect();
         let mut lines = Vec::new();
         for row in (0..ROWS).rev() {
             let (name, empty) = match row + 1 {
@@ -90,11 +117,11 @@ fn scale(tallest: u64, unit: u64) -> u64 {
 }
 
 /// Where each part of a bar ends, in eighths of a row from the bottom. A bar of anything at all shows.
-fn tops(bar: &[(u64, Color)], top: u64) -> Vec<(usize, Color)> {
+fn tops(bar: &[(Sum, Color)], top: u64, measure: Measure) -> Vec<(usize, Color)> {
     let mut held: u64 = 0;
     let mut tops: Vec<(usize, Color)> = Vec::new();
-    for (amount, color) in bar {
-        held += amount;
+    for (sum, color) in bar {
+        held += measure.of(sum);
         let share = u128::from(held) * (ROWS * EIGHTHS) as u128 / u128::from(top.max(1));
         tops.push(((share as usize).max(usize::from(held > 0)), *color));
     }

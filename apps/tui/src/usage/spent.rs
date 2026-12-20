@@ -13,9 +13,6 @@ use opentui::style::Span;
 
 const UNPRICED: &str = "no price";
 
-/// The least a cost is said in, in billionths of a dollar.
-const CENT: u64 = 10_000_000;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Measure {
     Cost,
@@ -30,14 +27,14 @@ impl Measure {
         }
     }
 
-    fn of(self, sum: &Sum) -> u64 {
+    pub(super) fn of(self, sum: &Sum) -> u64 {
         match self {
             Self::Cost => sum.cost.map_or(0, |cost| cost.total()),
             Self::Tokens => sum.tokens.total(),
         }
     }
 
-    fn said(self, amount: u64) -> String {
+    pub(super) fn said(self, amount: u64) -> String {
         match self {
             Self::Cost => dollars(amount),
             Self::Tokens => tokens(amount),
@@ -103,17 +100,12 @@ impl Spent<'_> {
         let theme = self.app.theme();
         let mut bars = vec![Vec::new(); self.figures.bars.len()];
         for ((bar, provider), sum) in self.figures.by(|bar, used| (bar, Provider::of(&used.provider))) {
-            bars[bar].push((self.measure.of(&sum), provider.color(&theme)));
+            bars[bar].push((sum, provider.color(&theme)));
         }
         let label = |bar: usize| self.figures.bars.get(bar).map_or(String::new(), |begins| self.begins(begins));
         let count = self.figures.bars.len();
-        let chart = Chart {
-            bars,
-            labels: [label(0), label(count / 2), label(count.saturating_sub(1))],
-            unit: if self.measure == Measure::Cost { CENT } else { 1 },
-            said: |amount| self.measure.said(amount).trim_end_matches(".00").to_owned(),
-        };
-        let mut lines = chart.lines(self.app, self.inside);
+        let chart = Chart { bars, labels: [label(0), label(count / 2), label(count.saturating_sub(1))] };
+        let mut lines = chart.lines(self.app, self.inside, self.measure);
         if !lines.is_empty() {
             let title = format!("{} {}", self.past.bars().0, self.measure.name());
             lines.insert(0, vec![title.fg(theme.foreground).bold()]);
