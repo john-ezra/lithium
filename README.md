@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh |
 
 Add `~/.local/bin` to your `PATH` if needed.
 
-On Windows, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
+No release carries a Windows archive yet. Until one does, [build the archive](docs/TECHNICAL.md#building) on Windows and unpack it where you want Lithium. Once one does, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
 
 ```powershell
 irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
