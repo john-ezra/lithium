@@ -162,7 +162,7 @@ impl Run {
     }
 
     fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<ListenAddress>) -> Self {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store = Store::open(&path.home()).expect("open the state");
         let socket = {
             let _entered = runtime.enter();

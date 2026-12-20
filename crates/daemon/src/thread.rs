@@ -1985,6 +1985,20 @@ mod tests {
         let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false)));
         let (_, mut events) = thread.subscribe().unwrap();
 
+        let (ask_answer, next_request) = std::sync::mpsc::channel::<ItemId>();
+        let start_race = Arc::new(std::sync::Barrier::new(2));
+        let end_race = Arc::new(std::sync::Barrier::new(2));
+        let answering = std::thread::spawn({
+            let (thread, start_race, end_race) = (thread.clone(), start_race.clone(), end_race.clone());
+            move || {
+                while let Ok(request) = next_request.recv() {
+                    start_race.wait();
+                    thread.answer(request, Answer::Allow);
+                    end_race.wait();
+                }
+            }
+        });
+
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
         for _ in 0..3000 {
             thread.send(SentMessage::typed("List".to_owned())).unwrap();
@@ -1998,21 +2012,21 @@ mod tests {
             }
             let (turn, request) = (turn.unwrap(), request.unwrap());
             heard.lock().unwrap().clear();
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let answering = std::thread::spawn({
-                let (thread, barrier) = (thread.clone(), barrier.clone());
-                move || {
-                    barrier.wait();
-                    thread.answer(request, Answer::Allow);
-                }
-            });
-            barrier.wait();
+            ask_answer.send(request).unwrap();
+            start_race.wait();
             thread.interrupt(turn);
-            answering.join().unwrap();
-            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+            end_race.wait();
 
-            let items = thread.subscribe().unwrap().0.items;
-            let answered = items.iter().any(|item| item.id == request && item.state == ItemState::Complete);
+            let (mut answered, mut ended) = (false, None);
+            loop {
+                match events.recv().await.unwrap() {
+                    ThreadEvent::Answered { item, .. } if item == request => answered = true,
+                    ThreadEvent::ItemStarted { kind, .. } if kind != ItemKind::PermissionRequest => ended = Some(kind),
+                    ThreadEvent::TurnCompleted { .. } => break,
+                    _ => {}
+                }
+            }
+
             let heard = heard.lock().unwrap().clone();
             let expected: &[FromUser] = if answered {
                 &[FromUser::Answer { request, answer: Answer::Allow }, FromUser::Interrupt]
@@ -2020,9 +2034,10 @@ mod tests {
                 &[FromUser::Interrupt]
             };
             assert_eq!(heard, expected, "the agent heard otherwise than the record has it");
-            let ended = items.iter().rev().find(|item| item.kind != ItemKind::PermissionRequest).map(|item| item.kind);
             assert_eq!(ended, Some(ItemKind::Interruption), "the turn did not end as interrupted");
         }
+        drop(ask_answer);
+        answering.join().unwrap();
     }
 
     struct Questioning {

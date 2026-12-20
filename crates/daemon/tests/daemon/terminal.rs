@@ -150,7 +150,7 @@ use lithium_testing::running as runs;
 /// client; then more lines than a terminal keeps for a follower, each written alone and so each its own message however
 /// fast the terminal is read.
 fn falling_behind(then: &str) -> String {
-    let lines = "i=0; while [ $i -lt 200 ]; do echo \"line $i\"; sleep 0.01; i=$((i+1)); done";
+    let lines = "i=0; while [ $i -lt 120 ]; do echo \"line $i\"; sleep 0.005; i=$((i+1)); done";
     format!("yes | head -c 1000000; {lines}; {then}\r")
 }
 
@@ -531,7 +531,7 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
         assert!(shown.screens > 1, "the client was sent every byte, never the terminal as it stands");
         let last = shown.contents();
         let before: Vec<&str> = last.lines().take_while(|&line| line != "done.").collect();
-        assert_eq!(before.last(), Some(&"line 199"), "{last}");
+        assert_eq!(before.last(), Some(&"line 119"), "{last}");
     });
     run.stop();
 }

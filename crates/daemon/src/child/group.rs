@@ -22,7 +22,7 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
+const ASKED_TO_END: Duration = Duration::from_secs(2);
 
 const KILLED_WITHIN: Duration = Duration::from_secs(2);
 
@@ -50,11 +50,12 @@ struct Shared {
     /// Woken as a group's ending is over, and as it ends.
     ended: Notify,
     asked_to_end: Duration,
+    killed_within: Duration,
 }
 
 impl Default for Shared {
     fn default() -> Self {
-        Self { state: Mutex::default(), ended: Notify::new(), asked_to_end: ASKED_TO_END }
+        Self { state: Mutex::default(), ended: Notify::new(), asked_to_end: ASKED_TO_END, killed_within: KILLED_WITHIN }
     }
 }
 
@@ -112,6 +113,11 @@ impl Groups {
     #[cfg(all(test, unix))]
     pub(crate) fn asked_to_end_within(asked_to_end: Duration) -> Self {
         Self(Arc::new(Shared { asked_to_end, ..Shared::default() }))
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(asked_to_end: Duration, killed_within: Duration) -> Self {
+        Self(Arc::new(Shared { asked_to_end, killed_within, ..Shared::default() }))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -277,7 +283,7 @@ impl Groups {
             Stage::Running | Stage::Ending => Some((group.handle, group.ends)),
         });
         let Some((handle, ends)) = ending else { return };
-        let killing = std::time::Instant::now() + KILLED_WITHIN;
+        let killing = std::time::Instant::now() + self.0.killed_within;
         let emptied = loop {
             if !self.kill(entry) {
                 return;
@@ -435,23 +441,35 @@ impl GroupEndGuard {
         // Where nothing could be asked, nothing is waited for.
         let asked = groups.ask(entry, ends);
         let given = Instant::now() + groups.0.asked_to_end;
-        while asked && groups.holds(entry) && !Groups::emptied(handle, ends) && Instant::now() < given {
+        let mut already_emptied = false;
+        while asked && groups.holds(entry) {
+            if Groups::emptied(handle, ends) {
+                already_emptied = true;
+                break;
+            }
+            if Instant::now() >= given {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let killing = Instant::now() + KILLED_WITHIN;
-        let (emptied, others) = loop {
-            if !groups.kill(entry) {
-                return;
+        let (emptied, others) = if already_emptied {
+            (true, Some(false))
+        } else {
+            let killing = Instant::now() + groups.0.killed_within;
+            loop {
+                if !groups.kill(entry) {
+                    return;
+                }
+                // A process forking as the signal comes can leave a child the signal missed.
+                let others = others_in(handle, ends);
+                if exited(handle.pid()) && others == Some(false) {
+                    break (true, others);
+                }
+                if Instant::now() >= killing {
+                    break (false, others);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // A process forking as the signal comes can leave a child the signal missed.
-            let others = others_in(handle, ends);
-            if exited(handle.pid()) && others == Some(false) {
-                break (true, others);
-            }
-            if Instant::now() >= killing {
-                break (false, others);
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         };
         // Still in the table as its ending is over, the group was its leader's own all the while it was looked at.
         if groups.ending_over(entry, emptied) && !emptied {
@@ -594,7 +612,7 @@ pub(crate) mod tests {
     /// Returns once the command is ready to be asked: asked before, it would end at once.
     async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> RunningGroup {
         let ready = done.with_extension("ready");
-        let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
+        let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 0.25; : > "$0"; exit 0' TERM"# };
         let mut command = Command::new(lithium_testing::sh());
         command.arg("-c").arg(format!(r#"{trap}; : > "$1"; while :; do sleep 0.1; done"#)).arg(done).arg(&ready);
         let child = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
@@ -615,7 +633,7 @@ pub(crate) mod tests {
         let entry = child.entry;
         let held = tokio::spawn(child.end_when(std::future::pending::<()>()));
 
-        let _ = tokio::time::timeout(Duration::from_millis(200), groups.end(entry)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(50), groups.end(entry)).await;
         groups.end(entry).await;
 
         held.abort();
@@ -625,8 +643,8 @@ pub(crate) mod tests {
     /// A runtime shutting down cancels a task as it is spawned, once its workers have closed its list of tasks.
     #[test]
     fn a_group_ended_as_the_runtime_shuts_down_is_ended_at_once() {
-        let (groups, running, directory) =
-            (Groups::default(), tokio::runtime::Runtime::new().unwrap(), TestDirectory::new());
+        let running = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (groups, directory) = (Groups::default(), TestDirectory::new());
         let child = running.block_on(ending_slowly(&groups, &directory.beside("shut-down"), true));
         let entry = child.entry;
         let (hold, holding) = tokio::sync::oneshot::channel::<()>();
@@ -635,7 +653,7 @@ pub(crate) mod tests {
             let _ = holding.await;
             child.end_when(std::future::pending::<()>()).await
         });
-        let shut = tokio::runtime::Runtime::new().unwrap();
+        let shut = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let shutting = shut.handle().clone();
         // Dropped, it returns only once its workers have stopped, and so have closed its list of tasks. Shut down in
         // the background, it could still take in a task spawned and cancel it only later, as a worker got to it.
@@ -677,10 +695,11 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ending_a_threads_groups_says_whether_each_is_known_to_have_ended() {
-        let (groups, directory) = (Groups::default(), TestDirectory::new());
+        let groups = Groups::with_timeouts(Duration::from_millis(200), Duration::from_millis(400));
         let mut known = Vec::new();
         for untold in [false, true] {
-            let child = ending_slowly(&groups, &directory.beside(&format!("told-{untold}")), false).await;
+            let mut command = Command::new(lithium_testing::tool("sleep"));
+            let child = groups.start(ThreadId(1), "a test's command", command.arg("60")).await.unwrap();
             let leader = child.handle;
             if untold {
                 UNTOLD.lock().unwrap().push(leader);

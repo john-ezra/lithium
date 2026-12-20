@@ -1,31 +1,309 @@
-#!/bin/sh
-# Checks the repository. The comparison with Codex's schema never fails it, since the same commit must check the same
-# whichever codex is installed.
-set -eu
-cd "$(dirname "$0")/.."
+#!/usr/bin/env node
+// Checks the repository. Builds the workspace once so every test binary, the programs watched by lithium-reach, and
+// the dependency notices share one compiled artifact set, then runs formatting, Clippy, tests, notices, reach, the
+// Claude adapter's Node tests, and the Codex schema check in parallel. The comparison with Codex's schema never fails
+// the check, since the same commit must check the same whichever codex is installed.
 
-bin/fetch-opentui
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- --deny warnings
-cargo test --workspace --locked
-codex_schema=$(bin/codex-schema --check 2> /dev/null | tail -n 1)
-[ -n "$codex_schema" ] || codex_schema="bin/check: the comparison with the installed codex ended without a word"
-target=${CARGO_TARGET_DIR:-target}
-cargo build --locked --bin lithiumd --bin lithium --bin reach-claude --bin reach-shell \
-    --message-format=json-render-diagnostics > "$target/check-artifacts.jsonl"
-bin/crate-notices < "$target/check-artifacts.jsonl" > /dev/null
-reach=0
-cargo run --locked --quiet -p lithium-reach -- \
-    "$target/debug/lithiumd" "$target/debug/lithium" "$target/debug/reach-claude" "$target/debug/reach-shell" ||
-    reach=$?
-[ "$reach" -eq 0 ] || [ "$reach" -eq 2 ] || [ "$reach" -eq 3 ] || exit "$reach"
-node --test adapters/claude/test/
-echo "$codex_schema"
-case $reach in
-2) echo "bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it" ;;
-3) echo "bin/check: passed, and everything the daemon and the interface reached was observed and allowed, but what" \
-    "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed:" \
-    "(cd adapters/claude && npm ci)" ;;
-*) echo "bin/check: passed, and everything the programs reached was observed and allowed, the Claude adapter's" \
-    "included" ;;
-esac
+const { spawn, spawnSync } = require("node:child_process");
+const { closeSync, createWriteStream, mkdirSync, openSync } = require("node:fs");
+const os = require("node:os");
+const { dirname, join, resolve } = require("node:path");
+
+const root = resolve(dirname(__filename), "..");
+process.chdir(root);
+
+const target = process.env.CARGO_TARGET_DIR || "target";
+const artifactsPath = join(target, "check-artifacts.jsonl");
+
+const active = new Set();
+
+function terminateChildren(signal) {
+  for (const child of active) {
+    try {
+      child.kill(signal);
+    } catch {
+      // Child already exited.
+    }
+  }
+}
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    terminateChildren(signal);
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  });
+}
+
+function runSyncOrFail(command, args) {
+  const result = spawnSync(command, args, { stdio: "inherit" });
+  if (result.error) {
+    console.error(`bin/check: failed to run ${command}: ${result.error.message}`);
+    process.exit(1);
+  }
+  if (result.status !== 0) {
+    process.exit(result.status ?? 1);
+  }
+}
+
+function buildOnce() {
+  mkdirSync(target, { recursive: true });
+  return new Promise((resolveBuild, rejectBuild) => {
+    const out = createWriteStream(artifactsPath);
+    let outError = null;
+    out.on("error", (err) => {
+      outError = err;
+    });
+    const child = spawn(
+      "cargo",
+      [
+        "test",
+        "--workspace",
+        "--locked",
+        "--no-run",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--message-format=json-render-diagnostics",
+      ],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    active.add(child);
+    let raw = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      raw += chunk;
+      out.write(chunk);
+    });
+    child.on("error", (err) => {
+      active.delete(child);
+      out.end();
+      rejectBuild(err);
+    });
+    child.on("close", (code, signal) => {
+      active.delete(child);
+      out.end(() => {
+        if (outError) {
+          rejectBuild(outError);
+        } else if (signal) {
+          process.exit(1);
+        } else if (code !== 0) {
+          process.exit(code ?? 1);
+        } else {
+          resolveBuild(raw);
+        }
+      });
+    });
+  });
+}
+
+function parseArtifacts(raw) {
+  const testBins = [];
+  const seenTests = new Set();
+  const binaries = new Map();
+  let daemonLibTest = null;
+
+  for (const line of raw.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (msg.reason !== "compiler-artifact" || !msg.executable) continue;
+    const name = msg.target?.name || "test";
+    const kinds = msg.target?.kind || [];
+    if (msg.profile?.test) {
+      if (!seenTests.has(msg.executable)) {
+        seenTests.add(msg.executable);
+        testBins.push({ path: msg.executable, label: `${name} (${kinds.join(",")})` });
+      }
+      if (name === "lithiumd" && kinds.includes("lib")) {
+        daemonLibTest = msg.executable;
+      }
+    } else if (kinds.includes("bin")) {
+      binaries.set(name, msg.executable);
+    }
+  }
+
+  return { testBins, binaries, daemonLibTest };
+}
+
+function runJob(label, command, args, options = {}) {
+  const { env = process.env, stdinFile = null, ignoreStdout = false, allowedCodes = [0], neverFail = false } = options;
+  return new Promise((resolveJob) => {
+    let stdinFd = null;
+    if (stdinFile !== null) {
+      stdinFd = openSync(stdinFile, "r");
+    }
+    const child = spawn(command, args, {
+      env,
+      stdio: [stdinFd !== null ? stdinFd : "ignore", ignoreStdout ? "ignore" : "pipe", "pipe"],
+    });
+    if (stdinFd !== null) {
+      closeSync(stdinFd);
+    }
+    active.add(child);
+    let stdout = "";
+    let stderr = "";
+    if (!ignoreStdout && child.stdout) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+    }
+    child.on("error", (err) => {
+      active.delete(child);
+      resolveJob({ label, ok: neverFail, code: 1, stdout, stderr: `${stderr}\n${err.message}`.trim() });
+    });
+    child.on("close", (code, signal) => {
+      active.delete(child);
+      const exitCode = code ?? 1;
+      const ok = neverFail || (!signal && allowedCodes.includes(exitCode));
+      resolveJob({ label, ok, code: exitCode, signal, stdout, stderr });
+    });
+  });
+}
+
+function listTests(bin) {
+  const listed = spawnSync(bin, ["--list", "--format=terse"], { encoding: "utf8" });
+  if (listed.error || listed.status !== 0) return null;
+  return listed.stdout
+    .split("\n")
+    .filter((line) => line.endsWith(": test"))
+    .map((line) => line.slice(0, -": test".length));
+}
+
+function expandTestJobs(testBins, testEnv) {
+  const cpus = Math.max(1, os.availableParallelism());
+  // Sharding large test binaries across multiple processes avoids single-process fork/SIGCHLD contention and lets
+  // alphabetically-late tests start immediately, while keeping low-core runners from oversubscribing.
+  const shardCount = cpus >= 16 ? 6 : cpus >= 8 ? 4 : 2;
+  const threadsPerShard = String(Math.max(2, Math.min(6, Math.ceil(cpus / shardCount))));
+  const jobs = [];
+  const small = [];
+
+  for (const bin of testBins) {
+    const tests = listTests(bin.path);
+    if (tests && tests.length > 80) {
+      const buckets = Array.from({ length: shardCount }, () => []);
+      tests.forEach((name, index) => buckets[index % shardCount].push(name));
+      buckets.forEach((bucket, index) => {
+        if (bucket.length === 0) return;
+        jobs.push(
+          runJob(
+            `test ${bin.label} [${index + 1}/${shardCount}]`,
+            bin.path,
+            ["--exact", "--quiet", `--test-threads=${threadsPerShard}`, ...bucket],
+            { env: testEnv },
+          ).then((result) => [result]),
+        );
+      });
+    } else {
+      small.push(bin);
+    }
+  }
+  if (small.length > 0) {
+    // Run small test binaries sequentially in one worker so low-core runners do not spawn a burst of tiny processes.
+    jobs.push(
+      (async () => {
+        const results = [];
+        for (const bin of small) {
+          results.push(await runJob(`test ${bin.label}`, bin.path, ["--quiet"], { env: testEnv }));
+        }
+        return results;
+      })(),
+    );
+  }
+  return jobs;
+}
+
+async function main() {
+  runSyncOrFail(join(root, "bin", "fetch-opentui"), []);
+
+  const rawArtifacts = await buildOnce();
+  const { testBins, binaries, daemonLibTest } = parseArtifacts(rawArtifacts);
+  const binOf = (name) => binaries.get(name) || join(target, "debug", name);
+
+  const testEnv = {
+    ...process.env,
+    TOKIO_WORKER_THREADS: process.env.TOKIO_WORKER_THREADS || "2",
+  };
+  const codexEnv = daemonLibTest
+    ? { ...process.env, LITHIUM_DAEMON_TEST_BIN: daemonLibTest }
+    : process.env;
+
+  const codexJob = runJob(
+    "codex-schema",
+    process.execPath,
+    [join(root, "bin", "codex-schema"), "--check"],
+    { env: codexEnv, neverFail: true },
+  );
+  const reachJob = runJob(
+    "lithium-reach",
+    binOf("lithium-reach"),
+    [binOf("lithiumd"), binOf("lithium"), binOf("reach-claude"), binOf("reach-shell")],
+    { allowedCodes: [0, 2, 3] },
+  );
+
+  const jobs = [
+    runJob("cargo fmt", "cargo", ["fmt", "--all", "--check"]).then((r) => [r]),
+    runJob("cargo clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--locked", "--", "--deny", "warnings"]).then(
+      (r) => [r],
+    ),
+    runJob("crate-notices", process.execPath, [join(root, "bin", "crate-notices")], {
+      stdinFile: artifactsPath,
+      ignoreStdout: true,
+    }).then((r) => [r]),
+    runJob("claude adapter tests", process.execPath, ["--test", "adapters/claude/test/"]).then((r) => [r]),
+    codexJob.then((r) => [r]),
+    reachJob.then((r) => [r]),
+    ...expandTestJobs(testBins, testEnv),
+  ];
+
+  const results = (await Promise.all(jobs)).flat();
+  const failures = results.filter((result) => !result.ok);
+  if (failures.length > 0) {
+    for (const failure of failures) {
+      const detail = failure.signal ? `signal ${failure.signal}` : `exit ${failure.code}`;
+      console.error(`\n=== ${failure.label} failed (${detail}) ===`);
+      if (failure.stdout.trim()) process.stderr.write(`${failure.stdout.trimEnd()}\n`);
+      if (failure.stderr.trim()) process.stderr.write(`${failure.stderr.trimEnd()}\n`);
+    }
+    process.exit(1);
+  }
+
+  const codexResult = await codexJob;
+  const codexLines = codexResult.stdout.split("\n").filter((line) => line.length > 0);
+  const codexSchema =
+    codexLines[codexLines.length - 1] ||
+    "bin/check: the comparison with the installed codex ended without a word";
+  console.log(codexSchema);
+
+  const reachResult = await reachJob;
+  if (reachResult.code === 2) {
+    console.log("bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it");
+  } else if (reachResult.code === 3) {
+    console.log(
+      "bin/check: passed, and everything the daemon and the interface reached was observed and allowed, but what " +
+        "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed: " +
+        "(cd adapters/claude && npm ci)",
+    );
+  } else {
+    console.log(
+      "bin/check: passed, and everything the programs reached was observed and allowed, the Claude adapter's included",
+    );
+  }
+}
+
+main().catch((err) => {
+  console.error(`bin/check: ${err.message}`);
+  terminateChildren("SIGTERM");
+  process.exit(1);
+});

@@ -1723,7 +1723,7 @@ mod tests {
         if let Some(Value::String(target)) = schema.get("$ref") {
             let pointer = target.strip_prefix('#').expect("refs are within the schema");
             let Some(target) = root.pointer(pointer) else {
-                return Err(format!("{path}: {pointer} is not in the schema; add it to examples/codex-schema.rs"));
+                return Err(format!("{path}: {pointer} is not in the schema; add it to bin/codex-schema"));
             };
             known.add(fits(root, target, value, direction, path)?);
         }
@@ -1831,7 +1831,7 @@ mod tests {
 
     fn holds(root: &Value, failures: &mut Vec<String>, name: &str, value: &Value, direction: Direction) {
         let Some(definition) = root.pointer(&format!("/definitions/{name}")) else {
-            failures.push(format!("{name} is not in the schema; add it to examples/codex-schema.rs"));
+            failures.push(format!("{name} is not in the schema; add it to bin/codex-schema"));
             return;
         };
         if let Err(failure) = check(root, definition, value, direction, name) {

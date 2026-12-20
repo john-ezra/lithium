@@ -58,6 +58,16 @@ unicode-segmentation = "1.13.3"
 vt100 = { version = "=0.18.1", default-features = false }
 windows-sys = "0.61.2"
 
+# Trim DWARF debuginfo for faster dev/test builds and smaller artifacts while keeping file and line numbers in panics.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[profile.dev.package.fiat-crypto]
+opt-level = 2
+
 # The build of an install, which bin/package makes, kept apart from target/release, whose programs find their parts in
 # the repository.
 [profile.dist]

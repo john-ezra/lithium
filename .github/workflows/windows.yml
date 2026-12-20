@@ -21,8 +21,6 @@ jobs:
     continue-on-error: true
     env:
       RUST_VERSION: 1.99.1
-      # Trim PDB debuginfo shared by clippy and test while keeping file and line numbers in panics.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     # Git's bash, as bin/fetch-opentui is sh.
     defaults:
       run:

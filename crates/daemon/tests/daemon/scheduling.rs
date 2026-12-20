@@ -68,7 +68,7 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     let mut client = Client::join(&path.0).await;
     let project = project(&mut client, &path).await;
     assert!(client.schedules().await.is_empty());
-    let run_at = now() + 1_500;
+    let run_at = now() + 600;
 
     let added = add(&mut client, project, "Look at the build.", Schedule::Once { run_at }).await;
     while !schedules(&mut client).await.is_empty() {}

@@ -350,7 +350,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store = Store::open(&home).unwrap();
         let listening = runtime.block_on(async { LocalSocket::bind(&socket) }).unwrap();
-        let agents = Agents::new().register("test", |_, _| Box::new(Asks(TestAgent::default())));
+        let agents = Agents::new().register("test", |_, _| Box::new(Asks(TestAgent::new(std::time::Duration::ZERO))));
         let terminals = Terminals::with_shell(["/bin/false"]);
         runtime.spawn(serve(listening, store, agents, Git::with_settings("/dev/null"), terminals, Vec::new()));
         let thread = runtime.block_on(async {

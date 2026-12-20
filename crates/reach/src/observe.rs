@@ -1,7 +1,8 @@
-//! Traces with `ptrace` and judges each call's entry by the table in `calls.rs`; the first call refused or unseen ends
-//! every program before the kernel runs it. No proof against code written to deceive a tracer: another thread can
-//! change a path, an address, or a link between the watcher's look and the kernel's. What is done through a descriptor
-//! the program holds is judged only as the descriptor was when opened, or as the check started it.
+//! Traces with `ptrace` and a seccomp-bpf filter (`SECCOMP_RET_TRACE`) built from `calls.rs`, so only judged calls
+//! and non-native architecture calls stop in the tracer; the first call refused or unseen ends every program before the
+//! kernel runs it. No proof against code written to deceive a tracer: another thread can change a path, an address, or
+//! a link between the watcher's look and the kernel's. What is done through a descriptor the program holds is judged
+//! only as the descriptor was when opened, or as the check started it.
 
 use crate::calls::{self, Flags, PathArg, Treatment};
 use crate::reach::{Address, NamedPath, ProgramReach, Reach};
@@ -9,14 +10,14 @@ use libc::{c_int, c_long, c_uint, c_void, pid_t};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::io;
+use std::io::{self, Read, Write};
 use std::mem::{MaybeUninit, size_of};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -41,33 +42,129 @@ pub struct Observation {
 impl ObservedProcess {
     /// The command's standard streams should be files or terminals: a pipe it was given to make is closed.
     pub fn start(mut command: Command) -> io::Result<Self> {
-        // SAFETY: the closure runs in the forked child, and only makes one system call.
+        let (pid_r, pid_w) = cloexec_pipe()?;
+        let (go_r, go_w) = cloexec_pipe()?;
+        let filter = seccomp_filter();
+        let parent_pid = std::process::id() as libc::c_ulong;
+        let (pid_r_fd, pid_w_fd, go_r_fd, go_w_fd) =
+            (pid_r.as_raw_fd(), pid_w.as_raw_fd(), go_r.as_raw_fd(), go_w.as_raw_fd());
+        // SAFETY: the closure runs in the forked child and only makes async-signal-safe system calls using
+        // already-allocated filter data and descriptors kept alive by the spawner thread until spawn returns.
         unsafe {
-            command.pre_exec(|| match libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) {
-                -1 => Err(io::Error::last_os_error()),
-                _ => Ok(()),
+            command.pre_exec(move || {
+                let _ = libc::close(pid_r_fd);
+                let _ = libc::close(go_w_fd);
+                // Allow the parent process's tracer thread to seize this child under Yama ptrace_scope=1.
+                let _ = libc::prctl(
+                    libc::PR_SET_PTRACER,
+                    parent_pid,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
+                if libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr().cast_mut() };
+                if libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                    &raw const prog as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let pid = libc::getpid().to_ne_bytes();
+                let mut written = 0;
+                while written < pid.len() {
+                    let n = libc::write(pid_w_fd, pid[written..].as_ptr().cast(), pid.len() - written);
+                    if n == -1 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    written += n as usize;
+                }
+                let _ = libc::close(pid_w_fd);
+                let mut byte = 0u8;
+                loop {
+                    let n = libc::read(go_r_fd, (&raw mut byte).cast(), 1);
+                    if n == 0 || n == 1 {
+                        break;
+                    }
+                    if n == -1 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+                Ok(())
             });
         }
         let (started, start) = mpsc::sync_channel(1);
         let (ended, result) = mpsc::sync_channel(1);
-        // The thread that starts the program is the only one the kernel lets trace it.
+        // The thread that seizes the program is the only one the kernel lets trace it.
         std::thread::Builder::new().name("reach".to_owned()).spawn(move || {
-            let spawned = command.spawn();
-            // It holds this process's copies of the program's standard streams, which are the program's alone now.
-            drop(command);
-            let traced = spawned.and_then(|child| {
-                let root = child.id() as pid_t;
-                watched(root).map(|process| (root, process))
+            let (spawned_tx, spawned_rx) = mpsc::sync_channel::<io::Result<Child>>(1);
+            let spawner = std::thread::Builder::new().name("reach-spawn".to_owned()).spawn(move || {
+                // Keep pid_w and go_r alive across command.spawn() so pre_exec sees valid fds, then close them.
+                let spawned = command.spawn();
+                drop((command, pid_w, go_r));
+                let _ = spawned_tx.send(spawned);
             });
-            let (root, process) = match traced {
-                Ok(traced) => traced,
+            if let Err(error) = spawner {
+                drop((pid_r, go_w));
+                let _ = started.send(Err(error));
+                return;
+            }
+            let root = match read_pid(pid_r) {
+                Ok(root) => root,
+                Err(error) => {
+                    drop(go_w);
+                    let error = match spawned_rx.recv() {
+                        Ok(Err(spawn_error)) => spawn_error,
+                        _ => error,
+                    };
+                    let _ = started.send(Err(error));
+                    return;
+                }
+            };
+            let process = match watched(root) {
+                Ok(process) => process,
+                Err(error) => {
+                    drop(go_w);
+                    if let Ok(Ok(mut child)) = spawned_rx.recv() {
+                        let _ = child.wait();
+                    }
+                    let _ = started.send(Err(error));
+                    return;
+                }
+            };
+            // Unblock the child so it calls execve while already seized with PTRACE_O_TRACESECCOMP.
+            let _ = std::fs::File::from(go_w).write_all(&[1]);
+            let mut tracer = Tracer::new(root);
+            let child = match tracer.wait_for_initial_exec(&spawned_rx) {
+                Ok(child) => child,
                 Err(error) => {
                     let _ = started.send(Err(error));
                     return;
                 }
             };
             let _ = started.send(Ok(process));
-            let _ = ended.send(Tracer::new(root).watch());
+            let _ = ended.send(tracer.watch(child));
         })?;
         let process = start.recv().map_err(io::Error::other)??;
         Ok(Self { process, result: Some(result) })
@@ -102,33 +199,82 @@ impl Drop for ObservedProcess {
     }
 }
 
-/// A child that cannot be set to report is killed: untraced once its tracer ends, it would run on unobserved.
+fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as c_int; 2];
+    // SAFETY: pipe2 fills a 2-element fd array and returns 0 or -1.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 just created both descriptors and nothing else owns them.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn read_pid(pipe: OwnedFd) -> io::Result<pid_t> {
+    let mut file = std::fs::File::from(pipe);
+    let mut bytes = [0u8; size_of::<pid_t>()];
+    file.read_exact(&mut bytes)?;
+    Ok(pid_t::from_ne_bytes(bytes))
+}
+
+/// Builds a cBPF seccomp filter that returns `SECCOMP_RET_TRACE` for non-native architectures, x32 calls, and every
+/// system call in `calls::traced()`, and `SECCOMP_RET_ALLOW` for everything else.
+fn seccomp_filter() -> Vec<libc::sock_filter> {
+    let stmt = |code: u32, k: u32| libc::sock_filter { code: code as u16, jt: 0, jf: 0, k };
+    let jump = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter { code: code as u16, jt, jf, k };
+
+    const LOAD_W_ABS: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    const JMP_JEQ_K: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    const JMP_JSET_K: u32 = libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K;
+    const RET_K: u32 = libc::BPF_RET | libc::BPF_K;
+    const OFFSET_NR: u32 = 0;
+    const OFFSET_ARCH: u32 = 4;
+
+    let traced = calls::traced();
+    let mut filter = Vec::with_capacity(traced.len() + 8);
+    // Reject any architecture other than NATIVE.0 into the tracer so it records Reach::Refused.
+    filter.push(stmt(LOAD_W_ABS, OFFSET_ARCH));
+    filter.push(jump(JMP_JEQ_K, NATIVE.0, 1, 0));
+    filter.push(stmt(RET_K, libc::SECCOMP_RET_TRACE));
+
+    filter.push(stmt(LOAD_W_ABS, OFFSET_NR));
+    if NATIVE.1 != 0 {
+        filter.push(jump(JMP_JSET_K, NATIVE.1 as u32, 0, 1));
+        filter.push(stmt(RET_K, libc::SECCOMP_RET_TRACE));
+    }
+
+    assert!(traced.len() < u8::MAX as usize, "seccomp filter jump offset fits in u8");
+    for (index, &nr) in traced.iter().enumerate() {
+        // Skip the remaining checks and the ALLOW instruction to land on TRACE.
+        let to_trace = (traced.len() - index) as u8;
+        filter.push(jump(JMP_JEQ_K, nr, to_trace, 0));
+    }
+    filter.push(stmt(RET_K, libc::SECCOMP_RET_ALLOW));
+    filter.push(stmt(RET_K, libc::SECCOMP_RET_TRACE));
+    filter
+}
+
+/// A child that cannot be seized is killed: untraced once its tracer ends, it would run on unobserved.
 fn watched(root: pid_t) -> io::Result<OwnedFd> {
     // SAFETY: pidfd_open takes a process id and flags and returns a new descriptor or -1.
     let process = match unsafe { libc::syscall(libc::SYS_pidfd_open, root, 0) } {
         -1 => {
             let error = io::Error::last_os_error();
-            // SAFETY: kill takes a process id and a signal; this one is an unreaped child, so it is still `root`'s.
+            // SAFETY: kill takes a process id and a signal; this child is paused waiting on go_pipe.
             unsafe { libc::kill(root, libc::SIGKILL) };
-            let _ = wait(root);
             return Err(error);
         }
         // SAFETY: the descriptor was just made and nothing else owns it.
         process => unsafe { OwnedFd::from_raw_fd(process as c_int) },
     };
-    let options = libc::PTRACE_O_TRACESYSGOOD
+    let options = libc::PTRACE_O_TRACESECCOMP
+        | libc::PTRACE_O_TRACESYSGOOD
         | libc::PTRACE_O_TRACECLONE
         | libc::PTRACE_O_TRACEFORK
         | libc::PTRACE_O_TRACEVFORK
         | libc::PTRACE_O_TRACEEXEC
         | libc::PTRACE_O_EXITKILL;
-    let traced = wait(root).and_then(|status| match libc::WIFSTOPPED(status) {
-        true => ptrace(libc::PTRACE_SETOPTIONS, root, 0, options as usize),
-        false => Err(io::Error::other("the program ended before it could be observed")),
-    });
-    if let Err(error) = traced {
+    if let Err(error) = ptrace(libc::PTRACE_SEIZE, root, 0, options as usize) {
         let _ = send_signal(&process, libc::SIGKILL);
-        let _ = wait(root);
         return Err(error);
     }
     Ok(process)
@@ -147,6 +293,7 @@ struct Tracer {
     ended: Option<ExitStatus>,
     ended_at: Option<ProgramReach>,
     reaches: Vec<ProgramReach>,
+    seen: HashSet<(Option<PathBuf>, Reach)>,
     programs: HashMap<pid_t, PathBuf>,
     /// Threads in a call `skip_call` emptied, to be failed at its exit.
     denying: HashSet<pid_t>,
@@ -157,7 +304,8 @@ struct Tracer {
 enum Next {
     Forget,
     EndOthers,
-    Call,
+    Seccomp,
+    SyscallExit,
     Exec,
     Resume(c_int),
     End,
@@ -166,26 +314,82 @@ enum Next {
 impl Tracer {
     fn new(root: pid_t) -> Self {
         let stopped_once = HashSet::from([root]);
-        let (reaches, programs, denying) = (Vec::new(), HashMap::new(), HashSet::new());
-        Self { root, ended: None, ended_at: None, reaches, programs, denying, stopped_once }
+        let (reaches, seen, programs, denying) = (Vec::new(), HashSet::new(), HashMap::new(), HashSet::new());
+        Self { root, ended: None, ended_at: None, reaches, seen, programs, denying, stopped_once }
     }
 
-    fn watch(mut self) -> io::Result<Observation> {
+    /// Drives the seized root child through its initial `execve` without recording the parent's exec, then waits for
+    /// the spawner thread's `Child` handle so startup failures surface as `ObservedProcess::start` errors.
+    fn wait_for_initial_exec(&mut self, spawned_rx: &mpsc::Receiver<io::Result<Child>>) -> io::Result<Child> {
+        loop {
+            let (thread, status) = match wait_any() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                // If execve failed and the spawner thread already reaped the child, surface spawn()'s error.
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    return match spawned_rx.recv() {
+                        Ok(Err(error)) => Err(error),
+                        _ => Err(io::Error::other("the program ended before it could be observed")),
+                    };
+                }
+                Err(error) => return Err(error),
+                Ok(stop) => stop,
+            };
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.forget(thread);
+                if thread == self.root {
+                    return match spawned_rx.recv() {
+                        Ok(Err(error)) => Err(error),
+                        _ => Err(io::Error::other("the program ended before it could be observed")),
+                    };
+                }
+                continue;
+            }
+            match status >> 16 {
+                libc::PTRACE_EVENT_EXEC if thread == self.root => {
+                    self.forget_former(thread);
+                    // Exec succeeded, so Rust's cloexec error pipe is now closed and spawn() returns Ok(Child).
+                    let child = spawned_rx.recv().map_err(io::Error::other)??;
+                    return Ok(child);
+                }
+                libc::PTRACE_EVENT_SECCOMP if thread == self.root => resume(thread, 0),
+                0 => resume(thread, libc::WSTOPSIG(status)),
+                _ => resume(thread, 0),
+            }
+        }
+    }
+
+    fn watch(mut self, mut child: Child) -> io::Result<Observation> {
         resume(self.root, 0);
         loop {
             // Only this thread's own tracees: other threads of the process may have children of their own.
             let (thread, status) = match wait_any() {
                 Err(error) if error.raw_os_error() == Some(libc::ECHILD) => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if self.ended.is_none() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Err(error);
+                }
                 Ok(stop) => stop,
             };
             match self.next(thread, status) {
                 Next::Forget => {}
                 Next::EndOthers => self.stopped_once.iter().for_each(|&left| kill(left)),
-                Next::Call => {
-                    self.syscall_stop(thread);
+                Next::Seccomp => {
+                    let needs_exit = self.seccomp_stop(thread);
                     // A thread ended at its call is not let go on into it.
+                    if self.ended_at.is_none() {
+                        if needs_exit {
+                            resume_syscall(thread, 0);
+                        } else {
+                            resume(thread, 0);
+                        }
+                    }
+                }
+                Next::SyscallExit => {
+                    self.syscall_exit_stop(thread);
                     if self.ended_at.is_none() {
                         resume(thread, 0);
                     }
@@ -194,11 +398,22 @@ impl Tracer {
                     self.forget_former(thread);
                     resume(thread, 0);
                 }
-                Next::Resume(signal) => resume(thread, signal),
+                Next::Resume(signal) => {
+                    if self.denying.contains(&thread) {
+                        resume_syscall(thread, signal);
+                    } else {
+                        resume(thread, signal);
+                    }
+                }
                 Next::End => kill(thread),
             }
         }
-        let status = self.ended.ok_or_else(|| io::Error::other("the program's end was never reported"))?;
+        // Under PTRACE_SEIZE from the same thread group, `wait_any` already reaped `self.root` when `self.ended` is
+        // `Some`, so only fall back to `child.wait()` if `self.root` was never observed exiting.
+        let status = match self.ended {
+            Some(status) => status,
+            None => child.wait()?,
+        };
         Ok(Observation { reaches: self.reaches, status, ended_at: self.ended_at })
     }
 
@@ -212,7 +427,7 @@ impl Tracer {
             // Its threads have all ended before it is reported, so what is left are processes it started.
             return Next::EndOthers;
         }
-        let first = self.stopped_once.insert(thread);
+        self.stopped_once.insert(thread);
         if self.ended.is_some() || self.ended_at.is_some() {
             // Started too late to be killed with the rest, or still running when they were.
             return Next::End;
@@ -220,9 +435,8 @@ impl Tracer {
         let signal = libc::WSTOPSIG(status);
         match status >> 16 {
             libc::PTRACE_EVENT_EXEC => Next::Exec,
-            0 if signal == libc::SIGTRAP | 0x80 => Next::Call,
-            // A new thread or process, stopped by the kernel as it is attached.
-            0 if signal == libc::SIGSTOP && first => Next::Resume(0),
+            libc::PTRACE_EVENT_SECCOMP => Next::Seccomp,
+            0 if signal == libc::SIGTRAP | 0x80 => Next::SyscallExit,
             0 => Next::Resume(signal),
             _ => Next::Resume(0),
         }
@@ -231,6 +445,9 @@ impl Tracer {
     /// Ends everything at the first reach refused or unseen, whatever else is seen: past either, nothing the programs
     /// do can be trusted to be seen.
     fn record(&mut self, thread: pid_t, mut reaches: Vec<Reach>) {
+        if reaches.is_empty() {
+            return;
+        }
         let by = match self.program_of(thread) {
             Ok(program) => Some(program),
             Err(error) => {
@@ -238,15 +455,16 @@ impl Tracer {
                 None
             }
         };
-        let reaches: Vec<_> = reaches.into_iter().map(|reach| ProgramReach { by: by.clone(), reach }).collect();
-        let ends = reaches.iter().find(|reached| matches!(reached.reach, Reach::Refused { .. } | Reach::Unseen { .. }));
-        if let Some(ends) = ends
-            && self.ended_at.is_none()
-        {
-            self.ended_at = Some(ends.clone());
-            self.stopped_once.iter().for_each(|&left| kill(left));
+        for reach in reaches {
+            let ends = matches!(reach, Reach::Refused { .. } | Reach::Unseen { .. });
+            if ends && self.ended_at.is_none() {
+                self.ended_at = Some(ProgramReach { by: by.clone(), reach: reach.clone() });
+                self.stopped_once.iter().for_each(|&left| kill(left));
+            }
+            if self.seen.insert((by.clone(), reach.clone())) {
+                self.reaches.push(ProgramReach { by: by.clone(), reach });
+            }
         }
-        self.reaches.extend(reaches);
     }
 
     fn program_of(&mut self, thread: pid_t) -> io::Result<PathBuf> {
@@ -275,9 +493,47 @@ impl Tracer {
         }
     }
 
-    fn syscall_stop(&mut self, thread: pid_t) {
+    /// Returns true if the call was skipped and must be resumed with `PTRACE_SYSCALL` to fail it on exit.
+    fn seccomp_stop(&mut self, thread: pid_t) -> bool {
         let info = match syscall_info(thread) {
             // A thread killed while stopped has nothing more to report.
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return false,
+            Err(error) => {
+                self.record(thread, vec![unread("a call the program made", error)]);
+                return false;
+            }
+            Ok(info) => info,
+        };
+        if info.op != libc::PTRACE_SYSCALL_INFO_SECCOMP {
+            self.record(thread, vec![unread("a call the program made", "the kernel did not report a seccomp stop")]);
+            return false;
+        }
+        // SAFETY: the kernel filled the seccomp member for a PTRACE_SYSCALL_INFO_SECCOMP stop.
+        let seccomp = unsafe { info.u.seccomp };
+        let reaches = if is_native(info.arch, seccomp.nr) {
+            judged(thread, seccomp.nr as c_long, seccomp.args)
+        } else {
+            let call = format!("system call {} of another architecture", seccomp.nr);
+            vec![Reach::Refused { call, why: ANOTHER_ARCHITECTURE }]
+        };
+        let denied = reaches.iter().any(|reach| matches!(reach, Reach::Denied { .. }));
+        self.record(thread, reaches);
+        if denied {
+            match skip_call(thread) {
+                Ok(()) => {
+                    self.denying.insert(thread);
+                    return true;
+                }
+                Err(error) => {
+                    self.record(thread, vec![unread("the call the observer was to make fail", error)]);
+                }
+            }
+        }
+        false
+    }
+
+    fn syscall_exit_stop(&mut self, thread: pid_t) {
+        let info = match syscall_info(thread) {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
             Err(error) => {
                 self.record(thread, vec![unread("a call the program made", error)]);
@@ -285,37 +541,14 @@ impl Tracer {
             }
             Ok(info) => info,
         };
-        match info.op {
-            libc::PTRACE_SYSCALL_INFO_ENTRY => {
-                // SAFETY: the kernel filled the entry member for an entry stop.
-                let entry = unsafe { info.u.entry };
-                let reaches = if is_native(info.arch, entry.nr) {
-                    judged(thread, entry.nr as c_long, entry.args)
-                } else {
-                    let call = format!("system call {} of another architecture", entry.nr);
-                    vec![Reach::Refused { call, why: ANOTHER_ARCHITECTURE }]
-                };
-                let denied = reaches.iter().any(|reach| matches!(reach, Reach::Denied { .. }));
-                self.record(thread, reaches);
-                if denied {
-                    match skip_call(thread) {
-                        Ok(()) => drop(self.denying.insert(thread)),
-                        Err(error) => {
-                            self.record(thread, vec![unread("the call the observer was to make fail", error)])
-                        }
-                    }
-                }
+        if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
+            if self.denying.remove(&thread)
+                && let Err(error) = fail_call(thread)
+            {
+                self.record(thread, vec![unread("the call the observer made fail", error)]);
             }
-            libc::PTRACE_SYSCALL_INFO_EXIT => {
-                if self.denying.remove(&thread)
-                    && let Err(error) = fail_call(thread)
-                {
-                    self.record(thread, vec![unread("the call the observer made fail", error)]);
-                }
-            }
-            _ => {
-                self.record(thread, vec![unread("a call the program made", "the kernel did not say what the stop was")])
-            }
+        } else if self.denying.remove(&thread) {
+            self.record(thread, vec![unread("the exit of a denied system call", io::Error::other("unexpected stop"))]);
         }
     }
 }
@@ -620,16 +853,17 @@ fn read_value<T: Copy>(thread: pid_t, address: u64) -> io::Result<T> {
 fn read_c_string(thread: pid_t, address: u64) -> io::Result<Vec<u8>> {
     const PAGE: u64 = 4096;
     let mut string = Vec::new();
+    let mut chunk = [0u8; PAGE as usize];
     let mut at = address;
     while string.len() <= libc::PATH_MAX as usize {
-        let mut chunk = vec![0; (PAGE - at % PAGE) as usize];
-        read(thread, at, &mut chunk)?;
-        if let Some(end) = chunk.iter().position(|&byte| byte == 0) {
+        let len = (PAGE - at % PAGE) as usize;
+        read(thread, at, &mut chunk[..len])?;
+        if let Some(end) = chunk[..len].iter().position(|&byte| byte == 0) {
             string.extend_from_slice(&chunk[..end]);
             return Ok(string);
         }
-        string.extend_from_slice(&chunk);
-        at += chunk.len() as u64;
+        string.extend_from_slice(&chunk[..len]);
+        at += len as u64;
     }
     Err(io::Error::other("longer than any path"))
 }
@@ -680,6 +914,10 @@ fn fail_call(thread: pid_t) -> io::Result<()> {
 
 fn resume(thread: pid_t, signal: c_int) {
     // A thread killed while stopped cannot be resumed, and its end is reported as any other.
+    let _ = ptrace(libc::PTRACE_CONT, thread, 0, signal as usize);
+}
+
+fn resume_syscall(thread: pid_t, signal: c_int) {
     let _ = ptrace(libc::PTRACE_SYSCALL, thread, 0, signal as usize);
 }
 
@@ -688,15 +926,6 @@ fn ptrace(request: c_uint, thread: pid_t, address: usize, data: usize) -> io::Re
     match unsafe { libc::ptrace(request, thread, address as *mut c_void, data as *mut c_void) } {
         -1 => Err(io::Error::last_os_error()),
         value => Ok(value),
-    }
-}
-
-fn wait(thread: pid_t) -> io::Result<c_int> {
-    let mut status = 0;
-    // SAFETY: the status pointer is valid for the call.
-    match unsafe { libc::waitpid(thread, &mut status, libc::__WALL) } {
-        -1 => Err(io::Error::last_os_error()),
-        _ => Ok(status),
     }
 }
 

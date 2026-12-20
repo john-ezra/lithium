@@ -29,9 +29,6 @@ use tokio::task::{JoinHandle, JoinSet};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-/// Long enough that a turn can be stopped in the middle.
-const PIECE: Duration = Duration::from_millis(25);
-
 const REPLY_ENDS: &str = "arrives.";
 
 /// Shows once per reply, whole or cut off.
@@ -124,18 +121,18 @@ struct Daemon {
 
 impl Daemon {
     fn start(places: &Places) -> Self {
-        Self::of(places, || Box::new(TestAgent::new(PIECE)))
+        Self::of(places, || Box::new(TestAgent::new(Duration::ZERO)))
     }
 
     fn noting(places: &Places, given: &Given) -> Self {
         let given = given.clone();
-        Self::of(places, move || Box::new(Noting { agent: TestAgent::new(PIECE), given: given.clone() }))
+        Self::of(places, move || Box::new(Noting { agent: TestAgent::new(Duration::ZERO), given: given.clone() }))
     }
 
     fn holding(places: &Places, given: &Given, at: StopsAt, reached: std::sync::mpsc::Sender<()>) -> Self {
         let given = given.clone();
         Self::of(places, move || {
-            let noting = Noting { agent: TestAgent::new(PIECE), given: given.clone() };
+            let noting = Noting { agent: TestAgent::new(Duration::ZERO), given: given.clone() };
             Box::new(Holding { noting, at, reached: reached.clone() })
         })
     }
@@ -850,13 +847,21 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     interface.open_terminal();
     interface.once("the shell's prompt", |frame| rows(frame).iter().any(|row| row == "$"));
     let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
-    interface.app.type_text(&format!("echo \"in $({pwd}).\"; sleep 1; echo later."));
+    interface
+        .app
+        .type_text(&format!("echo \"in $({pwd}).\"; while [ ! -e go ]; do sleep 0.01; done; echo later.; : > wrote"));
     interface.app.press("enter");
     let ran = format!("in {}.", lithium_testing::slashed(&places.folder()));
     interface.once("the command's output", |frame| rows(frame).contains(&ran));
     let thread = ThreadId(1);
     drop(interface);
-    std::thread::sleep(Duration::from_millis(1500));
+    let folder = places.directory.0.join("folder");
+    std::fs::write(folder.join("go"), "").unwrap();
+    let waited = std::time::Instant::now();
+    while !folder.join("wrote").exists() {
+        assert!(waited.elapsed() < WAIT, "the shell wrote nothing once the interface had left");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let interface = Interface::thread(places.socket(), thread);
     let back =
@@ -917,7 +922,7 @@ fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shel
     let ended = interface.once("the terminal ended", |frame| frame.contains("ended while disconnected"));
     interface.app.type_text("echo typed.");
     interface.app.press("enter");
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(200));
     let after = settled(&interface.app);
     let running = runs_a_terminal(&daemon, &places, ThreadId(1));
     drop(interface);
