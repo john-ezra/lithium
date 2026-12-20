@@ -324,13 +324,19 @@ fn limits_lines(app: &App, inside: usize, around: &dyn DialogSurroundings) -> (V
     let theme = app.theme();
     let model = around.model();
     let accounts = model.offered(model.on()).map(|offer| offer.accounts).unwrap_or_default();
-    let mut headings = Vec::new();
     let now = around.now();
+    let read = |account: Account| {
+        let readings = limits::gauges(&account.limits, now, &theme);
+        (account, readings)
+    };
+    let groups: Vec<_> = by_provider(accounts).into_iter().filter(follows_limits).map(read).collect();
+    let layout = GaugeLayout::new(app, inside, &groups);
+    let mut headings = Vec::new();
     let mut lines = Vec::new();
     let said = |text: &str| said(app, text, inside);
-    for account in by_provider(accounts).into_iter().filter(follows_limits) {
-        let (rows, age) = match limits::gauges(&account.limits, now, &theme) {
-            LimitGauges::Heard { windows, age } if !windows.is_empty() => (gauges(app, windows, inside, &theme), age),
+    for (account, readings) in groups {
+        let (rows, age) = match readings {
+            LimitGauges::Heard { windows, age } if !windows.is_empty() => (layout.rows(app, windows, &theme), age),
             LimitGauges::Heard { .. } => (said(NONE_REPORTED), None),
             LimitGauges::Unknown(_) if account.limits == Limits::NotYetKnown => (said(NOT_YET_KNOWN), None),
             LimitGauges::Unknown(_) => (said(NOT_AVAILABLE), None),
@@ -358,31 +364,54 @@ fn limits_lines(app: &App, inside: usize, around: &dyn DialogSurroundings) -> (V
     (lines, headings)
 }
 
-/// One row each, its columns lined up as T3 Code's grid lines them: the window, its use, a meter of it, and when it
-/// resets.
-fn gauges(app: &App, windows: Vec<Gauge>, inside: usize, theme: &Theme) -> Vec<Line> {
-    let named = windows.iter().map(|gauge| columns(app, &gauge.name)).max().unwrap_or(0);
-    let resets = windows.iter().filter_map(|gauge| gauge.reset.as_deref()).map(|reset| columns(app, reset)).max();
-    let resets = resets.unwrap_or(0);
-    let meter = inside.saturating_sub(named + PERCENT + 3 * GAP.len() + resets);
-    let meter = if meter >= METER_LEAST { meter } else { 0 };
-    let row = |Gauge { name, used, reset }: Gauge| {
-        let padded = format!("{name}{}", " ".repeat(named - columns(app, &name)));
-        let mut line = vec![padded.fg(theme.foreground), GAP.into()];
-        match used {
-            Some((used, color)) => {
+struct GaugeLayout {
+    named: usize,
+    meter: usize,
+    reset_below: bool,
+}
+
+impl GaugeLayout {
+    fn new(app: &App, inside: usize, groups: &[(Account, LimitGauges)]) -> Self {
+        let windows = groups.iter().flat_map(|(_, readings)| match readings {
+            LimitGauges::Heard { windows, .. } => windows.as_slice(),
+            LimitGauges::Unknown(_) => &[],
+        });
+        let named = windows.clone().map(|gauge| columns(app, &gauge.name)).max().unwrap_or(0);
+        let resets = windows.filter_map(|gauge| gauge.reset.as_deref()).map(|reset| columns(app, reset)).max();
+        let text = named + GAP.len() + PERCENT + resets.map_or(0, |width| GAP.len() + width);
+        let meter = inside.saturating_sub(text + GAP.len());
+        let meter = if meter >= METER_LEAST { meter } else { 0 };
+        Self { named, meter, reset_below: text > inside }
+    }
+
+    fn rows(&self, app: &App, windows: Vec<Gauge>, theme: &Theme) -> Vec<Line> {
+        let mut rows = Vec::new();
+        for Gauge { name, used, reset } in windows {
+            let padded = format!("{name}{}", " ".repeat(self.named - columns(app, &name)));
+            let mut line = vec![padded.fg(theme.foreground), GAP.into()];
+            if let Some((used, color)) = used {
                 line.push(format!("{:>PERCENT$}", format!("{used}%")).fg(color));
-                if meter > 0 {
+                if self.meter > 0 {
                     line.push(GAP.into());
-                    line.extend(limits::meter(meter, used, color, theme));
+                    line.extend(limits::meter(self.meter, used, color, theme));
                 }
+            } else {
+                let blank = PERCENT + if self.meter > 0 { GAP.len() + self.meter } else { 0 };
+                line.push(" ".repeat(blank).into());
             }
-            None => line.push(" ".repeat(PERCENT + if meter > 0 { GAP.len() + meter } else { 0 }).into()),
+            if let Some(reset) = reset {
+                if self.reset_below {
+                    rows.push(line);
+                    line = Vec::new();
+                } else {
+                    line.push(GAP.into());
+                }
+                line.push(reset.fg(theme.muted));
+            }
+            rows.push(line);
         }
-        line.extend(reset.map(|reset| [GAP.into(), reset.fg(theme.muted)]).into_iter().flatten());
-        line
-    };
-    windows.into_iter().map(row).collect()
+        rows
+    }
 }
 
 impl Dialog for Usage {
