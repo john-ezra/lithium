@@ -13,7 +13,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::large;
 use crate::links::Target;
-use crate::list::{ThreadStanding, watch_holds_for};
+use crate::list::{ThreadStanding, settle_change, settling, watch_holds_for};
 use crate::panes::Companion;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
 use crate::steps;
@@ -1116,6 +1116,10 @@ impl Feature for Conversation {
                 self.reachable && !interrupted && (thread.unseen() || thread.allows(Action::MarkUnread))
             }
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
+            Command::SettleCurrent => {
+                let thread = self.thread.read();
+                thread.allows(settling(&thread.place))
+            }
             _ => false,
         }
     }
@@ -1125,6 +1129,7 @@ impl Feature for Conversation {
             Command::CopyReference if self.thread.read().current_pull_request().is_some() => "Copy pull request link",
             Command::ToggleRead if self.thread.read().unseen() => "Mark thread read",
             Command::ToggleRead => "Mark thread unread",
+            Command::SettleCurrent if self.thread.read().place.settled.is_some() => "Un-settle thread",
             _ => entry_of(command).title,
         }
     }
@@ -1156,6 +1161,11 @@ impl Feature for Conversation {
             Command::Review => self.start_review(app, cx),
             Command::CopyReference => self.copy_reference(app, cx),
             Command::ToggleRead => self.toggle_read(cx),
+            // The list settles it, as it does a row, and tells of a refusal where the user is.
+            Command::SettleCurrent => {
+                let thread = self.thread.read();
+                cx.queue(Ask::Organize(ThreadAt::new(cx.model().on(), thread.id), settle_change(&thread.place)));
+            }
             Command::PreviousTurn | Command::NextTurn => {
                 if let Some(by) = self.adjacent_turn(command) {
                     self.scroll.scroll_by(0.0, by);

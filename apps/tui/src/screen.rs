@@ -1571,6 +1571,7 @@ impl Screen {
                     self.tell(thread, &said);
                     self.marks.page(app);
                 }
+                Ask::Organize(thread, change) => self.list_acts(app, |list, cx| list.organize_one(thread, change, cx)),
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
                 Ask::ChooseDefaults(project) => self.show_defaults(app, project),
