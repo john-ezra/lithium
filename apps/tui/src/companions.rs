@@ -160,6 +160,8 @@ pub struct PaneDrawFacts {
     pub offers: Vec<Offer>,
     /// How many terminals' panes are open.
     pub terminals: usize,
+    /// Whether a thread keeps to a readable line length, in a pane beside as on the page.
+    pub readable: bool,
     /// How the list names each child's pane open, and the agent it runs on, as only the list has a thread's name and
     /// whose it is before the thread has loaded.
     pub named: HashMap<ThreadAt, (String, String)>,

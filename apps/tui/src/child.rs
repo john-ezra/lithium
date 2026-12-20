@@ -1,7 +1,8 @@
 //! A thread beside the one shown. One delegated from it is there to read, and takes no message, so that the thread shown
 //! keeps the one message box: to write to a child, it is opened as the thread shown. A side chat of the thread's has a
 //! message box of its own, as T3 Code's side chat pane has its own composer, since it lives inside the thread and is
-//! never the thread shown.
+//! never the thread shown. Either keeps to a lane in its pane as the thread shown does in its own, as T3 Code holds the
+//! chat in its panel to the column its main view keeps to.
 
 use crate::attach;
 use crate::click::{Clicks, PointerAction, RowClick};
@@ -10,13 +11,13 @@ use crate::confirm::Confirm;
 use crate::conversation::Conversation;
 use crate::feature::{Answer, Ask, At, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line};
-use crate::frame::Room;
+use crate::frame::{Lane, Room};
 use crate::keys::{Command, Hint, Reach, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::{List, ThreadStanding};
 use crate::message_box;
 use crate::page;
-use crate::theme::{self, Themed};
+use crate::theme::{self, BAR, RIGHT, Themed};
 use crate::tray::Tray;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
@@ -25,7 +26,7 @@ use lithium_client::unsent::{Draft, DraftOf};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -42,6 +43,10 @@ pub struct ChildPane {
     keys: Text,
     pub named: KeysLine,
     room: Room,
+    /// What the conversation, the message box, and the keys keep to.
+    lane: Lane,
+    /// Turns of the wheel beside the lane, which scroll the conversation as those over it do.
+    wheeled: Rc<Cell<isize>>,
     conversation: Option<Rc<RefCell<Conversation>>>,
     writing_box: View,
     tray: Tray,
@@ -52,6 +57,9 @@ pub struct ChildPane {
 /// The most lines a side chat's message box grows to, as the page's does.
 const WRITING_LINES: u16 = 6;
 
+/// Right of the keys, whose line ends in a column of its own: together, the margin right of the conversation's messages.
+const KEYS_RIGHT: u16 = RIGHT - 1;
+
 impl ChildPane {
     pub fn new(app: &App, id: ThreadAt, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
@@ -60,13 +68,28 @@ impl ChildPane {
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let said = Text::new(app, OPENING).padding_x(1).wrap(WrapMode::Word);
         let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
-        let keys = Text::new(app, "").wrap(WrapMode::None);
+        let wheeled = Rc::new(Cell::new(0));
+        let across = View::new(app).column().grow(1.0).child(&body);
+        clicks.wheel(&across, {
+            let wheeled = wheeled.clone();
+            move |by| wheeled.set(wheeled.get() + by)
+        });
+        let keys = Text::new(app, "").margin_edge(Edge::Right, KEYS_RIGHT).wrap(WrapMode::None);
         named.clicked_in(&keys);
         let writing = Textarea::new(app).bind("shift+enter", EditorAction::Newline).unbind("alt+enter");
         let tray = Tray::new(app, clicks);
-        let writing_box = theme::block(app).padding_y(1).child(&tray.view).child(&writing).visible(false);
-        let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys).visible(false);
+        // Within the margins of the conversation's messages, as the keys are.
+        let writing_box = theme::block(app)
+            .margin_edge(Edge::Left, BAR)
+            .margin_edge(Edge::Right, RIGHT)
+            .padding_y(1)
+            .child(&tray.view)
+            .child(&writing)
+            .visible(false);
+        let foot = View::new(app).column().child(&writing_box).child(&keys);
+        let view = View::new(app).column().child(&bar).child(&across).child(&foot).visible(false);
         let room = Room::new(0, 0);
+        let lane = Lane::new(Room::new(0, 0), &[&body, &foot]);
         let (conversation, side_chat) = (None, false);
         Self {
             view,
@@ -79,6 +102,8 @@ impl ChildPane {
             keys,
             named,
             room,
+            lane,
+            wheeled,
             conversation,
             writing_box,
             tray,
@@ -112,8 +137,9 @@ impl ChildPane {
         self.writing_box.visible(true);
     }
 
-    pub fn room(&self) -> &Room {
-        &self.room
+    /// What its conversation is made in.
+    pub fn lane(&self) -> &Room {
+        &self.lane.room
     }
 
     /// `None` until the copy of its thread is held, which a daemon coming back is asked for again.
@@ -135,11 +161,22 @@ impl ChildPane {
         self.said.set_text(said);
     }
 
-    fn draw(&self, app: &App, heading: (&str, &str), lit: bool, hints: Vec<Hint>, draft: &Draft, review: Option<Hint>) {
+    fn draw(
+        &self,
+        app: &App,
+        heading: (&str, &str),
+        lit: bool,
+        hints: Vec<Hint>,
+        draft: &Draft,
+        drawing: &PaneDrawFacts,
+    ) {
         let (title, status) = heading;
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
+        self.lane.fit((width, height), drawing.readable);
+        self.lane.paint(&theme);
+        let lane = self.lane.room.width();
         let inside = usize::from(width).saturating_sub(2);
         self.bar.bg(fill);
         let status = cut_end(app, status, inside);
@@ -147,17 +184,19 @@ impl ChildPane {
         self.title.fg(words).set_text(cut_end(app, title, room));
         self.status.fg(words).set_text(status);
         self.said.fg(theme.muted);
-        self.keys.fg(theme.muted).set_text(self.named.row(app, hints, usize::from(width)));
+        let keys = self.named.row(app, hints, usize::from(lane.saturating_sub(KEYS_RIGHT)));
+        self.keys.fg(theme.muted).set_text(keys);
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.keys.height(keys);
         let tray = Tray::rows_wanted(draft);
-        let inside = width.saturating_sub(theme::BLOCK_SIDES);
+        let inside = lane.saturating_sub(theme::BLOCK_SIDES);
         let rows = match self.side_chat {
             // Shared out as the page's are, so that what the side chat asks shows with the keys that answer it.
             true => {
                 let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
                 let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
                 let typed = typed.clamp(1, WRITING_LINES);
+                let review = drawing.review.clone();
                 let wants = self.conversation().and_then(|conversation| conversation.borrow_mut().wants(app, review));
                 let wants = page::WantedRows { request: wants, message: typed + tray, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
@@ -170,8 +209,10 @@ impl ChildPane {
         let writes = self.side_chat && rows.message > 0;
         self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
         self.writing_box.visible(writes);
+        let wheeled = self.wheeled.replace(0);
         if let Some(conversation) = self.conversation() {
             conversation.borrow_mut().fit(app, rows);
+            conversation.borrow().wheel(wheeled);
             if lit {
                 conversation.borrow().keep_keyboard();
             }
@@ -289,7 +330,7 @@ impl CompanionPane for ChildPane {
         // The pane fits it to its rows.
         drop(thread);
         drop(conversation);
-        ChildPane::draw(self, app, (&named, &status), model.has_keys(), hints, &draft, drawing.review.clone());
+        ChildPane::draw(self, app, (&named, &status), model.has_keys(), hints, &draft, drawing);
     }
 }
 

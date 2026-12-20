@@ -242,7 +242,7 @@ impl Screen {
         // its answer keys act here early.
         Showing::Thread(Conversation::new(
             app,
-            &self.page.lane,
+            &self.page.lane.room,
             thread,
             reachable,
             self.children_on(machine),

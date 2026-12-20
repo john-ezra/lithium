@@ -10,7 +10,7 @@ use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::focus::PageLayer;
-use crate::frame::{self, Room};
+use crate::frame::{Lane, Room};
 use crate::group::NO_PROJECT;
 use crate::issues;
 use crate::keys::{self, Command, Hint};
@@ -186,7 +186,7 @@ pub struct Page {
     /// The thread's pane.
     pub room: Room,
     /// What the conversation, the message box, and the rows around them keep to.
-    pub lane: Room,
+    pub lane: Lane,
     /// Whether a thread keeps to the lane, as a new thread always does.
     readable: bool,
     /// What shows under the bar: the conversation, or the new thread's question.
@@ -564,6 +564,7 @@ impl Page {
         let asks_keys = keys_line::NamedKeys::new(clicks);
         asks_keys.clicked_in(&asks);
         fill(&body, &hero, &shown);
+        let lane = Lane::new(lane, &[&find.view, &body, &foot]);
         Self {
             shown: Shown::new(shown),
             message_box,
@@ -636,19 +637,8 @@ impl Page {
     }
 
     pub fn fit_lane(&self) {
-        let (page, height) = self.room.size();
         let kept = self.readable || matches!(*self.shown, PageContents::New(_));
-        let (before, lane) = frame::lane(page, kept);
-        self.lane.set(lane, height);
-        // Filled, the lane takes a column more on the left, so that the message box's bar is as far from its edge as
-        // the box's right side is. It is filled only where that leaves a column of the page between it and whatever is
-        // beside the page, which may be filled in the same color.
-        let filled = before > 1;
-        self.lane.fill(filled);
-        let edge = u16::from(filled);
-        for view in [&self.find.view, &self.body, &self.foot] {
-            view.margin_edge(Edge::Left, before - edge).padding_edge(Edge::Left, edge).width(lane + edge);
-        }
+        self.lane.fit(self.room.size(), kept);
     }
 
     pub fn draw(&mut self, app: &App, model: &Model, facts: &PageFacts) {
@@ -846,7 +836,7 @@ impl Page {
             Keyed::Here => (hints, cue, aside),
             Keyed::Elsewhere(named) => (named.clone(), named.clone(), None),
         };
-        let width = usize::from(self.lane.width());
+        let width = usize::from(self.lane.room.width());
         let room = width.saturating_sub(margins);
         let (asks, chooses) = self.asks(app, model, facts, room);
         self.asks.set_text(asks);
@@ -854,7 +844,7 @@ impl Page {
         self.asks_keys.show(vec![keys_line::Line::clickable(chooses.into_iter().collect())]);
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         // The box's sides, which the strip's words keep to as well.
-        self.say_composer(app, model, facts, primary, usize::from(self.lane.width().saturating_sub(BLOCK_SIDES)));
+        self.say_composer(app, model, facts, primary, usize::from(self.lane.room.width().saturating_sub(BLOCK_SIDES)));
         if let PageContents::Thread(conversation) = &*self.shown
             && subagent
         {
@@ -1117,7 +1107,7 @@ impl Page {
             PageContents::Thread(conversation) => Some(conversation),
             PageContents::New(_) => None,
         };
-        let inside = self.lane.width().saturating_sub(BLOCK_SIDES);
+        let inside = self.lane.room.width().saturating_sub(BLOCK_SIDES);
         let typed = self.message_box.rows_wanted(app, inside);
         let subagent = self.subagent_parent(on).is_some();
         let page = self.draft(unsent, on);
@@ -1252,10 +1242,7 @@ impl Page {
         }
         self.others.fg(theme.warning);
         self.message_box.apply_theme(&theme, box_edge(&theme, lit));
-        let lane = if self.lane.filled() { theme.surface } else { Color::TRANSPARENT };
-        for view in [&self.find.view, &self.body, &self.foot] {
-            view.bg(lane);
-        }
+        self.lane.paint(&theme);
     }
 
     /// Hears a key offered to one of its layers, acting through its features as each is lent.

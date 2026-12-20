@@ -2,6 +2,7 @@
 
 use crate::page;
 use crate::panes::{Axis, Node, Pane, PaneDirection, Panes};
+use opentui::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -277,12 +278,6 @@ pub fn rules(placed: &[(Pane, Area)], width: u16, height: u16) -> String {
     rows.join("\n")
 }
 
-/// Returns the columns before the lane, and the lane's. A page that does not keep to the lane has all of its width.
-pub fn lane(page: u16, kept: bool) -> (u16, u16) {
-    let lane = if kept { page.min(LANE) } else { page };
-    ((page - lane) / 2, lane)
-}
-
 /// Every view that draws in the same place holds the same room, which the screen sets as it shares the terminal out.
 #[derive(Clone, Debug, Default)]
 pub struct Room(Rc<Cell<(u16, u16)>>, Rc<Cell<bool>>);
@@ -316,5 +311,44 @@ impl Room {
 
     pub fn set(&self, width: u16, height: u16) {
         self.0.set((width, height));
+    }
+}
+
+/// The columns a thread's conversation, its message box, and the rows around them keep to in the thread's pane: the
+/// middle [`LANE`] of a pane wider than that, and all of any other.
+pub struct Lane {
+    /// What shows in the lane is made in this room.
+    pub room: Room,
+    /// Stacked in the pane, they are the lane together.
+    views: Vec<View>,
+}
+
+impl Lane {
+    pub fn new(room: Room, views: &[&View]) -> Self {
+        Self { room, views: views.iter().copied().cloned().collect() }
+    }
+
+    /// The lane of a pane that size, which has all of the pane's columns unless it is `kept` to a readable line.
+    pub fn fit(&self, (pane, height): (u16, u16), kept: bool) {
+        let lane = if kept { pane.min(LANE) } else { pane };
+        let before = (pane - lane) / 2;
+        self.room.set(lane, height);
+        // Filled, the lane takes a column more on the left, so that the message box's bar is as far from its edge as
+        // the box's right side is. It is filled only where that leaves a column of the pane between it and whatever is
+        // beside the pane, which may be filled in the same color.
+        let filled = before > 1;
+        self.room.fill(filled);
+        let edge = u16::from(filled);
+        for view in &self.views {
+            view.margin_edge(Edge::Left, before - edge).padding_edge(Edge::Left, edge).width(lane + edge);
+        }
+    }
+
+    /// In the theme's colors, which can change while the lane stands.
+    pub fn paint(&self, theme: &Theme) {
+        let fill = if self.room.filled() { theme.surface } else { Color::TRANSPARENT };
+        for view in &self.views {
+            view.bg(fill);
+        }
     }
 }

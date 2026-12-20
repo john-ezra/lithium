@@ -797,7 +797,7 @@ impl Screen {
                 let (now, clipboard) = (self.now.clone(), self.clipboard.clone());
                 let shown = Conversation::new(
                     app,
-                    pane.room(),
+                    pane.lane(),
                     thread.clone(),
                     reachable,
                     children,
@@ -1005,6 +1005,7 @@ impl Screen {
             works: works.collect(),
             offers: if self.panes.vacant().is_some() { self.offers(app) } else { Vec::new() },
             terminals: self.companions.terminals().len(),
+            readable: self.interface.keeps_readable(),
             named: self.companions.children().iter().map(|(id, pane)| (*id, pane.named(&self.list, self.on))).collect(),
         }
     }

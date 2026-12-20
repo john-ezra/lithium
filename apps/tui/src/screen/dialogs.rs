@@ -312,6 +312,7 @@ impl Screen {
                 self.interface.keep_readable(readable);
                 self.page.keep_readable(readable);
                 self.marks.page(app);
+                self.marks.panes(app);
             }
             Act::EveryProject(every) => {
                 self.interface.list_every_project(every);
