@@ -57,6 +57,28 @@ fn side_chat_opened(app: &TestApp) {
 }
 
 #[test]
+fn marking_a_side_chat_read_acknowledges_its_reply_without_a_sidebar_entry() {
+    let (app, sent) = screen_of_height(30);
+    app.press("ctrl+alt+a");
+    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+    let chat = Thread { forked_from: Some(from), ..asked_in(2, PROJECT, "Which file?") };
+    app.proxy().send(thread_given(chat)).unwrap();
+    settled(&app);
+    sent.borrow_mut().clear();
+
+    app.press("alt+k");
+    app.type_text(">thread.toggleRead");
+    app.press("enter");
+
+    let sent = sent.borrow();
+    let marks = sent.iter().filter(|message| matches!(message, ClientMessage::Seen(_) | ClientMessage::MarkUnread(_)));
+    assert_eq!(
+        marks.cloned().collect::<Vec<_>>(),
+        [ClientMessage::Seen(request::Seen { thread: ThreadId(2), turn: ItemId(0) })]
+    );
+}
+
+#[test]
 fn a_late_command_list_cannot_switch_a_marked_side_question_to_a_handoff() {
     let (app, sent) = screen_of_height(30);
     app.type_text("/");

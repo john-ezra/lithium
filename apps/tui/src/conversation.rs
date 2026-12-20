@@ -992,6 +992,57 @@ impl Conversation {
         self.has_rows && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
+    /// As in T3 Code's timeline, count from the first user message in sight, or the one above if only its reply shows.
+    fn adjacent_turn(&self, command: Command) -> Option<f64> {
+        if !self.scrolls() || (command == Command::NextTurn && !self.away_from_end()) {
+            return None;
+        }
+        let sight = self.scroll.rect();
+        let bottom = sight.screen_y + f64::from(sight.height);
+        let mut turns = self.items.user_messages().map(|view| view.rect()).filter(|r| r.height > 0.0).peekable();
+        let (mut previous, mut current) = (None, None);
+        while let Some(turn) = turns.next_if(|turn| turn.screen_y < bottom) {
+            previous = current.replace(turn.screen_y);
+            if turn.screen_y + f64::from(turn.height) > sight.screen_y {
+                break;
+            }
+        }
+        current?;
+        let row = if command == Command::PreviousTurn { previous? } else { turns.next()?.screen_y };
+        Some(row - sight.screen_y)
+    }
+
+    fn copy_reference(&self, app: &App, cx: &mut dyn Context) {
+        let thread = self.thread.read();
+        let (reference, copied) = if let Some(link) = thread.current_pull_request() {
+            (link.url.clone(), "Copied pull request link.")
+        } else {
+            let on = cx.model().on();
+            let machine = if on == Machine::HERE {
+                cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
+            } else {
+                Some(cx.model().machine_name(on))
+            };
+            let reference = match machine.filter(|name| !name.is_empty()) {
+                Some(name) => format!("threadId {} on {name}", thread.id.0),
+                None => format!("threadId {}", thread.id.0),
+            };
+            (reference, "Copied thread reference.")
+        };
+        let note = if (self.clipboard)(app, &reference) { copied } else { "Could not copy to the clipboard." };
+        cx.note(note.to_owned());
+    }
+
+    fn toggle_read(&self, cx: &mut dyn Context) {
+        let thread = self.thread.read();
+        let Some(turn) = thread.ended else { return };
+        let at = ThreadAt::new(cx.model().on(), thread.id);
+        let sent = if thread.unseen() { cx.daemons().mark_seen(at, turn) } else { cx.daemons().mark_unread(at) };
+        if sent.is_err() {
+            cx.note("Could not reach the daemon.".to_owned());
+        }
+    }
+
     pub fn set_editing(&mut self, app: &App, editing: Option<ItemId>) {
         if self.editing != editing {
             self.editing = editing;
@@ -1045,8 +1096,23 @@ impl Feature for Conversation {
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find => self.on_page(model),
-            Command::Links => true,
+            Command::Links | Command::CopyReference => true,
+            Command::ToggleRead => {
+                let thread = self.thread.read();
+                let interrupted = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
+                self.reachable && !interrupted && (thread.unseen() || thread.allows(Action::MarkUnread))
+            }
+            Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             _ => false,
+        }
+    }
+
+    fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
+        match command {
+            Command::CopyReference if self.thread.read().current_pull_request().is_some() => "Copy pull request link",
+            Command::ToggleRead if self.thread.read().unseen() => "Mark thread read",
+            Command::ToggleRead => "Mark thread unread",
+            _ => entry_of(command).title,
         }
     }
 
@@ -1075,6 +1141,13 @@ impl Feature for Conversation {
                 }
             }
             Command::Review => self.start_review(app, cx),
+            Command::CopyReference => self.copy_reference(app, cx),
+            Command::ToggleRead => self.toggle_read(cx),
+            Command::PreviousTurn | Command::NextTurn => {
+                if let Some(by) = self.adjacent_turn(command) {
+                    self.scroll.scroll_by(0.0, by);
+                }
+            }
             Command::Steps => self.choose_steps(app),
             Command::Find => {
                 self.leave_review();
