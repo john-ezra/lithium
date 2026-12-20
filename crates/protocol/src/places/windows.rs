@@ -56,10 +56,17 @@ pub fn canonical(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Windows runs a program by its name with each extension in `PATHEXT`, as `claude.cmd`.
+/// Windows runs a program by its name with each extension in `PATHEXT`, as `claude.cmd`, or by a name that has one.
 pub fn check_program(folder: &Path, name: &OsStr) -> io::Result<Option<PathBuf>> {
     let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    for extension in extensions.split(';').filter(|extension| !extension.is_empty()) {
+    let extensions = extensions.split(';').filter(|extension| !extension.is_empty());
+    let own = Path::new(name).extension();
+    if own.is_some_and(|own| extensions.clone().any(|extension| own.eq_ignore_ascii_case(&extension[1..])))
+        && folder.join(name).is_file()
+    {
+        return Ok(Some(folder.join(name)));
+    }
+    for extension in extensions {
         let mut file = name.to_owned();
         file.push(extension);
         let path = folder.join(file);

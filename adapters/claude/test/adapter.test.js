@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { ASKING, INPUT, MODELS, TOOL } from "./stand-in-sdk.js";
 
-const adapter = new URL("../main.js", import.meta.url).pathname;
-const standIn = new URL("./use-stand-in.js", import.meta.url).pathname;
+const adapter = fileURLToPath(new URL("../main.js", import.meta.url));
+const standIn = new URL("./use-stand-in.js", import.meta.url).href;
 
 // Far longer than any test takes on a heavily loaded machine, so that only an adapter that has hung is given up on.
 const HANG = 30_000;

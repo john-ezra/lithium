@@ -316,7 +316,7 @@ impl Claude {
     pub fn installed() -> Self {
         let adapter = adapter().map_err(|error| error.kind());
         let node = move || {
-            let mut node = Command::new("node");
+            let mut node = Command::new(lithium_protocol::program_named("node", None));
             node.arg(adapter.clone()?);
             Ok(node)
         };

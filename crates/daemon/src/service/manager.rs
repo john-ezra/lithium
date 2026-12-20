@@ -281,9 +281,15 @@ impl Manager {
         match self {
             Self::Systemd => systemctl(what, &["--quiet", action, &unit(name)]),
             Self::Launchd => ran(what, Command::new("launchctl").args([action, &target(name)])),
+            // Only the logon trigger, so the task still runs when asked to, as it is to restart the daemon. The task itself
+            // is enabled again, as an older Lithium disabled it.
             Self::TaskScheduler => {
-                let action = if on { "/ENABLE" } else { "/DISABLE" };
-                ran(what, Command::new("schtasks").args(["/Change", "/TN", name, action]))
+                let script = format!(
+                    "$ErrorActionPreference = 'Stop'; $task = Get-ScheduledTask -TaskName '{}'; \
+                     $task.Settings.Enabled = $true; $task.Triggers[0].Enabled = ${on}; Set-ScheduledTask -InputObject $task | Out-Null",
+                    name.replace('\'', "''")
+                );
+                ran(what, Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]))
             }
         }
     }
