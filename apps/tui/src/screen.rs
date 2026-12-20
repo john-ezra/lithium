@@ -793,7 +793,7 @@ impl Screen {
         if let KeyResolution::Runs(command) = pressed
             && (runs_over_the_list(keys::entry_of(command)) || self.leaves_the_list(command))
         {
-            self.run(app, command);
+            self.run_key(app, key, command);
             return true;
         }
         let took = self.list_key(app, key);
@@ -1095,12 +1095,17 @@ impl Screen {
 
     fn command_key(&mut self, app: &App, key: &KeyEvent, commands: impl Fn(Command) -> bool) -> KeyResolution {
         let pressed = self.pressed(key, |command| commands(command).then(|| self.works(app, command)));
-        if let KeyResolution::Runs(command) = pressed
-            && (!matches!(command, Command::Quit | Command::Review) || key.kind == KeyEventKind::Press)
-        {
-            self.run(app, command);
+        if let KeyResolution::Runs(command) = pressed {
+            self.run_key(app, key, command);
         }
         pressed
+    }
+
+    fn run_key(&mut self, app: &App, key: &KeyEvent, command: Command) {
+        let once = matches!(command, Command::Quit | Command::Review | Command::CopyReference | Command::ToggleRead);
+        if !once || key.kind == KeyEventKind::Press {
+            self.run(app, command);
+        }
     }
 
     fn context(&self) -> keys::KeyContext {
