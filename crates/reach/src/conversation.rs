@@ -75,29 +75,28 @@ struct SessionReport {
 }
 
 fn run_session(
-    suffix: &str,
     daemon: &Path,
     interface: &Path,
-    stand_in: &Path,
     shell: &Path,
-    with_claude: bool,
+    stand_in: Option<&Path>,
 ) -> Result<SessionReport, String> {
+    let suffix = if stand_in.is_some() { "claude" } else { "test" };
     let scratch = Scratch::new(suffix).map_err(|error| format!("cannot make a directory to run in: {error}"))?;
     let places = places(&scratch, daemon, interface)?;
     let daemon_runs = DaemonRuns::new(&scratch, &places, shell)?;
-    let claude = Claude::installed(&daemon_runs, stand_in)?;
+    let claude = stand_in.map(|program| Claude::new(&daemon_runs, program)).transpose()?;
     let allowed = allowed(&places, &daemon_runs, claude.as_ref())?;
     let log_path = scratch.0.join("daemon.log");
     let runs = RefCell::new(Vec::new());
-    let conversation = if with_claude {
-        match &claude {
-            Some(claude) => converse_with_claude(&places, &daemon_runs, claude, &log_path, &runs),
-            None => {
-                return Ok(SessionReport { conversation: Ok(()), log: String::new(), runs: Vec::new(), allowed });
+    let conversation = match &claude {
+        Some(claude) => converse_with_claude(&places, &daemon_runs, claude, &log_path, &runs),
+        None => {
+            // A launch before opt-in must be seen without ever running the user's programs.
+            for name in ["node", "claude"] {
+                daemon_runs.put(&daemon_runs.silent, name)?;
             }
+            converse_with_the_test_agent(&places, &daemon_runs, &log_path, &runs)
         }
-    } else {
-        converse_with_the_test_agent(&places, &daemon_runs, &log_path, &runs).map(drop)
     };
     let conversation = conversation.and_then(|()| daemon_runs.require_idle(&runs.borrow(), &DISABLED));
     let log =
@@ -111,9 +110,9 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         Err(error) => return failed(error),
     };
     let (test_result, claude_result) = std::thread::scope(|scope| {
-        let test_handle = scope.spawn(|| run_session("test", daemon, interface, stand_in, shell, false));
+        let test_handle = scope.spawn(|| run_session(daemon, interface, shell, None));
         let claude_handle =
-            sdk_installed.then(|| scope.spawn(|| run_session("claude", daemon, interface, stand_in, shell, true)));
+            sdk_installed.then(|| scope.spawn(|| run_session(daemon, interface, shell, Some(stand_in))));
         let test_result = test_handle.join().expect("test conversation thread panicked");
         let claude_result = claude_handle.map(|h| h.join().expect("claude conversation thread panicked"));
         (test_result, claude_result)
@@ -260,13 +259,13 @@ fn opentui_library(interface: &Path) -> Result<PathBuf, String> {
 }
 
 /// Records each program's run as it ends or, if the conversation fails, once it has been ended, so that what each
-/// reached is judged either way. Its result is the thread's id.
+/// reached is judged either way.
 fn converse_with_the_test_agent(
     places: &Places,
     daemon_runs: &DaemonRuns,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = lithiumd::REPLY.split_whitespace().last().expect("the reply has words");
     let connects = || vec![Expected::Connect(places.socket.clone())];
@@ -359,8 +358,7 @@ fn converse_with_the_test_agent(
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
     second.finish(keeps())?;
-    daemon_runs.require_idle(&runs.borrow(), &["node", "claude"])?;
-    Ok(thread)
+    daemon_runs.require_idle(&runs.borrow(), &["node", "claude"])
 }
 
 fn converse_with_claude(
@@ -619,21 +617,15 @@ fn adapter_directory() -> PathBuf {
 }
 
 impl Claude {
-    /// Without the SDK the check still puts both programs on PATH to catch any launch before opt-in.
-    fn installed(runs: &DaemonRuns, stand_in: &Path) -> Result<Option<Self>, String> {
+    fn new(runs: &DaemonRuns, stand_in: &Path) -> Result<Self, String> {
         let directory = adapter_directory();
-        if pinned_sdk(&directory)?.is_none() {
-            runs.put(&runs.silent, "node")?;
-            runs.put(&runs.silent, "claude")?;
-            return Ok(None);
-        }
         let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
         let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "node", &here));
         let node = found.ok_or("the Agent SDK is installed, but no `node` is on PATH to run its adapter")?;
         let canonical =
             |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
         let (node, claude) = (runs.put(&node, "node")?, runs.put(&canonical(stand_in)?, "claude")?);
-        Ok(Some(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") }))
+        Ok(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") })
     }
 }
 

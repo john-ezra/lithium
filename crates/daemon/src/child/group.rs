@@ -441,35 +441,30 @@ impl GroupEndGuard {
         // Where nothing could be asked, nothing is waited for.
         let asked = groups.ask(entry, ends);
         let given = Instant::now() + groups.0.asked_to_end;
-        let mut already_emptied = false;
         while asked && groups.holds(entry) {
             if Groups::emptied(handle, ends) {
-                already_emptied = true;
-                break;
+                groups.ending_over(entry, true);
+                return;
             }
             if Instant::now() >= given {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let (emptied, others) = if already_emptied {
-            (true, Some(false))
-        } else {
-            let killing = Instant::now() + groups.0.killed_within;
-            loop {
-                if !groups.kill(entry) {
-                    return;
-                }
-                // A process forking as the signal comes can leave a child the signal missed.
-                let others = others_in(handle, ends);
-                if exited(handle.pid()) && others == Some(false) {
-                    break (true, others);
-                }
-                if Instant::now() >= killing {
-                    break (false, others);
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let killing = Instant::now() + groups.0.killed_within;
+        let (emptied, others) = loop {
+            if !groups.kill(entry) {
+                return;
             }
+            // A process forking as the signal comes can leave a child the signal missed.
+            let others = others_in(handle, ends);
+            if exited(handle.pid()) && others == Some(false) {
+                break (true, others);
+            }
+            if Instant::now() >= killing {
+                break (false, others);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         };
         // Still in the table as its ending is over, the group was its leader's own all the while it was looked at.
         if groups.ending_over(entry, emptied) && !emptied {

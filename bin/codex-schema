@@ -1,384 +1,92 @@
-#!/usr/bin/env node
-// Makes crates/daemon/src/codex/schema/schema.json again from the codex on PATH: the part of the schema that
-// `codex app-server generate-json-schema --experimental` prints which Lithium speaks, against which a test holds the
-// daemon's types for Codex's protocol. Lithium opts into Codex's experimental API, as T3 Code does, for the
-// collaboration mode that puts a turn in Plan, so the schema is printed with the experimental fields. Then run the
-// daemon's tests, and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs to the version this names.
-//
-// With --check it writes nothing, and its last line says how the daemon's types compare with what this codex prints:
-// it prints the schema they were checked against, or a different one they still match, and it exits 0; they no
-// longer match it, and it says how on stderr and exits 1; or it could not compare them, and it says why and exits 3.
-//
-// Codex runs with a CODEX_HOME of its own, thrown away after, so that nothing of the user's is read or written. When
-// LITHIUM_DAEMON_TEST_BIN points at an already-built `lithiumd` lib test executable (as bin/check sets), the check runs
-// that directly without invoking Cargo; otherwise Cargo runs offline so that it contacts no registry.
+#!/bin/sh
+# Makes crates/daemon/src/codex/schema/schema.json again from the codex on PATH: the part of the schema that
+# `codex app-server generate-json-schema --experimental` prints which Lithium speaks, against which a test holds the
+# daemon's types for Codex's protocol. Lithium opts into Codex's experimental API, as T3 Code does, for the
+# collaboration mode that puts a turn in Plan, so the schema is printed with the experimental fields. Then run the daemon's tests,
+# and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs to the version this names.
+#
+# With --check it writes nothing, and its last line says how the daemon's types compare with what this codex prints:
+# it prints the schema they were checked against, or a different one they still match, and it exits 0; they no
+# longer match it, and it says how on stderr and exits 1; or it could not compare them, and it says why and exits 3.
+#
+# Codex runs with a CODEX_HOME of its own, thrown away after, so that nothing of the user's is read or written, and
+# cargo runs offline, so that it contacts no registry.
+set -u
+cd "$(dirname "$0")/.."
 
-const { spawnSync } = require("node:child_process");
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
-const { tmpdir } = require("node:os");
-const { dirname, join, resolve } = require("node:path");
+check=no
+[ "${1:-}" = --check ] && check=yes
+schema=crates/daemon/src/codex/schema/schema.json
+target=${CARGO_TARGET_DIR:-target}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/home"
+CARGO_NET_OFFLINE=true
+export CARGO_NET_OFFLINE
 
-const SCHEMA_PATH = "crates/daemon/src/codex/schema/schema.json";
-const TEST_NAME = "codex::protocol::tests::every_message_lithium_speaks_is_held_to_codexs_schema";
-
-const UNIONS = [
-  [
-    "ClientRequest",
-    [
-      "initialize",
-      "account/read",
-      "config/read",
-      "account/rateLimits/read",
-      "model/list",
-      "thread/start",
-      "thread/resume",
-      "thread/fork",
-      "thread/revert",
-      "turn/start",
-      "turn/steer",
-      "turn/interrupt",
-      "thread/compact/start",
-      "thread/goal/get",
-      "thread/goal/set",
-      "thread/goal/clear",
-      "skills/list",
-    ],
-  ],
-  ["ClientNotification", ["initialized"]],
-  [
-    "ServerRequest",
-    [
-      "item/commandExecution/requestApproval",
-      "item/fileChange/requestApproval",
-      "item/permissions/requestApproval",
-      "mcpServer/elicitation/request",
-      "item/tool/requestUserInput",
-    ],
-  ],
-  [
-    "ServerNotification",
-    [
-      "turn/started",
-      "turn/completed",
-      "item/started",
-      "item/completed",
-      "item/agentMessage/delta",
-      "item/reasoning/summaryTextDelta",
-      "item/reasoning/summaryPartAdded",
-      "error",
-      "serverRequest/resolved",
-      "account/rateLimits/updated",
-      "thread/settings/updated",
-      "thread/goal/updated",
-      "thread/goal/cleared",
-      "thread/tokenUsage/updated",
-      "turn/plan/updated",
-    ],
-  ],
-];
-
-// Named by none of the unions.
-const ANSWERS = [
-  "InitializeResponse",
-  "v2/GetAccountResponse",
-  "v2/ConfigReadResponse",
-  "v2/GetAccountRateLimitsResponse",
-  "v2/ModelListResponse",
-  "v2/SkillsListResponse",
-  "v2/ThreadGoalGetResponse",
-  "v2/ThreadGoalSetResponse",
-  "v2/ThreadGoalClearResponse",
-  "v2/ThreadStartResponse",
-  "v2/ThreadResumeResponse",
-  "v2/ThreadForkResponse",
-  "v2/TurnStartResponse",
-  "CommandExecutionRequestApprovalResponse",
-  "FileChangeRequestApprovalResponse",
-  "PermissionsRequestApprovalResponse",
-  "McpServerElicitationRequestResponse",
-  "ToolRequestUserInputResponse",
-  "JSONRPCError",
-];
-
-process.chdir(resolve(dirname(__filename), ".."));
-
-const check = process.argv[2] === "--check";
-
-function say(message) {
-  console.log(`bin/codex-schema: ${message}`);
+say() {
+    echo "bin/codex-schema: $*"
+}
+cannot() {
+    if [ "$check" = yes ]; then
+        say "the daemon's types for Codex could not be compared with the installed codex: $*"
+    else
+        say "$schema could not be made from the installed codex: $*"
+    fi
+    exit 3
+}
+codex_alone() {
+    CODEX_HOME="$work/home" codex "$@"
 }
 
-let work = null;
+command -v codex > /dev/null || cannot "there is no codex on PATH"
+version=$(codex_alone --version 2> /dev/null) || cannot "codex --version failed"
+if ! codex_alone app-server generate-json-schema --experimental --out "$work/printed" > /dev/null 2> "$work/printing"; then
+    codex_alone app-server generate-json-schema --help > /dev/null 2>&1 ||
+        cannot "$version has no app-server schema generator, so it is older than any codex Lithium follows"
+    cannot "$version failed to print its app-server schema"
+fi
+[ -f "$work/printed/codex_app_server_protocol.schemas.json" ] || cannot "$version printed no app-server schema"
+# bin/check already built the example and the library tests with the workspace's test features.
+picker=${LITHIUM_CODEX_SCHEMA_BIN:-}
+if [ -z "$picker" ]; then
+    cargo build --offline --locked --quiet -p lithiumd --example codex-schema 2> "$work/building" ||
+        cannot "cargo could not build the tool that picks out the schema"
+    picker="$target/debug/examples/codex-schema"
+fi
+"$picker" "$work/printed" "$version" > "$work/schema.json" 2> "$work/picking"
+picked=$?
+if [ "$picked" -eq 1 ]; then
+    cat "$work/picking" >&2
+    [ "$check" = yes ] || exit 1
+    say "the daemon's types for Codex no longer match what $version prints; bin/codex-schema --check says how"
+    exit 1
+fi
+[ "$picked" -eq 0 ] || cannot "the tool that picks out the schema failed"
 
-function cleanup() {
-  if (work) {
-    rmSync(work, { recursive: true, force: true });
-    work = null;
-  }
-}
-
-function exitWith(code) {
-  cleanup();
-  process.exit(code);
-}
-
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    exitWith(signal === "SIGINT" ? 130 : 143);
-  });
-}
-
-function cannot(reason) {
-  if (check) {
-    say(`the daemon's types for Codex could not be compared with the installed codex: ${reason}`);
-  } else {
-    say(`${SCHEMA_PATH} could not be made from the installed codex: ${reason}`);
-  }
-  exitWith(3);
-}
-
-function findDefinition(bundle, name) {
-  const defs = bundle && bundle.definitions;
-  if (!defs || typeof defs !== "object") return undefined;
-  if (name.includes("/")) {
-    const idx = name.indexOf("/");
-    const group = defs[name.slice(0, idx)];
-    return group && typeof group === "object" ? group[name.slice(idx + 1)] : undefined;
-  }
-  return defs[name];
-}
-
-function getKept(kept, name) {
-  if (name.includes("/")) {
-    const idx = name.indexOf("/");
-    const group = kept[name.slice(0, idx)];
-    return group ? group[name.slice(idx + 1)] : undefined;
-  }
-  return kept[name];
-}
-
-function putKept(kept, name, definition) {
-  if (name.includes("/")) {
-    const idx = name.indexOf("/");
-    const groupName = name.slice(0, idx);
-    const leaf = name.slice(idx + 1);
-    if (!kept[groupName]) kept[groupName] = {};
-    kept[groupName][leaf] = definition;
-  } else {
-    kept[name] = definition;
-  }
-}
-
-function collectRefs(schema) {
-  const found = [];
-  const stack = [schema];
-  while (stack.length) {
-    const value = stack.pop();
-    if (!value || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      for (const item of value) stack.push(item);
-      continue;
-    }
-    if (typeof value.$ref === "string") {
-      if (!value.$ref.startsWith("#/definitions/")) {
-        throw new Error(`unexpected $ref: ${value.$ref}`);
-      }
-      found.push(value.$ref.slice("#/definitions/".length));
-    }
-    for (const child of Object.values(value)) stack.push(child);
-  }
-  return found;
-}
-
-// Match Rust BTreeMap / serde_json UTF-8 byte order so output stays deterministic across platforms.
-function compareCodePoints(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function sortKeys(value) {
-  if (typeof JSON.isRawJSON === "function" && JSON.isRawJSON(value)) return value;
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const key of Object.keys(value).sort(compareCodePoints)) {
-      out[key] = sortKeys(value[key]);
-    }
-    return out;
-  }
-  return value;
-}
-
-function parsePreservingNumbers(text) {
-  if (typeof JSON.rawJSON === "function") {
-    return JSON.parse(text, (_key, value, context) =>
-      typeof value === "number" && context && typeof context.source === "string"
-        ? JSON.rawJSON(context.source)
-        : value,
-    );
-  }
-  return JSON.parse(text);
-}
-
-function pickSchema(bundlePath, version) {
-  let bundle;
-  try {
-    bundle = parsePreservingNumbers(readFileSync(bundlePath, "utf8"));
-  } catch (error) {
-    return { status: 2, error: `codex-schema: cannot read ${bundlePath}: ${error.message}` };
-  }
-
-  const kept = {};
-  const wanted = [...ANSWERS];
-  for (const [union, methods] of UNIONS) {
-    const rawDef = findDefinition(bundle, union);
-    if (!rawDef) {
-      return { status: 1, error: `codex-schema: this Codex's schema has no definition ${union}` };
-    }
-    if (!Array.isArray(rawDef.oneOf)) {
-      return { status: 2, error: `codex-schema: definition ${union} has no oneOf array` };
-    }
-    const methodSet = new Set(methods);
-    const branches = rawDef.oneOf.filter(branch => {
-      const m = branch?.properties?.method?.enum?.[0];
-      return typeof m === "string" && methodSet.has(m);
-    });
-    const definition = { ...rawDef, oneOf: branches };
-    const found = new Set(branches.map(branch => branch.properties.method.enum[0]));
-    for (const method of methods) {
-      if (!found.has(method)) {
-        return { status: 1, error: `codex-schema: this Codex has no method ${method} in ${union}` };
-      }
-    }
-    try {
-      wanted.push(...collectRefs(definition));
-    } catch (error) {
-      return { status: 2, error: `codex-schema: ${error.message}` };
-    }
-    putKept(kept, union, definition);
-  }
-
-  while (wanted.length) {
-    const name = wanted.pop();
-    if (getKept(kept, name) !== undefined) continue;
-    const rawDef = findDefinition(bundle, name);
-    if (rawDef === undefined) {
-      return { status: 1, error: `codex-schema: this Codex's schema has no definition ${name}` };
-    }
-    try {
-      wanted.push(...collectRefs(rawDef));
-    } catch (error) {
-      return { status: 2, error: `codex-schema: ${error.message}` };
-    }
-    putKept(kept, name, rawDef);
-  }
-
-  const subset = sortKeys({ codex: version, definitions: kept });
-  return { status: 0, text: `${JSON.stringify(subset, null, 2)}\n` };
-}
-
-work = mkdtempSync(join(tmpdir(), "codex-schema-"));
-try {
-  const home = join(work, "home");
-  const printed = join(work, "printed");
-  mkdirSync(home);
-
-  const codexEnv = { ...process.env, CODEX_HOME: home };
-  const ver = spawnSync("codex", ["--version"], { env: codexEnv, encoding: "utf8" });
-  if (ver.error) {
-    if (ver.error.code === "ENOENT") cannot("there is no codex on PATH");
-    cannot("codex --version failed");
-  }
-  if (ver.status !== 0) cannot("codex --version failed");
-  const version = ver.stdout.trim();
-
-  const gen = spawnSync("codex", ["app-server", "generate-json-schema", "--experimental", "--out", printed], {
-    env: codexEnv,
-    encoding: "utf8",
-  });
-  if (gen.error || gen.status !== 0) {
-    const help = spawnSync("codex", ["app-server", "generate-json-schema", "--help"], {
-      env: codexEnv,
-      stdio: "ignore",
-    });
-    if (help.error || help.status !== 0) {
-      cannot(`${version} has no app-server schema generator, so it is older than any codex Lithium follows`);
-    }
-    cannot(`${version} failed to print its app-server schema`);
-  }
-
-  const bundlePath = join(printed, "codex_app_server_protocol.schemas.json");
-  if (!existsSync(bundlePath)) {
-    cannot(`${version} printed no app-server schema`);
-  }
-  const picked = pickSchema(bundlePath, version);
-  if (picked.status === 1) {
-    console.error(picked.error);
-    if (!check) exitWith(1);
-    say(`the daemon's types for Codex no longer match what ${version} prints; bin/codex-schema --check says how`);
-    exitWith(1);
-  }
-  if (picked.status !== 0) {
-    cannot("the tool that picks out the schema failed");
-  }
-
-  const generatedPath = join(work, "schema.json");
-  writeFileSync(generatedPath, picked.text);
-
-  if (!check) {
-    writeFileSync(SCHEMA_PATH, picked.text);
-    say(`wrote ${SCHEMA_PATH} from ${version}`);
-    exitWith(0);
-  }
-
-  let existing = "";
-  try {
-    existing = readFileSync(SCHEMA_PATH, "utf8");
-  } catch {
-    // Missing schema file falls through to running the schema test.
-  }
-  if (existing === picked.text) {
-    say(`${version} prints the schema the daemon's types for Codex were checked against`);
-    exitWith(0);
-  }
-
-  const testEnv = { ...process.env, CARGO_NET_OFFLINE: "true", LITHIUM_CODEX_SCHEMA: generatedPath };
-  let testRun;
-  if (process.env.LITHIUM_DAEMON_TEST_BIN) {
-    testRun = spawnSync(process.env.LITHIUM_DAEMON_TEST_BIN, ["--exact", TEST_NAME], {
-      env: testEnv,
-      encoding: "utf8",
-    });
-  } else {
-    const build = spawnSync("cargo", ["test", "--offline", "--locked", "--quiet", "-p", "lithiumd", "--lib", "--no-run"], {
-      env: testEnv,
-      encoding: "utf8",
-    });
-    if (build.error || build.status !== 0) cannot("cargo could not build the daemon's tests");
-    testRun = spawnSync("cargo", ["test", "--offline", "--locked", "--quiet", "-p", "lithiumd", "--lib", TEST_NAME], {
-      env: testEnv,
-      encoding: "utf8",
-    });
-  }
-
-  if (testRun.status === 0) {
-    say(
-      `${version} prints a different schema for the messages Lithium speaks, which the daemon's types still match; run bin/codex-schema to record it`,
-    );
-    exitWith(0);
-  }
-
-  const combined = `${testRun.stdout || ""}\n${testRun.stderr || ""}`;
-  if (!combined.includes("the types no longer match Codex's schema")) {
-    cannot("the comparison failed before it could say whether they match");
-  }
-  const lines = combined.split("\n");
-  const start = lines.findIndex(line => line.includes("the types no longer match"));
-  for (let i = start; i < lines.length; i++) {
-    console.error(lines[i]);
-    if (lines[i] === "") break;
-  }
-  say(`the daemon's types for Codex no longer match what ${version} prints; bin/codex-schema --check says how`);
-  exitWith(1);
-} finally {
-  cleanup();
-}
+if [ "$check" = no ]; then
+    cp "$work/schema.json" "$schema"
+    say "wrote $schema from $version"
+    exit 0
+fi
+if cmp -s "$work/schema.json" "$schema"; then
+    say "$version prints the schema the daemon's types for Codex were checked against"
+    exit 0
+fi
+test_name=codex::protocol::tests::every_message_lithium_speaks_is_held_to_codexs_schema
+if [ -n "${LITHIUM_DAEMON_TEST_BIN:-}" ]; then
+    set -- "$LITHIUM_DAEMON_TEST_BIN" --exact "$test_name"
+else
+    set -- cargo test --offline --locked --quiet -p lithiumd --lib -- --exact "$test_name"
+fi
+if LITHIUM_CODEX_SCHEMA="$work/schema.json" "$@" > "$work/test" 2>&1; then
+    grep -q '1 passed;' "$work/test" || cannot "the schema test did not run"
+    say "$version prints a different schema for the messages Lithium speaks, which the daemon's types still match;" \
+        "run bin/codex-schema to record it"
+    exit 0
+fi
+grep -q "the types no longer match Codex's schema" "$work/test" ||
+    cannot "the comparison failed before it could say whether they match"
+sed -n '/the types no longer match/,/^$/p' "$work/test" >&2
+say "the daemon's types for Codex no longer match what $version prints; bin/codex-schema --check says how"
+exit 1

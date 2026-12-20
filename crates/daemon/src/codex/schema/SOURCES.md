@@ -10,7 +10,7 @@
 
 ## How it was made
 
-`bin/codex-schema` makes it. It runs `codex app-server generate-json-schema --experimental --out <folder>`, which includes the fields of the protocol Codex marks experimental, since Lithium opts into them, with a `CODEX_HOME` of its own that is thrown away after, and then filters the bundle that command writes, `codex_app_server_protocol.schemas.json`. That tool keeps, as Codex printed them:
+`bin/codex-schema` makes it. It runs `codex app-server generate-json-schema --experimental --out <folder>`, which includes the fields of the protocol Codex marks experimental, since Lithium opts into them, with a `CODEX_HOME` of its own that is thrown away after, and then `crates/daemon/examples/codex-schema.rs` on the bundle that command writes, `codex_app_server_protocol.schemas.json`. That tool keeps, as Codex printed them:
 
 - the four unions of messages, `ClientRequest`, `ClientNotification`, `ServerRequest`, and `ServerNotification`, each with only the branches for the methods Lithium speaks;
 - the answers Lithium reads or writes, which the tool names;

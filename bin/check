@@ -1,309 +1,147 @@
 #!/usr/bin/env node
-// Checks the repository. Builds the workspace once so every test binary, the programs watched by lithium-reach, and
-// the dependency notices share one compiled artifact set, then runs formatting, Clippy, tests, notices, reach, the
-// Claude adapter's Node tests, and the Codex schema check in parallel. The comparison with Codex's schema never fails
-// the check, since the same commit must check the same whichever codex is installed.
-
+// Compile once for the tests and reach, then check the shipping programs without dev-dependency features.
 const { spawn, spawnSync } = require("node:child_process");
-const { closeSync, createWriteStream, mkdirSync, openSync } = require("node:fs");
-const os = require("node:os");
-const { dirname, join, resolve } = require("node:path");
+const { availableParallelism } = require("node:os");
+const { basename, dirname, join } = require("node:path");
 
-const root = resolve(dirname(__filename), "..");
-process.chdir(root);
-
-const target = process.env.CARGO_TARGET_DIR || "target";
-const artifactsPath = join(target, "check-artifacts.jsonl");
+process.chdir(join(__dirname, ".."));
 
 const active = new Set();
-
-function terminateChildren(signal) {
-  for (const child of active) {
-    try {
-      child.kill(signal);
-    } catch {
-      // Child already exited.
-    }
-  }
-}
-
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
-    terminateChildren(signal);
-    process.exit(signal === "SIGINT" ? 130 : 143);
+    process.exitCode = signal === "SIGINT" ? 130 : 143;
+    for (const child of active) child.kill(signal);
   });
 }
 
-function runSyncOrFail(command, args) {
-  const result = spawnSync(command, args, { stdio: "inherit" });
-  if (result.error) {
-    console.error(`bin/check: failed to run ${command}: ${result.error.message}`);
-    process.exit(1);
-  }
-  if (result.status !== 0) {
-    process.exit(result.status ?? 1);
-  }
-}
-
-function buildOnce() {
-  mkdirSync(target, { recursive: true });
-  return new Promise((resolveBuild, rejectBuild) => {
-    const out = createWriteStream(artifactsPath);
-    let outError = null;
-    out.on("error", (err) => {
-      outError = err;
-    });
-    const child = spawn(
-      "cargo",
-      [
-        "test",
-        "--workspace",
-        "--locked",
-        "--no-run",
-        "--lib",
-        "--bins",
-        "--tests",
-        "--message-format=json-render-diagnostics",
-      ],
-      { stdio: ["ignore", "pipe", "inherit"] },
-    );
-    active.add(child);
-    let raw = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      raw += chunk;
-      out.write(chunk);
-    });
-    child.on("error", (err) => {
-      active.delete(child);
-      out.end();
-      rejectBuild(err);
-    });
-    child.on("close", (code, signal) => {
-      active.delete(child);
-      out.end(() => {
-        if (outError) {
-          rejectBuild(outError);
-        } else if (signal) {
-          process.exit(1);
-        } else if (code !== 0) {
-          process.exit(code ?? 1);
-        } else {
-          resolveBuild(raw);
-        }
-      });
-    });
+// Keep each job's diagnostics together even when several fail at once. Let Node drain the output on exit.
+async function run(label, command, args, options = {}) {
+  const { env, cwd, input, build, advisory, allowed = [0] } = options;
+  if (process.exitCode === 130 || process.exitCode === 143) return null;
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    stdio: [input ? "pipe" : "ignore", input ? "ignore" : "pipe", build ? "inherit" : "pipe"],
   });
+  active.add(child);
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+  child.stderr?.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  let inputError;
+  const result = await new Promise(resolve => {
+    child.on("error", error => { stderr += error.message; });
+    child.on("close", (code, signal) => resolve({ code, signal }));
+    if (input) {
+      child.stdin.on("error", error => { inputError = error; });
+      child.stdin.end(input);
+    }
+  });
+  active.delete(child);
+  if (advisory || (!inputError && allowed.includes(result.code))) return { code: result.code, stdout };
+
+  console.error(`\n=== ${label} failed (${result.signal || "exit " + result.code}) ===`);
+  if (!build && stdout.trim()) console.error(stdout.trimEnd());
+  if (stderr.trim()) console.error(stderr.trimEnd());
+  if (inputError) console.error(inputError.message);
+  process.exitCode ||= 1;
+  return null;
 }
 
-function parseArtifacts(raw) {
-  const testBins = [];
-  const seenTests = new Set();
-  const binaries = new Map();
-  let daemonLibTest = null;
-
-  for (const line of raw.split("\n")) {
-    if (!line.startsWith("{")) continue;
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (msg.reason !== "compiler-artifact" || !msg.executable) continue;
-    const name = msg.target?.name || "test";
-    const kinds = msg.target?.kind || [];
-    if (msg.profile?.test) {
-      if (!seenTests.has(msg.executable)) {
-        seenTests.add(msg.executable);
-        testBins.push({ path: msg.executable, label: `${name} (${kinds.join(",")})` });
-      }
-      if (name === "lithiumd" && kinds.includes("lib")) {
-        daemonLibTest = msg.executable;
-      }
-    } else if (kinds.includes("bin")) {
-      binaries.set(name, msg.executable);
+function artifacts(raw) {
+  const programs = new Map();
+  const tests = new Map();
+  let daemonTests;
+  for (const line of raw.trimEnd().split("\n")) {
+    const { reason, executable, manifest_path, target, profile } = JSON.parse(line);
+    if (reason !== "compiler-artifact" || !executable) continue;
+    if (profile.test) {
+      const cwd = dirname(manifest_path);
+      tests.set(executable, { cwd, label: `${basename(cwd)} ${target.kind} ${target.name}` });
+      if (target.name === "lithiumd" && target.kind.includes("lib")) daemonTests = executable;
+    } else {
+      programs.set(target.name, executable);
     }
   }
-
-  return { testBins, binaries, daemonLibTest };
+  if (!daemonTests) throw new Error("Cargo did not build the daemon tests");
+  function program(name) {
+    if (!programs.has(name)) throw new Error(`Cargo did not build ${name}`);
+    return programs.get(name);
+  }
+  return { tests, daemonTests, program };
 }
 
-function runJob(label, command, args, options = {}) {
-  const { env = process.env, stdinFile = null, ignoreStdout = false, allowedCodes = [0], neverFail = false } = options;
-  return new Promise((resolveJob) => {
-    let stdinFd = null;
-    if (stdinFile !== null) {
-      stdinFd = openSync(stdinFile, "r");
-    }
-    const child = spawn(command, args, {
-      env,
-      stdio: [stdinFd !== null ? stdinFd : "ignore", ignoreStdout ? "ignore" : "pipe", "pipe"],
-    });
-    if (stdinFd !== null) {
-      closeSync(stdinFd);
-    }
-    active.add(child);
-    let stdout = "";
-    let stderr = "";
-    if (!ignoreStdout && child.stdout) {
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk) => {
-        stdout += chunk;
-      });
-    }
-    if (child.stderr) {
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk;
-      });
-    }
-    child.on("error", (err) => {
-      active.delete(child);
-      resolveJob({ label, ok: neverFail, code: 1, stdout, stderr: `${stderr}\n${err.message}`.trim() });
-    });
-    child.on("close", (code, signal) => {
-      active.delete(child);
-      const exitCode = code ?? 1;
-      const ok = neverFail || (!signal && allowedCodes.includes(exitCode));
-      resolveJob({ label, ok, code: exitCode, signal, stdout, stderr });
-    });
-  });
-}
-
-function listTests(bin) {
-  const listed = spawnSync(bin, ["--list", "--format=terse"], { encoding: "utf8" });
-  if (listed.error || listed.status !== 0) return null;
-  return listed.stdout
-    .split("\n")
-    .filter((line) => line.endsWith(": test"))
-    .map((line) => line.slice(0, -": test".length));
-}
-
-function expandTestJobs(testBins, testEnv) {
-  const cpus = Math.max(1, os.availableParallelism());
-  // Sharding large test binaries across multiple processes avoids single-process fork/SIGCHLD contention and lets
-  // alphabetically-late tests start immediately, while keeping low-core runners from oversubscribing.
-  const shardCount = cpus >= 16 ? 6 : cpus >= 8 ? 4 : 2;
-  const threadsPerShard = String(Math.max(2, Math.min(6, Math.ceil(cpus / shardCount))));
+async function rustTests(tests) {
+  const env = { ...process.env, TOKIO_WORKER_THREADS: process.env.TOKIO_WORKER_THREADS || "2" };
+  const cpus = availableParallelism();
+  const shards = cpus >= 16 ? 6 : cpus >= 8 ? 4 : 2;
+  const threads = Math.max(2, Math.min(6, Math.ceil(cpus / shards)));
   const jobs = [];
   const small = [];
-
-  for (const bin of testBins) {
-    const tests = listTests(bin.path);
-    if (tests && tests.length > 80) {
-      const buckets = Array.from({ length: shardCount }, () => []);
-      tests.forEach((name, index) => buckets[index % shardCount].push(name));
-      buckets.forEach((bucket, index) => {
-        if (bucket.length === 0) return;
-        jobs.push(
-          runJob(
-            `test ${bin.label} [${index + 1}/${shardCount}]`,
-            bin.path,
-            ["--exact", "--quiet", `--test-threads=${threadsPerShard}`, ...bucket],
-            { env: testEnv },
-          ).then((result) => [result]),
-        );
-      });
-    } else {
-      small.push(bin);
+  for (const [bin, { cwd, label }] of tests) {
+    // Large suites contend on fork and SIGCHLD in a single process. Only split a complete libtest listing.
+    const listed = spawnSync(bin, ["--list", "--format=terse"], { cwd, env, encoding: "utf8" });
+    const names = listed.stdout?.trimEnd().split("\n") || [];
+    if (listed.status !== 0 || names.length <= 80 || !names.every(line => line.endsWith(": test"))) {
+      small.push({ bin, cwd, label });
+      continue;
     }
+    const buckets = Array.from({ length: shards }, () => []);
+    names.forEach((line, i) => buckets[i % shards].push(line.slice(0, -": test".length)));
+    buckets.forEach((bucket, i) => {
+      jobs.push(run(`${label} [${i + 1}/${shards}]`, bin, ["--quiet", "--exact", `--test-threads=${threads}`, ...bucket], { cwd, env }));
+    });
   }
-  if (small.length > 0) {
-    // Run small test binaries sequentially in one worker so low-core runners do not spawn a burst of tiny processes.
-    jobs.push(
-      (async () => {
-        const results = [];
-        for (const bin of small) {
-          results.push(await runJob(`test ${bin.label}`, bin.path, ["--quiet"], { env: testEnv }));
-        }
-        return results;
-      })(),
-    );
-  }
-  return jobs;
+  for (const { bin, cwd, label } of small) await run(label, bin, ["--quiet"], { cwd, env });
+  await Promise.all(jobs);
+}
+
+async function checkPrograms() {
+  // A test build can use APIs (such as Tokio's test clock) that are missing when bin/package builds the programs.
+  const checked = await run("cargo check", "cargo", [
+    "check", "--locked", "--bin", "lithiumd", "--bin", "lithium", "--message-format=json-render-diagnostics",
+  ], { build: true });
+  if (checked) await run("crate-notices", "bin/crate-notices", [], { input: checked.stdout });
 }
 
 async function main() {
-  runSyncOrFail(join(root, "bin", "fetch-opentui"), []);
-
-  const rawArtifacts = await buildOnce();
-  const { testBins, binaries, daemonLibTest } = parseArtifacts(rawArtifacts);
-  const binOf = (name) => binaries.get(name) || join(target, "debug", name);
-
-  const testEnv = {
-    ...process.env,
-    TOKIO_WORKER_THREADS: process.env.TOKIO_WORKER_THREADS || "2",
-  };
-  const codexEnv = daemonLibTest
-    ? { ...process.env, LITHIUM_DAEMON_TEST_BIN: daemonLibTest }
-    : process.env;
-
-  const codexJob = runJob(
-    "codex-schema",
-    process.execPath,
-    [join(root, "bin", "codex-schema"), "--check"],
-    { env: codexEnv, neverFail: true },
-  );
-  const reachJob = runJob(
-    "lithium-reach",
-    binOf("lithium-reach"),
-    [binOf("lithiumd"), binOf("lithium"), binOf("reach-claude"), binOf("reach-shell")],
-    { allowedCodes: [0, 2, 3] },
-  );
-
-  const jobs = [
-    runJob("cargo fmt", "cargo", ["fmt", "--all", "--check"]).then((r) => [r]),
-    runJob("cargo clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--locked", "--", "--deny", "warnings"]).then(
-      (r) => [r],
-    ),
-    runJob("crate-notices", process.execPath, [join(root, "bin", "crate-notices")], {
-      stdinFile: artifactsPath,
-      ignoreStdout: true,
-    }).then((r) => [r]),
-    runJob("claude adapter tests", process.execPath, ["--test", "adapters/claude/test/"]).then((r) => [r]),
-    codexJob.then((r) => [r]),
-    reachJob.then((r) => [r]),
-    ...expandTestJobs(testBins, testEnv),
-  ];
-
-  const results = (await Promise.all(jobs)).flat();
-  const failures = results.filter((result) => !result.ok);
-  if (failures.length > 0) {
-    for (const failure of failures) {
-      const detail = failure.signal ? `signal ${failure.signal}` : `exit ${failure.code}`;
-      console.error(`\n=== ${failure.label} failed (${detail}) ===`);
-      if (failure.stdout.trim()) process.stderr.write(`${failure.stdout.trimEnd()}\n`);
-      if (failure.stderr.trim()) process.stderr.write(`${failure.stderr.trimEnd()}\n`);
-    }
-    process.exit(1);
-  }
-
-  const codexResult = await codexJob;
-  const codexLines = codexResult.stdout.split("\n").filter((line) => line.length > 0);
-  const codexSchema =
-    codexLines[codexLines.length - 1] ||
-    "bin/check: the comparison with the installed codex ended without a word";
-  console.log(codexSchema);
-
-  const reachResult = await reachJob;
-  if (reachResult.code === 2) {
+  if (!await run("fetch-opentui", "bin/fetch-opentui", [])) return;
+  const built = await run("cargo test", "cargo", [
+    "test", "--workspace", "--locked", "--no-run", "--message-format=json-render-diagnostics",
+  ], { build: true });
+  if (!built) return;
+  const { tests, daemonTests, program } = artifacts(built.stdout);
+  const [reach, schema] = await Promise.all([
+    run("lithium-reach", program("lithium-reach"), ["lithiumd", "lithium", "reach-claude", "reach-shell"].map(program),
+      { allowed: [0, 2, 3] }),
+    // The same commit must check the same whichever codex is installed.
+    run("codex-schema", "bin/codex-schema", ["--check"], {
+      advisory: true,
+      env: { ...process.env, LITHIUM_CODEX_SCHEMA_BIN: program("codex-schema"), LITHIUM_DAEMON_TEST_BIN: daemonTests },
+    }),
+    run("cargo fmt", "cargo", ["fmt", "--all", "--check"]),
+    run("cargo clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--locked", "--", "--deny", "warnings"]),
+    run("doctests", "cargo", ["test", "--workspace", "--locked", "--doc"]),
+    checkPrograms(),
+    run("Claude adapter", process.execPath, ["--test", "adapters/claude/test/"]),
+    rustTests(tests),
+  ]);
+  if (process.exitCode) return;
+  console.log(schema.stdout.trimEnd().split("\n").at(-1) ||
+    "bin/check: the comparison with the installed codex ended without a word");
+  if (reach.code === 2) {
     console.log("bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it");
-  } else if (reachResult.code === 3) {
+  } else if (reach.code === 3) {
     console.log(
       "bin/check: passed, and everything the daemon and the interface reached was observed and allowed, but what " +
-        "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed: " +
-        "(cd adapters/claude && npm ci)",
+      "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed: (cd adapters/claude && npm ci)",
     );
   } else {
-    console.log(
-      "bin/check: passed, and everything the programs reached was observed and allowed, the Claude adapter's included",
-    );
+    console.log("bin/check: passed, and everything the programs reached was observed and allowed, the Claude adapter's included");
   }
 }
 
-main().catch((err) => {
-  console.error(`bin/check: ${err.message}`);
-  terminateChildren("SIGTERM");
-  process.exit(1);
+main().catch(error => {
+  console.error(`bin/check: ${error.message}`);
+  process.exitCode = 1;
 });
