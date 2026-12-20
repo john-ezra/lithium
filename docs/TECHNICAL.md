@@ -522,7 +522,7 @@ Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by
 
 Ctrl+F searches the conversation with the keyboard, including a side chat or a subagent. Enter moves to the next match, Shift+Enter to the previous one and Esc closes Find. Each open conversation keeps its own search.
 
-In a side chat, Alt+M, Alt+Y and the typed commands `/model`, `/effort` and `/permissions` set up the next message in that chat. The header names the provider. If a different provider is still working, the header names both.
+In a side chat, Alt+M, Alt+Y and the typed commands `/model`, `/effort` and `/permissions` set up the next message in that chat. The header names the provider. If a different provider is still working, the header names both. Alt+S settles the side chat, and its header then says so. Press it again to un-settle it, or send it a message.
 
 Alt+Q edits the most recent waiting message. Press it again to reach earlier messages until you change the text. Enter saves, Esc cancels, Ctrl+X removes the message and Alt+Shift+Enter sends it into the running turn. If a message starts running as you edit it, the changed words go above your draft. Check the queue before resending an edit that a dropped connection left unconfirmed.
 
@@ -605,7 +605,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
 | Preview or remove an attached image | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page, an agent's or side chat's pane, a file, and the list |
-| Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
+| Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page and side chats |
 | Previous or next thread in the list, across projects | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
 | Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
 | Go back | `navigation.back` | Alt+- | The page, the list and panes except terminals |

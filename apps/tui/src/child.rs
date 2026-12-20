@@ -316,6 +316,9 @@ impl CompanionPane for ChildPane {
         let status = match (model.down(self.id.machine), thread.as_deref()) {
             (Some(down), _) => down.to_owned(),
             (None, Some(_)) if !model.follows(self.id) => "refreshing".to_owned(),
+            // As T3 Code's status line says of a settled thread, over how it stands, since a thread beside the page has
+            // no row on the Settled shelf to show it.
+            (None, Some(thread)) if thread.place.settled.is_some() => "settled".to_owned(),
             (None, Some(thread)) if thread.state() == ThreadState::Waiting => {
                 thread.wait_reason().map(|reason| one_line(app, &reason)).unwrap_or_else(|| "waiting".to_owned())
             }

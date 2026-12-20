@@ -22,7 +22,7 @@ use crate::window::Window;
 pub(crate) use display::running_badge;
 pub use display::{SPIN_EVERY, ThreadStanding, branch_shown, standing_word, watch_holds_for};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Action, OrganizeAction, Thread, ThreadId, ThreadState, ThreadSummary};
+use lithium_client::data::{Action, OrganizeAction, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary};
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
@@ -582,7 +582,7 @@ impl List {
             Command::Rename => shown && (thread.is_some() || project),
             Command::Retitle => shown && thread.is_some(),
             Command::Pin => shown && allows(Action::Pin),
-            Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(thread))),
+            Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
             Command::Archive => shown && allows(Action::Archive),
             Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
             Command::Unread => shown && allows(Action::MarkUnread),
@@ -767,9 +767,14 @@ fn capitalized(word: &str) -> String {
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
-/// What settling or un-settling it, as the one command does, asks of its daemon to allow.
-fn settling(thread: &ThreadSummary) -> Action {
-    if thread.place.settled.is_some() { Action::Unsettle } else { Action::Settle }
+/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon to allow.
+pub(crate) fn settling(place: &ThreadPlace) -> Action {
+    if place.settled.is_some() { Action::Unsettle } else { Action::Settle }
+}
+
+/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon.
+pub(crate) fn settle_change(place: &ThreadPlace) -> OrganizeAction {
+    if place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
 }
 
 pub(crate) fn runs(state: ThreadState) -> bool {
@@ -791,7 +796,9 @@ impl List {
         true
     }
 
-    fn organize_one(&mut self, thread: ThreadAt, change: OrganizeAction, cx: &mut dyn Context) {
+    /// Of a row, or of a thread that has none, as a side chat settled from its pane has not, for the page or a pane to
+    /// hear of the answer as the list's own do.
+    pub(crate) fn organize_one(&mut self, thread: ThreadAt, change: OrganizeAction, cx: &mut dyn Context) {
         if !self.organize(thread, change.clone(), cx) {
             let (_, done) = organizing(&change);
             self.tell_of(thread, format!("Not {done}, as the daemon could not be reached."), cx);
@@ -818,7 +825,7 @@ impl List {
         let change = match command {
             Command::Pin if thread.place.pinned.is_some() => OrganizeAction::Unpin,
             Command::Pin => OrganizeAction::Pin,
-            Command::Settle => settle_change(thread),
+            Command::Settle => settle_change(&thread.place),
             Command::Archive => OrganizeAction::Archive,
             Command::Unarchive => OrganizeAction::Unarchive,
             Command::Rename => {
@@ -869,7 +876,7 @@ impl List {
         }
     }
 
-    /// Said where the user is, since a thread is settled from its page as well as from the list.
+    /// Said where the user is, since a thread is settled from its page or its side chat's pane as well as from the list.
     fn tell_of(&mut self, thread: ThreadAt, said: String, cx: &mut dyn Context) {
         if cx.model().has_keys() {
             self.tell(said);
@@ -879,46 +886,25 @@ impl List {
     }
 }
 
-/// Its commands act on the row chosen, so only while it has the keys, but for settling the thread the page shows and
-/// starting one without a project.
+/// Its commands act on the row chosen, so only while it has the keys, but for starting a thread without a project.
 impl Feature for List {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
-            Command::SettleCurrent => {
-                let list = self.copy.read();
-                let shown = model.shown().and_then(|id| list.threads.get(&id));
-                shown.is_some_and(|thread| thread.allows(settling(thread)))
-            }
             Command::NewWithoutProject => model.starts_alone().is_some(),
             command => model.has_keys() && self.offers(app, command),
         }
     }
 
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        match command {
-            Command::SettleCurrent => self.available(app, command, model).then(|| entry_of(command).hint),
-            command => model.has_keys().then(|| self.word(app, command, model)).flatten(),
-        }
+        model.has_keys().then(|| self.word(app, command, model)).flatten()
     }
 
-    fn title(&self, app: &App, command: Command, model: &Model) -> &'static str {
-        let list = self.copy.read();
-        let shown = model.shown().and_then(|id| list.threads.get(&id));
-        match command {
-            Command::SettleCurrent if shown.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
-            command => List::title(self, app, command),
-        }
+    fn title(&self, app: &App, command: Command, _: &Model) -> &'static str {
+        List::title(self, app, command)
     }
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         match (command, self.chosen(app)) {
-            (Command::SettleCurrent, _) => {
-                let list = self.copy.read();
-                let shown = cx.model().shown().and_then(|id| Some((id, settle_change(list.threads.get(&id)?))));
-                if let Some((id, change)) = shown {
-                    self.organize_one(id, change, cx);
-                }
-            }
             (Command::NewWithoutProject, _) => {
                 let Some(machine) = cx.model().starts_alone() else { return };
                 if let Ok(ticket) = cx.daemons().open_scratch_project(machine) {
@@ -1026,9 +1012,4 @@ impl Feature for List {
         self.wake_pending_delete(app, cx);
         true
     }
-}
-
-/// What settling or un-settling it, as the one command does, asks of its daemon.
-fn settle_change(thread: &ThreadSummary) -> OrganizeAction {
-    if thread.place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
 }

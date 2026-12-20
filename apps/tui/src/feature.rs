@@ -16,7 +16,8 @@ use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
 use lithium_client::data::{
-    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread, ThreadId,
+    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId,
+    Thread, ThreadId,
 };
 use lithium_client::group::GroupKey;
 use lithium_client::link::Outage;
@@ -484,6 +485,9 @@ pub enum Ask {
     },
     /// Said of the thread: on the page where it shows, and else kept with its draft until it does.
     Tell(ThreadAt, String),
+    /// The projects list asks the thread's daemon for the change and tells of the answer as it does of its own rows': for
+    /// the thread whose conversation has the keys, on the page or in a side chat's pane.
+    Organize(ThreadAt, OrganizeAction),
     /// What is kept for a thread deleted, named by the message that started it, goes: its saved panes.
     Forget(SendId),
     /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
