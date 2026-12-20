@@ -16,6 +16,7 @@ struct Origin {
     machine: Machine,
     agent: Option<String>,
     thread: Option<ThreadAt>,
+    child: Option<ThreadAt>,
     draft: Option<Arc<NewThread>>,
     focus: Layer,
     row: Option<Spot>,
@@ -26,6 +27,7 @@ pub(super) struct SearchTarget {
     destinations: HashMap<Command, Spot>,
     queued: Vec<ItemId>,
     turn: Option<ItemId>,
+    unseen: Option<(ItemId, bool)>,
     request: Option<conversation::ReviewTarget>,
 }
 
@@ -37,6 +39,7 @@ impl SearchTarget {
                 Command::EditQueued => self.queued == current.queued,
                 Command::Review => self.request == current.request,
                 Command::Stop => self.turn == current.turn,
+                Command::ToggleRead => self.unseen == current.unseen,
                 _ => true,
             }
     }
@@ -174,15 +177,18 @@ impl Screen {
             focus => focus,
         };
         let row = (focus == Layer::Column(Column::Threads)).then(|| self.list.chosen(app)).flatten();
-        let model = match focus {
-            Layer::Pane(Companion::Child(id)) => self.model().for_thread(id),
-            _ => self.model(),
+        let child = match self.stack().keyed_companion() {
+            Some(Companion::Child(id)) => Some(id),
+            _ => None,
         };
+        let model = self.model();
+        let model = child.map_or(model, |id| model.for_thread(id));
         let thread = model.thread_shown();
         let origin = Origin {
             machine: self.on,
             agent: model.agent(),
             thread: self.shown_id(),
+            child,
             draft: self.new_shown(),
             focus,
             row,
@@ -195,9 +201,10 @@ impl Screen {
             origin,
             destinations: HashMap::new(),
             queued,
+            unseen: thread.as_ref().and_then(|t| Some((t.ended?, t.unseen()))),
             turn: thread.and_then(|thread| thread.running_turn),
-            request: match focus {
-                Layer::Pane(Companion::Child(id)) => self.child(id).and_then(|child| child.borrow().pending()),
+            request: match child {
+                Some(id) => self.child(id).and_then(|child| child.borrow().pending()),
                 _ => self.page_conversation().and_then(|page| page.borrow().pending()),
             },
         }
@@ -260,11 +267,14 @@ impl Screen {
             Command::PullRequest => "No pull request here",
             Command::Review => "No approval or question waiting",
             Command::Stop => "No running turn",
+            Command::PreviousTurn => "No previous turn",
+            Command::NextTurn => "No next turn",
             Command::Rewind | Command::Fork => "Needs a previous turn",
             _ if entry.owner == Owner::List => "Choose a suitable row in Projects",
             _ if entry.owner == Owner::Pane => "Focus the matching pane",
             _ if self.shown_id().is_none() => "Open a thread first",
             _ if !self.reachable() => "Reconnect to the machine",
+            Command::ToggleRead => "Needs a completed turn",
             _ => "Unavailable in this thread",
         })
     }

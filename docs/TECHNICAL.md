@@ -516,6 +516,8 @@ Ctrl+C quits Lithium outside a live terminal. If quitting would discard work, ev
 
 Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
+In the palette, **Previous turn** and **Next turn** jump between your messages in the focused conversation. **Copy thread reference** copies the thread ID and the machine name when known. With a current pull request, the command becomes **Copy pull request link** and copies its URL. **Mark thread read** and **Mark thread unread** apply to the latest completed turn, even in a side chat with no row in Projects.
+
 An approval or question leaves the message box active in the thread or side chat. Enter still sends your message. It may steer the turn or wait in the queue while the agent needs an answer. The waiting notice stays in place until the request is resolved.
 
 Press Tab, click the notice or choose **Review approval or question** in search. An open completion menu keeps Tab. Each review starts with nothing selected. Esc returns to your draft without answering. Partial answers stay with the request while you switch threads, as long as the request has not changed.
@@ -583,6 +585,9 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
 | Choose messages, steps, and images | `thread.calls` | Alt+V | The page, an agent's or side chat's pane, and the list |
 | Choose links | `thread.links` | Ctrl+Alt+F | The page, an agent's or side chat's pane, and the list |
+| Copy thread reference or pull request link | `thread.copyReference` | Unbound | The page, an agent's or side chat's pane, and the list |
+| Mark thread read or unread | `thread.toggleRead` | Unbound | The page, an agent's or side chat's pane, and the list |
+| Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
