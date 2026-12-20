@@ -19,6 +19,14 @@ pub(super) struct Navigation {
 impl Navigation {
     pub(super) fn cancel_open(&mut self) {
         self.wanted = None;
+        self.onward = None;
+    }
+
+    /// Input in the list after an open was requested takes priority over its eventual focus change.
+    pub(super) fn keep_list(&mut self) {
+        if let Some(thread) = self.wanted {
+            self.onward = Some(Onward(Some(thread)));
+        }
     }
 
     pub(super) fn prune(&mut self, machine: Machine) {
@@ -169,11 +177,12 @@ impl Screen {
         if self.shown_id() != Some(left) {
             return;
         }
+        self.navigation.cancel_open();
         if self.stack().keys() == Layer::Column(Column::Threads) {
             self.navigation.onward = Some(Onward(next));
         }
         match next {
-            Some(next) => self.open(app, next),
+            Some(next) => self.open_page(app, next),
             None => self.new_in_project(app),
         }
     }
@@ -190,16 +199,21 @@ impl Screen {
         self.marks.page(app);
     }
 
+    pub(super) fn open(&mut self, app: &App, id: ThreadAt) {
+        self.navigation.cancel_open();
+        self.open_page(app, id);
+    }
+
     /// A thread the connection does not follow yet is not asked to look, as the daemon may no longer have it; opening
     /// it looks for itself.
-    pub(super) fn open(&mut self, app: &App, id: ThreadAt) {
+    fn open_page(&mut self, app: &App, id: ThreadAt) {
         // A side chat lives inside its thread, as T3 Code opens one: its thread shows, with it beside.
         if let Some(parent) = self.side_chat_parent(id) {
             if self.shown_id() == Some(parent) {
                 return self.open_beside(app, id);
             }
             self.navigation.side_chat_wanted = Some(id);
-            return self.open(app, parent);
+            return self.open_page(app, parent);
         }
         let on = id.machine;
         if self.daemons.thread(id).is_some() {
@@ -285,7 +299,6 @@ impl Screen {
 
     fn leave_for(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
         self.staging.homing = false;
-        let listed = self.stack().keys() == Layer::Column(Column::Threads);
         let left = self.shown_id();
         let showing = match &shown {
             Showing::Thread(conversation) => Some(ThreadAt::new(machine, conversation.borrow().thread().id)),
@@ -313,17 +326,21 @@ impl Screen {
         self.page.message_box.message.set_text(text);
         self.follow_menu(app, false);
         self.ask_head();
-        self.reveal(app);
+        if self.navigation.onward == Some(Onward(showing)) && self.stack().column() == Some(Column::Threads) {
+            // Hiding and reopening the list would lose its scroll position and dismiss any prompt.
+            self.navigation.cancel_open();
+            self.tell_showing(app);
+            self.marks.page(app);
+            self.visit();
+        } else {
+            self.reveal(app);
+        }
         if let Some(chat) = self.navigation.side_chat_wanted.take()
             && self.side_chat_parent(chat) == self.shown_id()
         {
             self.open_beside(app, chat);
         }
         self.find_waiting(app);
-        let went_on = self.navigation.onward.take();
-        if listed && went_on == Some(Onward(self.shown_id())) {
-            self.cover_column(app, Column::Threads);
-        }
     }
 
     fn replace_shown(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {

@@ -34,6 +34,27 @@ fn the_threads_beside_the_page_mark_the_thread_it_shows_and_follow_one_opened_fr
 }
 
 #[test]
+fn expanding_settled_while_a_thread_opens_keeps_the_next_shortcut_in_the_list() {
+    let mut threads = threads();
+    let mut old = summary(5, PROJECT, "Finished", ThreadState::Idle);
+    old.place.settled = Some(1);
+    threads.push(old);
+    let (app, sent) = listing(120, 30, threads);
+    for label in ["Write the notes", "Settled"] {
+        let row = settled(&app).lines().position(|line| line.contains(label)).unwrap() as u16;
+        app.click(7, row);
+    }
+    app.proxy().send(opened_as(notes(4))).unwrap();
+    let opened = settled(&app);
+    sent.borrow_mut().clear();
+    app.press("shift+e");
+
+    let archive = request::Organize { thread: ThreadId(5), change: lithium_protocol::OrganizeAction::Archive };
+    assert!(opened.contains("Write notes.txt"), "{opened}");
+    assert_eq!(besides_visits(&sent.borrow()), [ClientMessage::Organize(archive)]);
+}
+
+#[test]
 fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
     let (app, sent) = listing(80, 24, threads());
     app.press("alt+l");
