@@ -535,7 +535,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | --- | --- | --- | --- |
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
 | Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
-| Show projects | `sidebar.toggle` | Alt+L | The page and the list |
+| Show projects | `sidebar.toggle` | Alt+L | The page, the list and panes except terminals |
 | Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
 | Stop thread | `thread.stop` | Ctrl+Alt+X | The page |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |
@@ -543,11 +543,11 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |
 | Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
 | Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page and the list |
-| Show changes | `diff.toggle` | Alt+C | The page and the list |
-| Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
+| Show changes | `diff.toggle` | Alt+C | The page, the list and panes except terminals |
+| Show pull request | `pullRequest.toggle` | Alt+P | The page, the list and panes except terminals |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
 | Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
-| Show usage and limits | `usage.show` | Alt+U | The page and the list |
+| Show usage and limits | `usage.show` | Alt+U | The page, the list and panes except terminals |
 | Rename this thread | `thread.renameCurrent` | None | A thread's page |
 | Manage agent goal | `thread.goal` | None | The page |
 | Ask agent to compact context | `thread.compact` | None | An idle conversation |
@@ -555,7 +555,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Start a side chat | `thread.sideChat` | Ctrl+Alt+A | A thread's page |
 | Add side chat to the thread's message | `sideChat.addToChat` | Ctrl+Alt+A | A side chat's pane |
 | Delete side chat | `sideChat.delete` | Ctrl+Alt+D | A side chat's pane |
-| Show agents | `thread.agents` | Alt+A | The page and the list |
+| Show agents | `thread.agents` | Alt+A | The page, the list and panes except terminals |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
 | Choose model | `modelPicker.toggle` | Alt+M | The page and the list |
 | Choose reasoning effort | `composer.effort` | None | The page and the list |
@@ -565,7 +565,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Switch to next machine | `composer.cycleHost` | None | A new thread's page and the list |
 | Choose branch | `composer.branch` | Alt+J | A new thread's page and the list |
 | Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page and the list |
-| Toggle terminal | `terminal.toggle` | Alt+T | The page and the list |
+| Toggle terminal | `terminal.toggle` | Alt+T | The page, its panes and the list |
 | Pane menu | `pane.menu` | Alt+R | A thread, its panes and the list |
 | Search pane contents | `pane.choose` | / | An empty pane |
 | Split left or above | `pane.splitLeft`, `pane.splitUp` | Unbound | A thread, its panes and the list |
@@ -593,7 +593,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
 | Go back | `navigation.back` | Alt+- | The page, the list and panes except terminals |
 | Go forward | `navigation.forward` | Alt+= | The page, the list and panes except terminals |
-| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
+| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page, the list and panes except terminals |
 | New thread | `chat.new` | N | The list |
 | New thread | `chat.newLocal` | Alt+N | A thread's page, and the panes beside it but the terminal |
 | New thread without a project | `chat.newWithoutProject` | Ctrl+Alt+N | Anywhere but the terminal |
@@ -611,11 +611,11 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Turn into project | `thread.turnIntoProject` | M | The list |
 | Unarchive thread | `thread.unarchive` | U | The archive |
 | Add project | `project.add` | A | The list |
-| Hide or show the projects column | `sidebar.collapse` | Alt+; | The page and the list |
-| Hide or show the details column | `threadPanel.toggle` | Alt+' | The page and the list |
-| Open settings | `settings.open` | Alt+, | The page and the list |
+| Hide or show the projects column | `sidebar.collapse` | Alt+; | The page, the list and panes except terminals |
+| Hide or show the details column | `threadPanel.toggle` | Alt+' | The page, the list and panes except terminals |
+| Open settings | `settings.open` | Alt+, | The page, the list and panes except terminals |
 | Join a group or add a machine | `machines.pair` | None | The page and the list |
-| Check for updates | `settings.updates` | Ctrl+Alt+U | The page and the list |
+| Check for updates | `settings.updates` | Ctrl+Alt+U | The page, the list and panes except terminals |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
 Where two commands share a key, the one that works there and then runs. Every command of the page but those that send, stop, and paste also runs while the projects list has the keys, and gives the page the keys back first. Alt+N, Alt+S, and Alt+. are the exceptions: in the list the bare key does the same to the marked row. Alt+. opens the actions of the thread shown where the projects list has a row for it, which a subagent's thread, shown under its parent's row, does not.
