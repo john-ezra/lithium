@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, Heard, Run, SocketPath, temp_folder};
+use crate::client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId, ThreadEvent, WorkspaceUpdate,

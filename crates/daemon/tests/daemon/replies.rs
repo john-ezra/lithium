@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, SocketPath, start_daemon, temp_folder};
+use crate::client::{Client, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
     AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MergeMethod,
     OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId, SendId,

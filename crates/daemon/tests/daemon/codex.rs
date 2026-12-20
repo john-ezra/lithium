@@ -1,9 +1,7 @@
-mod client;
-
+use crate::client::{Client, Heard, Run, SocketPath, conversation, ending, subagents, supervised, temp_folder};
 use ItemKind::{
     AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
 };
-use client::{Client, Heard, Run, SocketPath, conversation, ending, subagents, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, Choice, ItemId, ItemKind, Limit, LimitReading, Limits, OptionValue, Reply,
@@ -29,7 +27,7 @@ fn agents(codex: Codex) -> Agents {
 }
 
 fn start_daemon(path: &SocketPath, codex: Codex) {
-    client::start_daemon(path, agents(codex));
+    crate::client::start_daemon(path, agents(codex));
 }
 
 async fn converse(path: &Path, prompts: &[&str]) -> Thread {
@@ -1817,7 +1815,10 @@ while read -r line; do
         if this waits || this ignores; then continue; fi
         tell item/agentMessage/delta '"itemId":"reply","delta":" reply"'
         tell item/completed '"item":{"type":"agentMessage","id":"reply","text":"Partial reply"}'
-        if this exits; then exec 0<&-; fi
+        if this exits; then
+            pid "$$" > "$LAUNCHES.pid.part"
+            mv "$LAUNCHES.pid.part" "$LAUNCHES.pid"
+        fi
         printf '{"method":"turn/completed","params":{"threadId":"conversation-1","turn":{"id":"%s","items":[],"status":"completed","error":null}}}\n' "$turn"
         if this exits; then exit 0; fi ;;
     *'"method":"turn/interrupt"'*)
@@ -1831,8 +1832,16 @@ done
 fn stand_in(launches: &Path, first: &str) -> Codex {
     let (launches, first) = (launches.to_owned(), first.to_owned());
     let command = move || {
-        let mut command = Command::new(lithium_testing::sh());
-        command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first);
+        // `tool("sh")` runs Git's shell directly on Windows, without the `bin\sh.exe` wrapper that otherwise keeps
+        // the pipes open and hides the shell's own process id.
+        let mut command = Command::new(lithium_testing::tool("sh"));
+        command
+            .env("PATH", lithium_testing::tools_path())
+            .arg("-c")
+            .arg(format!("{}{STAND_IN}", lithium_testing::NAMING))
+            .arg("stand-in")
+            .arg(&launches)
+            .arg(&first);
         command
     };
     Codex::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())])
@@ -1888,7 +1897,15 @@ async fn an_app_server_that_dies_mid_turn_fails_the_turn_saying_why_and_the_next
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the_conversation() {
-    let (thread, _path, launches) = through_processes("exits", &["First", "Second"]).await;
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    start_daemon(&path, stand_in(&launches, "exits"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+    client.exchange_on(&mut thread, "First", supervised()).await;
+    let pid: u32 = std::fs::read_to_string(format!("{}.pid", launches.display())).unwrap().trim().parse().unwrap();
+    until("the app-server never exited", || lithium_testing::exited(pid)).await;
+
+    client.exchange_on(&mut thread, "Second", supervised()).await;
 
     assert_eq!(
         conversation(&thread),

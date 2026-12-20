@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, Heard, Run, SocketPath};
+use crate::client::{Client, Heard, Run, SocketPath};
 use lithium_protocol::{ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduleList, ScheduledTask, request};
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
@@ -66,7 +64,7 @@ async fn schedules(client: &mut Client) -> Vec<ScheduledTask> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     let (path, given) = (SocketPath::new(), Prompts::default());
-    client::start_daemon(&path, noting(&given));
+    crate::client::start_daemon(&path, noting(&given));
     let mut client = Client::join(&path.0).await;
     let project = project(&mut client, &path).await;
     assert!(client.schedules().await.is_empty());

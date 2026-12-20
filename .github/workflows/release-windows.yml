@@ -1,0 +1,153 @@
+name: Release Windows
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Keep Windows builds off Release's concurrency group so a slow or queued Windows runner never holds up Linux or macOS.
+concurrency:
+  group: publish-windows
+  cancel-in-progress: false
+
+jobs:
+  target:
+    if: github.ref == 'refs/heads/main' && github.event.workflow_run.conclusion == 'success'
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      commit: ${{ steps.read.outputs.commit }}
+      branch: ${{ steps.read.outputs.branch }}
+      release: ${{ steps.read.outputs.release }}
+    steps:
+      - id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          artifact=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == "published" and (.expired | not)) | .id' | head -n 1)
+          [[ -n "$artifact" ]] || exit 0
+          gh run download "$RUN_ID" --name published --dir "$RUNNER_TEMP/published"
+          meta="$RUNNER_TEMP/published/published.json"
+          version=$(jq -er '.version | strings | select(test("^[0-9]+[.][0-9]+[.][0-9]+(-build[.][0-9]+)?$"))' "$meta")
+          commit=$(jq -er '.commit | strings | select(test("^[0-9a-f]{40}$"))' "$meta")
+          branch=$(jq -er '.branch | strings | select(. == "main" or . == "dev")' "$meta")
+          release=$(jq -er '.release | strings | select(test("^[0-9]+$"))' "$meta")
+          gh api "repos/$GH_REPO/releases/$release" | jq -e --arg v "$version" --arg sha "$commit" --arg branch "$branch" '
+            (.draft | not) and .prerelease == ($branch == "dev") and
+            .target_commitish == $sha and .tag_name == "v\($v)"' > /dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  # Read-only builder; a separate fresh runner verifies the checksum and attaches the archive to the published release.
+  package:
+    needs: target
+    if: needs.target.outputs.version != ''
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.target.outputs.version }}
+      PLATFORM: windows-x64
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.target.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: adapters/claude/package-lock.json
+
+      - name: Install Rust ${{ env.RUSTUP_TOOLCHAIN }}
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      # Cache compiled dependencies before Cargo.lock takes the release version, separated by branch so Dev builds
+      # cannot share a cache with Stable releases.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ needs.target.outputs.branch }}-windows-x64
+          cache-on-failure: false
+
+      - name: Set the release version in this checkout
+        run: |
+          sed -E -i.bak "s/^version = \"0[.][0-9]+[.][0-9]+\"$/version = \"$VERSION\"/" Cargo.toml
+          cargo update --workspace
+
+      - name: Build the release archive
+        run: bin/package
+
+      - name: Check the archive and run both programs
+        working-directory: target/dist
+        run: |
+          name="lithium-$VERSION-$PLATFORM"
+          sha256sum --check "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz"
+          "$name/bin/lithium" --help
+          test "$("$name/bin/lithiumd" --version)" = "lithiumd $VERSION"
+
+      - name: Save the tested archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.target.outputs.release }}-windows-x64
+          path: |
+            target/dist/lithium-${{ needs.target.outputs.version }}-windows-x64.tar.gz
+            target/dist/lithium-${{ needs.target.outputs.version }}-windows-x64.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      # Keep packaged archives and unpacked files out of the Rust build cache.
+      - name: Clean packaged files before saving cache
+        run: rm -rf "target/dist/lithium-$VERSION-$PLATFORM"*
+
+  upload:
+    needs: [target, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE: ${{ needs.target.outputs.release }}
+      VERSION: ${{ needs.target.outputs.version }}
+      COMMIT: ${{ needs.target.outputs.commit }}
+      BRANCH: ${{ needs.target.outputs.branch }}
+    steps:
+      - name: Attach the verified Windows files to the release
+        run: |
+          gh api "repos/$GH_REPO/releases/$RELEASE" | jq -e --arg v "$VERSION" --arg sha "$COMMIT" --arg branch "$BRANCH" '
+            (.draft | not) and .prerelease == ($branch == "dev") and
+            .target_commitish == $sha and .tag_name == "v\($v)"' > /dev/null
+          gh run download "$GITHUB_RUN_ID" --name "$RELEASE-windows-x64" --dir files
+          archive="lithium-$VERSION-windows-x64.tar.gz"
+          (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
+          gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256" --clobber
+
+      # The two uploads are separate requests. Clean up a partial pair only on this release.
+      - name: Drop an incomplete Windows upload
+        if: failure() || cancelled()
+        run: |
+          ids=$(gh api "repos/$GH_REPO/releases/$RELEASE" | jq -r --arg file "lithium-$VERSION-windows-x64.tar.gz" '
+            [.assets[] | select(.name == $file or .name == ($file + ".sha256"))] |
+            select(map(select(.state == "uploaded")) | length < 2) | .[].id')
+          for id in $ids; do gh api --method DELETE "repos/$GH_REPO/releases/assets/$id"; done

@@ -25,6 +25,23 @@ pub fn running(process: u32) -> bool {
     unsafe { libc::kill(process as libc::pid_t, 0) == 0 }
 }
 
+/// Whether a child of this process has exited, even while it waits to be reaped.
+pub fn exited(process: u32) -> bool {
+    // SAFETY: an all-zero siginfo_t is a valid one, which waitid fills in if the process has exited.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: info is a siginfo_t that lives across the call.
+    let asked = unsafe { libc::waitid(libc::P_PID, process as libc::id_t, &mut info, options) };
+    // Failing, it has been reaped already. macOS also reports a process that was stopped, though only exits were asked
+    // for.
+    asked != 0 || matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
+}
+
+/// `PATH` with the Unix tools on it, for a test that runs [`tool`] directly.
+pub fn tools_path() -> std::ffi::OsString {
+    std::env::var_os("PATH").unwrap_or_default()
+}
+
 /// Starts the program so that [`stop`] can ask it to stop.
 pub fn stoppable(command: &mut std::process::Command) -> &mut std::process::Command {
     command

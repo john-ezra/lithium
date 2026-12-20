@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, Heard, Run, SocketPath, temp_folder};
+use crate::client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::{ItemKind, SendId, Streamed, Thread, ThreadEvent, ThreadId, ThreadUpdate, request};
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
@@ -86,7 +84,7 @@ fn answered(send_id: SendId) -> impl Fn(&Thread) -> bool {
 async fn a_message_sent_again_on_another_connection_is_taken_once_and_given_to_the_agent_once() {
     let path = SocketPath::new();
     let given = Prompts::default();
-    client::start_daemon(&path, noting(&given));
+    crate::client::start_daemon(&path, noting(&given));
     let (mut first, mut thread) = Client::with_thread(&path.0, "noting", &temp_folder()).await;
     let mut second = Client::join(&path.0).await;
     second.open(thread.id).await;
@@ -157,7 +155,7 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
 async fn a_repeat_whose_text_differs_changes_nothing_and_an_identifier_names_a_message_only_in_its_thread() {
     let path = SocketPath::new();
     let given = Prompts::default();
-    client::start_daemon(&path, noting(&given));
+    crate::client::start_daemon(&path, noting(&given));
     let (mut client, mut one) = Client::with_thread(&path.0, "noting", &temp_folder()).await;
     let mut other = client.start("noting", &temp_folder()).await;
     let [reused, last] = [(); 2].map(|()| SendId::new().unwrap());
@@ -249,7 +247,7 @@ fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_
 async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_sent_again() {
     let path = SocketPath::new();
     let given = Prompts::default();
-    client::start_daemon(&path, noting(&given));
+    crate::client::start_daemon(&path, noting(&given));
     let later = path.folder().join("later");
     let later = later.to_str().unwrap().to_owned();
     let send_id = SendId::new().unwrap();
@@ -274,7 +272,7 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_opens_its_
     let go_on = Arc::new(tokio::sync::Notify::new());
     let gate = go_on.clone();
     let agents = Agents::new().register("streaming", move |_, _| Box::new(Streaming { go_on: Some(gate.clone()) }));
-    client::start_daemon(&path, agents);
+    crate::client::start_daemon(&path, agents);
     let mut client = Client::join(&path.0).await;
     let (started, last, folder) = (SendId::new().unwrap(), SendId::new().unwrap(), temp_folder());
     let start = request::Start {

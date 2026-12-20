@@ -35,6 +35,16 @@ pub fn running(process: u32) -> bool {
     }
 }
 
+/// Whether the process has exited, even while handles to it stay open.
+pub fn exited(process: u32) -> bool {
+    !running(process)
+}
+
+/// `PATH` with Git's Unix tools before the rest, for a test that runs `tool("sh")` directly without `bin\sh.exe`.
+pub fn tools_path() -> std::ffi::OsString {
+    super::path_with(&git().join(r"usr\bin"))
+}
+
 /// Starts the program so that [`stop`] can ask it to stop.
 pub fn stoppable(command: &mut std::process::Command) -> &mut std::process::Command {
     std::os::windows::process::CommandExt::creation_flags(command, CREATE_NEW_PROCESS_GROUP)

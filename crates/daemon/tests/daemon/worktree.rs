@@ -1,18 +1,15 @@
 //! Every program a test starts, the daemon and its `git` among them, starts from an environment of the test's own, so
 //! no test depends on the user's Git settings or on what the shell that runs it sets.
 
-mod client;
-mod repository;
-
-use client::{Client, HUNG, Heard, Run, SocketPath, start_daemon};
+use crate::client::{Client, HUNG, Heard, Run, SocketPath, start_daemon};
 #[cfg(unix)]
-use client::{limited_git, start_daemon_with};
+use crate::client::{limited_git, start_daemon_with};
+use crate::repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use lithium_protocol::{
     Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, Writer,
     request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart, WriteFn, WriteInput};
-use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;

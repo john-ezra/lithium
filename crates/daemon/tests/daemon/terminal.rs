@@ -1,7 +1,4 @@
-mod client;
-mod repository;
-
-use client::{Client, HUNG, Run, SocketPath};
+use crate::client::{Client, HUNG, Run, SocketPath};
 use lithium_protocol::{
     Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Hello, RequestId, SendId, StreamLine,
     Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate, decode,
@@ -289,9 +286,9 @@ fn a_threads_terminals_are_shells_of_their_own_and_closing_one_leaves_the_others
 fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_its_shell_did() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());
-    let folder = repository::repository(&path, "repository");
+    let folder = crate::repository::repository(&path, "repository");
     run.block_on(async {
-        let (mut client, thread) = Client::with_thread(&path.0, "test", repository::text(&folder)).await;
+        let (mut client, thread) = Client::with_thread(&path.0, "test", crate::repository::text(&folder)).await;
         client.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;

@@ -117,8 +117,8 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
-      RUSTUP_TOOLCHAIN: &toolchain 1.99.1
-    steps: &build
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.commit }}
@@ -127,11 +127,21 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: adapters/claude/package-lock.json
+
+      - name: Install Rust ${{ env.RUSTUP_TOOLCHAIN }}
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      # Cache compiled dependencies before Cargo.lock takes the release version, separated by branch so Dev builds
+      # cannot share a cache with Stable releases.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ env.BRANCH }}-${{ matrix.platform }}
+          cache-on-failure: false
 
       - name: Set the release version in this checkout
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           sed -E -i.bak "s/^version = \"0[.][0-9]+[.][0-9]+\"$/version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace
 
@@ -142,7 +152,6 @@ jobs:
         working-directory: target/dist
         run: |
           name="lithium-$VERSION-$PLATFORM"
-          # Git's bash on Windows has no shasum, and macOS no sha256sum.
           if command -v sha256sum > /dev/null; then sha256sum --check "$name.tar.gz.sha256"; else shasum -a 256 --check "$name.tar.gz.sha256"; fi
           tar -xzf "$name.tar.gz"
           "$name/bin/lithium" --help
@@ -151,30 +160,17 @@ jobs:
       - name: Save the tested archive and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ needs.version.outputs.draft }}-${{ env.PLATFORM }}
+          name: ${{ needs.version.outputs.draft }}-${{ matrix.platform }}
           path: |
-            target/dist/lithium-${{ needs.version.outputs.version }}-${{ env.PLATFORM }}.tar.gz
-            target/dist/lithium-${{ needs.version.outputs.version }}-${{ env.PLATFORM }}.tar.gz.sha256
+            target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz
+            target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
-  # Only this read-only job can be held up by a Windows runner. Publication takes its files if ready.
-  windows:
-    needs: version
-    if: needs.version.outputs.draft != ''
-    runs-on: windows-2025
-    continue-on-error: true
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      PLATFORM: windows-x64
-      RUSTUP_TOOLCHAIN: *toolchain
-    steps: *build
+      # Keep packaged archives and unpacked files out of the Rust build cache.
+      - name: Clean packaged files before saving cache
+        run: rm -rf "target/dist/lithium-$VERSION-$PLATFORM"*
 
   # The build runs candidate code. Only a fresh runner may write its files to the draft.
   upload:
@@ -193,7 +189,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
         shell: bash
-        run: &upload |
+        run: |
           gh run download "$GITHUB_RUN_ID" --name "$DRAFT-$PLATFORM" --dir files
           archive="lithium-$VERSION-$PLATFORM.tar.gz"
           (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
@@ -251,7 +247,6 @@ jobs:
     if: always() && needs.version.outputs.draft != ''
     runs-on: ubuntu-24.04
     permissions:
-      actions: read
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -261,27 +256,6 @@ jobs:
       PREVIOUS: ${{ needs.version.outputs.previous }}
       COMMIT: ${{ needs.version.outputs.commit }}
     steps:
-      - name: Include the Windows build if ready
-        if: needs.sign.result == 'success'
-        continue-on-error: true
-        timeout-minutes: 3
-        env:
-          PLATFORM: windows-x64
-        shell: bash
-        run: *upload
-
-      # The two uploads are separate requests. Clean up a partial pair only on this draft.
-      - name: Drop an incomplete Windows upload
-        if: needs.sign.result == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
-        run: |
-          ids=$(gh api "repos/$GH_REPO/releases/$DRAFT" | jq -r --arg file "lithium-$VERSION-windows-x64.tar.gz" '
-            select(.draft) | [.assets[] | select(.name == $file or .name == ($file + ".sha256"))] |
-            select(map(select(.state == "uploaded")) | length < 2) | .[].id')
-          for id in $ids; do gh api --method DELETE "repos/$GH_REPO/releases/assets/$id"; done
-
-      # Even an interrupted Windows upload must leave the three supported platforms free to publish.
       - name: Publish only the complete release
         if: needs.sign.result == 'success'
         run: |
@@ -289,13 +263,28 @@ jobs:
           gh api "repos/$GH_REPO/releases/$DRAFT" | jq -e --arg v "$VERSION" --arg sha "$COMMIT" '
             .draft and .prerelease == ($ENV.BRANCH == "dev") and
             .target_commitish == $sha and .tag_name == "v\($v)" and
-            ([.assets[] | select(.state == "uploaded") | .name] -
-             ["lithium-\($v)-windows-x64.tar.gz" + ("", ".sha256")] | sort) ==
+            ([.assets[] | select(.state == "uploaded") | .name] | sort) ==
             ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
               "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
           latest=false
           if [[ "$BRANCH" == main ]]; then latest=true; fi
           gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false -f make_latest="$latest" --jq .html_url
+
+      - name: Record the published release for Release Windows
+        if: needs.sign.result == 'success'
+        run: |
+          jq -n --arg version "$VERSION" --arg commit "$COMMIT" --arg branch "$BRANCH" --arg release "$DRAFT" \
+            '{version: $version, commit: $commit, branch: $branch, release: $release}' > "$RUNNER_TEMP/published.json"
+
+      - name: Share the published release with Release Windows
+        if: needs.sign.result == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published
+          path: ${{ runner.temp }}/published.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
 
       - name: Discard this run's unfinished draft
         if: always() && (needs.sign.result != 'success' || failure() || cancelled())

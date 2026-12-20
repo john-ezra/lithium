@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, Run, SocketPath, temp_folder};
+use crate::client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{OrganizeAction, Retitled, SendId, ThreadId, ThreadState, Writer, request};
 use lithiumd::{Agents, TestAgent, WriteFn, WriteInput};
 use serde_json::json;

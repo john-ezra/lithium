@@ -1,6 +1,4 @@
-mod client;
-
-use client::{Client, Heard, Run, SocketPath, temp_folder};
+use crate::client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::{
     Attachment, Bytes, DaemonLine, Deleted, Failure, ItemKind, ReplyOf, SendId, Thread, ThreadEvent, ThreadId,
     ThreadSummary, Upload, WorkspaceUpdate, request,

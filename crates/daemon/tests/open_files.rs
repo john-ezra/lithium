@@ -2,6 +2,7 @@
 
 #![cfg(unix)]
 
+#[path = "daemon/client/mod.rs"]
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
