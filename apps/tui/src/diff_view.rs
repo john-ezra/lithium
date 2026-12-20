@@ -406,14 +406,14 @@ impl DiffView {
         Some(None)
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent) {
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         // Too narrow for two sides, s would change nothing, so it keeps what was chosen for a wider terminal.
         if key.matches("s") {
             if self.room.width() >= SIDE_BY_SIDE_LEAST {
                 self.side_by_side = !self.side_by_side;
                 self.change.to_first();
             }
-            return;
+            return true;
         }
         let files = self.files_read();
         let step = |chosen: usize, by: isize| chosen.saturating_add_signed(by).min(files.saturating_sub(1));
@@ -421,7 +421,7 @@ impl DiffView {
             self.chosen = step(self.chosen, if key.matches("tab") { 1 } else { -1 });
             self.change.to_first();
             self.marking = None;
-            return;
+            return true;
         }
         let page = isize::try_from(self.parts(app).change).unwrap_or(1).max(1);
         let by = match () {
@@ -431,9 +431,10 @@ impl DiffView {
             () if key.matches("pagedown") => page,
             () if key.matches("home") => isize::MIN,
             () if key.matches("end") => isize::MAX,
-            () => return,
+            () => return false,
         };
         self.change.scroll(by);
+        true
     }
 
     /// A line clicked is marked, as C marks the line at the top, or, while lines are marked, the marking reaches it.

@@ -434,7 +434,7 @@ impl FilePane {
     }
 
     /// Its own keys: the rest, the screen's.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<ViewerRequest> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ViewerRequest>) {
         if self.finding.is_some() {
             let typed = match key.code {
                 KeyCode::Char(character)
@@ -459,23 +459,20 @@ impl FilePane {
                     query.push(typed);
                     self.search(app);
                 }
-                _ => self.scroll_key(app, key),
+                _ => return (self.scroll_key(app, key), None),
             }
-            return None;
+            return (true, None);
         }
         match () {
-            () if key.matches("escape") => Some(ViewerRequest::Close),
-            () if key.matches("r") => Some(ViewerRequest::Read),
+            () if key.matches("escape") => (true, Some(ViewerRequest::Close)),
+            () if key.matches("r") => (true, Some(ViewerRequest::Read)),
             () if key.matches("p") && self.available_preview().is_some() => {
                 self.source = !self.source;
-                None
+                (true, None)
             }
             // As T3 Code opens any file in the editor, those its viewer will not show included.
-            () if key.matches("e") => Some(ViewerRequest::Edit(self.line_in_sight())),
-            () => {
-                self.scroll_key(app, key);
-                None
-            }
+            () if key.matches("e") => (true, Some(ViewerRequest::Edit(self.line_in_sight()))),
+            () => (self.scroll_key(app, key), None),
         }
     }
 
@@ -489,7 +486,7 @@ impl FilePane {
         named.unwrap_or(u32::try_from(self.shown.start + 1).unwrap_or(u32::MAX))
     }
 
-    fn scroll_key(&mut self, app: &App, key: &KeyEvent) {
+    fn scroll_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let page = isize::try_from(self.body_rows()).unwrap_or(1).max(1);
         let by = match () {
             () if key.matches("up") => Some(-1),
@@ -505,8 +502,9 @@ impl FilePane {
             (Some(preview), _) if key.matches("end") => drop(preview.scroll.scroll_to_bottom()),
             (None, _) if key.matches("home") => self.top = Top::default(),
             (None, _) if key.matches("end") => self.top = self.last_top(app),
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn width(&self) -> usize {
@@ -890,7 +888,8 @@ impl CompanionPane for FilePane {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
-        match FilePane::key(self, app, key) {
+        let (took, asked) = FilePane::key(self, app, key);
+        match asked {
             Some(ViewerRequest::Close) => {
                 around.close();
                 return Keyed::Took;
@@ -905,7 +904,7 @@ impl CompanionPane for FilePane {
             }
             None => {}
         }
-        Keyed::of(!key.matches("ctrl+c"))
+        Keyed::of(took)
     }
 
     fn paste(&mut self, app: &App, text: &str, _: &mut PaneSurroundings) {
