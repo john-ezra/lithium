@@ -139,17 +139,17 @@ impl Choices {
         Self { shown, among: clicks.rows() }
     }
 
-    fn spans<const N: usize>(&self, app: &App, names: [&'static str; N], chosen: usize) -> Line {
-        let theme = app.theme();
+    /// With `apart` between them.
+    fn spans<const N: usize>(&self, app: &App, choices: [Span<'static>; N], apart: &'static str) -> Line {
         let (mut line, mut clicks, mut from) = (Vec::new(), Vec::new(), 0);
-        for (at, name) in names.into_iter().enumerate() {
+        for (at, choice) in choices.into_iter().enumerate() {
             if at > 0 {
-                line.push(GAP.into());
-                from += GAP.len();
+                line.push(apart.into());
+                from += apart.len();
             }
-            let to = from + columns(app, name);
+            let to = from + columns(app, &choice.content);
             clicks.push((from..to, Click::Row(RowClick { among: self.among, at })));
-            line.push(choice(name, at == chosen, &theme));
+            line.push(choice);
             from = to;
         }
         self.shown.show(vec![ClickedLine::clickable(clicks)]);
@@ -167,6 +167,12 @@ impl Choices {
 
 fn choice(name: &'static str, chosen: bool, theme: &Theme) -> Span<'static> {
     if chosen { name.fg(theme.foreground).bold() } else { name.fg(theme.muted) }
+}
+
+/// In a box that is lit when chosen. One not chosen keeps the box's room, so that choosing moves none of them.
+fn boxed(name: &'static str, chosen: bool, theme: &Theme) -> Span<'static> {
+    let name = format!(" {name} ");
+    if chosen { name.fg(theme.highlight_fg).bg(theme.highlight_bg).bold() } else { name.fg(theme.muted) }
 }
 
 pub struct Usage {
@@ -200,6 +206,8 @@ impl Usage {
         let view = dialog::content(app, &title, Some(&aside), &rows, &keys);
         // Only the view chosen is bold.
         title.attributes(Attributes::NONE);
+        // Its box hangs a column into the margin, which leaves the views' names in line with what is under them.
+        title.margin_edge(Edge::Left, -1);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (tabs, pasts) = (Choices::of(clicks, &title), Choices::of(clicks, &aside));
@@ -212,9 +220,10 @@ impl Usage {
         dialog::apply_theme(app, &self.title, Some(&self.aside), &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        let tab = Tab::ALL.iter().position(|tab| *tab == self.tab).unwrap_or(0);
-        let title = self.tabs.spans(app, Tab::ALL.map(Tab::name), tab);
-        let beside = inside.saturating_sub(title.iter().map(|span| columns(app, &span.content)).sum::<usize>() + 1);
+        let theme = app.theme();
+        let title = self.tabs.spans(app, Tab::ALL.map(|tab| boxed(tab.name(), tab == self.tab, &theme)), "");
+        // A column of the title hangs in the margin, and a column parts it from what is beside it.
+        let beside = inside.saturating_sub(title.iter().map(|span| columns(app, &span.content)).sum::<usize>());
         self.title.set_text(title);
         let (mut lines, headings, turned) = match self.tab.measure() {
             Some(measure) => {
@@ -226,8 +235,7 @@ impl Usage {
                 (lines, headings, None)
             }
         };
-        let next = Tab::ALL[(tab + 1) % Tab::ALL.len()];
-        let mut hints = vec![Hint::own("tab", next.hint())];
+        let mut hints = vec![Hint::own("tab", self.beside(1).hint())];
         if self.tab.measure().is_some() {
             hints.push(Hint::own("←→", "time"));
         }
@@ -244,8 +252,8 @@ impl Usage {
         let room = usize::from(height).saturating_sub(3 + self.named.rows());
         let shown = self.window.show(lines.len(), room, None);
         if self.tab.measure().is_some() {
-            let past = Past::ALL.iter().position(|past| *past == self.past).unwrap_or(0);
-            self.aside.set_text(self.pasts.spans(app, Past::ALL.map(Past::name), past));
+            let pasts = Past::ALL.map(|past| choice(past.name(), past == self.past, &theme));
+            self.aside.set_text(self.pasts.spans(app, pasts, GAP));
         } else {
             self.pasts.none();
             // Keep the account above its readings even when its heading has scrolled out of view.
