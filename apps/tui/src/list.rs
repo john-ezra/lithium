@@ -35,7 +35,6 @@ use lithium_client::unsent::Draft;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use opentui::style::Span;
 pub use projects::{NO_START_ON_MACHINE, OnMachine, PickableProject, projects_in_order};
 use prompts::ListPrompt;
 use question::Question;
@@ -235,21 +234,25 @@ impl Presentation {
         usize::from(list.room.height()).saturating_sub(head)
     }
 
-    fn keys_least(self, list: &List) -> usize {
-        if self.keyboard() { list.foot_rows.max(1) } else { 0 }
+    fn key_rows(self, list: &List) -> usize {
+        if !self.keyboard() {
+            return 0;
+        }
+        // The shortcuts and the space they leave under a menu must both leave room for its target.
+        list.foot_rows.max(1).min(self.rows_left(list).saturating_sub(1))
     }
 
     fn notice_rows(self, list: &List, app: &App) -> usize {
         let said = list.said.as_ref().filter(|_| self == Self::List);
         let lines = said.map_or(0, |said| wrapped(app, &said.text, list.inside()).len());
-        lines.min(self.rows_left(list).saturating_sub(self.keys_least(list)))
+        lines.min(self.rows_left(list).saturating_sub(self.key_rows(list)))
     }
 
     fn fits(self, list: &List, app: &App) -> usize {
         if list.room.width() < 3 {
             return 0;
         }
-        self.rows_left(list).saturating_sub(self.notice_rows(list, app) + self.keys_least(list))
+        self.rows_left(list).saturating_sub(self.notice_rows(list, app) + self.key_rows(list))
     }
 }
 
@@ -642,7 +645,7 @@ impl List {
         self.ready_rows(here);
         if !self.covered {
             self.end_unaskable(app);
-            self.check_menu();
+            self.check_menu(app);
         }
     }
 
@@ -727,9 +730,8 @@ impl List {
         let said = wrapped_within(app, said, self.inside(), notice);
         self.notice.fg(if refusing { theme.error } else { theme.muted }).visible(!said.is_empty());
         self.notice.set_text(said.join("\n"));
-        let rows = presentation.keys_least(self).min(presentation.rows_left(self).saturating_sub(notice));
-        let named = if asks { vec![Span::from(vec![" "; rows].join("\n"))] } else { named };
-        self.keys.visible(rows > 0).set_text(named);
+        let rows = presentation.key_rows(self);
+        self.keys.height(rows as u16).visible(rows > 0).set_text(if asks { Vec::new() } else { named });
     }
 }
 
