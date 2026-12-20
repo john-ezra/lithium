@@ -10,7 +10,7 @@ use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, one_line, shown_reason, wrapped};
-use crate::frame::Room;
+use crate::frame::{Lane, Room};
 use crate::highlight;
 use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
@@ -287,6 +287,8 @@ pub struct FilePane {
     rows: View,
     window: Option<SourceWindow>,
     preview: Option<Preview>,
+    lane: Lane,
+    readable: Option<bool>,
     source: bool,
     finding_line: Text,
     keys: Text,
@@ -317,14 +319,17 @@ impl FilePane {
         let finding_line = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&keys);
-        let view = View::new(app).column().child(&bar).child(&rows).visible(false);
+        let body = View::new(app).column().grow(1.0).child(&rows);
+        let lane = Lane::new(Room::default(), &[&body]);
+        let across = View::new(app).column().grow(1.0).child(&body);
+        let view = View::new(app).column().child(&bar).child(&across).visible(false);
         let preview = Preview::for_path(app, &id.path());
         if let Some(preview) = &preview {
-            view.add(&preview.scroll);
+            body.add(&preview.scroll);
         }
-        view.add(&finding_line).add(&keys);
+        body.add(&finding_line).add(&keys);
         let wheeled = Rc::new(Cell::new(0));
-        clicks.wheel(&rows, {
+        clicks.wheel(&across, {
             let wheeled = wheeled.clone();
             move |by| wheeled.set(wheeled.get() + by)
         });
@@ -337,6 +342,8 @@ impl FilePane {
             rows,
             window: None,
             preview,
+            lane,
+            readable: None,
             source: false,
             finding_line,
             keys,
@@ -461,6 +468,13 @@ impl FilePane {
                 }
                 _ => return (self.scroll_key(app, key), None),
             }
+            return (true, None);
+        }
+        if key.matches("w")
+            && self.active_preview().is_some()
+            && let Some(readable) = &mut self.readable
+        {
+            *readable = !*readable;
             return (true, None);
         }
         match () {
@@ -625,7 +639,7 @@ impl FilePane {
 
     /// `heading` names the file, and its machine where that is another than the thread shown's, as the page's bar
     /// names a thread's; `status` stands in for what it says of the file, where its daemon cannot be reached. `edits`
-    /// says whether the editor's key works; `others` are the screen's keys for the projects, find, and the next pane.
+    /// says whether the editor's key works.
     pub fn draw(
         &mut self,
         app: &App,
@@ -633,7 +647,7 @@ impl FilePane {
         status: Option<&str>,
         lit: bool,
         edits: bool,
-        others: [Option<Hint>; 3],
+        drawing: &PaneDrawFacts,
     ) {
         let (title, on) = heading;
         let theme = app.theme();
@@ -651,7 +665,12 @@ impl FilePane {
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.fg(words).set_text(crate::fit::cut_start(app, title, room));
         self.status.fg(words).set_text(status);
-        let [threads, find, next] = others;
+        let [threads, find, next] =
+            [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
+        let previewing = self.active_preview().is_some();
+        let readable = previewing && *self.readable.get_or_insert(drawing.readable);
+        self.lane.fit(self.room.size(), readable);
+        self.lane.paint(&theme);
         let read = matches!(self.state, State::Read(_));
         let hints = match &self.finding {
             Some(_) => vec![
@@ -663,6 +682,7 @@ impl FilePane {
             None => vec![
                 Some(Hint::own("esc", "close")),
                 self.available_preview().map(|_| Hint::own("p", if self.source { "preview" } else { "source" })),
+                previewing.then(|| Hint::own("w", if readable { "full width" } else { "readable width" })),
                 read.then(|| Hint::own("↑↓", "scroll")),
                 find.filter(|_| matches!(&self.state, State::Read(read) if read.searchable())),
                 edits.then(|| Hint::own("e", "editor")),
@@ -671,16 +691,19 @@ impl FilePane {
                 next,
             ],
         };
-        let keys = self.named.row(app, hints.into_iter().flatten().collect(), width);
+        let keys = self.named.row(app, hints.into_iter().flatten().collect(), usize::from(self.lane.room.width()));
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
         self.draw_finding(app, &theme, inside);
-        let previewing = self.active_preview().is_some();
         self.rows.visible(!previewing);
         if let Some(preview) = &mut self.preview {
             preview.scroll.visible(previewing);
             if previewing && let (State::Read(read), Some(ticket)) = (&self.state, self.read) {
-                preview.show(app, &theme, read, ticket);
+                let wheeled = self.wheeled.replace(0);
+                if wheeled != 0 {
+                    preview.scroll.scroll_by(0.0, wheeled as f64);
+                }
+                preview.show(app, &self.lane.room, read, ticket);
                 return;
             }
         }
@@ -913,14 +936,13 @@ impl CompanionPane for FilePane {
 
     /// Its bar names the file from its thread's folder where it is inside it.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
-        let others = [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
         let path = self.id.path();
         let thread = self.thread(model).and_then(|thread| model.thread(thread));
         let title = thread.as_ref().map_or(path.as_str(), |thread| links::within(&thread.folder, &path));
         let on = self.id.by().map(|by| one_line(app, &model.machine_name(by.machine)));
         let edits = model.on() == Machine::HERE;
         let heading = (title, on.as_deref());
-        FilePane::draw(self, app, heading, model.down(model.on()), model.has_keys(), edits, others);
+        FilePane::draw(self, app, heading, model.down(model.on()), model.has_keys(), edits, drawing);
     }
 
     /// What it was reading is no longer waited on.

@@ -2,8 +2,10 @@
 //! in a reply.
 
 use crate::links;
+use opentui::prelude::{Markdown, Widget};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// OpenTUI's Markdown follows CommonMark with GitHub's tables, strikethrough, and task lists, so the same text read
 /// with those has the same blocks at its top, in the same order, which is the order of its `block_rows`.
@@ -38,6 +40,18 @@ pub struct Reply<'a> {
     pub code_blocks: Vec<CodeBlock>,
     /// The images of each block that holds any, in the order the blocks come.
     pub galleries: Vec<Vec<Image>>,
+}
+
+/// OpenTUI clips each block's top at the screen edge but keeps its height and one row between blocks.
+/// Count from the document's top so that even blocks above the screen have their actual screen rows.
+pub fn rows(markdown: &Markdown) -> impl Iterator<Item = Range<f64>> {
+    let mut top = markdown.rect().screen_y;
+    markdown.block_rows().into_iter().map(move |block| {
+        let end = top + f64::from(block.end - block.start);
+        let rows = top..end;
+        top = end + 1.0;
+        rows
+    })
 }
 
 /// Source byte offsets in the same order as OpenTUI's top-level block rows.
