@@ -460,7 +460,9 @@ Days and weeks follow the clock of the machine you are looking from. Each machin
 - **Cost** is Claude Code's own figure for Claude. Codex and Antigravity report no cost, so the daemon prices their tokens from a list that ships with each release. It downloads no prices. A model missing from the list shows "no price", and a cost that leaves it out says so or ends in a plus, as in "$12.40+".
 - **Starting point.** Only work that Lithium runs is counted, from the first version that counts. Lithium reads no transcripts, so sessions you run in a provider's own CLI are left out. A fork starts from zero, and rewinding a thread keeps what it had already used.
 
-Counting reads the totals each provider already sends as it works. A turn cut off before its provider reports is not counted. Neither is text Lithium has a provider write for it, such as titles and commit messages.
+During longer Claude turns, Lithium asks Claude Code for running totals after model activity and when a subagent finishes. Nearby updates are grouped. The turn's final report adds only what has yet to be counted. If live totals are unavailable, the estimate can stay unchanged until that report arrives.
+
+If a turn is cut short, Lithium counts only what the provider has reported so far. Text Lithium has a provider write for it, such as titles and commit messages, is excluded.
 
 When you delete a thread, its counts stay in the totals of `/usage`, kept in `userdata/usage.json`. The file holds token counts for each hour, provider and model, kept apart where speed or prompt length changes the price, with the cost where the provider gave one. Beside them is how many threads were last used in each hour.
 

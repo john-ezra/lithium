@@ -35,6 +35,10 @@ impl Usage {
         self.account.as_ref().and_then(|(account, provider)| provider.current().then_some(account))
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.account.as_ref().is_some_and(|(account, _)| *account.enabled().borrow())
+    }
+
     pub(super) fn report(&self, windows: Vec<Limit>) {
         if let Some(account) = self.current() {
             account.hear(windows);
