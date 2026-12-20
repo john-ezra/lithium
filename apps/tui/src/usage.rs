@@ -31,8 +31,6 @@ use std::ops::Range;
 
 type Line = Vec<Span<'static>>;
 
-const TITLE: &str = "Usage";
-
 const NOT_YET_KNOWN: &str = "Not yet known. They show once the provider has said them.";
 const NOT_AVAILABLE: &str = "Not available. The provider gives none for an API key, which no plan's limits apply \
                              to, or while it is not signed in.";
@@ -141,13 +139,11 @@ impl Choices {
         Self { shown, among: clicks.rows() }
     }
 
-    /// After `before`, which is no choice.
-    fn spans<const N: usize>(&self, app: &App, before: &str, names: [&'static str; N], chosen: usize) -> Line {
+    fn spans<const N: usize>(&self, app: &App, names: [&'static str; N], chosen: usize) -> Line {
         let theme = app.theme();
-        let mut line = vec![before.to_owned().fg(theme.muted)];
-        let (mut clicks, mut from) = (Vec::new(), columns(app, before));
+        let (mut line, mut clicks, mut from) = (Vec::new(), Vec::new(), 0);
         for (at, name) in names.into_iter().enumerate() {
-            if !before.is_empty() || at > 0 {
+            if at > 0 {
                 line.push(GAP.into());
                 from += GAP.len();
             }
@@ -197,7 +193,7 @@ fn follows_limits(account: &Account) -> bool {
 
 impl Usage {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let title = Text::new(app, TITLE).wrap(WrapMode::None);
+        let title = Text::new(app, "").wrap(WrapMode::None);
         let aside = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
@@ -217,7 +213,7 @@ impl Usage {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let tab = Tab::ALL.iter().position(|tab| *tab == self.tab).unwrap_or(0);
-        let title = self.tabs.spans(app, TITLE, Tab::ALL.map(Tab::name), tab);
+        let title = self.tabs.spans(app, Tab::ALL.map(Tab::name), tab);
         let beside = inside.saturating_sub(title.iter().map(|span| columns(app, &span.content)).sum::<usize>() + 1);
         self.title.set_text(title);
         let (mut lines, headings, turned) = match self.tab.measure() {
@@ -249,7 +245,7 @@ impl Usage {
         let shown = self.window.show(lines.len(), room, None);
         if self.tab.measure().is_some() {
             let past = Past::ALL.iter().position(|past| *past == self.past).unwrap_or(0);
-            self.aside.set_text(self.pasts.spans(app, "", Past::ALL.map(Past::name), past));
+            self.aside.set_text(self.pasts.spans(app, Past::ALL.map(Past::name), past));
         } else {
             self.pasts.none();
             // Keep the account above its readings even when its heading has scrolled out of view.
