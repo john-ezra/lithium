@@ -1,4 +1,4 @@
-use lithium_protocol::machines::{CODE_LABEL, PROLOGUE, PairingCode, TAILNET_PAIRING};
+use lithium_protocol::machines::{CODE_LABEL, HANDSHAKE_FRAME, PROLOGUE, PairingCode, TAILNET_PAIRING};
 use snow::params::{DHChoice, HashChoice};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use std::fmt;
@@ -120,18 +120,38 @@ pub(super) fn failed(error: snow::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the Noise exchange failed: {error}"))
 }
 
+/// A peer can close on the first byte, so either write can report the same refusal as the read.
+/// Only a close gives `None`. An invalid reply must still fail the handshake.
+pub(super) async fn first_reply(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    first: u8,
+    handshake: &mut snow::HandshakeState,
+) -> io::Result<Option<Vec<u8>>> {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+
+    let exchange = async {
+        stream.write_u8(first).await?;
+        write_handshake(stream, handshake).await?;
+        read_frame(stream, HANDSHAKE_FRAME).await
+    };
+    match exchange.await {
+        Err(error) if matches!(error.kind(), UnexpectedEof | BrokenPipe | ConnectionReset) => Ok(None),
+        reply => reply.map(Some),
+    }
+}
+
 pub(super) async fn write_handshake(
     writer: &mut (impl AsyncWrite + Unpin),
     handshake: &mut snow::HandshakeState,
 ) -> io::Result<()> {
-    let mut message = [0; lithium_protocol::machines::HANDSHAKE_FRAME];
+    let mut message = [0; HANDSHAKE_FRAME];
     let length = handshake.write_message(&[], &mut message).map_err(failed)?;
     write_frame(writer, &message[..length]).await
 }
 
 /// None of this format's handshake messages carries a payload.
 pub(super) fn read_handshake(handshake: &mut snow::HandshakeState, message: &[u8]) -> io::Result<()> {
-    match handshake.read_message(message, &mut [0; lithium_protocol::machines::HANDSHAKE_FRAME]).map_err(failed)? {
+    match handshake.read_message(message, &mut [0; HANDSHAKE_FRAME]).map_err(failed)? {
         0 => Ok(()),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "a pairing's handshake message carries a payload")),
     }

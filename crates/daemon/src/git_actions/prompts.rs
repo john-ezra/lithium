@@ -148,8 +148,8 @@ pub(crate) fn pull_request(asked: &PrAsked) -> WriteRequest {
 
 /// Only a file within the repository once its path is resolved.
 pub(crate) fn instructions(top: &Path, name: &str) -> Option<String> {
-    let top = std::fs::canonicalize(top).ok()?;
-    let file = std::fs::canonicalize(top.join(name)).ok()?;
+    let top = lithium_protocol::canonical(top).ok()?;
+    let file = lithium_protocol::canonical(top.join(name)).ok()?;
     let inside = file.strip_prefix(&top).is_ok_and(|below| !below.as_os_str().is_empty());
     let metadata = std::fs::metadata(&file).ok()?;
     if !inside || !metadata.is_file() || metadata.len() > 20_000 {

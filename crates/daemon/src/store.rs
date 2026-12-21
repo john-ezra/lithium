@@ -13,12 +13,13 @@ use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
-    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
+    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private, private_file, private_folder,
+    unfollowed,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::collections::HashMap;
+use std::fs::{File, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -48,8 +49,8 @@ struct Inner {
     defaults: PathBuf,
     writer: PathBuf,
     schedules: PathBuf,
-    /// What deleted threads used, held while it is added to.
-    used: Mutex<PathBuf>,
+    /// File of deleted threads' totals and count of removals during this run.
+    used: Mutex<(PathBuf, u64)>,
     content: Content,
     next_thread: AtomicU64,
     last_thread: (PathBuf, Mutex<u64>),
@@ -73,7 +74,8 @@ impl Drop for Lock {
 pub(crate) struct LoadedThread {
     pub thread: Thread,
     pub next_item: u64,
-    pub kept: Option<String>,
+    /// As [`StoredThread::kept`] says.
+    pub kept: HashMap<String, String>,
     pub origin: Origin,
     /// Set when the daemon stopped after handing the message over and before the agent took it up.
     pub handed: Option<ItemId>,
@@ -94,7 +96,8 @@ impl LoadedThread {
 pub(crate) struct StoredThread {
     pub thread: Thread,
     pub next_item: u64,
-    pub kept: Option<String>,
+    /// What each agent the thread has run on last kept, by the agent's name.
+    pub kept: HashMap<String, String>,
     pub origin: Origin,
     pub handed: Option<ItemId>,
     pub activity: Activity,
@@ -229,7 +232,8 @@ pub(crate) enum Change {
     Used(Used),
 }
 
-/// Only the daemon reads it. Each replaces the one before.
+/// Kept by the agent the thread is on at that line. Only the daemon reads it. Each replaces the one that agent kept
+/// before.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename = "agent_kept")]
 pub(crate) struct AgentSessionState {
@@ -278,8 +282,9 @@ impl Activity {
         self.made.max(self.resumed)
     }
 
-    /// What [`lithium_protocol::ThreadSummary::active`] says. A thread whose file does not keep when the user last
-    /// sent counts from whoever last did, as T3 Code counts a thread of an older server from its latest run.
+    /// When the thread started or the user last sent it a message, whichever is later. A thread whose file does not
+    /// keep when the user last sent counts from whoever last did, as T3 Code counts a thread of an older server from
+    /// its latest run.
     pub(crate) fn sent_or_made(self) -> Option<u64> {
         self.made.max(self.sent.or(self.resumed))
     }
@@ -297,13 +302,12 @@ impl Store {
         let home = Home::at(home);
         let directory = &home.userdata();
         std::fs::create_dir_all(home.worktrees())?;
-        DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-        let lock = OpenOptions::new()
+        private_folder().recursive(true).create(directory)?;
+        make_private(directory)?;
+        let lock = private_file()
             .create(true)
             .truncate(false)
             .write(true)
-            .mode(0o600)
             .open(directory.join("lock"))
             .map_err(|error| io::Error::new(error.kind(), format!("lock in it cannot be opened: {error}")))?;
         lock.try_lock().map_err(|error| match error {
@@ -350,7 +354,7 @@ impl Store {
             defaults,
             writer,
             schedules,
-            used: Mutex::new(used),
+            used: Mutex::new((used, 0)),
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -510,7 +514,7 @@ impl Store {
         kin: Kin<'_>,
     ) -> io::Result<StoredThread> {
         let path = self.thread_path(id);
-        let file = OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path)?;
+        let file = private_file().append(true).create_new(true).open(&path)?;
         let (delegated_from, first, forked_from, first_item) = match kin {
             Kin::Alone => (None, None, None, None),
             Kin::Child(from, first) => (Some(from), Some(first), None, None),
@@ -563,7 +567,7 @@ impl Store {
         Ok(StoredThread {
             thread,
             next_item: first_item.unwrap_or(u64::from(first.is_some())),
-            kept: None,
+            kept: HashMap::new(),
             origin: origin.clone(),
             handed: None,
             activity,
@@ -671,16 +675,21 @@ impl Store {
             eprintln!("lithiumd: cannot sync a thread's removal to disk: {error}");
         }
         self.0.content.forget(id);
-        let used = self.0.used.lock().expect("the totals are consistent");
-        if let Err(error) = usage::keep(&used, std::mem::take(usage)) {
-            eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.display());
+        let mut used = self.0.used.lock().expect("the totals are consistent");
+        used.1 += 1;
+        if let Err(error) = usage::keep(&used.0, std::mem::take(usage)) {
+            eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.0.display());
         }
         Ok(())
     }
 
     /// Blocks on the disk.
     pub(crate) fn add_deleted_usage(&self, reporting: &mut Reporting) -> io::Result<()> {
-        reporting.add_deleted(&self.0.used.lock().expect("the totals are consistent"))
+        reporting.add_deleted(&self.0.used.lock().expect("the totals are consistent").0)
+    }
+
+    pub(crate) fn removals(&self) -> u64 {
+        self.0.used.lock().expect("the totals are consistent").1
     }
 
     fn write_last_thread(&self) -> io::Result<()> {
@@ -718,13 +727,7 @@ pub(crate) fn incoming(path: &Path) -> PathBuf {
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let incoming = incoming(path);
     let write = || {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&incoming)?;
+        let mut file = unfollowed(&mut private_file()).write(true).create(true).truncate(true).open(&incoming)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&incoming, path)?;
@@ -764,7 +767,7 @@ fn read_last_thread(path: &Path) -> io::Result<u64> {
 
 fn private_directory(directory: &Path, name: &str) -> io::Result<PathBuf> {
     let path = directory.join(name);
-    match DirBuilder::new().mode(0o700).create(&path) {
+    match private_folder().create(&path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
         _ => Ok(path),
     }
@@ -785,7 +788,7 @@ struct ReplayedThread {
     thread: Thread,
     /// Counts items rewound since, so that no id is given again.
     next_item: u64,
-    kept: Option<String>,
+    kept: HashMap<String, String>,
     origin: Origin,
     handed: Option<ItemId>,
     activity: Activity,
@@ -823,7 +826,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
         project,
         ..Thread::new(id, header.agent, header.folder)
     };
-    let (mut kept, mut handed, mut visited) = (None, None, header.visits);
+    let (mut kept, mut handed, mut visited) = (HashMap::new(), None, header.visits);
     let mut next_item = header.first_item.unwrap_or(0);
     let mut activity = Activity { made: header.made, ..Activity::default() };
     let mut usage = Usage::default();
@@ -837,7 +840,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 | ThreadEvent::Woke { item, .. }
                 | ThreadEvent::MessageWaiting { item, .. }
                 | ThreadEvent::WakeWaiting { item, .. }
-                | ThreadEvent::Cleared { item, .. },
+                | ThreadEvent::Cleared { item, .. }
+                | ThreadEvent::Switched { item, .. },
             ) if item.0 > MAX_ID => {
                 return Err(format!(
                     "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
@@ -852,12 +856,13 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 | ThreadEvent::Woke { item, .. }
                 | ThreadEvent::MessageWaiting { item, .. }
                 | ThreadEvent::WakeWaiting { item, .. }
-                | ThreadEvent::Cleared { item, .. }),
+                | ThreadEvent::Cleared { item, .. }
+                | ThreadEvent::Switched { item, .. }),
             ) => {
                 next_item = next_item.max(item.0 + 1);
                 // What the agent kept before is of the conversation a clear ended.
                 if let ThreadEvent::Cleared { .. } = event {
-                    kept = None;
+                    kept.clear();
                 }
                 thread.apply(event);
             }
@@ -865,7 +870,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 visited |= matches!(event, ThreadEvent::Seen { .. });
                 thread.apply(&event);
             }
-            Change::Kept(AgentSessionState { kept: value }) => kept = Some(value),
+            Change::Kept(AgentSessionState { kept: value }) => drop(kept.insert(thread.agent.clone(), value)),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
             Change::Used(used) => usage.add(used),
@@ -893,6 +898,8 @@ pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
     use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use lithium_testing::TestFolder;
 
@@ -913,11 +920,6 @@ pub(crate) mod tests {
 
         pub(crate) fn beside(&self, name: &str) -> PathBuf {
             self.1.path().join(name)
-        }
-
-        #[track_caller]
-        pub(crate) fn socket(&self, inside: &str) -> PathBuf {
-            self.1.socket(inside)
         }
 
         pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
@@ -953,6 +955,7 @@ pub(crate) mod tests {
             r#"{"type":"turn_completed","at":1764547204100}"#,
         ];
         let thread = Thread {
+            switching: None,
             id: ThreadId(1),
             started_by: None,
             agent: "test".to_owned(),
@@ -981,6 +984,7 @@ pub(crate) mod tests {
             watch_wakes: Vec::new(),
             items: vec![
                 Item {
+                    switch: None,
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Hi".to_owned(),
@@ -995,6 +999,7 @@ pub(crate) mod tests {
                     ended: Some(1764547200000),
                 },
                 Item {
+                    switch: None,
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
                     text: "Hello there.".to_owned(),
@@ -1011,6 +1016,7 @@ pub(crate) mod tests {
             ],
             waiting: Vec::new(),
             running_turn: None,
+            private_request: None,
             head: None,
             worktree: false,
             terminals: Vec::new(),
@@ -1081,7 +1087,7 @@ pub(crate) mod tests {
 
         let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
 
-        assert_eq!((stored.thread, stored.kept.as_deref()), (thread, Some("second")));
+        assert_eq!((stored.thread, stored.kept), (thread, HashMap::from([("test".to_owned(), "second".to_owned())])));
         let kept = directory.changes(1).into_iter().filter(|line| line.contains("agent_kept")).collect::<Vec<_>>();
         assert_eq!(kept, [r#"{"type":"agent_kept","kept":"first"}"#, r#"{"type":"agent_kept","kept":"second"}"#]);
     }
@@ -1273,12 +1279,14 @@ pub(crate) mod tests {
     }
 
     /// A child held between its fork and its exec, holding a copy of every descriptor the process had as it forked.
+    #[cfg(unix)]
     struct Starting {
         forked: [libc::c_int; 2],
         go: [libc::c_int; 2],
         status: std::thread::JoinHandle<io::Result<std::process::ExitStatus>>,
     }
 
+    #[cfg(unix)]
     impl Starting {
         fn new() -> Self {
             use std::os::unix::process::CommandExt;
@@ -1314,6 +1322,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn reopen_while_a_program_starts(directory: &Path, end: impl FnOnce(Store) -> Option<Store>) -> io::Result<Store> {
         let first = Store::open(directory).unwrap();
         let starting = Starting::new();
@@ -1324,6 +1333,7 @@ pub(crate) mod tests {
         reopened
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_store_frees_its_directory_once_gone_even_while_a_program_is_starting_and_not_once_only_closed() {
         let directory = TestDirectory::new();
@@ -1341,6 +1351,7 @@ pub(crate) mod tests {
         assert!(gone.is_ok(), "a store that is gone still held the directory: {:?}", gone.err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_state_directory_is_made_private_to_this_user_whether_new_or_not() {
         let directory = TestDirectory::new();

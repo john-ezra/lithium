@@ -6,7 +6,6 @@ use crate::child::group::{CapturedOutput, OutputLimits, RunningGroup};
 use lithium_protocol::{ChangedFile, GitStatus, ThreadId};
 use std::ffi::OsStr;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -294,8 +293,12 @@ impl Git {
     }
 
     pub(crate) async fn repository(&self, folder: &Path) -> Option<String> {
+        repository_of(&self.primary_url(folder).await?)
+    }
+
+    pub(super) async fn primary_url(&self, folder: &Path) -> Option<String> {
         let remote = self.primary_remote(folder).await?;
-        repository_of(&self.setting(folder, &format!("remote.{remote}.url")).await?)
+        self.setting(folder, &format!("remote.{remote}.url")).await
     }
 
     pub(crate) async fn default_branch(&self, folder: &Path, remote: &str) -> Option<String> {
@@ -346,7 +349,7 @@ impl Git {
         if git.code != Some(0) {
             return false;
         }
-        let Ok(directory) = std::fs::canonicalize(git.value()) else { return false };
+        let Ok(directory) = lithium_protocol::canonical(git.value()) else { return false };
         if directory != common
             && !directory.starts_with(common.join("worktrees"))
             && !directory.starts_with(common.join("modules"))
@@ -520,7 +523,9 @@ impl Git {
         limit: Duration,
         kept: usize,
     ) -> Result<CapturedOutput, String> {
-        let mut command = self.own_program(program);
+        let own = self.environment.iter().flatten().rev().find(|(name, _)| name == "PATH");
+        let mut command =
+            self.own_program(lithium_protocol::program_named(program, own.map(|(_, path)| path.as_os_str())));
         command.current_dir(folder).args(args);
         command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
         let input = input.map_or_else(Stdio::null, Stdio::from);
@@ -566,7 +571,7 @@ fn numstat(listed: &str) -> Vec<ChangedFile> {
 
 /// As `host/path` in lowercase, without the user, a trailing `.git`, or slashes at either end. An address that is a
 /// path on this machine names none, since one such path names unrelated repositories on two machines.
-fn repository_of(url: &str) -> Option<String> {
+pub(super) fn repository_of(url: &str) -> Option<String> {
     let url = url.trim();
     let (host, path) = match url.split_once("://") {
         Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => return None,
@@ -605,7 +610,7 @@ impl Scratch {
         loop {
             let made = MADE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("lithium-{}-{made}", std::process::id()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            match lithium_protocol::private_folder().create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -631,7 +636,7 @@ mod tests {
         let directory = TestDirectory::new();
         let folder = directory.beside("merging");
         std::fs::create_dir_all(&folder).unwrap();
-        let folder = std::fs::canonicalize(folder).unwrap();
+        let folder = lithium_protocol::canonical(folder).unwrap();
         git(&folder, &["init", "--quiet", "--initial-branch=main"]);
         git(&folder, &["config", "user.name", "Test"]);
         git(&folder, &["config", "user.email", "test@example.com"]);
@@ -666,7 +671,7 @@ mod tests {
         let directory = TestDirectory::new();
         let root = directory.beside("pushed");
         std::fs::create_dir_all(root.join("folder")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
+        let root = lithium_protocol::canonical(root).unwrap();
         let (remote, folder) = (root.join("remote.git"), root.join("folder"));
         git(&root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
         git(&folder, &["init", "--quiet", "--initial-branch=main"]);

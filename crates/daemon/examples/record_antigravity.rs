@@ -35,7 +35,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let steps: Vec<String> = args.collect();
-    match record(Path::new(&recording), &std::fs::canonicalize(folder).expect("the folder"), &steps).await {
+    match record(Path::new(&recording), &lithium_protocol::canonical(folder).expect("the folder"), &steps).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("record_antigravity: {error}");
@@ -118,8 +118,12 @@ impl<'a> Agy<'a> {
         let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         note(out, json!({"process": "start"}));
         let mut agy = Self { child, input, output: BufReader::new(output).lines(), next_id: 0, out };
-        // As the daemon offers it, so that `agy` puts its questions as forms.
-        let initialize = json!({"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}});
+        // As the daemon names itself, and offers forms, so that `agy` puts its questions as them.
+        let initialize = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {"elicitation": {"form": {}}},
+            "clientInfo": {"name": "lithium", "title": "Lithium", "version": env!("CARGO_PKG_VERSION")},
+        });
         agy.call("initialize", initialize, &mut Answers::default()).await?;
         Ok(agy)
     }

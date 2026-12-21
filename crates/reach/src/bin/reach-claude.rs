@@ -8,17 +8,17 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
-    let (mut resumed, mut servers, mut allowed, mut bypasses) = (false, None, Vec::new(), false);
+    let (mut resumed, mut allowed, mut bypasses) = (false, Vec::new(), false);
+    if std::env::var_os("LITHIUM_TOOLS").is_some() || std::env::args().any(|arg| arg.contains("LITHIUM_TOOLS")) {
+        eprintln!("reach-claude: the tool server's token reached Claude's arguments or environment");
+        return ExitCode::FAILURE;
+    }
     while let Some(argument) = arguments.next() {
         let mut value = |flag: &str| match argument.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
             Some(value) => Some(value.to_owned()),
             None if argument == flag => arguments.next(),
             None => None,
         };
-        if let Some(config) = value("--mcp-config") {
-            servers = Some(config);
-            continue;
-        }
         if let Some(tools) = value("--allowedTools") {
             allowed.extend(tools.split(',').map(str::to_owned));
             continue;
@@ -35,15 +35,8 @@ fn main() -> ExitCode {
         }
         resumed = true;
     }
-    let server = match servers.as_deref().map(Server::start).transpose() {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("reach-claude: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let input = std::io::stdin().lines();
-    match (StandIn { input, output: std::io::stdout(), resumed, made: 0, server, allowed, bypasses }).run() {
+    match (StandIn { input, output: std::io::stdout(), resumed, made: 0, server: None, allowed, bypasses }).run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("reach-claude: {error}");
@@ -84,9 +77,7 @@ struct Server {
 
 #[cfg(target_os = "linux")]
 impl Server {
-    fn start(config: &str) -> Result<Self, String> {
-        let config: Value = serde_json::from_str(config).map_err(|_| "the SDK's --mcp-config is not JSON")?;
-        let named = &config["mcpServers"][SERVER];
+    fn start(named: &Value) -> Result<Self, String> {
         if named["type"] != "stdio" {
             return Err(format!("the SDK named no stdio server {SERVER}"));
         }
@@ -209,6 +200,10 @@ impl StandIn {
                 {"name": "review", "description": "Review the changes on this branch", "argumentHint": "[focus]"},
                 {"name": "notes", "description": "Write notes on what was done", "argumentHint": ""},
             ]}),
+            Some("mcp_set_servers") => {
+                self.server = Some(Server::start(&request["request"]["servers"][SERVER])?);
+                json!({"added": [SERVER], "removed": [], "errors": {}})
+            }
             Some("reload_skills") => json!({"skills": [
                 {"name": "deploy", "description": "Deploy the project"},
                 {"name": "release-notes", "description": "Draft release notes"},
@@ -222,6 +217,9 @@ impl StandIn {
     }
 
     fn turn(&mut self, message: &Value) -> Result<(), String> {
+        if self.server.is_none() && self.allowed.iter().any(|tool| tool.starts_with("mcp__lithium__")) {
+            return Err("the SDK sent the message without the daemon's tools".into());
+        }
         let (text, answered) = user_message(message)?;
         // The version the SDK at its locked version bundles, which names the message a turn takes up in its `init`,
         // as the daemon requires to open the message's turn, and the message it answers in its result.

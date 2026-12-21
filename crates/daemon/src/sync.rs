@@ -343,7 +343,6 @@ mod tests {
     use crate::test_agent::TestAgent;
     use lithium_protocol::{LinkSource, PullRequestLink, SendId};
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
 
     /// Open until a file `gh.merged` is beside it, and from then on merged, at a time after any thread a test makes.
     const GH: &str = r#"#!/bin/sh
@@ -356,11 +355,9 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         let directory = TestDirectory::new();
         let root = directory.beside("sync");
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
-        let gh = root.join("bin/gh");
-        std::fs::write(&gh, GH).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+        let root = lithium_protocol::canonical(root).unwrap();
+        lithium_testing::program(&root.join("bin"), "gh", GH);
+        let path = lithium_testing::path_with(&root.join("bin"));
         let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();

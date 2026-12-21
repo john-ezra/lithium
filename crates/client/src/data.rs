@@ -4,34 +4,39 @@
 
 pub use lithium_protocol::activity::{CommandActivity, InputNeeded, TaskActivity, ThreadActivity, WatchActivity};
 pub use lithium_protocol::configuration::{
-    AgentFolder, Configuration, Configure, Conflict, ConflictFile, ConflictKey, Harness, Import, ImportChange,
-    ImportChoice, ImportLibrary, ImportPlan, InstructionChange, InstructionPlan, LibraryItem, LibraryItemState,
-    NativeSkills, PeerPlan, PeerUpdates, PersonalSkill, PersonalSkills, Resolution, ResolutionChoice, Resolve,
-    SkillChange, SkillDifference, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
+    AgentFolder, Configuration, Configure, Conflict, ConflictFile, ConflictKey, DistributionChange, Harness, Import,
+    ImportChange, ImportChoice, ImportLibrary, ImportPlan, InstructionChange, InstructionPlan, LibraryItem,
+    LibraryItemState, LibraryReport, NativeSkills, ObservedHarness, PeerPlan, PeerUpdates, PersonalSkill,
+    PersonalSkills, Resolution, ResolutionChoice, Resolve, SkillAccess, SkillChange, SkillDifference,
+    SkillDistribution, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
+};
+pub use lithium_protocol::environment::{
+    CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, SharedFiles,
 };
 pub use lithium_protocol::machines::{
-    Availability, Channel, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus, TailnetDevice,
-    UnusedCode,
+    Availability, Channel, HubAction, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus,
+    TailnetDevice, UnusedCode,
 };
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-pub use lithium_protocol::request::CarriedProject;
+pub use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, ToolCalls};
 pub use lithium_protocol::{
     Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,
     CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cost, Cut,
     DefaultModel, Defaults, Diff, Discussion, FileDiff, FileEntry, Folder, FolderListing, FoundMessage, FoundThread,
     GitAct, GitAction, GitStanding, GitStatus, Goal, GoalStatus, Head, Hint, HintField, Input, IssueLink,
     IssueListState, IssueRow, Item, ItemId, ItemKind, ItemState, LimitReading, Limits, LinearAnswer, LinearAsk,
-    LinearStatus, MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewSchedule,
+    LinearStatus, MarkedSpan, MemberId, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewSchedule,
     NotLoadedReason, OptionValue, Options, OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction,
     ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge,
     PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,
     Question, Remark, RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule,
-    ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Task, TaskStatus, TeamIssues,
+    ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues,
     TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadPlace,
-    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, Writer,
-    checks_standing, folded,
+    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict,
+    WaitingMessage, Writer, checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
+pub use lithium_protocol::{PrivatePrompt, PrivateRequest, SecretValue};
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the
 /// list above, since a schedule's [`RunStatus`] has the same name.

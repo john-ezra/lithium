@@ -287,3 +287,21 @@ fn a_redirected_skills_folder_cannot_install_personal_skills_in_a_plugin() {
     settings.install(&plan, Install::Keep);
     assert!(!plugin.join("review").is_symlink());
 }
+
+#[test]
+fn group_links_include_the_global_file_and_preserve_a_conflicting_skill() {
+    let library = Library::new();
+    let original = library.profiles.codex.join("skills/review");
+    fs::create_dir_all(&original).unwrap();
+    fs::write(original.join("SKILL.md"), "Local instructions").unwrap();
+    let mut settings = Settings {
+        source: Some(library.folder.path.clone().into()),
+        instructions: Some("AGENTS.md".into()),
+        ..Settings::default()
+    };
+    let folder = settings.local_folder(&library.private).unwrap();
+    settings.link_group(&library.profiles, &folder, &library.private, &[Harness::Codex].into());
+    assert_eq!(fs::read_to_string(library.profiles.codex.join("AGENTS.md")).unwrap(), "Global instructions");
+    assert_eq!(fs::read_to_string(original.join("SKILL.md")).unwrap(), "Local instructions");
+    assert!(!library.profiles.claude.join("skills/review").exists());
+}

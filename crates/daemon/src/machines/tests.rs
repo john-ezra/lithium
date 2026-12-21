@@ -1,9 +1,13 @@
+// Windows keeps no agent library yet.
+#[cfg(unix)]
 mod peers;
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
 use lithium_protocol::machines::{MachineKind, Member};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
 
 struct Daemon {
@@ -19,6 +23,16 @@ impl Daemon {
         let store = Store::open(&directory.0).unwrap();
         let machines = Arc::new(Machines::new(&store, ListSender::new(8), crate::linear::ENDPOINT));
         Self { machines, listening: None, store, directory }
+    }
+
+    #[cfg(unix)]
+    fn without_library() -> Self {
+        let mut daemon = Self::new();
+        daemon.machines = Arc::new(Machines {
+            configuration: Arc::new(library::absent::NoLocalLibrary::default()),
+            ..Machines::new(&daemon.store, ListSender::new(8), crate::linear::ENDPOINT)
+        });
+        daemon
     }
 
     fn lasting(lifetime: Duration) -> Self {
@@ -98,11 +112,105 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
 }
 
 async fn paired() -> (Daemon, Daemon, SocketAddr) {
-    let (mut target, caller) = (Daemon::new(), Daemon::new());
+    paired_to(Daemon::new()).await
+}
+
+async fn paired_to(mut target: Daemon) -> (Daemon, Daemon, SocketAddr) {
+    let caller = Daemon::new();
     let address = target.listen().await;
     let code = target.allow("Framework").await;
     assert_eq!(caller.pair("Mac mini", address, &code).await, MachinesAnswer::Done);
     (target, caller, address)
+}
+
+#[tokio::test]
+async fn resetting_an_override_offline_reveals_the_last_confirmed_edit_to_a_linked_preset() {
+    use lithium_protocol::preferences::{Preference, PreferenceAction, ToolCalls};
+
+    let (hub, member, _) = paired().await;
+    let key = Preference::ToolCalls;
+    let preset = |value: &str| PreferenceAction::Preset { name: "Focused".into(), key, value: Some(value.into()) };
+    let ask = |action| MachinesRequest::Preferences { machine: None, action };
+    let shown = |answer| match answer {
+        MachinesAnswer::Preferences { status } => status.profile.effective().tool_calls.unwrap(),
+        other => panic!("preferences unavailable: {other:?}"),
+    };
+    for action in [
+        preset("hide-successful"),
+        PreferenceAction::Follow { name: Some("Focused".into()) },
+        PreferenceAction::Local { key, value: Some("zen".into()) },
+        preset("hide-all"),
+    ] {
+        shown(member.ask(ask(action)).await);
+    }
+    drop(hub);
+    let restarted = Arc::new(Machines::new(&member.store, ListSender::new(8), crate::linear::ENDPOINT));
+    let before = shown(said_of(&restarted, ask(PreferenceAction::Show)).await);
+    let reset = shown(said_of(&restarted, ask(PreferenceAction::Local { key, value: None })).await);
+    assert_eq!((before, reset), (ToolCalls::Zen, ToolCalls::HideAll));
+}
+
+#[tokio::test]
+async fn a_restarted_member_keeps_a_deleted_threads_usage_once_even_with_the_hub_and_owner_offline() {
+    use crate::usage::{Count, Used};
+    use lithium_protocol::{SendId, Tokens};
+
+    let (hub, viewer, address) = paired().await;
+    let directory = TestDirectory::new();
+    let hour = 3_600_000;
+    let id = {
+        let store = crate::store::tests::started(&directory);
+        let folder = directory.beside("project");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = lithium_protocol::canonical(folder).unwrap();
+        let stored = store
+            .create("test", folder.to_str().unwrap(), &crate::store::Origin::default(), SendId::new().unwrap())
+            .unwrap();
+        let tokens = Tokens { output: 17, ..Tokens::NONE };
+        let counts = vec![Count { cost: Some(350), ..Count::of("test", tokens) }];
+        assert!(stored.journal.used(&Used { at: hour + 1, provider: "test".into(), counts }));
+        store.close();
+        stored.thread.id
+    };
+    let agents = crate::Agents::new().register("test", |_, _| Box::new(crate::TestAgent::default()));
+    let git = crate::Git::with_settings("/dev/null");
+    let terminals = crate::Terminals::with_shell(["/bin/false"]);
+    let owner =
+        Arc::new(crate::daemon::Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
+    let pair = MachinesRequest::Pair { name: "Hub".into(), address, code: hub.allow("Owner").await };
+    assert_eq!(said_of(&owner.machines, pair).await, MachinesAnswer::Done);
+
+    let mut changes = viewer.machines.follow_catalogue();
+    let mut serving = JoinSet::new();
+    serving.spawn(viewer.machines.keep_exchanging());
+    serving.spawn(owner.machines.clone().watch_catalogue(Arc::downgrade(&owner)));
+    let listings = || viewer.machines.cached_listings().unwrap().into_iter();
+    let machine = tokio::time::timeout(Duration::from_secs(20), async {
+        let machine = loop {
+            if let Some(listing) = listings().find(|l| l.threads.iter().any(|t| t.id == id)) {
+                break listing.machine;
+            }
+            changes.changed().await.unwrap();
+        };
+        owner.delete(id, false).await.unwrap();
+        while !listings().any(|l| l.machine == machine && l.threads.is_empty()) {
+            changes.changed().await.unwrap();
+        }
+        machine
+    })
+    .await
+    .unwrap();
+    serving.shutdown().await;
+    drop(owner);
+    drop(hub);
+
+    let restarted = Machines::new(&viewer.store, ListSender::new(8), crate::linear::ENDPOINT);
+    let usage = restarted.cached_usage(&[0, hour]).unwrap().into_iter().find(|u| u.machine == machine).unwrap();
+    assert!(usage.confirmed.is_some());
+    assert_eq!(usage.threads.iter().map(|p| p.threads).sum::<u64>(), 1);
+    let totals: Vec<_> = usage.used.iter().map(|p| (p.period, p.tokens.output, p.cost.unwrap().total())).collect();
+    assert_eq!(totals, [(1, 17, 350)]);
+    assert!(restarted.cached_listings().unwrap().iter().any(|l| l.machine == machine && l.threads.is_empty()));
 }
 
 #[tokio::test]
@@ -114,31 +222,6 @@ async fn a_code_makes_two_daemons_one_group_and_each_lists_the_other_as_kept() {
     let again = |daemon: &Daemon| Arc::new(Machines::new(&daemon.store, ListSender::new(8), crate::linear::ENDPOINT));
     assert_eq!(listed(said_of(&again(&target), MachinesRequest::List).await), [member("Framework", &[])]);
     assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), [member("Mac mini", &[address])]);
-}
-
-#[tokio::test]
-async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_and_switches_kept() {
-    let daemon = Daemon::new();
-    let directory = &daemon.machines.directory;
-    let (mini, desk, laptop) = ("07".repeat(32), "08".repeat(32), "09".repeat(32));
-    let reaches = format!(
-        r#"{{"format":"lithium-reaches","version":1,"machines":[{{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"{mini}","off":true,"agent_link":false}},{{"name":"hs420","addresses":["192.0.2.8:7300"],"key":"{desk}"}}]}}"#
-    );
-    let allowed = format!(
-        r#"{{"format":"lithium-allowed","version":1,"machines":[{{"name":"Desk","key":"{desk}","access":"full_control","last_connected":1764540000}},{{"name":"Framework","key":"{laptop}","access":"full_control"}}]}}"#
-    );
-    std::fs::write(directory.join(files::REACHES), &reaches).unwrap();
-    std::fs::write(directory.join(files::ALLOWED), &allowed).unwrap();
-
-    let members = daemon.list().await;
-
-    let at = |address: &str| address.parse::<SocketAddr>().unwrap();
-    let mini = Member { other_links: None, off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
-    let desk =
-        Member { other_links: None, last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
-    assert_eq!(members, [mini, desk, Member { other_links: None, ..member("Framework", &[]) }]);
-    let read = |name| std::fs::read_to_string(directory.join(name)).unwrap();
-    assert_eq!((read(files::REACHES), read(files::ALLOWED)), (reaches, allowed));
 }
 
 #[tokio::test]
@@ -162,7 +245,9 @@ async fn a_wrong_a_used_and_an_expired_code_each_pair_nothing() {
     for refusal in refusals {
         assert!(matches!(refusal, MachinesAnswer::Refused { .. }), "{refusal:?}");
     }
-    assert_eq!(other.list().await, [member("Framework", &[address])]);
+    let listed = other.list().await;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|m| m.name == "Framework" && m.addresses == [address]));
     assert_eq!(target.list().await, [member("Framework", &[]), member("Desktop", &[])]);
     assert_eq!(expiring.list().await, []);
 }
@@ -172,14 +257,32 @@ async fn removing_a_machine_takes_it_out_of_the_group() {
     let (target, caller, _) = paired().await;
     let forget = |name: &str| MachinesRequest::Forget { name: name.to_owned() };
 
-    assert_eq!(caller.ask(forget("Mac mini")).await, MachinesAnswer::Done);
+    assert!(matches!(caller.ask(forget("Mac mini")).await, MachinesAnswer::Refused { .. }));
     assert_eq!(target.ask(forget("Framework")).await, MachinesAnswer::Done);
-
+    let (hub, addresses) = caller.machines.settings_target("Mac mini").unwrap();
+    caller.machines.clone().exchange(hub, addresses).await;
     assert_eq!(caller.list().await, []);
     assert_eq!(target.list().await, []);
     assert!(matches!(target.ask(forget("Framework")).await, MachinesAnswer::Refused { .. }));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_machine_paired_again_ignores_its_previous_removal_notice() {
+    let (hub, laptop, address) = paired().await;
+    let member_key = laptop.machines.key().unwrap().public();
+    let hub_key = hub.machines.key().unwrap().public();
+    assert_eq!(hub.ask(MachinesRequest::Forget { name: "Framework".into() }).await, MachinesAnswer::Done);
+    let notice = hub.machines.roster().unwrap().told_to(&member_key);
+    laptop.machines.take(hub_key, notice.clone()).unwrap();
+
+    let code = hub.allow("Framework").await;
+    assert_eq!(laptop.pair("Mac mini", address, &code).await, MachinesAnswer::Done);
+    laptop.machines.take(hub_key, notice).unwrap();
+    assert_eq!(laptop.list().await, [member("Mac mini", &[address])]);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn the_machines_files_are_the_users_alone() {
     let (target, caller, _) = paired().await;
@@ -228,6 +331,7 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     assert!(!member.connected && member.last_connected.is_none());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_files() {
     use lithium_protocol::configuration::Configure;
@@ -253,6 +357,7 @@ async fn setting_up_in_lithiums_home_preserves_existing_guidance_and_private_fil
     assert_eq!(fs::read_to_string(home.join("userdata/AGENTS.md")).unwrap(), "private");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     use lithium_protocol::configuration::Configure;
@@ -266,6 +371,7 @@ async fn choosing_an_alias_cannot_silently_select_the_daemon_home() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_redirected_library_cannot_expose_private_instructions() {
     use lithium_protocol::configuration::Configure;
@@ -287,6 +393,7 @@ async fn a_redirected_library_cannot_expose_private_instructions() {
     assert!(status.unavailable && status.documents.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     use lithium_protocol::configuration::Configure;

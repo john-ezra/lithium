@@ -35,9 +35,13 @@ impl Reports {
             let Some(body) = rest.strip_prefix(b"]") else { continue };
             let Some(end) = body.iter().position(|b| matches!(b, 7 | 0x18 | 0x1a | 0x1b)) else { break };
             next += end + 1;
+            // Even an interrupted resume report can contain private arguments. Leave a new escape for the next sequence.
+            let resume = body.starts_with(b"7577;");
             let length = match &body[end..] {
                 [7, ..] => 1,
                 [0x1b, b'\\', ..] => 2,
+                [0x1b, ..] if resume => 0,
+                _ if resume => 1,
                 _ => continue,
             };
             next += length;
@@ -55,7 +59,7 @@ impl Reports {
                 {
                     self.report(pairs);
                 }
-            } else {
+            } else if !resume {
                 continue;
             }
             bytes.copy_within(from..start, kept);
@@ -229,6 +233,8 @@ mod tests {
             "start\x1b]133;C;cmdline_url=test\x07\x1b]7501;?\x1b\\\x1b]7501;state=working:app=cargo\x07",
             "\x1b]7501;id=build/test:state=working\x07",
             "\x1b]7501;id=build2:state=blocked:kind=auth:msg=TG9nIGlu\x1b\\",
+            "\x1b]7577;pid=42:argv=cGk=\x07\x1b]7577;pid=42:clear=1\x1b\\",
+            "\x1b]7577;argv=cGk=\x18\x1b]7577;argv=cGk=",
             "\x1b]7501;state=clear:id=build\x07",
             "\x1b]7501;state=clear:msg=Cg==\x07",
             "\x1b]7501;id=:state=clear\x07end"

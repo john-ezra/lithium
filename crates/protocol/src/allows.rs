@@ -141,13 +141,19 @@ impl Thread {
 
     /// The user's messages that opened a turn of the agent's conversation, oldest first: not the daemon's word of ended
     /// tasks, nor a child thread's task from its parent, going back to which would leave the parent's task with nothing
-    /// to do, nor one from before the conversation last started afresh, which the agent no longer has.
+    /// to do, nor one from before the conversation last started afresh or went on with another agent, which the thread's
+    /// agent does not have.
     pub fn rewind_points(&self) -> impl Iterator<Item = &Item> {
         let task = self.parent_task();
         let users = move |item: &&Item| {
             item.kind == ItemKind::UserMessage && Some(item.id) != task && self.woken_by(item.id).next().is_none()
         };
-        since_cleared(&self.items).iter().filter(users).filter(|item| self.turns.contains(&item.id))
+        let switched = match &self.switching {
+            Some(_) => self.items.len(),
+            None => self.items.iter().rposition(|item| item.kind == ItemKind::Switched).map_or(0, |at| at + 1),
+        };
+        let held = since_cleared(&self.items[switched..]);
+        held.iter().filter(users).filter(|item| self.turns.contains(&item.id))
     }
 
     /// The agent's replies whose turns have ended, those the thread was forked with among them, oldest first.

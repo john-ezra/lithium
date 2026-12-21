@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Configure {
     Status,
+    Inspect,
+    Distribute(Box<DistributionChange>),
     NativeSkills(Box<NativeSkills>),
     Import(Box<Import>),
     Resolve(Box<Resolve>),
@@ -16,8 +18,25 @@ pub enum Configure {
     Disconnect,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Only member identities travel with the group. Each machine resolves its own library and native paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDistribution {
+    pub source: Option<crate::MemberId>,
+    pub enabled: std::collections::BTreeSet<crate::MemberId>,
+}
+
+/// Publish only if the group still has the selection the user reviewed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributionChange {
+    pub expected: SkillDistribution,
+    pub desired: SkillDistribution,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Configuration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<LibraryReport>>,
+    /// Empty on a machine that can report the group's settings but cannot keep a library.
     pub default_folder: String,
     pub source: Option<AgentFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,6 +47,15 @@ pub struct Configuration {
     pub native_skills: std::collections::BTreeMap<Harness, SkillPlan>,
     pub skill_preview: Option<Box<SkillPlan>>,
     pub import_preview: Option<Box<ImportPlan>>,
+}
+
+impl Configuration {
+    pub fn unsupported(&self) -> Option<&str> {
+        if !self.default_folder.is_empty() {
+            return None;
+        }
+        self.report.as_ref()?.problem.as_deref()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,4 +346,35 @@ pub struct ConflictFile {
     pub path: String,
     /// The local copy first, then each competing version or the proposed result.
     pub values: Vec<String>,
+}
+
+/// What a machine has actually set up, independent of the group's requested switches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryReport {
+    pub member: Option<crate::MemberId>,
+    pub distribution: Option<SkillDistribution>,
+    pub providers: std::collections::BTreeSet<Harness>,
+    pub following: bool,
+    pub observed: std::collections::BTreeMap<Harness, ObservedHarness>,
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedHarness {
+    pub skills: std::collections::BTreeMap<String, SkillAccess>,
+    pub instructions: SkillAccess,
+    pub problem: Option<String>,
+}
+
+/// An independent native installation cannot vouch for the version in a library.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillAccess {
+    Linked,
+    Existing,
+    Native,
+    Missing,
+    Disabled,
+    Conflict,
+    Blocked(String),
 }

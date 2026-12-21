@@ -1,7 +1,8 @@
-//! Both managers are written here for every system, and the one this system has is chosen as it runs, so that a build
-//! on either checks both.
+//! Every manager is written here for every system, and the one this system has is chosen as it runs, so that a build
+//! on any checks them all.
 
 use super::LOGIN;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,6 +11,7 @@ use std::process::{Command, Stdio};
 pub(super) enum Manager {
     Systemd,
     Launchd,
+    TaskScheduler,
 }
 
 const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
@@ -19,13 +21,17 @@ const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LI
 
 impl Manager {
     pub(super) fn of_this_system() -> Self {
-        if cfg!(target_os = "macos") { Self::Launchd } else { Self::Systemd }
+        match () {
+            () if cfg!(windows) => Self::TaskScheduler,
+            () if cfg!(target_os = "macos") => Self::Launchd,
+            () => Self::Systemd,
+        }
     }
 
     pub(super) fn log(self, home: &Path, name: &str) -> String {
         match self {
             Self::Systemd => format!("journalctl --user -u {name}.service"),
-            Self::Launchd => log_file(home, name).display().to_string(),
+            Self::Launchd | Self::TaskScheduler => self.log_file(home, name).display().to_string(),
         }
     }
 
@@ -77,7 +83,7 @@ impl Manager {
                 ))
             }
             Self::Launchd => {
-                let (log, home) = (utf8(&log_file(home, name))?, utf8(home)?);
+                let (log, home) = (utf8(&self.log_file(home, name))?, utf8(home)?);
                 let (name, program, home, log) = (escaped(name), escaped(&program), escaped(&home), escaped(&log));
                 let environment = if settings.is_empty() {
                     String::new()
@@ -123,12 +129,72 @@ impl Manager {
                      </plist>\n"
                 ))
             }
+            Self::TaskScheduler => {
+                let launcher = escaped(&Path::new(&program).with_file_name("lithiumdw.exe").display().to_string());
+                let given = settings.iter().map(|(variable, value)| format!("{variable}={value}"));
+                let words: Vec<String> =
+                    [program, utf8(&self.log_file(home, name))?].into_iter().chain(given).collect();
+                if let Some(held) = words.iter().find(|word| word.contains('"')) {
+                    return Err(format!("a task cannot pass on {held:?}, which holds a quote"));
+                }
+                // Backslashes are doubled only where a quote follows them.
+                let words: Vec<String> = words
+                    .iter()
+                    .map(|word| format!("\"{word}{}\"", &word[word.trim_end_matches('\\').len()..]))
+                    .collect();
+                let (arguments, user, home) = (escaped(&words.join(" ")), escaped(&user()), escaped(&utf8(home)?));
+                Ok(format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+                     <!-- {WRITTEN_BY} -->\n\
+                     <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+                     \x20 <Triggers>\n\
+                     \x20   <LogonTrigger>\n\
+                     \x20     <UserId>{user}</UserId>\n\
+                     \x20   </LogonTrigger>\n\
+                     \x20 </Triggers>\n\
+                     \x20 <Principals>\n\
+                     \x20   <Principal id=\"Author\">\n\
+                     \x20     <UserId>{user}</UserId>\n\
+                     \x20     <LogonType>InteractiveToken</LogonType>\n\
+                     \x20     <RunLevel>LeastPrivilege</RunLevel>\n\
+                     \x20   </Principal>\n\
+                     \x20 </Principals>\n\
+                     \x20 <Settings>\n\
+                     \x20   <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>\n\
+                     \x20   <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+                     \x20   <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+                     \x20   <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+                     \x20   <RestartOnFailure>\n\
+                     \x20     <Interval>PT1M</Interval>\n\
+                     \x20     <Count>999</Count>\n\
+                     \x20   </RestartOnFailure>\n\
+                     \x20 </Settings>\n\
+                     \x20 <Actions Context=\"Author\">\n\
+                     \x20   <Exec>\n\
+                     \x20     <Command>\"{launcher}\"</Command>\n\
+                     \x20     <Arguments>{arguments}</Arguments>\n\
+                     \x20     <WorkingDirectory>{home}</WorkingDirectory>\n\
+                     \x20   </Exec>\n\
+                     \x20 </Actions>\n\
+                     </Task>\n"
+                ))
+            }
+        }
+    }
+
+    /// The Task Scheduler takes a task's file only in UTF-16.
+    pub(super) fn encoded(self, written: &str) -> Vec<u8> {
+        match self {
+            Self::TaskScheduler => {
+                "\u{feff}".encode_utf16().chain(written.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+            }
+            Self::Systemd | Self::Launchd => written.into(),
         }
     }
 
     /// systemd's user manager runs a service from boot on, and after the user's last session ends, only for a user who
     /// lingers. Turning lingering on asks for no password where the system's policy lets users do it for themselves, as
-    /// it commonly does. launchd has no such thing.
+    /// it commonly does. launchd and the Task Scheduler have no such thing.
     pub(super) fn linger(self) -> Result<(), String> {
         let Self::Systemd = self else { return Ok(()) };
         let user = user();
@@ -171,6 +237,11 @@ impl Manager {
                 command.args(["print-disabled", &domain()]);
                 command
             }
+            Self::TaskScheduler => {
+                let mut command = Command::new("schtasks");
+                command.args(["/Query", "/TN", name, "/XML"]);
+                command
+            }
         };
         let output =
             command.stdin(Stdio::null()).output().map_err(|e| format!("Cannot check startup at login: {e}"))?;
@@ -195,6 +266,11 @@ impl Manager {
                 }
             }
             Self::Launchd => {}
+            // Read as the task, whose words are not translated, as its state is.
+            Self::TaskScheduler if output.status.success() => {
+                return Ok(!text.replace('\0', "").contains("<Enabled>false</Enabled>"));
+            }
+            Self::TaskScheduler => {}
         }
         Err("Cannot read startup at login from the service manager".into())
     }
@@ -205,6 +281,16 @@ impl Manager {
         match self {
             Self::Systemd => systemctl(what, &["--quiet", action, &unit(name)]),
             Self::Launchd => ran(what, Command::new("launchctl").args([action, &target(name)])),
+            // Only the logon trigger, so the task still runs when asked to, as it is to restart the daemon. The task itself
+            // is enabled again, as an older Lithium disabled it.
+            Self::TaskScheduler => {
+                let script = format!(
+                    "$ErrorActionPreference = 'Stop'; $task = Get-ScheduledTask -TaskName '{}'; \
+                     $task.Settings.Enabled = $true; $task.Triggers[0].Enabled = ${on}; Set-ScheduledTask -InputObject $task | Out-Null",
+                    name.replace('\'', "''")
+                );
+                ran(what, Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]))
+            }
         }
     }
 
@@ -232,11 +318,20 @@ impl Manager {
                     file,
                 ]);
                 // SAFETY: the closure runs in the forked child, and setsid is safe to call there.
+                #[cfg(unix)]
                 unsafe {
                     command
                         .pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
                 }
                 ran("start the service", &mut command)
+            }
+            Self::TaskScheduler => {
+                let file = file.to_str().ok_or("the task's path is not UTF-8")?;
+                ran(
+                    "hand the task to the Task Scheduler",
+                    Command::new("schtasks").args(["/Create", "/TN", name, "/XML", file, "/F"]),
+                )?;
+                self.restart(name, file.as_ref())
             }
         }
     }
@@ -262,6 +357,8 @@ impl Manager {
                     ran("start the service", Command::new("launchctl").args(["bootstrap", &domain(), file]))
                 }
             }
+            // One request, which stops the task's daemon and starts it again, as the task says to.
+            Self::TaskScheduler => ran("start the service", Command::new("schtasks").args(["/Run", "/TN", name])),
         }
     }
 
@@ -284,13 +381,23 @@ impl Manager {
                 _ = quietly(Command::new("launchctl").args(["bootout", &target(name)]));
                 Ok(())
             }
+            // Deleting a task leaves its daemon running, and ending it first may end this command. So the task is run
+            // without its file, which has it end the daemon and delete itself.
+            Self::TaskScheduler => {
+                removed()?;
+                self.restart(name, file)
+            }
         }
     }
-}
 
-/// launchd keeps no journal, and this is where macOS keeps a user's logs, as Console shows them.
-fn log_file(home: &Path, name: &str) -> PathBuf {
-    home.join("Library").join("Logs").join(format!("{name}.log"))
+    /// launchd keeps no journal, and this is where macOS keeps a user's logs, as Console shows them. The Task Scheduler
+    /// keeps none either, so the daemon's goes beside its task.
+    fn log_file(self, home: &Path, name: &str) -> PathBuf {
+        match self {
+            Self::TaskScheduler => home.join(r"AppData\Local\Lithium").join(format!("{name}.log")),
+            Self::Systemd | Self::Launchd => home.join("Library").join("Logs").join(format!("{name}.log")),
+        }
+    }
 }
 
 fn unit(name: &str) -> String {
@@ -302,9 +409,9 @@ fn domain() -> String {
     format!("gui/{}", user())
 }
 
+/// The user's id, or on Windows the user's SID.
 fn user() -> String {
-    // SAFETY: getuid takes no arguments, touches no memory, and cannot fail.
-    unsafe { libc::getuid() }.to_string()
+    lithium_local::LocalUser::current().0.to_string()
 }
 
 fn target(name: &str) -> String {

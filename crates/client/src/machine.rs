@@ -7,8 +7,9 @@
 use crate::models::Catalog;
 use crate::revision::Revision;
 use lithium_protocol::machines::{MachineKind, Member};
-use lithium_protocol::{ProjectId, Task, ThreadId};
+use lithium_protocol::{MemberId, ProjectId, Task, ThreadId};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -75,13 +76,16 @@ impl ChildLocator {
         Some(ThreadAt::new(self.machine_of(task)?, task.child))
     }
 
-    /// A daemon's name for a member it learned of through the group is the group's name, so the name is this machine's
-    /// daemon's for it wherever `on` is. This machine, which its daemon names for no client, is not found so.
     pub fn machine_of(&self, task: &Task) -> Option<Machine> {
         match &task.machine {
             None => Some(self.on),
-            Some(name) => self.machines.named(name),
+            Some(name) => self.machines.child_owner(name, task.member.as_ref()),
         }
+    }
+
+    pub fn remote_name(&self, task: &Task) -> Option<String> {
+        let name = task.machine.as_ref()?;
+        Some(self.machine_of(task).map_or_else(|| name.clone(), |machine| self.machines.name(machine)))
     }
 
     /// The name of the model the task was asked to run on, where it was asked for one.
@@ -94,7 +98,7 @@ impl ChildLocator {
     }
 }
 
-/// A member this machine links to, as its daemon lists it.
+/// An enabled member, including one known only through the catalogue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
     pub name: String,
@@ -108,7 +112,7 @@ impl Linked {
 }
 
 pub fn linked_to(members: &[Member]) -> Vec<Linked> {
-    let linked = members.iter().filter(|member| !member.off && member.can_be_dialed());
+    let linked = members.iter().filter(|member| !member.off);
     linked.map(|member| Linked { name: member.name.clone(), kind: member.kind }).collect()
 }
 
@@ -120,6 +124,7 @@ pub struct Machines(Rc<RefCell<Registry>>);
 
 #[derive(Debug)]
 struct Registry {
+    member_names: BTreeMap<MemberId, Option<String>>,
     /// This machine first, which is both until its daemon has said its kind.
     named: Vec<Named>,
     next: u32,
@@ -142,8 +147,12 @@ pub(crate) struct MachinesChange {
 impl Machines {
     pub fn new(linked: Vec<Linked>) -> Self {
         let here = Named { machine: Machine::HERE, name: THIS_MACHINE.to_owned(), kind: MachineKind::Both };
-        let machines =
-            Self(Rc::new(RefCell::new(Registry { named: vec![here], next: 1, revision: Revision::default() })));
+        let machines = Self(Rc::new(RefCell::new(Registry {
+            member_names: BTreeMap::new(),
+            named: vec![here],
+            next: 1,
+            revision: Revision::default(),
+        })));
         machines.pair_with(linked);
         machines
     }
@@ -199,6 +208,23 @@ impl Machines {
 
     pub fn has(&self, machine: Machine) -> bool {
         self.0.borrow().named.iter().any(|held| held.machine == machine)
+    }
+
+    pub(crate) fn member_names(&self, names: &BTreeMap<MemberId, Option<String>>) {
+        let mut registry = self.0.borrow_mut();
+        if &registry.member_names != names {
+            registry.member_names.clone_from(names);
+            registry.revision.bump();
+        }
+    }
+
+    pub(crate) fn child_owner(&self, name: &str, member: Option<&MemberId>) -> Option<Machine> {
+        match member {
+            Some(id) => self.of_paired(self.0.borrow().member_names.get(id)?.as_deref()),
+            // A cached parent names a child on this machine with the empty name.
+            None if name.is_empty() => Some(Machine::HERE),
+            None => self.named(name),
+        }
     }
 
     pub fn named(&self, name: &str) -> Option<Machine> {

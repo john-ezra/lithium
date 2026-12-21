@@ -15,7 +15,7 @@ use std::sync::Mutex;
 pub(crate) struct Remembered {
     choices: RememberedChoices,
     writer: RememberedWriter,
-    mode: DefaultMode,
+    defaults: ThreadDefaults,
     list: ListSender,
 }
 
@@ -24,7 +24,7 @@ impl Remembered {
         Self {
             choices: RememberedChoices::open(store.remembered().to_owned()),
             writer: RememberedWriter::open(store.writer().to_owned()),
-            mode: DefaultMode::open(store.defaults().to_owned()),
+            defaults: ThreadDefaults::open(store.defaults().to_owned()),
             list,
         }
     }
@@ -47,17 +47,28 @@ impl Remembered {
 
     /// For new threads.
     pub(crate) fn default_mode(&self) -> RuntimeMode {
-        self.mode.get()
+        self.defaults.get().mode
     }
 
     /// The list's number that holds the mode, the one it is now at where nothing changed. The agent last used is told
     /// with it, read under its own lock, which a choice remembered meanwhile holds as it is told.
     pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> u64 {
-        let set = self.mode.set(mode, || {
+        let tell = || {
             let choices = self.choices.lock();
             self.list.send(ListChange::NewThreads(mode, choices.last.clone()))
-        });
-        set.unwrap_or_else(|| self.list.count())
+        };
+        self.defaults.set(|held| held.mode = mode, tell).unwrap_or_else(|| self.list.count())
+    }
+
+    /// Off unless the user says otherwise, as fast mode uses up an account's limits sooner.
+    pub(crate) fn agents_start_fast(&self) -> bool {
+        self.defaults.get().agents_start_fast
+    }
+
+    /// The list's number that holds it, the one it is now at where nothing changed.
+    pub(crate) fn let_agents_start_fast(&self, allowed: bool) -> u64 {
+        let tell = || self.list.send(ListChange::AgentsStartFast(allowed));
+        self.defaults.set(|held| held.agents_start_fast = allowed, tell).unwrap_or_else(|| self.list.count())
     }
 
     /// Who writes text for the user.
@@ -142,39 +153,46 @@ impl RememberedChoices {
     }
 }
 
-struct DefaultMode {
+struct ThreadDefaults {
     path: PathBuf,
-    mode: Mutex<RuntimeMode>,
+    held: Mutex<DefaultsFile>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct ModeFile {
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct DefaultsFile {
     #[serde(default)]
     mode: RuntimeMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    agents_start_fast: bool,
 }
 
-impl DefaultMode {
+impl ThreadDefaults {
     fn open(path: PathBuf) -> Self {
-        let ModeFile { mode } = read(&path, "the permission mode for new threads").unwrap_or_default();
-        Self { path, mode: Mutex::new(mode) }
+        let held = read(&path, "the defaults for new threads").unwrap_or_default();
+        Self { path, held: Mutex::new(held) }
     }
 
-    fn get(&self) -> RuntimeMode {
-        *self.mode.lock().expect("the default mode is consistent")
+    fn get(&self) -> DefaultsFile {
+        self.lock().clone()
     }
 
     /// Where the file cannot keep it, the daemon holds it until it stops. `tell` is told under the lock.
-    fn set(&self, mode: RuntimeMode, tell: impl FnOnce() -> u64) -> Option<u64> {
-        let mut held = self.mode.lock().expect("the default mode is consistent");
-        if *held == mode {
+    fn set(&self, change: impl FnOnce(&mut DefaultsFile), tell: impl FnOnce() -> u64) -> Option<u64> {
+        let mut held = self.lock();
+        let before = held.clone();
+        change(&mut held);
+        if *held == before {
             return None;
         }
-        *held = mode;
-        let bytes = serde_json::to_vec(&ModeFile { mode }).expect("the default mode is JSON");
+        let bytes = serde_json::to_vec(&*held).expect("the defaults for new threads are JSON");
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("lithiumd: the permission mode for new threads cannot be kept: {error}");
+            eprintln!("lithiumd: the defaults for new threads cannot be kept: {error}");
         }
         Some(tell())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DefaultsFile> {
+        self.held.lock().expect("the defaults for new threads are consistent")
     }
 }
 

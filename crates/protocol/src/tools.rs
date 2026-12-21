@@ -50,11 +50,7 @@ pub struct ToolsToken([u8; 32]);
 impl ToolsToken {
     pub fn new() -> io::Result<Self> {
         let mut bytes = [0; 32];
-        // SAFETY: getentropy writes at most the length it is given, here the buffer's, which it fills whole or not at
-        // all, and asks for no more than the 256 bytes it allows.
-        if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        getrandom::fill(&mut bytes)?;
         Ok(Self(bytes))
     }
 

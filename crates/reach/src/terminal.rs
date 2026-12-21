@@ -9,46 +9,40 @@ use std::time::{Duration, Instant};
 pub struct Terminal {
     keyboard: File,
     program_side: Option<OwnedFd>,
-    screen: Arc<(Mutex<ScreenState>, Condvar)>,
-}
-
-struct ScreenState {
-    /// Without the escape sequences that placed and styled it. A program that draws only what changed leaves a cell as
-    /// it was between the words it draws, so this tells one drawing from the next but cannot say what is shown.
-    text: Vec<u8>,
-    /// How much of `text` earlier takes have matched.
-    seen: usize,
-    escape: Escape,
-    screen: vt100::Parser,
-}
-
-impl ScreenState {
-    fn take(&mut self, text: &str) -> bool {
-        let unseen = &self.text[self.seen..];
-        match unseen.windows(text.len()).position(|window| window == text.as_bytes()) {
-            Some(at) => {
-                self.seen += at + text.len();
-                true
-            }
-            None => false,
-        }
-    }
+    screen: Arc<(Mutex<vt100::Parser>, Condvar)>,
 }
 
 impl Terminal {
     pub fn open(columns: u16, rows: u16) -> io::Result<Self> {
         let size = libc::winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
-        let (mut ours, mut theirs) = (0, 0);
-        // SAFETY: both descriptors and the size are valid for the call, and no name is asked for.
-        if unsafe { libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), &size) } == -1 {
+        // Open both ends with O_CLOEXEC atomically so parallel spawns in this process never inherit either descriptor.
+        // SAFETY: posix_openpt takes flags and returns a new master descriptor or -1.
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master == -1 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: openpty made both, and nothing else owns them.
-        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-        for fd in [&ours, &theirs] {
-            // Neither end is any other program's to inherit.
-            // SAFETY: fcntl on a descriptor this owns.
-            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        // SAFETY: master was just opened and nothing else owns it.
+        let ours = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: grantpt and unlockpt operate on our owned master descriptor.
+        if unsafe { libc::grantpt(ours.as_raw_fd()) == -1 || libc::unlockpt(ours.as_raw_fd()) == -1 } {
+            return Err(io::Error::last_os_error());
+        }
+        let mut name = [0 as libc::c_char; 256];
+        // SAFETY: name is a valid writable buffer of length name.len().
+        let rc = unsafe { libc::ptsname_r(ours.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        // SAFETY: name is NUL-terminated by ptsname_r.
+        let slave = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if slave == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: slave was just opened and nothing else owns it.
+        let theirs = unsafe { OwnedFd::from_raw_fd(slave) };
+        // SAFETY: TIOCSWINSZ reads size on our owned master descriptor.
+        if unsafe { libc::ioctl(ours.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
+            return Err(io::Error::last_os_error());
         }
         let keyboard = File::from(ours.try_clone()?);
         let shown = vt100::Parser::new(
@@ -56,8 +50,7 @@ impl Terminal {
             columns.try_into().map_err(io::Error::other)?,
             0,
         );
-        let drawn = ScreenState { text: Vec::new(), seen: 0, escape: Escape::default(), screen: shown };
-        let screen = Arc::new((Mutex::new(drawn), Condvar::new()));
+        let screen = Arc::new((Mutex::new(shown), Condvar::new()));
         let drawing = Arc::clone(&screen);
         std::thread::spawn(move || read_screen(File::from(ours), &drawing));
         Ok(Self { keyboard, program_side: Some(theirs), screen })
@@ -83,17 +76,12 @@ impl Terminal {
         self.keyboard.write_all(keys)
     }
 
-    /// Whether `text` was drawn after whatever an earlier take matched, which it then matches.
-    pub fn take(&self, text: &str) -> bool {
-        self.screen.0.lock().expect("the screen is consistent").take(text)
-    }
-
     pub fn wait_for(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         let (drawn, drawing) = &*self.screen;
         let mut drawn = drawn.lock().expect("the screen is consistent");
         loop {
-            let shown = drawn.screen.screen().contents();
+            let shown = drawn.screen().contents();
             if shown.lines().any(|line| line.contains(text)) {
                 return Ok(());
             }
@@ -106,55 +94,12 @@ impl Terminal {
     }
 }
 
-fn read_screen(mut output: File, screen: &(Mutex<ScreenState>, Condvar)) {
+fn read_screen(mut output: File, screen: &(Mutex<vt100::Parser>, Condvar)) {
     let mut buffer = [0; 4096];
     // The read fails once the program's side is closed everywhere.
     while let Ok(read @ 1..) = output.read(&mut buffer) {
         let mut drawn = screen.0.lock().expect("the screen is consistent");
-        let drawn = &mut *drawn;
-        drawn.screen.process(&buffer[..read]);
-        for &byte in &buffer[..read] {
-            if let Some(byte) = drawn.escape.feed(byte) {
-                drawn.text.push(byte);
-            }
-        }
+        drawn.process(&buffer[..read]);
         screen.1.notify_all();
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-enum Escape {
-    #[default]
-    Text,
-    /// Ends at its first byte that is not an intermediate one.
-    Start,
-    /// Ends at its final byte.
-    Control,
-    /// Such as a window title or a query; ends at a bell or a string terminator.
-    String,
-    /// Ends the string if a backslash follows.
-    StringEnding,
-}
-
-impl Escape {
-    fn feed(&mut self, byte: u8) -> Option<u8> {
-        let (next, text) = match (*self, byte) {
-            (Self::Text, 0x1b) => (Self::Start, None),
-            (Self::Text, byte) if byte >= 0x20 && byte != 0x7f => (Self::Text, Some(byte)),
-            (Self::Text, _) => (Self::Text, None),
-            (Self::Start, b'[') => (Self::Control, None),
-            (Self::Start, b']' | b'P' | b'_' | b'^' | b'X') => (Self::String, None),
-            (Self::Start, 0x20..=0x2f) => (Self::Start, None),
-            (Self::Start, _) => (Self::Text, None),
-            (Self::Control, 0x40..=0x7e) => (Self::Text, None),
-            (Self::Control, _) => (Self::Control, None),
-            (Self::String, 0x07) => (Self::Text, None),
-            (Self::String, 0x1b) => (Self::StringEnding, None),
-            (Self::String, _) => (Self::String, None),
-            (Self::StringEnding, b'\\') => (Self::Text, None),
-            (Self::StringEnding, _) => (Self::String, None),
-        };
-        *self = next;
-        text
     }
 }

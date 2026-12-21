@@ -43,6 +43,7 @@ impl ThreadChange {
             | ThreadEvent::PullRequestFound { .. }
             | ThreadEvent::MessageWaiting { .. }
             | ThreadEvent::TurnStarted { .. }
+            | ThreadEvent::Steering { .. }
             | ThreadEvent::Steered { .. }
             | ThreadEvent::WaitingEdited { .. }
             | ThreadEvent::WaitingRemoved { .. }
@@ -59,10 +60,12 @@ impl ThreadChange {
             | ThreadEvent::ProjectChanged { .. }
             | ThreadEvent::Woke { .. }
             | ThreadEvent::Cleared { .. }
+            | ThreadEvent::Switched { .. }
             | ThreadEvent::TurnCompleted { .. }
             | ThreadEvent::ItemStarted { .. }
             | ThreadEvent::Asked { .. }
             | ThreadEvent::Questioned { .. }
+            | ThreadEvent::PrivateRequest { .. }
             | ThreadEvent::HeadChanged { .. }
             | ThreadEvent::Terminal { .. }
             | ThreadEvent::SettingsChanged { .. }

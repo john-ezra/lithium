@@ -32,10 +32,6 @@ pub fn listed(listed: Option<SkillsListResponse>, folder: &str) -> CommandList {
     CommandList::Listed { commands: vec![agent::compact(), goal], skills }
 }
 
-pub fn compacts(text: &str) -> bool {
-    text.trim().eq_ignore_ascii_case("/compact")
-}
-
 pub fn too_long(objective: &str) -> Option<String> {
     let length = objective.chars().count();
     (length > MOST_OBJECTIVE).then(|| {

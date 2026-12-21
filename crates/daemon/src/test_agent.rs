@@ -65,6 +65,7 @@ impl Agent for TestAgent {
                     action = turn.from_user() => match action {
                         FromUser::Interrupt => return Ok(()),
                         FromUser::Steer(message) if turn.steer(message).is_some() => {
+                            turn.steered(message);
                             let answering = turn.start_item(ItemKind::AssistantText, "");
                             turn.complete(std::mem::replace(&mut reply, answering));
                             pieces = REPLY.split_inclusive(' ');

@@ -241,7 +241,7 @@ impl Daemons {
             }
             held.replace(&thread);
             self.settle_sent(id);
-            self.drafts_take(id, None);
+            self.drafts_take(id);
             self.told.push_back(Notice::Reopened(id));
             return None;
         }
@@ -302,7 +302,7 @@ impl Daemons {
         held.replace(thread);
         daemon.settle(thread.id, |send_id| thread.holds(send_id));
         let at = ThreadAt::new(machine, thread.id);
-        self.drafts_take(at, None);
+        self.drafts_take(at);
     }
 
     fn thread_event(&mut self, machine: Machine, stream: RequestId, thread: ThreadId, event: &ThreadEvent) {
@@ -317,11 +317,7 @@ impl Daemons {
         }
         if let Some(held) = daemon.copy(thread) {
             held.change(ThreadChange::of(event), |held| held.apply(event));
-            let answered = match event {
-                ThreadEvent::Answered { item, .. } | ThreadEvent::Replied { item, .. } => Some(*item),
-                _ => None,
-            };
-            self.drafts_take(ThreadAt::new(machine, thread), answered);
+            self.drafts_take(ThreadAt::new(machine, thread));
         }
     }
 

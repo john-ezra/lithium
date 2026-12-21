@@ -30,6 +30,11 @@ pub struct Start {
     pub send_id: SendId,
 }
 
+/// A linked agent may delegate work to a worker even though that machine cannot host a new user conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StartTask(pub Start);
+
 /// The thread's stream: the thread as it stands, then each of its events, and the thread whole again under the next
 /// number wherever the connection fell too far behind its events to be sent them. It ends as deleted once the thread
 /// is. Refused where the daemon has no such thread.
@@ -49,12 +54,15 @@ pub struct Fork {
     pub send_id: SendId,
 }
 
-/// Starts a fresh conversation in the source thread's workspace, with its agent, choices and links.
-/// Opens the new thread's stream as a start does. The client sends the edited briefing separately.
+/// Starts a fresh conversation in the source thread's workspace, with its links, and its agent and choices unless
+/// `agent` names another. Opens the new thread's stream as a start does. The client sends the edited briefing
+/// separately.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
     pub thread: ThreadId,
     pub send_id: SendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended whole,
@@ -79,12 +87,16 @@ pub struct Group {}
 /// the text, and is answered as taken. A message the daemon cannot keep in the thread's file is not taken, and fails.
 /// `steer` names the item that opened a running turn, steered as by [`SendNow`]. While messages are held, one sent
 /// during a turn is held too, and one sent while none runs is not. A message releases nothing: a client a person types
-/// into follows it with [`Resume`].
+/// into follows it with [`Resume`]. `agent`, which `selection` is then a choice of, may be any the daemon offers; one
+/// other than the thread's waits for a turn of its own, whatever `steer` says, and the thread goes on with that agent
+/// from there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Send {
     pub thread: ThreadId,
     pub text: String,
     pub send_id: SendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -93,9 +105,9 @@ pub struct Send {
     pub steer: Option<ItemId>,
 }
 
-/// Takes effect only if the turn `turn` opened runs and its agent has taken up what opened it; the message joins it as
-/// [`ThreadEvent::Steered`] once taken. An agent that cannot steer, a turn that ends first, and a command such as
-/// `/compact` leave the message waiting.
+/// Takes effect only if the turn `turn` opened runs and its agent has taken up what opened it; the message is then given
+/// to the agent as [`ThreadEvent::Steering`], and joins the turn as [`ThreadEvent::Steered`] once the agent takes it in.
+/// An agent that cannot steer, a turn that ends first, and a command such as `/compact` leave the message waiting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendNow {
     pub thread: ThreadId,
@@ -159,6 +171,14 @@ pub struct Answer {
     pub thread: ThreadId,
     pub item: ItemId,
     pub answer: crate::Answer,
+}
+
+/// `None` declines. An empty value confirms a request that asks only for approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateReply {
+    pub thread: ThreadId,
+    pub request: crate::SendId,
+    pub value: Option<crate::SecretValue>,
 }
 
 /// Answered once the thread is gone from disk, while its agent and terminal are still being ended. Stored content no
@@ -421,6 +441,14 @@ pub struct AddProject {
     pub folder: String,
 }
 
+/// From a linked daemon. Lists the registered checkouts of the calling project's remote. With a folder
+/// (as for [`AddProject`]), ensures only that checkout and returns it. The address carries no credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCheckout {
+    pub remote: String,
+    pub folder: Option<String>,
+}
+
 /// `~` names the home directory on the daemon's machine, a path from `.` or `..` starts from `from`, and any other is
 /// absolute. A path ending in `/`, or `~` alone, lists that folder; any other lists the names in its parent that begin
 /// with its last part, ignoring case. Names beginning with a dot appear only where the path ends in `/` or its last
@@ -431,11 +459,22 @@ pub struct Browse {
     pub from: Option<String>,
 }
 
-/// `title` is trimmed and must not be empty. Refused for a checkout, which has no name of its own.
+/// The target is a known checkout, named by the local daemon's member name and the owner's project ID.
+/// None names this machine. Choosing a checkout as preferred changes where new threads start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenameProject {
+pub struct EditProject {
+    pub machine: Option<String>,
     pub project: ProjectId,
-    pub title: String,
+    pub change: ProjectChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectChange {
+    Rename(String),
+    Defaults(Defaults),
+    Actions(Vec<ProjectAction>),
+    Prefer,
 }
 
 /// Deletes its threads newest first, each as [`Delete`] without removing worktrees, then the project; nothing on disk
@@ -465,49 +504,18 @@ pub struct Linear {
     pub ask: LinearAsk,
 }
 
-/// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Refused for a checkout.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetProjectDefaults {
-    pub project: ProjectId,
-    pub defaults: Defaults,
-}
-
-/// In place of the project's actions. Refused for a checkout.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetProjectActions {
-    pub project: ProjectId,
-    pub actions: Vec<ProjectAction>,
-}
-
-/// The folder is kept as a project, which makes its machine the project's home. With `carried`, the record takes that
-/// name, those defaults, and those actions in place of its own, as a home moved from another machine brings them;
-/// without, it has what it held. Refused on a worker, which keeps no projects.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MakeProjectHome {
-    pub project: ProjectId,
-    pub carried: Option<CarriedProject>,
-}
-
-/// What a project's home keeps of it besides its folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CarriedProject {
-    pub title: String,
-    pub defaults: Defaults,
-    pub actions: Vec<ProjectAction>,
-}
-
-/// The folder is kept as a checkout of a project another machine keeps, until [`MakeProjectHome`] names it. What it
-/// held as a project stays with the daemon, unshown and unused.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MakeProjectCheckout {
-    pub project: ProjectId,
-}
-
 /// Applies in projects whose own defaults name no mode. Told on the workspace's stream with
 /// [`WorkspaceUpdate::NewThreads`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetDefaultMode {
     pub mode: RuntimeMode,
+}
+
+/// Holds for every thread an agent on this machine starts from then on, wherever it runs. Told on the workspace's
+/// stream with [`WorkspaceUpdate::AgentsStartFast`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetAgentsStartFast {
+    pub allowed: bool,
 }
 
 /// Sent once the client shows the thread to the user. Takes effect only if `turn` opened the thread's last

@@ -16,14 +16,16 @@ const LINKS_AT_ONCE: usize = 2;
 static LINKS_ASKED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) async fn listed(path: String, from: Option<String>) -> FolderListing {
-    let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let home = lithium_protocol::home().and_then(|home| home.into_os_string().into_string().ok());
+    let (path, from, home) = (slashed(&path), from.as_deref().map(slashed), home.as_deref().map(slashed));
     let Some(target) = target(&path, from.as_deref(), home.as_deref()) else {
         return FolderListing::Unread { missing: false };
     };
     let whole = path.ends_with('/') || path == "~";
     let (parent, prefix) = match target.rsplit_once('/') {
         _ if whole => (target.clone(), String::new()),
-        Some(("", name)) => ("/".to_owned(), name.to_owned()),
+        // A root keeps its slash, as `/` and `C:/` do.
+        Some((parent, name)) if !parent.contains('/') => (target[..=parent.len()].to_owned(), name.to_owned()),
         Some((parent, name)) => (parent.to_owned(), name.to_owned()),
         None => (target.clone(), String::new()),
     };
@@ -42,7 +44,7 @@ pub(crate) async fn listed(path: String, from: Option<String>) -> FolderListing 
         if !name.to_lowercase().starts_with(&prefix) || (!hidden && name.starts_with('.')) {
             continue;
         }
-        let path = if parent == "/" { format!("/{name}") } else { format!("{parent}/{name}") };
+        let path = native(if parent.ends_with('/') { format!("{parent}{name}") } else { format!("{parent}/{name}") });
         match kind {
             Kind::Folder => folders.push(Folder { name, path }),
             Kind::Link => links.push(Folder { name, path }),
@@ -62,7 +64,7 @@ pub(crate) async fn listed(path: String, from: Option<String>) -> FolderListing 
         }
     }
     folders.sort_by_cached_key(|folder| (folder.name.to_lowercase(), folder.name.clone()));
-    FolderListing::Folders { parent, folders }
+    FolderListing::Folders { parent: native(parent), folders }
 }
 
 /// As the folder says, without following it.
@@ -106,7 +108,7 @@ fn target(path: &str, from: Option<&str>, home: Option<&str>) -> Option<String> 
         true => format!("{}/{path}", from_home(from?, home)?),
         false => from_home(path, home)?,
     };
-    path.starts_with('/').then(|| normal(&path))
+    (path.starts_with('/') || Path::new(&path).is_absolute()).then(|| normal(&path))
 }
 
 fn from_home(path: &str, home: Option<&str>) -> Option<String> {
@@ -118,8 +120,9 @@ fn from_home(path: &str, home: Option<&str>) -> Option<String> {
 
 /// Without asking the file system.
 fn normal(path: &str) -> String {
+    let (root, rest) = path.split_at(path.find('/').map_or(0, |at| at + 1));
     let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
+    for part in rest.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -128,5 +131,14 @@ fn normal(path: &str) -> String {
             part => parts.push(part),
         }
     }
-    format!("/{}", parts.join("/"))
+    format!("{root}{}", parts.join("/"))
+}
+
+/// Windows parts a path with `\`, which is read as `/` here and given back as Windows writes it.
+fn slashed(path: &str) -> String {
+    path.replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn native(path: String) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
 }

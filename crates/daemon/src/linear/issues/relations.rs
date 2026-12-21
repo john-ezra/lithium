@@ -1,4 +1,4 @@
-use super::{Api, Refusal, team_issue};
+use super::{Api, Refusal, issue_id};
 use crate::linear::api::applied;
 use serde_json::{Value, json};
 
@@ -52,15 +52,17 @@ pub(crate) fn change(
     relation: &str,
     add: bool,
 ) -> Result<bool, Refusal> {
-    let resolve = |(team, key)| {
-        let issue = team_issue(api, team, key)?;
-        issue["id"].as_str().map(str::to_owned).ok_or_else(Refusal::not_found)
-    };
-    let source = resolve(source)?;
-    let target = resolve(target)?;
+    let source = issue_id(api, source.0, source.1)?;
+    let target = issue_id(api, target.0, target.1)?;
     if source == target {
         return Err(Refusal::failed("Choose two different issues."));
     }
+    // Inspect the issue Linear will close, even for a request made from the original.
+    let (source, target, relation) = match relation {
+        "blockedBy" => (target, source, "blocks"),
+        "duplicatedBy" => (target, source, "duplicate"),
+        _ => (source, target, relation),
+    };
     // Linear replaces a conflicting relation on create, including one in the opposite direction.
     let links = list(api, &source)?;
     let existing = links.iter().find(|link| link["other"]["id"] == target);
@@ -76,15 +78,13 @@ pub(crate) fn change(
         let data = api.call(query, json!({"id":id}))?;
         applied(&data["issueRelationDelete"])?;
     } else if add {
-        let (from, to, kind) = match relation {
-            "blocks" | "related" => (source, target, relation),
-            "blockedBy" => (target, source, "blocks"),
-            _ => return Err(Refusal::failed("Unknown relation.")),
-        };
+        if relation == "duplicate" && links.iter().any(|link| link["relation"] == "duplicate") {
+            return Err(Refusal::failed("This issue already duplicates another issue. Remove that link first."));
+        }
         let query = "mutation IssueRelationCreate($input: IssueRelationCreateInput!) {
             issueRelationCreate(input: $input) { success }
         }";
-        let input = json!({"issueId":from, "relatedIssueId":to, "type":kind});
+        let input = json!({"issueId":source, "relatedIssueId":target, "type":relation});
         let data = api.call(query, json!({"input":input}))?;
         applied(&data["issueRelationCreate"])?;
     } else {

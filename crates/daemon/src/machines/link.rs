@@ -34,6 +34,12 @@ pub(crate) struct Channel {
     format: LinkFormat,
 }
 
+impl Channel {
+    pub(crate) fn member_id(&self) -> lithium_protocol::MemberId {
+        self.standing.key.member_id()
+    }
+}
+
 enum LinkFormat {
     Original,
     Calling(PublicKey),
@@ -41,33 +47,37 @@ enum LinkFormat {
 }
 
 /// Each authenticated link owns its observations for exactly as long as it is carried.
-struct StandingLink {
+pub(super) struct StandingLink {
     machines: Arc<Machines>,
     key: PublicKey,
     id: OnceLock<u64>,
 }
 
 impl StandingLink {
-    fn new(machines: Arc<Machines>, key: PublicKey) -> Self {
+    pub(super) fn new(machines: Arc<Machines>, key: PublicKey) -> Self {
         Self { machines, key, id: OnceLock::new() }
     }
 
     // Only the receiving half confirms an incoming link. The first IK message alone can be replayed.
-    fn confirm(&self) -> u64 {
+    pub(super) fn confirm(&self) -> u64 {
         if let Some(id) = self.id.get() {
             return *id;
         }
-        let (id, first) = lock(&self.machines.seen).open(self.key);
+        // A hub subscription and a work link can arrive together. Both must see the
+        // first connection's timestamp before either advertises the member as online.
+        let mut seen = lock(&self.machines.seen);
+        let (id, first) = seen.open(self.key);
         self.id.set(id).expect("a link has one receiver");
         if first && let Err(error) = self.machines.connected(self.key) {
             eprintln!("lithiumd: cannot keep when another machine last connected: {error}");
         }
+        drop(seen);
         self.machines.changed.send_replace(());
         self.machines.exchange_with(&self.key, first);
         id
     }
 
-    fn snapshot(&self) -> Option<Snapshot> {
+    pub(super) fn snapshot(&self) -> Option<Snapshot> {
         let roster = self.machines.roster().ok()?;
         Some(lock(&self.machines.seen).snapshot(&roster))
     }
@@ -75,16 +85,24 @@ impl StandingLink {
     fn heard(&self, id: u64, report: &[u8]) -> io::Result<()> {
         let snapshot = serde_json::from_slice(report)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid group availability report"))?;
+        self.report(id, snapshot);
+        Ok(())
+    }
+
+    pub(super) fn report(&self, id: u64, snapshot: Snapshot) {
         lock(&self.machines.seen).heard(id, snapshot);
         self.machines.changed.send_replace(());
-        Ok(())
     }
 }
 
 impl Drop for StandingLink {
     fn drop(&mut self) {
         if let Some(id) = self.id.get() {
-            lock(&self.machines.seen).close(*id);
+            self.machines.catalogue.disconnected(self.key, *id);
+            let departed = lock(&self.machines.seen).close(*id);
+            if let Some(peer) = departed {
+                self.machines.library_disconnected(peer);
+            }
             self.machines.changed.send_replace(());
         }
     }
@@ -390,13 +408,10 @@ pub(super) async fn dial(
 ) -> Result<(TcpStream, snow::TransportState), Fault> {
     let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
     let mut handshake = noise::known_handshake(first, own, Some(target)).map_err(Fault::Failed)?;
-    let failure = |error: io::Error| match error.kind() {
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Fault::NotAllowed,
-        _ => Fault::Failed(error),
-    };
-    stream.write_all(&[first]).await.map_err(failure)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(failure)?;
-    let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(failure)?;
+    let second = noise::first_reply(&mut stream, first, &mut handshake)
+        .await
+        .map_err(Fault::Failed)?
+        .ok_or(Fault::NotAllowed)?;
     read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
     let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
     Ok((stream, transport))

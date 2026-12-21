@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 /// Linux's default `vm.dirty_expire_centisecs`.
 const WRITEBACK: Duration = Duration::from_secs(30);
@@ -115,7 +114,7 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
     let store = Store::open(directory)?;
     let state = Home::at(directory).userdata();
     // Canonical, as the daemon names a folder; the store has made the directory by now.
-    let folder = std::fs::canonicalize(directory)?;
+    let folder = lithium_protocol::canonical(directory)?;
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
         let socket = LocalSocket::bind(&socket_path)?;
@@ -173,7 +172,7 @@ async fn write_back(threads: PathBuf) {
 }
 
 async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> std::io::Result<Thread> {
-    let (reader, mut writer) = UnixStream::connect(socket).await?.into_split();
+    let (reader, mut writer) = lithium_local::split(lithium_local::connect(socket).await?);
     let mut lines = BufReader::new(reader).lines();
     let mut next = async || -> std::io::Result<String> {
         lines.next_line().await?.ok_or(std::io::ErrorKind::UnexpectedEof.into())
@@ -207,6 +206,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
         let text = words.prose(40, 240);
         writer
             .write_all(&asking(ClientMessage::Send(request::Send {
+                agent: None,
                 steer: None,
                 thread: thread.id,
                 text,
@@ -418,5 +418,14 @@ mod counter {
         }
         // SAFETY: the call succeeded, so it filled the structure.
         Ok(unsafe { usage.assume_init() }.ri_diskio_byteswritten)
+    }
+}
+
+#[cfg(windows)]
+mod counter {
+    pub const DESCRIPTION: &str = "not counted on Windows";
+
+    pub fn bytes_written() -> std::io::Result<u64> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }

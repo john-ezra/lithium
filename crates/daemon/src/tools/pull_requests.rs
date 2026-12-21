@@ -264,7 +264,7 @@ async fn checkout(caller: &Caller, thread: &Thread, folder: Option<&str>) -> Res
     let home = PathBuf::from(thread.folder());
     let Some(folder) = folder else { return Ok(home) };
     let invalid_root = || invalid("Pass the root of a Git checkout or worktree as `folder`.");
-    let path = std::fs::canonicalize(home.join(folder)).map_err(|_| invalid_root())?;
+    let path = lithium_protocol::canonical(home.join(folder)).map_err(|_| invalid_root())?;
     if folder.trim().is_empty() || !path.join(".git").exists() {
         return Err(invalid_root());
     }
@@ -870,7 +870,6 @@ mod tests {
     use crate::test_agent::TestAgent;
     use lithium_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState, SendId};
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     const HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
@@ -920,12 +919,11 @@ esac
     async fn served(directory: &TestDirectory) -> (Caller, Arc<Thread>, PathBuf, PathBuf) {
         let root = directory.beside("pulls");
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
+        let root = lithium_protocol::canonical(root).unwrap();
         let (remote, clone) = repository(&root);
         let bin = root.join("bin");
-        std::fs::write(bin.join("gh"), GH).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        lithium_testing::program(&bin, "gh", GH);
+        let path = lithium_testing::path_with(&bin);
         let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let agents =
             Agents::new().register_choosing("test", |_, _| Box::new(TestAgent::default()), TestAgent::lister());

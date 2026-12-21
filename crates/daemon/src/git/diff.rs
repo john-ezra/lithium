@@ -3,14 +3,11 @@
 
 use super::{Git, PRINTED, Purpose, refused};
 use crate::child::group::CapturedOutput;
-use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Lines, Since};
+use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Lines, Since, os_string, unwaited};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -324,7 +321,7 @@ impl<'a> Reader<'a> {
             return Err(refused(&said(&found), "Git finds no repository for the thread's folder"));
         }
         let top = found.stdout.strip_suffix(b"\n").unwrap_or(&found.stdout);
-        Ok(Self { git, top: PathBuf::from(OsStr::from_bytes(top)), deadline })
+        Ok(Self { git, top: PathBuf::from(os_string(top.to_vec())), deadline })
     }
 
     /// The commit's full id, and the commit as the diff names it.
@@ -692,17 +689,17 @@ fn gone(error: &io::Error) -> bool {
 
 /// A link is read as where it points, as Git shows one.
 fn read_at(top: &Path, path: &[u8], allowance: &mut Allowance) -> io::Result<Option<UntrackedContents>> {
-    let at = top.join(OsStr::from_bytes(path));
+    let at = top.join(os_string(path.to_vec()));
     let found = std::fs::symlink_metadata(&at)?;
     if found.is_symlink() {
-        let to = std::fs::read_link(&at)?.into_os_string().into_vec();
+        let to = std::fs::read_link(&at)?.into_os_string().into_encoded_bytes();
         return Ok(Some(if allowance.spend(to.len()) { UntrackedContents::Text(to) } else { UntrackedContents::Over }));
     }
     if !found.is_file() {
         return Ok(None);
     }
     // Not waited on, should a pipe be put at its path meanwhile, and checked again once open.
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&at)?;
+    let file = unwaited(std::fs::OpenOptions::new().read(true)).open(&at)?;
     if file.metadata()?.is_file() { read_file(file, allowance).map(Some) } else { Ok(None) }
 }
 

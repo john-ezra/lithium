@@ -118,6 +118,11 @@ impl Screen {
         self.parser.set_size(rows, cols);
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cursor(&self) -> (u16, u16) {
+        self.parser.screen().cursor_position()
+    }
+
     pub(crate) fn size(&self) -> TerminalSize {
         let (rows, cols) = self.parser.screen().size();
         TerminalSize { cols: cols.get(), rows: rows.get() }

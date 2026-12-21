@@ -9,9 +9,10 @@ use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, Options, OrganizeAction, Project,
-    ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, MemberId, ModelList, OrganizeAction, Project,
+    ProjectFolder, ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription,
+    Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode,
+    request,
 };
 use std::io;
 use std::sync::Arc;
@@ -55,6 +56,7 @@ impl FarThread {
 }
 
 pub(crate) struct RemoteDaemon {
+    member: MemberId,
     lines: Lines<ReadHalf<DuplexStream>>,
     writer: Writer<WriteHalf<DuplexStream>>,
     asked: u64,
@@ -99,12 +101,14 @@ fn controller(machine: &str) -> String {
 async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
     let unlinked = |none: NoLink| ReachFailure { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
+    let member = channel.member_id();
     let (here, far) = tokio::io::duplex(BETWEEN);
     let (reader, writer) = tokio::io::split(here);
     // Ends once the connection is dropped, or the link fails, which ends the connection.
     tokio::spawn(async move { carry(channel, reader, writer).await });
     let (reader, writer) = tokio::io::split(far);
     let mut far = RemoteDaemon {
+        member,
         lines: Lines::new(reader),
         writer: Writer::new(writer),
         asked: 0,
@@ -120,6 +124,17 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
 }
 
 impl RemoteDaemon {
+    // Thread numbers are local. Reusing a machine's name must never retarget a saved task.
+    fn check_owner(&self, owner: Option<&MemberId>) -> Result<(), ReachFailure> {
+        if owner.is_some_and(|expected| *expected != self.member) {
+            return Err(ReachFailure {
+                reason: "The original machine for this task is no longer paired under that name.".into(),
+                lasting: true,
+            });
+        }
+        Ok(())
+    }
+
     /// The id its reply carries.
     pub(crate) async fn send(&mut self, message: impl Into<ClientMessage>) -> io::Result<RequestId> {
         let message = message.into();
@@ -202,8 +217,8 @@ impl RemoteDaemon {
         Ok(self.subscribe(request::Open { thread }).await?.ok())
     }
 
-    /// The workspace as it stands, read from its stream, which is left at once.
-    pub(crate) async fn list(&mut self) -> io::Result<(Vec<String>, Vec<String>, Vec<Project>)> {
+    /// As it stands, read from its stream, which is left at once.
+    pub(crate) async fn workspace(&mut self) -> io::Result<Workspace> {
         let stream = self.send(request::Workspace {}).await?;
         let read = self.until(None, |line| match line {
             DaemonLine::Stream { stream: of, line } if of == stream => Some(line.read::<WorkspaceUpdate, ()>()),
@@ -212,10 +227,7 @@ impl RemoteDaemon {
         let first = read.await?;
         self.send(request::LeaveStream { stream }).await?;
         match first {
-            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => {
-                let Workspace { agents, choosing, projects, .. } = *workspace;
-                Ok((agents, choosing, projects))
-            }
+            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => Ok(*workspace),
             Ok(Streamed::End(Ended::Failed(failure))) | Err(failure) => {
                 Err(io::Error::new(io::ErrorKind::InvalidData, failure.message))
             }
@@ -236,18 +248,49 @@ async fn opened(
     mut far: RemoteDaemon,
     machine: &str,
     thread: ThreadId,
+    owner: Option<&MemberId>,
 ) -> Result<Option<(RemoteDaemon, FarThread)>, ReachFailure> {
+    far.check_owner(owner)?;
     let dropped = |_| ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
     Ok(far.open(thread).await.map_err(dropped)?.map(|thread| (far, thread)))
 }
 
-pub(crate) async fn read(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<Snapshot, Refusal> {
+pub(crate) async fn read(
+    machines: &Arc<Machines>,
+    machine: &str,
+    thread: ThreadId,
+    owner: Option<&MemberId>,
+) -> Result<Snapshot, Refusal> {
     let far = reach(machines, machine).await.map_err(ReachFailure::refusal)?;
-    match opened(far, machine, thread).await {
+    match opened(far, machine, thread, owner).await {
         Ok(Some((_, far))) => Ok(far.thread),
         Ok(None) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0))),
         Err(unreached) => Err(unreached.refusal()),
     }
+}
+
+pub(crate) async fn project_checkout(
+    daemon: &Daemon,
+    parent: &Thread,
+    machine: &str,
+    folder: Option<String>,
+) -> Result<Vec<ProjectFolder>, Refusal> {
+    let mut far = reach(&daemon.machines, machine).await.map_err(ReachFailure::refusal)?;
+    let project =
+        daemon.project(parent.project()).ok_or_else(|| Refusal::new("target_required", "Choose a project."))?;
+    let Some(remote) = daemon.git().checkout_remote(std::path::Path::new(&project.folder)).await else {
+        return Err(Refusal::new("target_required", "This project needs a Git remote such as HTTPS or SSH."));
+    };
+    let asked = request::ProjectCheckout { remote: remote.url, folder };
+    far.call(asked, None)
+        .await
+        .map_err(|_| {
+            Refusal::new(
+                "orchestration_error",
+                format!("The link to {machine} dropped. Check the project there again."),
+            )
+        })?
+        .map_err(|why| Refusal::new("invalid_request", why.message))
 }
 
 /// A call made again with the same `request` is answered with the task it started.
@@ -278,7 +321,7 @@ pub(crate) async fn delegate(
 
     let mut far = reach(&daemon.machines, &machine).await.map_err(ReachFailure::refusal)?;
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
-    let (agents, choosing, projects) = far.list().await.map_err(dropped)?;
+    let Workspace { agents, choosing, projects, accounts, .. } = far.workspace().await.map_err(dropped)?;
     if !agents.contains(&agent) {
         let message = format!("{machine} has no agent named \"{agent}\"; it has {}.", agents.join(", "));
         return Err(Refusal::new("invalid_request", message));
@@ -295,12 +338,12 @@ pub(crate) async fn delegate(
         }
         (None, None) => matching(daemon, &parent, &mut far, &machine, &projects).await?,
     };
-    // The parent's options go with its model, which they were chosen for.
-    let (model, options) = match asked.model {
-        Some(id) => (Some(id), Options::new()),
-        None if agent == parent_agent => (held.model, held.options),
-        None => (None, Options::new()),
+    let list = match asked.model.needs_list() {
+        true => far.models(&agent).await.map_err(dropped)?,
+        false => daemon.agents().held_models(&agent),
     };
+    let (same_agent, speed) = ((agent == parent_agent).then_some(&held), super::held_speed(daemon, &accounts, &agent));
+    let (model, options) = asked.model.settle(same_agent, list.as_ref(), speed)?;
     let selection = choosing.contains(&agent).then_some(Selection { model, mode, plan, options });
     let title = title(asked.title.as_deref(), &asked.task);
     let prompt = match asked.role.as_deref() {
@@ -313,7 +356,7 @@ pub(crate) async fn delegate(
     let message = message.map_err(|error| unsent(error.to_string()))?;
     let first = Some(prompt.clone());
     let starting = request::Start { agent: Some(agent.clone()), folder, worktree: None, first, send_id: start };
-    let started = far.subscribe(starting).await.map_err(dropped)?;
+    let started = far.subscribe(request::StartTask(starting)).await.map_err(dropped)?;
     let mut child = started.map_err(|failure| {
         let reason = failure.message;
         Refusal::new("invalid_request", format!("{machine} did not start the task's thread: {reason}"))
@@ -322,6 +365,7 @@ pub(crate) async fn delegate(
     let renaming = request::Organize { thread: child.thread.id, change: OrganizeAction::Rename(title.clone()) };
     let _ = far.call(renaming, Some(&mut child)).await.map_err(dropped)?;
     let send = request::Send {
+        agent: None,
         thread: child.thread.id,
         text: prompt,
         send_id: message,
@@ -360,6 +404,7 @@ pub(crate) async fn delegate(
         id: task,
         child: id,
         machine: Some(machine.clone()),
+        member: Some(far.member.clone()),
         title,
         agent,
         selection,
@@ -410,7 +455,8 @@ async fn matching(
         [project] => Ok(project.folder.clone()),
         [] => {
             let message = format!(
-                "No project on {machine} has this repository ({repository}). Pass target.projectId; its projects: {}.",
+                "No project on {machine} has this repository. Use project_checkout with environmentId and folder to \
+                 clone or register it, or pass target.projectId for another project. Its projects: {}.",
                 named(projects)
             );
             Err(Refusal::new("invalid_request", message))
@@ -453,7 +499,7 @@ pub(crate) async fn follow(
         let following = match live.take() {
             Some(live) => Ok(Some(live)),
             None => match connect(&machines, &machine).await {
-                Ok(far) => opened(far, &machine, held.child).await,
+                Ok(far) => opened(far, &machine, held.child, held.member.as_ref()).await,
                 Err(unreached) => Err(unreached),
             },
         };
@@ -531,10 +577,10 @@ async fn watch(mut far: RemoteDaemon, mut thread: FarThread, parent: &Thread, ta
 pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, reason: Option<String>) {
     parent.tasks().dispose(task.id);
     let (Some(machine), None) = (task.machine.clone(), &task.ended) else { return };
-    let (id, child) = (task.id, task.child);
+    let (id, child, owner) = (task.id, task.child, task.member.clone());
     tokio::spawn(async move {
         let cancelled = reason.map_or_else(|| "Cancelled.".to_owned(), |reason| format!("Cancelled: {reason}"));
-        let text = match stop(&machines, &machine, child).await {
+        let text = match stop(&machines, &machine, child, owner.as_ref()).await {
             Ok(()) => cancelled,
             Err(why) => format!("{cancelled} It could not be stopped on {machine} and may still run there: {why}"),
         };
@@ -542,8 +588,14 @@ pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, 
     });
 }
 
-async fn stop(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<(), String> {
+async fn stop(
+    machines: &Arc<Machines>,
+    machine: &str,
+    thread: ThreadId,
+    owner: Option<&MemberId>,
+) -> Result<(), String> {
     let mut far = connect(machines, machine).await.map_err(|unreached| unreached.reason)?;
+    far.check_owner(owner).map_err(|unreached| unreached.reason)?;
     // Replied to once the far daemon has carried the stop out, whether or not it still has the thread.
     far.call(request::Stop { thread }, None).await.map(|_| ()).map_err(|error| error.to_string())
 }
@@ -556,7 +608,7 @@ pub(crate) async fn tell_to_stop(daemon: &Daemon, machine: &str) -> (u32, u32) {
         for task in parent.tasks().unended().into_iter().filter(|task| task.machine.as_deref() == Some(machine)) {
             let (machines, machine, parent) = (daemon.machines.clone(), machine.to_owned(), parent.clone());
             telling.spawn(async move {
-                let stopping = stop(&machines, &machine, task.child);
+                let stopping = stop(&machines, &machine, task.child, task.member.as_ref());
                 let told = tokio::time::timeout(TOLD_WITHIN, stopping).await.is_ok_and(|took| took.is_ok());
                 let (status, text) = switched_off(&machine, told);
                 parent.tasks().end(task.id, status, inline(text));

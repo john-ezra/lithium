@@ -50,6 +50,16 @@ impl Daemons {
         self.tell(at.machine, request::Answer { thread: at.id, item, answer })
     }
 
+    /// Delivers only to the daemon's waiting operation. Nothing is queued for reconnection.
+    pub fn reply_privately(
+        &self,
+        at: ThreadAt,
+        request: SendId,
+        value: Option<lithium_protocol::SecretValue>,
+    ) -> Result<(), NotSent> {
+        self.tell(at.machine, request::PrivateReply { thread: at.id, request, value })
+    }
+
     /// Replies in order from `first`, which counts from 0 and must be the first of `item`'s questions without a reply.
     /// The item must be open and each reply must fit its question; otherwise none is taken.
     pub fn reply_to_questions(

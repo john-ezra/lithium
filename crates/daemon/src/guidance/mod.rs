@@ -68,9 +68,9 @@ const PULL_REQUEST_LINKING: &str = "<pull_request_linking>\n\
     PRs, and ci_logs and ci_rerun for their checks. pull_request_create links for you. When working in another checkout or \
     worktree, pass its root as `folder` to pull_request_create and pull_request_list. For later calls, pass the \
     returned `repository` and `number`.\n\
-    Use Lithium's built-in issue and Linear tools for all supported operations. Use the Linear CLI only when the \
-    user requests it or Lithium lacks the operation. If available, call link_issue for each issue you take on or \
-    file, even via CLI. Skip issues you only read.\n\
+    When Lithium's issue and Linear tools are listed, use them for all supported operations, and the Linear CLI only \
+    when the user requests it or Lithium lacks the operation. If available, call link_issue for each issue you take \
+    on or file, even via CLI. Skip issues you only read.\n\
     </pull_request_linking>";
 
 /// Codex cuts short, unsaid, an entry of its context of more than 4,000 bytes, so each section stays whole under that.
@@ -85,9 +85,9 @@ const ORCHESTRATION: [&str; 2] = [
      `delegate_task` by name. A native type on another provider's model counts too. Background agent: \
      `delegate_task`, never a background `Agent`. Workflow only when asked.\n\
      - Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error \
-     or a user-named provider change. Settings go in `runtimeMode` and `interactionMode`, beside `target`. Provider or \
-     model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a \
-     child's checkout in the shell or in `task`.\n\
+     or a user-named provider change. Settings go in `target.options`, and modes in `runtimeMode` and \
+     `interactionMode`, beside `target`. Provider or model unavailable: say so. Never switch unasked or fall back to \
+     native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.\n\
      - Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a \
      `thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a \
      delegate, or to run fewer, `task_cancel` the extras. Start no replacement.\n\
@@ -105,9 +105,13 @@ const ORCHESTRATION: [&str; 2] = [
      - Given a thread id, `thread_read` it before you answer about it.\n\
      - Another machine: `environment_links` lists linked ones. Pass its `environmentId` to \
      `orchestrator_capabilities`, to `delegate_task` as `target.environmentId`, and with that machine's `threadId` to \
-     `thread_read`.\n\
+     `thread_read`. For setup, use `project_checkout` with that `environmentId` to find this project there. Add a \
+     `folder` to clone or register it. Pass the returned `projectId` as `target.projectId` to `delegate_task`.\n\
      - Unlinked (\"delegate this to my vps\"): say the user pairs it with `lithium pair`, never ask for a pairing \
      code in chat.\n\
+     - For project setup, inspect project_environment for ignored file names and shared choices. Propose the \
+     needed files and checkout together, then verify setup there. Use request_secret for a missing project key. \
+     Never ask for its value in chat or include it in tool arguments or output.\n\
      - Asked only to schedule: `schedule_task` without running its prompt.\n\
      - Lithium tools may load late. Try the name once before you call it absent.",
 ];

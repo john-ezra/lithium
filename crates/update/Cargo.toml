@@ -4,6 +4,7 @@ description = "Release selection and installation shared by Lithium and its daem
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 lithium-protocol.workspace = true

@@ -1,6 +1,7 @@
 {
   "name": "lithium-claude-adapter",
   "private": true,
+  "license": "FSL-1.1-MIT",
   "type": "module",
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.332"

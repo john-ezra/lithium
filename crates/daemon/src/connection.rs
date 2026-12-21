@@ -198,9 +198,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         Ok(())
     }
 
+    fn thread_feed(&self, thread: Arc<Thread>) -> Result<ThreadFeed, Failure> {
+        ThreadFeed::of(thread, self.linked.then(|| self.daemon.machines.clone()))
+    }
+
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.
     async fn opened(&mut self, starting: Starting, opened: Result<Arc<Thread>, Failure>) -> io::Result<()> {
-        let source = match opened.map(ThreadFeed::of) {
+        let source = match opened.map(|thread| self.thread_feed(thread)) {
             Ok(Err(_)) => {
                 self.start(starting);
                 return Ok(());

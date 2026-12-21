@@ -23,7 +23,6 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 
 fn main() -> ExitCode {
@@ -127,7 +126,7 @@ async fn converse(directory: &Path, recording: &Path, session: Session<'_>) -> R
 async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     let Session { folder, prompt, mode, mut interrupt, mut turns } = session;
     let failed = |error: std::io::Error| error.to_string();
-    let (reader, mut writer) = UnixStream::connect(socket).await.map_err(failed)?.into_split();
+    let (reader, mut writer) = lithium_local::split(lithium_local::connect(socket).await.map_err(failed)?);
     let mut lines = BufReader::new(reader).lines();
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
@@ -184,6 +183,7 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
             ThreadUpdate::Snapshot { thread: whole } if thread.is_some() => thread = Some(*whole),
             ThreadUpdate::Snapshot { thread: opened } => {
                 let send = ClientMessage::Send(request::Send {
+                    agent: None,
                     steer: None,
                     thread: opened.id,
                     text: prompt.to_owned(),
@@ -269,12 +269,8 @@ fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
 }
 
 fn find_on_path(name: &str) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|folder: PathBuf| folder.join(name))
-        .find(|path| {
-            std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-        })?
+        .find_map(|folder: PathBuf| lithium_protocol::program_in(&folder, name))?
         .into_os_string()
         .into_string()
         .ok()

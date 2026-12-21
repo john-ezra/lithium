@@ -27,6 +27,8 @@ pub enum Step {
     Context(ContextUsage),
     /// Codex's plan, whole.
     Todos(Vec<Todo>),
+    /// Codex took in the message sent into the turn under this name.
+    Steered(String),
 }
 
 impl From<item::Step<String>> for Step {
@@ -178,6 +180,7 @@ impl Translator {
             ThreadItem::ContextCompaction { id } => {
                 self.compacting.insert(id);
             }
+            ThreadItem::UserMessage { client_id: Some(message), .. } => steps.push(Step::Steered(message)),
             item => {
                 if let ThreadItem::CommandExecution { id, command, command_actions, .. } = &item
                     && !self.commands.iter().any(|(running, _)| running == id)

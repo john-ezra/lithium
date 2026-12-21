@@ -1,7 +1,9 @@
 use super::Caller;
-use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text, timeout};
+use super::arguments::{
+    interaction_mode, invalid, number, object, one_of, options, options_input, runtime_mode, text, timeout,
+};
 use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
-use crate::delegation::{self, DelegationRequest, mode_name, remote, status_name};
+use crate::delegation::{self, DelegationRequest, ModelRequest, mode_name, option_ids, remote, status_name};
 use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -94,6 +96,7 @@ fn delegate_input() -> Value {
                         Defaults to this thread's."},
                     "model": {"type": "string", "description": "A model id of that agent's. Defaults to this \
                         thread's on the same agent, else the agent's own default."},
+                    "options": options_input(),
                     "environmentId": {"type": "string", "description": "A machine `environment_links` lists, to \
                         run the task there as an ordinary thread of its own, on its own agents."},
                     "projectId": {"type": "integer", "minimum": 0, "description": "With `environmentId`: a \
@@ -137,7 +140,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             title: text(&arguments, "title", TITLE_LIMIT)?,
             role: one_of(&arguments, "role", &ROLES)?.map(str::to_owned),
             agent: text(&target, "agent", usize::MAX)?,
-            model: text(&target, "model", usize::MAX)?,
+            model: ModelRequest { model: text(&target, "model", usize::MAX)?, options: options(&target)? },
             mode: runtime_mode(&arguments)?,
             plan: interaction_mode(&arguments)?,
             request: text(&arguments, "clientRequestId", REQUEST_LIMIT)?,
@@ -224,7 +227,7 @@ async fn read(caller: &Caller, id: u32, reading: Reading) -> Result<Value, Failu
     let child = match &task.machine {
         None => caller.daemon.thread(task.child).and_then(|child| child.snapshot()),
         Some(machine) if matches!(reading, Reading::Status) && task.ended.is_none() => {
-            let reading = remote::read(&caller.daemon.machines, machine, task.child);
+            let reading = remote::read(&caller.daemon.machines, machine, task.child, task.member.as_ref());
             let answer = tokio::time::timeout(Duration::from_secs(5), reading).await;
             // A final result delivered during the read takes precedence over the snapshot or a lost link.
             task = parent.tasks().get(id).ok_or_else(gone)?;
@@ -287,6 +290,7 @@ async fn read(caller: &Caller, id: u32, reading: Reading) -> Result<Value, Failu
         "activityCurrent": child.is_some(),
         "agent": task.agent,
         "model": selection.and_then(|selection| selection.model.as_ref()),
+        "options": selection.map(|selection| option_ids(&selection.options)),
         "executedModel": child.as_ref().and_then(|child| child.settings.model.as_deref()),
         "runtimeMode": selection.map(|selection| mode_name(selection.mode)),
         "interactionMode": selection.map(|selection| if selection.plan { "plan" } else { "default" }),

@@ -1,5 +1,5 @@
-use super::{Api, Refusal};
-use lithium_protocol::IssueRow;
+use super::{Api, Refusal, api::TeamFields};
+use lithium_protocol::{IssueListState, IssueRow};
 use serde_json::{Value, json};
 
 pub(crate) const TRACKER: &str = "linear";
@@ -7,16 +7,14 @@ pub(crate) const HOST: &str = "linear.app";
 
 pub(crate) mod relations;
 
-const COMMENTS: u32 = 50;
-
 const CLOSED: [&str; 3] = ["completed", "canceled", "duplicate"];
 /// The order Linear lists a workflow in; within a type, its own position decides.
 const WORKFLOW: [&str; 7] = ["triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"];
 
-pub(crate) fn capabilities() -> Value {
+fn capabilities(selected: bool, writable: bool) -> Value {
     json!({
-        "create": true, "edit": true, "comment": true, "labels": true, "assignees": true, "reactions": true,
-        "templates": true, "linkedPullRequests": true, "events": true, "search": true,
+        "create": selected, "edit": writable, "comment": writable, "labels": writable, "assignees": writable,
+        "reactions": false, "templates": false, "linkedPullRequests": true, "events": false, "search": selected,
     })
 }
 
@@ -99,13 +97,16 @@ pub(crate) fn entry(issue: &Value) -> Value {
         "title": issue["title"],
         "priority": issue["priorityLabel"],
         "linearProject": issue["project"],
+        "parent": issue["parent"],
         "state": state(&issue["state"]),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
+        "assigneeId": issue["assignee"]["id"],
         "labels": labels(issue),
         "updatedAt": issue["updatedAt"],
-        // Linear's connections report no totals, so a listing counts no comments.
-        "commentCount": 0,
+        "archivedAt": issue["archivedAt"],
+        // Linear's comment connection has no total.
+        "commentCount": null,
     })
 }
 
@@ -133,23 +134,43 @@ pub(crate) struct Page {
     pub next: Option<String>,
 }
 
-/// `state` is `all`, `open`, or `closed`.
-pub(crate) fn list(
-    api: &Api,
-    team: &str,
-    state: &str,
-    query: Option<&str>,
-    limit: u32,
-    cursor: Option<&str>,
-) -> Result<Page, Refusal> {
+#[derive(Default)]
+pub(crate) struct Filter {
+    pub state: IssueListState,
+    pub state_name: Option<String>,
+    pub query: Option<String>,
+    pub project_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub priority: Option<u8>,
+    pub label: Option<String>,
+    pub assignee_id: Option<String>,
+}
+
+pub(crate) fn list(api: &Api, team: &str, wanted: &Filter, limit: u32, cursor: Option<&str>) -> Result<Page, Refusal> {
     let team = team.trim().to_uppercase();
     let mut filter = json!({"team": {"key": {"eq": team}}});
-    match state {
-        "closed" => filter["state"] = json!({"type": {"in": CLOSED}}),
-        "open" => filter["state"] = json!({"type": {"nin": CLOSED}}),
-        _ => {}
+    match wanted.state {
+        IssueListState::Closed => filter["state"] = json!({"type": {"in": CLOSED}}),
+        IssueListState::Open => filter["state"] = json!({"type": {"nin": CLOSED}}),
+        IssueListState::All => {}
     }
-    if let Some(query) = query {
+    if let Some(name) = &wanted.state_name {
+        filter["state"]["name"] = json!({"eq":name});
+    }
+    if let Some(priority) = wanted.priority {
+        filter["priority"] = json!({"eq":priority});
+    }
+    if let Some(label) = &wanted.label {
+        filter["labels"] = json!({"name":{"eqIgnoreCase":label}});
+    }
+    for (field, id) in
+        [("project", &wanted.project_id), ("parent", &wanted.parent_id), ("assignee", &wanted.assignee_id)]
+    {
+        if let Some(id) = id {
+            filter[field] = json!({"id":{"eq":id}});
+        }
+    }
+    if let Some(query) = &wanted.query {
         // A number, alone or after this team's key or `#`, also matches the issue of that number.
         let reference = query.trim();
         let digits = reference
@@ -167,7 +188,8 @@ pub(crate) fn list(
         or.extend(number.map(|number| json!({"number": {"eq": number}})));
         filter["or"] = json!(or);
     }
-    let page = api.issues(filter, limit, cursor)?;
+    // Linear can automatically archive a finished child while its parent is still in progress.
+    let page = api.issues(filter, limit, cursor, wanted.parent_id.is_some())?;
     let issues = page["nodes"].as_array().cloned().unwrap_or_default();
     let next = match page["pageInfo"]["hasNextPage"] {
         Value::Bool(true) => page["pageInfo"]["endCursor"].as_str().map(str::to_owned),
@@ -176,22 +198,35 @@ pub(crate) fn list(
     Ok(Page { issues, next })
 }
 
-pub(crate) fn read(api: &Api, key: &str) -> Result<Value, Refusal> {
+pub(crate) fn read(api: &Api, key: &str, teams: &[String], after: Option<&str>) -> Result<Value, Refusal> {
     let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
-    api.issue(&identifier, COMMENTS)?.ok_or_else(Refusal::not_found)
+    let issue = api.issue(&identifier, teams, after)?.ok_or_else(Refusal::not_found)?;
+    let page = &issue["comments"]["pageInfo"];
+    if page["hasNextPage"] == true
+        && page["endCursor"].as_str().is_none_or(|next| next.is_empty() || Some(next) == after)
+    {
+        return Err(Refusal::failed("Linear did not return a cursor for the next page of comments."));
+    }
+    Ok(issue)
 }
 
-/// The caller adds which project it was read through and where.
-pub(crate) fn detail(issue: &Value) -> Value {
-    let mut states: Vec<&Value> =
-        issue["team"]["states"]["nodes"].as_array().map(|states| states.iter().collect()).unwrap_or_default();
+fn workflow_states(nodes: &[Value]) -> Vec<Value> {
+    let mut states: Vec<_> = nodes.iter().collect();
     let rank = |state: &Value| WORKFLOW.iter().position(|kind| state["type"] == *kind).unwrap_or(WORKFLOW.len());
     states.sort_by(|a, b| {
         rank(a)
             .cmp(&rank(b))
             .then(a["position"].as_f64().unwrap_or(0.0).total_cmp(&b["position"].as_f64().unwrap_or(0.0)))
     });
+    states.into_iter().map(state).collect()
+}
+
+/// The caller adds which project it was read through and where.
+pub(crate) fn detail(issue: &Value, selected: bool) -> Value {
+    let writable = selected && issue["archivedAt"].is_null();
+    let states = issue["team"]["states"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let comments = issue["comments"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let page = &issue["comments"]["pageInfo"];
     let attachments = issue["attachments"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut seen = Vec::new();
     let pull_requests: Vec<Value> = attachments
@@ -205,18 +240,15 @@ pub(crate) fn detail(issue: &Value) -> Value {
             pull && first
         })
         .map(|attachment| {
-            let status = attachment["metadata"]["status"].as_str();
-            let state = match status {
-                Some("merged") => "merged",
-                Some("closed") => "closed",
-                _ => "open",
-            };
+            let state = attachment["metadata"]["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "open" | "closed" | "merged"));
             let title = attachment["title"].as_str().map(str::trim).filter(|title| !title.is_empty());
             json!({
                 "url": attachment["url"],
                 "title": title.map_or(attachment["url"].clone(), |title| json!(title)),
                 "state": state,
-                "closesIssue": false,
+                "closesIssue": null,
             })
         })
         .collect();
@@ -225,40 +257,78 @@ pub(crate) fn detail(issue: &Value) -> Value {
         "title": issue["title"],
         "priority": issue["priorityLabel"],
         "linearProject": issue["project"],
+        "parent": issue["parent"],
+        "hasChildren": issue["children"]["nodes"].as_array().map(|children| !children.is_empty()),
         "state": state(&issue["state"]),
-        "capabilities": capabilities(),
-        "states": states.into_iter().map(state).collect::<Vec<_>>(),
+        "writable": writable,
+        "capabilities": capabilities(selected, writable),
+        "states": workflow_states(states),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
+        "assigneeId": issue["assignee"]["id"],
         "labels": labels(issue),
         "createdAt": issue["createdAt"],
         "updatedAt": issue["updatedAt"],
+        "archivedAt": issue["archivedAt"],
         "closedAt": if issue["completedAt"].is_string() { &issue["completedAt"] } else { &issue["canceledAt"] },
         "body": issue["description"].as_str().unwrap_or_default(),
         "comments": comments.iter().map(|comment| json!({
             "id": comment["id"],
+            "parentId": comment["parentId"],
             "author": actor(&comment["user"], &comment["botActor"]),
             "body": comment["body"],
+            "quotedText": comment["quotedText"],
             "createdAt": comment["createdAt"],
         })).collect::<Vec<_>>(),
-        "commentsTruncated": issue["comments"]["pageInfo"]["hasNextPage"] == true,
+        "commentsTruncated": page["hasNextPage"],
+        "nextCommentsCursor": (page["hasNextPage"] == true).then_some(&page["endCursor"]),
         "linkedPullRequests": pull_requests,
     })
 }
 
-fn team(api: &Api, team: &str) -> Result<(Value, Vec<Value>), Refusal> {
-    let key = team.trim().to_uppercase();
-    api.team(&key)?.ok_or_else(|| Refusal::failed(format!("No Linear team has the key \"{team}\".")))
+pub(crate) fn choices(api: &Api, key: &str) -> Result<Value, Refusal> {
+    let fields = TeamFields { states: true, labels: true, members: true, email: false };
+    let team = api.team(key, fields)?;
+    let mut labels: Vec<_> = team.labels.iter().filter_map(|label| label["name"].as_str()).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let members: Vec<_> =
+        team.members.iter().map(|member| json!({"id":member["id"],"displayName":member["displayName"]})).collect();
+    Ok(
+        json!({"scope":key, "name":team.name, "states":workflow_states(&team.states), "labels":labels, "members":members}),
+    )
 }
 
-/// Refused unless it is in the team `team`, since an identifier of another team, or of an issue that moved away, still
-/// resolves in Linear.
-fn team_issue(api: &Api, team: &str, key: &str) -> Result<Value, Refusal> {
-    let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
-    // One comment, not none: Linear refuses a page of none.
-    let issue = api.issue(&identifier, 1)?.ok_or_else(Refusal::not_found)?;
-    require_team(&issue, team)?;
-    Ok(issue)
+/// Old keys still resolve after a move. Check the current team before using the stable ID.
+pub(crate) fn issue_id(api: &Api, team: &str, key: &str) -> Result<String, Refusal> {
+    checked_id(api, team, key, None)
+}
+
+fn checked_id(api: &Api, team: &str, key: &str, parent_teams: Option<&[String]>) -> Result<String, Refusal> {
+    let key = identifier(key).ok_or_else(Refusal::not_found)?;
+    let query = "query IssueId($id: String!, $checkParent: Boolean!) {
+        issue(id: $id) { id identifier team { key } parent @include(if: $checkParent) { team { key } } }
+    }";
+    let data = api.call(query, json!({"id":key, "checkParent":parent_teams.is_some()}))?;
+    let issue = &data["issue"];
+    let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
+    require_team(issue, team)?;
+    // Replacing a parent also detaches the child from the old one.
+    if let Some(teams) = parent_teams {
+        if issue["parent"].is_null() {
+            // Linear also returns null for a parent the account cannot see.
+            let query = "query TopLevel($id: ID!) {
+                issues(first: 1, filter: { id: { eq: $id }, parent: { null: true } }) { nodes { id } }
+            }";
+            let data = api.call(query, json!({"id":id}))?;
+            if data["issues"]["nodes"][0]["id"] != id {
+                return Err(Refusal::failed("Could not verify that this issue has no parent."));
+            }
+        } else if !teams.iter().any(|team| issue["parent"]["team"]["key"] == *team) {
+            return Err(Refusal::failed("The current parent belongs to a team outside this project."));
+        }
+    }
+    Ok(id.to_owned())
 }
 
 fn require_team(issue: &Value, team: &str) -> Result<(), Refusal> {
@@ -276,10 +346,11 @@ pub(crate) struct Fields {
     pub labels: Option<Vec<String>>,
     pub assignees: Option<Vec<String>>,
     pub priority: Option<u8>,
-    pub project: Option<ProjectChange>,
+    pub project: Option<Assignment>,
+    pub parent: Option<Assignment>,
 }
 
-pub(crate) enum ProjectChange {
+pub(crate) enum Assignment {
     Assign(String),
     Clear,
 }
@@ -296,25 +367,32 @@ impl Fields {
         if let Some(priority) = self.priority {
             input["priority"] = json!(priority);
         }
-        if let Some(change) = self.project {
-            input["projectId"] = match change {
-                ProjectChange::Assign(id) => {
-                    super::projects::require(api, team_key, &id)?;
-                    json!(id)
-                }
-                ProjectChange::Clear => Value::Null,
-            };
+        if let Some(Assignment::Assign(id)) = &self.project {
+            super::projects::require(api, team_key, id)?;
+        }
+        for (field, change) in [("projectId", self.project), ("parentId", self.parent)] {
+            if let Some(change) = change {
+                input[field] = match change {
+                    Assignment::Assign(id) => json!(id),
+                    Assignment::Clear => Value::Null,
+                };
+            }
         }
         if creating || self.labels.is_some() || self.assignees.is_some() {
-            let (team, workspace_labels) = team(api, team_key)?;
+            let fields = TeamFields {
+                labels: self.labels.as_ref().is_some_and(|labels| !labels.is_empty()),
+                members: self.assignees.as_ref().is_some_and(|members| !members.is_empty()),
+                email: self.assignees.as_ref().is_some_and(|members| members.iter().any(|name| name.contains('@'))),
+                ..Default::default()
+            };
+            let team = api.team(team_key, fields)?;
             if creating {
-                input["teamId"] = team["id"].clone();
+                input["teamId"] = json!(team.id);
             }
             if let Some(labels) = self.labels {
-                let team_labels = team["labels"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let mut ids = Vec::new();
                 for name in labels {
-                    let found = team_labels.iter().chain(&workspace_labels).find(|label| {
+                    let found = team.labels.iter().find(|label| {
                         label["name"].as_str().is_some_and(|label| label.to_lowercase() == name.to_lowercase())
                     });
                     let Some(found) = found else {
@@ -328,11 +406,10 @@ impl Fields {
                 match assignees.as_slice() {
                     [] => input["assigneeId"] = Value::Null,
                     [first] => {
-                        let members = team["members"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
                         let same = |field: &Value| {
                             field.as_str().is_some_and(|said| said.to_lowercase() == first.to_lowercase())
                         };
-                        let member = members.iter().find(|user| {
+                        let member = team.members.iter().find(|user| {
                             user["id"] == first.as_str() || same(&user["email"]) || same(&user["displayName"])
                         });
                         let Some(member) = member else {
@@ -352,35 +429,54 @@ pub(crate) fn create(api: &Api, team: &str, fields: Fields) -> Result<(String, S
     api.create(fields.input(api, team, true)?)
 }
 
-pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields) -> Result<(), Refusal> {
-    let issue = team_issue(api, team, key)?;
-    let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
+pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields, teams: &[String]) -> Result<(), Refusal> {
+    let id = checked_id(api, team, key, fields.parent.is_some().then_some(teams))?;
+    if matches!(&fields.parent, Some(Assignment::Assign(parent)) if *parent == id) {
+        return Err(Refusal::failed("An issue cannot be its own parent."));
+    }
     let input = fields.input(api, team, false)?;
     if input == json!({}) {
         return Err(Refusal::failed("Choose at least one issue field to change."));
     }
-    api.update(id, input)
+    api.update(&id, input)
 }
 
-pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str) -> Result<(), Refusal> {
-    let issue = team_issue(api, team, key)?;
-    api.comment(issue["id"].as_str().unwrap_or_default(), body)
-}
-
-pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, body: &str) -> Result<(), Refusal> {
+/// Linear requires the root comment and its original resource, which can be the issue's description.
+fn comment_thread(api: &Api, team: &str, key: &str, comment: &str) -> Result<Value, Refusal> {
     let key = identifier(key).ok_or_else(Refusal::not_found)?;
     // Comment IDs are global, and a comment may have fallen off the first page since it was read.
     let query = "query IssueComment($id: String!, $commentId: String!) {
         issue(id: $id) { id identifier team { key } }
-        comment(id: $commentId) { issue { id } }
+        comment(id: $commentId) { issue { id } documentContent { id issue { id } } parentId }
     }";
     let data = api.call(query, json!({"id": key, "commentId": comment}))?;
     let issue = &data["issue"];
     let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
     require_team(issue, team)?;
-    if data["comment"]["issue"]["id"] != id {
-        return Err(Refusal::failed("This comment does not belong to the requested issue."));
+    let thread = &data["comment"];
+    let root = thread["parentId"].as_str().unwrap_or(comment);
+    let content = &thread["documentContent"];
+    if content.is_null() && thread["issue"]["id"] == id {
+        return Ok(json!({"issueId": id, "parentId": root}));
     }
+    if content["issue"]["id"] == id && content["id"].is_string() {
+        return Ok(json!({"documentContentId": content["id"], "parentId": root}));
+    }
+    Err(Refusal::failed("This comment does not belong to the requested issue."))
+}
+
+pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str, reply_to: Option<&str>) -> Result<String, Refusal> {
+    let mut input = if let Some(comment) = reply_to {
+        comment_thread(api, team, key, comment)?
+    } else {
+        json!({"issueId": issue_id(api, team, key)?})
+    };
+    input["body"] = json!(body);
+    api.comment(input)
+}
+
+pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, body: &str) -> Result<(), Refusal> {
+    comment_thread(api, team, key, comment)?;
     let query = "mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
         commentUpdate(id: $id, input: $input) { success }
     }";
@@ -389,11 +485,13 @@ pub(crate) fn update_comment(api: &Api, team: &str, key: &str, comment: &str, bo
 }
 
 pub(crate) fn set_state(api: &Api, team_key: &str, key: &str, state: &str) -> Result<(), Refusal> {
-    let issue = team_issue(api, team_key, key)?;
-    let (team, _) = team(api, team_key)?;
-    let states = team["states"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let Some(wanted) = states.iter().find(|held| held["name"] == state) else {
+    let id = issue_id(api, team_key, key)?;
+    let team = api.team(team_key, TeamFields { states: true, ..Default::default() })?;
+    let Some(wanted) = team.states.iter().find(|held| held["name"] == state) else {
         return Err(Refusal::failed(format!("This team's workflow has no \"{state}\" state.")));
     };
-    api.update(issue["identifier"].as_str().unwrap_or_default(), json!({"stateId": wanted["id"]}))
+    if wanted["type"] == "duplicate" {
+        return Err(Refusal::failed("Use set_issue_relation with duplicate and the original issue as otherKey."));
+    }
+    api.update(&id, json!({"stateId": wanted["id"]}))
 }

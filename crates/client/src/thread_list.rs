@@ -1,8 +1,8 @@
 //! The threads and projects each machine's daemon lists, as the library holds them from what the daemons say.
 
-use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
-use lithium_protocol::{Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
+use lithium_protocol::{CachedListing, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -18,9 +18,24 @@ pub struct ThreadList {
     /// The machines whose daemon has listed its threads on the current connection. A thread's number from an earlier
     /// connection may name another conversation on a daemon that came back on other state.
     pub listed: HashSet<Machine>,
+    /// A live catalogue can report activity, but only an owner's workspace can authorize an action.
+    via_hub: HashSet<Machine>,
+    /// A full listing received while the direct workspace still has priority. It can
+    /// retire threads as well as add them. Later workspace edits apply to both.
+    pending: HashMap<Machine, CachedListing>,
+    /// Last catalogue confirmation in milliseconds since the epoch, independent of a live listing.
+    pub confirmed: HashMap<Machine, u64>,
 }
 
 impl ThreadList {
+    pub fn activity_current(&self, machine: Machine) -> bool {
+        self.listed.contains(&machine) || self.via_hub.contains(&machine)
+    }
+
+    pub(crate) fn reporting(&mut self, listings: &[CachedListing], machines: &Machines) {
+        self.via_hub = listings.iter().filter(|l| l.current).filter_map(|l| machines.named(&l.machine)).collect();
+    }
+
     /// The project on `machine` whose folder is `folder`.
     pub fn project_in(&self, machine: Machine, folder: &str) -> Option<&Project> {
         let mut projects = self.projects.iter().filter(|(at, _)| at.machine == machine);
@@ -42,26 +57,71 @@ impl ThreadList {
     }
 
     pub(crate) fn replace(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
+        self.pending.remove(&machine);
+        self.contents(machine, projects, threads);
+        self.listed.insert(machine);
+    }
+
+    /// Returns whether the catalogue also replaces the repository and scratch folder information.
+    pub(crate) fn remember(&mut self, machine: Machine, listing: &CachedListing) -> bool {
+        let fresh = self.confirmed.insert(machine, listing.confirmed) != Some(listing.confirmed)
+            || (listing.current && !self.via_hub.contains(&machine));
+        if self.listed.contains(&machine) {
+            if fresh && listing.current {
+                self.pending.insert(machine, listing.clone());
+            }
+            return false;
+        }
+        if fresh {
+            self.contents(machine, &listing.projects, &listing.threads);
+            return true;
+        }
+        // A hub settings edit can change the projection of the same listing. Do not bring back a thread
+        // or checkout whose deletion we have since seen directly.
+        for project in &listing.projects {
+            if let Some(held) = self.projects.get_mut(&ProjectAt::new(machine, project.id))
+                && held.folder == project.folder
+            {
+                held.clone_from(project);
+            }
+        }
+        false
+    }
+
+    fn contents(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
         self.projects.extend(projects.iter().map(|project| (ProjectAt::new(machine, project.id), project.clone())));
         self.threads.extend(threads.iter().map(|thread| (ThreadAt::new(machine, thread.id), thread.clone())));
-        self.listed.insert(machine);
     }
 
     pub(crate) fn list(&mut self, machine: Machine, thread: &ThreadSummary) {
+        if let Some(listing) = self.pending.get_mut(&machine) {
+            listing.threads.retain(|t| t.id != thread.id);
+            listing.threads.push(thread.clone());
+        }
         self.threads.insert(ThreadAt::new(machine, thread.id), thread.clone());
     }
 
     pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {
+        if let Some(listing) = self.pending.get_mut(&machine) {
+            listing.threads.retain(|t| t.id != thread);
+        }
         self.threads.remove(&ThreadAt::new(machine, thread));
     }
 
     pub(crate) fn list_project(&mut self, machine: Machine, project: &Project) {
+        if let Some(listing) = self.pending.get_mut(&machine) {
+            listing.projects.retain(|p| p.id != project.id);
+            listing.projects.push(project.clone());
+        }
         self.projects.insert(ProjectAt::new(machine, project.id), project.clone());
     }
 
     pub(crate) fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
+        if let Some(listing) = self.pending.get_mut(&machine) {
+            listing.projects.retain(|p| p.id != project);
+        }
         self.projects.remove(&ProjectAt::new(machine, project));
     }
 
@@ -69,14 +129,23 @@ impl ThreadList {
         self.not_loaded.insert(machine, threads.to_vec());
     }
 
-    /// The threads and projects stay, drawn as the machine last listed them, until the next connection lists anew.
-    pub(crate) fn dropped(&mut self, machine: Machine) {
+    /// Keep the last view unless the hub has already supplied a newer one.
+    pub(crate) fn dropped(&mut self, machine: Machine) -> Option<CachedListing> {
         self.listed.remove(&machine);
+        // The local daemon carries the catalogue independently of direct work connections.
+        if machine == Machine::HERE {
+            self.via_hub.clear();
+        }
         self.not_loaded.remove(&machine);
+        let listing = self.pending.remove(&machine)?;
+        self.contents(machine, &listing.projects, &listing.threads);
+        Some(listing)
     }
 
     pub(crate) fn forget(&mut self, machine: Machine) {
         self.dropped(machine);
+        self.via_hub.remove(&machine);
+        self.confirmed.remove(&machine);
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
     }

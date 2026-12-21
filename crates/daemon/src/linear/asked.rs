@@ -1,7 +1,7 @@
 use super::issues;
 use crate::daemon::{Daemon, no_such_thread};
 use crate::thread::Thread;
-use lithium_protocol::{At, Failure, IssueLink, IssueLinkSource, IssueListState, LinearAnswer, LinearAsk, TeamIssues};
+use lithium_protocol::{At, Failure, IssueLink, IssueLinkSource, LinearAnswer, LinearAsk, TeamIssues};
 use std::sync::Arc;
 
 const PAGE: u32 = 50;
@@ -19,7 +19,7 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<Linea
     let changed = matches!(ask, LinearAsk::Connect { .. } | LinearAsk::Disconnect | LinearAsk::Bind { .. });
     let answered = match ask {
         LinearAsk::Sync => {
-            daemon.machines.exchange_with_all(true);
+            daemon.machines.exchange_with_hub(true);
             return (Ok(LinearAnswer::Syncing), At::default());
         }
         LinearAsk::Status => {
@@ -47,17 +47,13 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<Linea
                     }
                 }
             }
-            let state = match state {
-                IssueListState::All => "all",
-                IssueListState::Open => "open",
-                IssueListState::Closed => "closed",
-            };
+            let filter = issues::Filter { state, ..Default::default() };
             linear
                 .run(move |linear| {
                     let api = linear.api(&bound.key);
                     let teams = teams
                         .into_iter()
-                        .map(|(team, project)| match issues::list(&api, &team, state, None, PAGE, None) {
+                        .map(|(team, project)| match issues::list(&api, &team, &filter, PAGE, None) {
                             Ok(page) => {
                                 let issues = page.issues.iter().map(issues::row).collect();
                                 TeamIssues { team, project, issues, error: None }

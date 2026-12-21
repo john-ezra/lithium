@@ -3,11 +3,12 @@
 //! serves the socket reads every message. Errors are in words for the user.
 
 use crate::machine::Machine;
+use lithium_local::{LocalUser, Reader, Writer, connect, split};
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
-    ProjectId, Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, decode, encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, PROTOCOL_VERSION, Project, ProjectId,
+    Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
+    WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -16,8 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -47,10 +46,10 @@ pub(crate) fn asking(message: impl Into<ClientMessage>) -> ClientLine {
 }
 
 pub struct Link {
-    lines: Lines<BufReader<OwnedReadHalf>>,
+    lines: Lines<BufReader<Reader>>,
     /// Includes its hello.
     received: u64,
-    writer: OwnedWriteHalf,
+    writer: Writer,
     /// The name this machine knows the other by; `None` for this machine's own daemon.
     on: Option<String>,
     /// Lines that came before the link was carried and answered nothing it asked, such as a thread's events. The app is
@@ -147,6 +146,10 @@ pub trait Listener: Send + Sync {
 pub trait Transport {
     /// Whether a connection took the line; none takes one for a machine not linked to, or while its link is down.
     fn send(&mut self, machine: Machine, line: ClientLine) -> bool;
+    /// Includes a link dialing or waiting to reconnect. Test transports usually carry every machine.
+    fn carries(&self, _machine: Machine) -> bool {
+        true
+    }
     fn link(&mut self, machine: Machine, name: &str);
     /// Nothing more is heard of it.
     fn unlink(&mut self, machine: Machine);
@@ -177,8 +180,7 @@ impl LinkTask {
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox::new(connection);
         let (refresh, requested) = watch::channel(());
-        let task =
-            tokio::spawn(keep(link.map(|up| (up, queue)), path, on, outbox.clone(), told, requested)).abort_handle();
+        let task = tokio::spawn(keep((link, queue), path, on, outbox.clone(), told, requested)).abort_handle();
         Self { outbox, task, refresh }
     }
 }
@@ -202,12 +204,19 @@ impl Transport for Links {
         self.carried.get(&machine).is_some_and(|carried| carried.outbox.send(line))
     }
 
+    fn carries(&self, machine: Machine) -> bool {
+        self.carried.contains_key(&machine)
+    }
+
     fn link(&mut self, machine: Machine, name: &str) {
-        let _on = self.runtime.enter();
-        let carried = Link::later(machine, name.to_owned(), self.path.clone(), self.listener.clone());
-        if let Some(before) = self.carried.insert(machine, carried) {
-            before.task.abort();
+        if let Some(link) = self.carried.get(&machine) {
+            link.refresh.send_replace(());
+            return;
         }
+        let _on = self.runtime.enter();
+        let told = Told { machine, listener: self.listener.clone() };
+        let link = LinkTask::start(None, self.path.clone(), Some(name.to_owned()), told);
+        self.carried.insert(machine, link);
     }
 
     fn unlink(&mut self, machine: Machine) {
@@ -430,7 +439,7 @@ impl Link {
         hello_within: Duration,
         opening: &[u8],
     ) -> Result<(Self, Hello), ConnectFailure> {
-        let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
+        let stream = connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
                 error.kind(),
                 format!(
@@ -449,11 +458,11 @@ impl Link {
             )),
             _ => ConnectFailure::unanswered(error),
         })?;
-        let peer = stream.peer_cred().map_err(|error| {
+        let peer = LocalUser::of_peer(&stream).map_err(|error| {
             let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
             ConnectFailure::unanswered(io::Error::new(error.kind(), reason))
         })?;
-        user.check_peer(peer.uid()).map_err(|error| {
+        user.check_peer(&peer).map_err(|error| {
             ConnectFailure::refused(io::Error::new(
                 error.kind(),
                 format!(
@@ -462,7 +471,7 @@ impl Link {
                 ),
             ))
         })?;
-        let (reader, mut writer) = stream.into_split();
+        let (reader, mut writer) = split(stream);
         let mut reader = BufReader::new(reader);
 
         let exchange = async {
@@ -561,7 +570,8 @@ impl Link {
     /// Only for a link never carried, and to a thread it opened: what comes of it is read with [`Self::follow`].
     pub async fn send_message(&mut self, thread: ThreadId, text: String, send_id: SendId) -> io::Result<()> {
         let attachments = Vec::new();
-        let asked = asking(request::Send { thread, text, send_id, selection: None, steer: None, attachments });
+        let asked =
+            asking(request::Send { agent: None, thread, text, send_id, selection: None, steer: None, attachments });
         self.writer.write_all(&encode(&asked)).await?;
         self.sending.insert(asked.id, (thread, send_id));
         Ok(())
@@ -641,14 +651,6 @@ impl Link {
         LinkTask::start(Some(self), path, on, told)
     }
 
-    /// Holds nothing up for a link not yet up: the app is told at once it is [`Disconnected`], as when a link drops.
-    fn later(machine: Machine, on: String, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
-        let told = Told { machine, listener };
-        let reason = format!("lithium has yet to reach {on}");
-        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, outage: Outage::Untried }));
-        LinkTask::start(None, path, Some(on), told)
-    }
-
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
     async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientLine>, told: &Told) -> Option<String> {
         let Self { mut lines, received, mut writer, numbering, .. } = self;
@@ -693,13 +695,19 @@ impl Backoff {
 }
 
 async fn keep(
-    mut link: Option<(Link, mpsc::UnboundedReceiver<ClientLine>)>,
+    (start, queue): (Option<Link>, mpsc::UnboundedReceiver<ClientLine>),
     path: PathBuf,
     on: Option<String>,
     outbox: Outbox,
     told: Told,
     mut refresh: watch::Receiver<()>,
 ) {
+    // A first dial already has a workspace subscription and the action that asked for it. Only the
+    // first connection may take that queue. A failure must settle its tickets before any retry.
+    let (mut link, mut first) = match start {
+        Some(up) => (Some((up, queue)), None),
+        None => (None, Some(queue)),
+    };
     let mut waits = Backoff::new();
     loop {
         if let Some((up, queue)) = link.take() {
@@ -721,6 +729,7 @@ async fn keep(
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
             Err(failed) => {
+                drop(first.take());
                 let (outage, reason) = (failed.outage, failed.error.to_string());
                 if !told.tell(Heard::Dropped(Disconnected { reason, outage })).await {
                     return;
@@ -734,6 +743,10 @@ async fn keep(
                 continue;
             }
         };
+        if let Some(queue) = first.take() {
+            link = Some((up, queue));
+            continue;
+        }
         let (connection, queue) = mpsc::unbounded_channel();
         // Taken as the app hears of it, in order with what it hears, so that what it sent before it learned of the new
         // connection never goes over it.
@@ -763,7 +776,7 @@ impl Told {
     }
 }
 
-async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<String> {
+async fn next_line(lines: &mut Lines<BufReader<Reader>>) -> io::Result<String> {
     lines
         .next_line()
         .await?
@@ -784,7 +797,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 }
 
 async fn receive(
-    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    lines: &mut Lines<BufReader<Reader>>,
     mut received: u64,
     mut numbering: StreamNumbers,
     told: &Told,
@@ -814,7 +827,7 @@ async fn receive(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use lithium_testing::TestFolder;
@@ -948,7 +961,7 @@ mod tests {
         let kept = runtime.block_on(async {
             tokio::time::timeout(
                 LONGEST_WAIT * 2,
-                keep(Some((link, queue)), path.clone(), None, outbox, told, watch::channel(()).1),
+                keep((Some(link), queue), path.clone(), None, outbox, told, watch::channel(()).1),
             )
             .await
         });

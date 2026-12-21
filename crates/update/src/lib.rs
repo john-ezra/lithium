@@ -1,10 +1,11 @@
+use lithium_protocol::canonical;
 use lithium_protocol::machines::Channel;
 pub use semver::Version;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 #[derive(Deserialize)]
 struct Release {
@@ -28,9 +29,9 @@ impl Release {
 
 fn github<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
     let url = format!("https://api.github.com/repos/john-ezra/lithium/{path}");
+    // A release check must not pick up extra requests or credentials from a user's curl configuration.
     let response = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", &url])
-        .stderr(Stdio::inherit())
+        .args(["-q", "-fsSL", "--max-time", "30", &url])
         .output()
         .map_err(|error| format!("cannot ask GitHub for releases: {error}"))?;
     if !response.status.success() {
@@ -71,7 +72,7 @@ pub enum Installer {
         /// As mise lists it.
         tool: String,
     },
-    /// Lithium's own install.sh.
+    /// Lithium's own install script.
     Script {
         /// Holds a folder for each version unpacked, and [`CURRENT`].
         versions: PathBuf,
@@ -80,8 +81,11 @@ pub enum Installer {
     },
 }
 
-/// install.sh's link, in the folder of its versions, to the one in use.
+/// The install script's link, in the folder of its versions, to the one in use.
 pub const CURRENT: &str = "current";
+
+/// The install script that comes with each version.
+pub const SCRIPT: &str = if cfg!(windows) { "install.ps1" } else { "install.sh" };
 
 #[derive(Deserialize)]
 struct InstalledVersion {
@@ -97,11 +101,11 @@ impl Installer {
             && let Some(versions) = version.parent()
             && versions.join(CURRENT).is_symlink()
         {
-            return Ok(Self::Script { versions: versions.to_owned(), script: version.join("install.sh") });
+            return Ok(Self::Script { versions: versions.to_owned(), script: version.join(SCRIPT) });
         }
         // The folder of all the tool's versions is enough, as an upgrade may have removed the one that held `program`.
         let holds = |version: &InstalledVersion| {
-            let folder = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+            let folder = |path: &Path| canonical(path).unwrap_or_else(|_| path.to_owned());
             program.starts_with(folder(&version.install_path))
                 || version.install_path.parent().is_some_and(|versions| program.starts_with(folder(versions)))
         };
@@ -156,7 +160,10 @@ impl Installer {
                 (command, "mise")
             }
             Self::Script { versions, script } => {
-                let mut command = Command::new("sh");
+                let mut command = Command::new(if cfg!(windows) { "powershell" } else { "sh" });
+                if cfg!(windows) {
+                    command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+                }
                 command.arg(script).arg("upgrade");
                 if let Some(version) = target {
                     command.env("LITHIUM_VERSION", version.to_string());
@@ -184,7 +191,7 @@ impl Installer {
         for folder in folders.flatten() {
             let path = versions.join(folder.file_name());
             if folder.file_type().is_ok_and(|kind| kind.is_dir())
-                && path.canonicalize().is_ok_and(|path| path != in_use)
+                && canonical(&path).is_ok_and(|path| path != in_use)
                 && let Err(error) = std::fs::remove_dir_all(&path)
             {
                 println!("Cannot remove the older version in {}: {error}.", path.display());
@@ -195,8 +202,8 @@ impl Installer {
 
 /// The folder [`CURRENT`] leads to, where that is a version's, directly inside `versions`.
 fn in_use(versions: &Path) -> Option<PathBuf> {
-    let in_use = versions.join(CURRENT).canonicalize().ok()?;
-    (in_use.parent()? == versions.canonicalize().ok()?).then_some(in_use)
+    let in_use = canonical(versions.join(CURRENT)).ok()?;
+    (in_use.parent()? == canonical(versions).ok()?).then_some(in_use)
 }
 
 /// mise lists a tool's versions oldest first.
@@ -208,7 +215,7 @@ fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, Str
     let mut list = Command::new(mise);
     list.args(["ls", "--installed", "--json"]);
     // Where it reads the user's own settings and no project's, which may be one mise is not to trust.
-    if let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_dir()) {
+    if let Some(home) = lithium_protocol::home().filter(|home| home.is_dir()) {
         list.current_dir(home);
     }
     let listed = list.output().map_err(unrun)?;

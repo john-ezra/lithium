@@ -1,20 +1,23 @@
 [workspace]
 resolver = "3"
-members = ["crates/update", "crates/protocol", "crates/daemon", "crates/client", "crates/tui", "crates/reach", "crates/testing"]
+members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
 
 [workspace.package]
 # Release builds set this in the runner checkout using the latest tag and protocol version.
 version = "0.0.0"
 edition = "2024"
 publish = false
+license = "FSL-1.1-MIT"
 
 [workspace.dependencies]
 agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
+getrandom = { version = "0.4.4", features = ["std"] }
 jiff = "1.0.3"
 # Watches the folder Omarchy keeps its current theme in, on Linux, the only system Omarchy runs on.
 inotify = { version = "0.11.5", default-features = false }
 libc = "0.2.191"
 lithium-client = { path = "crates/client" }
+lithium-local = { path = "crates/local" }
 lithium-protocol = { path = "crates/protocol" }
 lithium-testing = { path = "crates/testing" }
 lithium-update = { path = "crates/update" }
@@ -49,9 +52,24 @@ tree-sitter-yaml = "0.7.2"
 # Reads the colors of Omarchy's current theme, which Omarchy keeps as TOML.
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 unicode-normalization = "0.1.26"
-vt100 = "=0.18.1"
+unicode-segmentation = "1.13.3"
+# Without the default `std` feature, the emulator's parser keeps a string yet to end, such as a window's title, in a
+# buffer of fixed size. With it that buffer grows with all a terminal writes until the string ends, and is never freed.
+vt100 = { version = "=0.18.1", default-features = false }
+windows-sys = "0.61.2"
+
+# Trim DWARF debuginfo for faster dev/test builds and smaller artifacts while keeping file and line numbers in panics.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[profile.dev.package.fiat-crypto]
+opt-level = 2
 
 # The build of an install, which bin/package makes, kept apart from target/release, whose programs find their parts in
 # the repository.
 [profile.dist]
 inherits = "release"
+strip = "symbols"

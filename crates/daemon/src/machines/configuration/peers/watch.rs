@@ -1,19 +1,10 @@
-use super::{Arc, ListChange, Machines, lock};
+use super::{Arc, Configuration, ListChange, Machines, lock};
+use crate::machines::library::LocalLibrary;
 use std::time::Duration;
 
 impl Machines {
-    pub(in crate::machines::configuration) fn library_changed(&self) {
-        {
-            let _guard = lock(&self.writing);
-            self.exchanges.revise();
-        }
-        self.changed.send_replace(());
-        self.exchange_with_all(true);
-    }
-
     // Only opted-in machines watch metadata. Idle groups never dial each other on a timer.
-    pub(in crate::machines) async fn watch_library(self: Arc<Self>) {
-        let config = &self.configuration;
+    pub(in crate::machines::configuration) async fn watch_library(self: Arc<Self>, config: Arc<Configuration>) {
         let mut active = config.peers_active.subscribe();
         {
             let _guard = lock(&config.writing);

@@ -100,14 +100,12 @@ impl Own {
 }
 
 pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
     let directory = home.userdata().join("machines");
     let saved = files::read_reachable(&directory).map_err(|error| error.to_string())?;
     let own = saved.unwrap_or_default().choosing(kind, saved.is_none_or(|own| own.closed));
-    std::fs::DirBuilder::new()
+    lithium_protocol::private_folder()
         .recursive(true)
-        .mode(0o700)
         .create(&directory)
         .and_then(|()| files::write_reachable(&directory, own))
         .map_err(|error| format!("cannot keep this machine's kind: {error}"))
@@ -220,11 +218,12 @@ impl Machines {
 
     /// `roster` must be held for writing. A machine with no entry, as one in no group, says nothing.
     pub(super) fn say_own(&self, roster: &mut Roster) -> Result<(), String> {
+        let Some(own) = files::read_key(&self.directory).map_err(|error| error.to_string())? else { return Ok(()) };
+        let own = own.public();
+        roster.confirm_preferences(own);
         if !self.reachable.in_force.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(own) = files::read_key(&self.directory).map_err(|error| error.to_string())? else { return Ok(()) };
-        let own = own.public();
         let (standing, listening) = self.reachability();
         roster.is_kind(own, standing.kind);
         if !listening.is_empty() {

@@ -7,7 +7,7 @@ use super::roster::{MemberName, TAKEN};
 use super::{HANDSHAKE_WITHIN, Machines, PAIRED_WITHIN, lock, named};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, REFUSED, TAILNET_PAIRING, TailnetDevice,
+    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, TAILNET_PAIRING, TailnetDevice,
 };
 use std::collections::VecDeque;
 use std::io;
@@ -130,20 +130,13 @@ impl Machines {
             MemberName::Typed(typed) if self.roster()?.taken(typed, target) => Err(TAKEN.to_owned()),
             _ => Ok(()),
         };
-        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, back, hold))
+        let (mut stream, mut transport, target) = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, back, hold))
             .await
             .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
-        let name = self.change(|roster| {
-            let name = roster.join(target, naming, Some(address)).map_err(|_| {
-                "the other machine keeps this one, and this machine came to have another machine by that name as it \
-                 paired"
-                    .to_owned()
-            })?;
-            if let Some(id) = &found.id {
-                roster.identify(target, id);
-            }
-            Ok(name)
-        })?;
+        let peer = super::pairing::Partner { key: target, naming, at: Some(address), device: found.id };
+        let name = tokio::time::timeout(PAIRED_WITHIN, self.introduce(&mut stream, &mut transport, peer, true, false))
+            .await
+            .map_err(|_| "Pairing interrupted.")??;
         Ok(MachinesAnswer::Paired { name, address })
     }
 
@@ -198,17 +191,8 @@ impl Machines {
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
         };
-        let kept = self.change(|roster| {
-            roster.join(caller, MemberName::Found(name), address).map_err(str::to_owned)?;
-            if let Some(id) = id {
-                roster.identify(caller, &id);
-            }
-            Ok(())
-        });
-        if let Err(error) = &kept {
-            eprintln!("lithiumd: cannot keep the pairing another machine made over Tailscale: {error}");
-        }
-        noise::write_transport(&mut stream, &mut transport, &[if kept.is_ok() { GRANTED } else { REFUSED }]).await?;
+        let peer = super::pairing::Partner { key: caller, naming: MemberName::Found(name), at: address, device: id };
+        self.introduce(&mut stream, &mut transport, peer, false, false).await.map_err(io::Error::other)?;
         stream.shutdown().await
     }
 }
@@ -220,22 +204,17 @@ async fn call(
     own: &PrivateKey,
     back: Option<u16>,
     hold: impl FnOnce(&PublicKey) -> Result<(), String>,
-) -> Result<PublicKey, String> {
+) -> Result<(TcpStream, snow::TransportState, PublicKey), String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
-    let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
+    let mut stream = super::pairing::connect(address).await?;
     let mut handshake = noise::tailnet_handshake(own, true).map_err(failed)?;
-    stream.write_all(&[TAILNET_PAIRING]).await.map_err(failed)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-    let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
-        Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-            return Err(format!(
-                "the daemon at {address} took no pairing over Tailscale: it is set to be reached by code only, its \
-                 Tailscale does not place this machine as a device of its own user, or the daemon there is of a \
-                 Lithium that cannot pair so"
-            ));
-        }
-        second => second.map_err(failed)?,
-    };
+    let second =
+        noise::first_reply(&mut stream, TAILNET_PAIRING, &mut handshake).await.map_err(failed)?.ok_or_else(|| {
+            super::pairing::no_reply(
+                address,
+                "Check that both machines use the same Tailscale account and the other accepts pairing without a code.",
+            )
+        })?;
     read_handshake(&mut handshake, &second).map_err(failed)?;
     let target = remote(&handshake).map_err(failed)?;
     if target == own.public() {
@@ -249,11 +228,5 @@ async fn call(
         None => vec![JOIN],
     };
     noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(failed)?;
-    match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
-        [GRANTED] => Ok(target),
-        [REFUSED] => Err(format!(
-            "the daemon at {address} refused the pairing: it could not keep this machine as a member of its group"
-        )),
-        _ => Err(failed(io::Error::new(io::ErrorKind::InvalidData, "its answer is not a pairing's"))),
-    }
+    Ok((stream, transport, target))
 }

@@ -75,7 +75,7 @@ impl Daemon {
         let git = Git::with_settings("/dev/null");
         let home = places.folder.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let terminals = Terminals::with_shell(lithium_testing::shell(&home));
+        let terminals = Terminals::with_shell(lithium_testing::shell(&home, ""));
         let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
         Self { runtime, store, git, terminals, serving }
     }
@@ -231,6 +231,7 @@ fn refreshing_providers_replaces_the_previous_logins_models_and_limits() {
         programs: &[],
         hears_limits: true,
         takes_arguments: false,
+        standard_speed: None,
         agent: Arc::new(move |_| {
             let (models, limits) = (current.clone(), current.clone());
             ProviderParts {
@@ -298,7 +299,7 @@ fn overlapping_requests_are_each_answered_under_their_own_ticket_a_refusal_inclu
         let said = match response {
             Response::Thread(ThreadResponse::Opened(id)) => {
                 let fork = client.daemons.thread(ThreadAt::new(Machine::HERE, id)).unwrap();
-                fork.folder.rsplit('/').next().unwrap().to_owned()
+                fork.folder.rsplit(std::path::MAIN_SEPARATOR).next().unwrap().to_owned()
             }
             Response::Refused(_) => "refused".to_owned(),
             other => panic!("{other:?} answered nothing asked"),

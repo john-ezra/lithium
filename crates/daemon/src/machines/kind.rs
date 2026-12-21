@@ -52,7 +52,7 @@ impl Machines {
         let (key, addresses) = self.settings_target(name)?;
         match self.ask(&key, addresses, &Request::SetKind { kind }).await {
             Ok(Answer::Roster(members)) => {
-                self.take(key, members)?;
+                self.take(key, *members)?;
                 // Told even where nothing changed, so that whoever asked hears how it stands.
                 self.changed.send_replace(());
                 let kind = self.roster()?.of(&key).ok_or(NOT_A_MEMBER)?.entry.kind();

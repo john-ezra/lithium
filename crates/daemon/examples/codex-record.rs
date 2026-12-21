@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,13 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     if std::env::var_os(RECORDING).is_some() {
+        #[cfg(unix)]
         let error = Command::new(program).args(rest).exec();
+        #[cfg(windows)]
+        let error = match Command::new(program).args(rest).status() {
+            Ok(status) => return ExitCode::from(status.code().unwrap_or(1) as u8),
+            Err(error) => error,
+        };
         eprintln!("codex-record: cannot run {program}: {error}");
         return ExitCode::from(1);
     }

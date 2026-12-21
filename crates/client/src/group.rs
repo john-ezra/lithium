@@ -65,10 +65,16 @@ impl Grouping {
 
     /// Taken only if they answer the request last asked of it.
     pub(crate) fn answered(&self, machine: Machine, ticket: Ticket, projects: &[ProjectRepository]) {
-        let mut record = self.record.borrow_mut();
+        let record = self.record.borrow();
         if record.asked.get(&machine) != Some(&ticket) {
             return;
         }
+        drop(record);
+        self.remember(machine, projects);
+    }
+
+    pub(crate) fn remember(&self, machine: Machine, projects: &[ProjectRepository]) {
+        let mut record = self.record.borrow_mut();
         record.asked.remove(&machine);
         record.revision.bump();
         record.repositories.retain(|at, _| at.machine != machine);
@@ -78,11 +84,6 @@ impl Grouping {
             let repository = *record.named.entry(repository.clone()).or_insert(next);
             record.repositories.insert(ProjectAt::new(machine, *project), repository);
         }
-    }
-
-    /// Whether the machine's daemon has yet to answer which repository each of its projects is of, as last asked.
-    pub fn awaits(&self, machine: Machine) -> bool {
-        self.record.borrow().asked.contains_key(&machine)
     }
 
     pub(crate) fn forget(&self, machine: Machine) {

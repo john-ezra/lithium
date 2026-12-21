@@ -1,0 +1,424 @@
+use crate::client::{Client, Run, SocketPath, start_daemon};
+use crate::repository::{empty_repository, folder_beside, git, repository, text};
+use lithium_protocol::{
+    Change, Contents, Cut, Diff, FailureKind, FileDiff, Lines, NewWorktree, SendId, Since, Thread, ThreadId, request,
+};
+use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+struct Quiet;
+
+impl Agent for Quiet {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn agents() -> Agents {
+    Agents::new().register("quiet", |_, _| Box::new(Quiet))
+}
+
+async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> Thread {
+    let folder = text(folder).to_owned();
+    let send_id = SendId::new().unwrap();
+    let started =
+        client.opened(request::Start { agent: Some("quiet".to_owned()), folder, worktree, first: None, send_id });
+    started.await.unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
+}
+
+async fn diff(client: &mut Client, thread: ThreadId) -> Result<Diff, String> {
+    client.call(request::Diff { thread, turn: None }).await.map_err(|failure| failure.message)
+}
+
+#[tokio::test]
+async fn a_request_overtakes_the_one_before_it_which_is_answered_so() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let mut client = Client::join(&path.0).await;
+    let folder = repository(&path, "asked");
+    let thread = start(&mut client, &folder, None).await.id;
+
+    let (earlier, line) = client.asking(request::Diff { thread, turn: None });
+    let (later, next) = client.asking(request::Diff { thread, turn: None });
+    client.write(&[line, next].concat()).await;
+    let overtaken = client.reply(earlier).await.read::<Diff>().map_err(|failure| failure.kind);
+    let latest = client.reply(later).await.read::<Diff>();
+
+    assert_eq!(overtaken.err(), Some(FailureKind::Overtaken), "the earlier request was not overtaken");
+    assert!(latest.is_ok(), "{latest:?}");
+}
+
+fn short(folder: &Path, commit: &str) -> String {
+    git(folder, &["rev-parse", "--short", commit])
+}
+
+fn file(path: &str, change: Change, lines: Option<(u64, u64)>, contents: Contents) -> FileDiff {
+    let lines = lines.map(|(added, removed)| Lines { added, removed });
+    FileDiff { path: path.to_owned(), from: None, change, lines, contents }
+}
+
+fn hunks(text: &str) -> Contents {
+    Contents::Hunks(text.to_owned())
+}
+
+#[tokio::test]
+async fn a_diff_holds_what_is_committed_changed_and_new_since_the_thread_started() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    std::fs::write(project.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(project.join("old.txt"), "kept\nas it was\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "--quiet", "--message", "Ignore logs"]);
+    let started_at = git(&project, &["rev-parse", "HEAD"]);
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+
+    std::fs::write(project.join("crates/daemon/lib.rs"), "fn main() {\n    run();\n}\n").unwrap();
+    git(&project, &["mv", "old.txt", "renamed.txt"]);
+    git(&project, &["commit", "--quiet", "--all", "--message", "Run"]);
+    std::fs::write(project.join("README.md"), "A changed project\n").unwrap();
+    std::fs::write(project.join("new.txt"), "one\ntwo").unwrap();
+    std::fs::write(project.join("picture.bin"), [0, 159, 146, 150]).unwrap();
+    std::fs::write(project.join("debug.log"), "ignored\n").unwrap();
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    let renamed =
+        FileDiff { from: Some("old.txt".to_owned()), ..file("renamed.txt", Change::Renamed, Some((0, 0)), hunks("")) };
+    let expected = Diff {
+        since: Since::Started(short(&project, &started_at)),
+        files: vec![
+            file("README.md", Change::Modified, Some((1, 1)), hunks("@@ -1 +1 @@\n-A project\n+A changed project\n")),
+            file(
+                "crates/daemon/lib.rs",
+                Change::Modified,
+                Some((3, 1)),
+                hunks("@@ -1 +1,3 @@\n-fn main() {}\n+fn main() {\n+    run();\n+}\n"),
+            ),
+            renamed,
+            file(
+                "new.txt",
+                Change::Untracked,
+                Some((2, 0)),
+                hunks("@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n"),
+            ),
+            file("picture.bin", Change::Untracked, None, Contents::Binary),
+        ],
+        cut: vec![],
+    };
+    assert_eq!(diff, expected);
+}
+
+/// Git tells such a file as deleted and also lists it as one it does not track.
+#[tokio::test]
+async fn a_file_taken_out_of_the_index_and_kept_is_one_file_whose_change_is_told_against_the_commit() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    std::fs::write(project.join("notes.txt"), "first\nsecond\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "--quiet", "--message", "Notes"]);
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    git(&project, &["rm", "--quiet", "--cached", "notes.txt"]);
+    std::fs::write(project.join("notes.txt"), "first\nchanged\n").unwrap();
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    let both = "@@ -1,2 +0,0 @@\n-first\n-second\n@@ -0,0 +1,2 @@\n+first\n+changed\n";
+    assert_eq!(diff.files, [file("notes.txt", Change::Untracked, Some((2, 2)), hunks(both))]);
+}
+
+#[test]
+fn a_thread_tells_what_changed_from_where_it_started_after_the_daemon_starts_again() {
+    let path = SocketPath::new();
+    let project = repository(&path, "project");
+    let started_at = git(&project, &["rev-parse", "HEAD"]);
+    let run = Run::start(&path, agents());
+    let thread = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        start(&mut client, &project, Some(NewWorktree::default())).await
+    });
+    run.stop();
+    let folder = Path::new(&thread.folder);
+    std::fs::write(folder.join("README.md"), "A project, moved on\n").unwrap();
+    git(folder, &["commit", "--quiet", "--all", "--message", "Move on"]);
+
+    let run = Run::start(&path, agents());
+    let diff = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        diff(&mut client, thread.id).await
+    });
+    run.stop();
+
+    let diff = diff.unwrap();
+    assert_eq!(diff.since, Since::Started(short(&project, &started_at)));
+    let changed: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(changed, ["README.md"]);
+}
+
+#[tokio::test]
+async fn a_thread_with_no_starting_commit_tells_what_changed_from_the_commit_its_folder_is_at_now() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = empty_repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    std::fs::write(project.join("README.md"), "A project\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "--quiet", "--message", "First"]);
+    std::fs::write(project.join("README.md"), "A changed project\n").unwrap();
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    assert_eq!(diff.since, Since::Now(short(&project, "HEAD")));
+    let changed: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(changed, ["README.md"]);
+}
+
+#[tokio::test]
+async fn the_daemon_says_why_it_cannot_tell_what_changed() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let mut client = Client::join(&path.0).await;
+    let plain = folder_beside(&path, "plain");
+    let empty = empty_repository(&path, "empty");
+    let gone = repository(&path, "gone");
+    git(&gone, &["switch", "--quiet", "--create", "work"]);
+    std::fs::write(gone.join("README.md"), "Soon gone\n").unwrap();
+    git(&gone, &["commit", "--quiet", "--all", "--message", "Soon gone"]);
+    let broken = repository(&path, "broken");
+    let threads = [
+        start(&mut client, &plain, None).await,
+        start(&mut client, &empty, None).await,
+        start(&mut client, &gone, None).await,
+        start(&mut client, &broken, None).await,
+    ];
+    git(&gone, &["switch", "--quiet", "main"]);
+    git(&gone, &["branch", "--quiet", "-D", "work"]);
+    git(&gone, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&gone, &["gc", "--quiet", "--prune=now"]);
+    std::fs::write(broken.join(".git/index"), "not an index").unwrap();
+
+    let mut reasons = Vec::new();
+    for thread in &threads {
+        reasons.push(diff(&mut client, thread.id).await.unwrap_err());
+    }
+
+    assert!(reasons[0].starts_with("Git finds no repository for the thread's folder: "), "{}", reasons[0]);
+    assert_eq!(reasons[1], "the repository has no commit yet, so there is nothing to tell what changed from");
+    assert_eq!(
+        reasons[2],
+        "the commit the thread started at is no longer in the repository, so there is nothing to tell what changed from"
+    );
+    assert!(reasons[3].starts_with("Git cannot tell what changed: "), "{}", reasons[3]);
+}
+
+#[tokio::test]
+async fn the_change_of_a_file_too_long_to_show_is_listed_and_not_shown() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    let long = "a line of text that is long enough\n".repeat(300 * 1024 / 35);
+    std::fs::write(project.join("README.md"), &long).unwrap();
+    std::fs::write(project.join("untracked.txt"), &long).unwrap();
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    let lines = long.lines().count() as u64;
+    let expected = [
+        file("README.md", Change::Modified, Some((lines, 1)), Contents::TooLarge),
+        file("untracked.txt", Change::Untracked, None, Contents::TooLarge),
+    ];
+    assert_eq!(diff.files, expected);
+    assert_eq!(diff.cut, []);
+}
+
+/// With no file checked out, every file shows as deleted, so the comparison needs what the clone lacks.
+#[tokio::test]
+async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetches_nothing() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let origin = repository(&path, "origin");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.display());
+    let beside = path.folder();
+    git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, "partial"]);
+    let partial = lithium_protocol::canonical(beside.join("partial")).unwrap();
+    let held = git(&partial, &["count-objects", "-v"]);
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &partial, None).await;
+
+    let reason = diff(&mut client, thread.id).await.unwrap_err();
+
+    assert!(reason.starts_with("Git cannot tell what changed: "), "{reason}");
+    assert_eq!(git(&partial, &["count-objects", "-v"]), held, "the clone fetched");
+}
+
+#[tokio::test]
+async fn a_diff_longer_than_the_daemon_reads_lists_every_file_and_says_it_was_cut() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let before = "the line as it was before\n".repeat(4000);
+    for number in 0..30 {
+        std::fs::write(project.join(format!("file-{number:02}.txt")), &before).unwrap();
+    }
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "--quiet", "--message", "Files"]);
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    let after = "the line as it is now\n".repeat(4000);
+    for number in 0..30 {
+        std::fs::write(project.join(format!("file-{number:02}.txt")), &after).unwrap();
+    }
+    std::fs::write(project.join("untracked.txt"), "new\n").unwrap();
+    std::fs::write(project.join("untracked.bin"), [0, 1, 2]).unwrap();
+    std::fs::write(project.join("untracked-empty.txt"), "").unwrap();
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    assert_eq!(diff.cut, [Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }]);
+    assert_eq!(diff.files.len(), 33);
+    assert!(diff.files.iter().take(30).all(|file| file.lines == Some(Lines { added: 4000, removed: 4000 })));
+    let shown = diff.files.iter().take_while(|file| matches!(file.contents, Contents::Hunks(_))).count();
+    assert!((10..30).contains(&shown), "{shown} files were shown");
+    assert!(diff.files[shown..].iter().all(|file| file.contents == Contents::Unread));
+    let untracked: Vec<_> = diff.files[30..].iter().map(|file| (file.path.as_str(), &file.contents)).collect();
+    let unread = &Contents::Unread;
+    assert_eq!(untracked, [("untracked-empty.txt", unread), ("untracked.bin", unread), ("untracked.txt", unread)]);
+}
+
+#[tokio::test]
+async fn no_more_than_a_thousand_files_git_does_not_track_are_listed() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    std::fs::create_dir(project.join("many")).unwrap();
+    for number in 0..1010 {
+        std::fs::write(project.join(format!("many/{number:04}.txt")), "x\n").unwrap();
+    }
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    assert_eq!(diff.cut, [Cut::Untracked { listed: 1000 }]);
+    assert_eq!(diff.files.len(), 1000);
+    assert_eq!(diff.files[999].path, "many/0999.txt");
+}
+
+/// macOS's file system holds names only in UTF-8 and refuses the one that is not; the others are still told apart
+/// there.
+#[cfg(unix)]
+#[tokio::test]
+async fn files_with_any_name_are_told_apart_and_shown_with_their_own_contents() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let name = |bytes: &[u8]| project.join(std::ffi::OsStr::from_bytes(bytes));
+    let mut names: Vec<&[u8]> = Vec::new();
+    for bytes in [&b"we\"ird\tna b"[..], b"line\nbreak", b"caf\xe9.txt", b"back\\slash"] {
+        match std::fs::write(name(bytes), format!("{} before\n", names.len())) {
+            Ok(()) => names.push(bytes),
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("not told: this file system holds no file named {bytes:?}: {error}");
+            }
+            Err(error) => panic!("{bytes:?} could not be made: {error}"),
+        }
+    }
+    assert!(names.len() >= 3, "only {} names were made", names.len());
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "--quiet", "--message", "Names"]);
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    for (number, bytes) in names.iter().enumerate() {
+        std::fs::write(name(bytes), format!("{number} after\n")).unwrap();
+        std::fs::write(name(&[*bytes, b" new"].concat()), format!("{number} new\n")).unwrap();
+    }
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    let mut expected = Vec::new();
+    for (number, bytes) in names.iter().enumerate() {
+        let shown = String::from_utf8_lossy(bytes).into_owned();
+        let changed = format!("@@ -1 +1 @@\n-{number} before\n+{number} after\n");
+        expected.push((shown.clone(), Change::Modified, hunks(&changed)));
+        expected.push((format!("{shown} new"), Change::Untracked, hunks(&format!("@@ -0,0 +1 @@\n+{number} new\n"))));
+    }
+    let mut told: Vec<_> = diff.files.into_iter().map(|file| (file.path, file.change, file.contents)).collect();
+    told.sort_by(|a, b| (a.1 == Change::Untracked, &a.0).cmp(&(b.1 == Change::Untracked, &b.0)));
+    expected.sort_by(|a, b| (a.1 == Change::Untracked, &a.0).cmp(&(b.1 == Change::Untracked, &b.0)));
+    assert_eq!(told, expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_shows_where_it_points_and_a_repository_within_is_not_read() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let outside = folder_beside(&path, "outside");
+    std::fs::write(outside.join("secret.txt"), "not to be read\n").unwrap();
+    let mut client = Client::join(&path.0).await;
+    let thread = start(&mut client, &project, None).await;
+    std::os::unix::fs::symlink(outside.join("secret.txt"), project.join("link")).unwrap();
+    std::os::unix::fs::symlink(&outside, project.join("folder-link")).unwrap();
+    let nested = project.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "--quiet"]);
+    std::fs::write(nested.join("inside.txt"), "not to be read either\n").unwrap();
+
+    let diff = diff(&mut client, thread.id).await.unwrap();
+
+    let pointing = |to: &Path| hunks(&format!("@@ -0,0 +1 @@\n+{}\n\\ No newline at end of file\n", text(to)));
+    let expected = [
+        file("folder-link", Change::Untracked, Some((1, 0)), pointing(&outside)),
+        file("link", Change::Untracked, Some((1, 0)), pointing(&outside.join("secret.txt"))),
+        file("nested/", Change::Untracked, None, Contents::Repository),
+    ];
+    assert_eq!(diff.files, expected);
+}
+
+/// A measurement, not a check: `bin/measure` runs it, in release.
+#[tokio::test]
+#[ignore = "a measurement, which bin/measure runs"]
+async fn measure_the_time_to_read_what_changed() {
+    for files in [50, 1] {
+        let path = SocketPath::new();
+        start_daemon(&path, agents());
+        let project = repository(&path, "project");
+        let each = 5000 / files / 2;
+        let written = |what: &str| -> String {
+            (0..each).map(|line| format!("    let value_{line} = {what}(argument_{line}, \"text\");\n")).collect()
+        };
+        for number in 0..files {
+            std::fs::write(project.join(format!("file-{number:02}.rs")), written("old_function")).unwrap();
+        }
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "--quiet", "--message", "Files"]);
+        let mut client = Client::join(&path.0).await;
+        let thread = start(&mut client, &project, None).await;
+        for number in 0..files {
+            std::fs::write(project.join(format!("file-{number:02}.rs")), written("new_function")).unwrap();
+        }
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let asked = std::time::Instant::now();
+            let diff = diff(&mut client, thread.id).await.unwrap();
+            times.push(asked.elapsed());
+            assert_eq!(diff.files.len(), files);
+        }
+        times.sort();
+        let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
+        println!("The daemon, for 5,000 lines changed {across}:");
+        println!(
+            "  asked to answered                          20 times, median {:>10.2?}, worst {:>10.2?}",
+            times[10], times[19]
+        );
+    }
+}

@@ -558,7 +558,7 @@ fn conversation(thread: &Snapshot) -> String {
         .items
         .iter()
         .filter_map(|item| match item.kind {
-            ItemKind::UserMessage => Some(format!("User:\n{}", item.text.trim())),
+            ItemKind::UserMessage if !item.requests_compaction() => Some(format!("User:\n{}", item.text.trim())),
             ItemKind::AssistantText => Some(format!("Assistant:\n{}", item.text.trim())),
             _ => None,
         })
@@ -597,8 +597,8 @@ mod tests {
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
     use lithium_protocol::SendId;
+    use lithium_testing::program;
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     #[test]
@@ -609,18 +609,12 @@ mod tests {
         assert_eq!(feature_branch_name("  Fix the 'parser'.  "), "feature/fix-the-parser");
     }
 
-    fn program(folder: &Path, name: &str, script: &str) {
-        let path = folder.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn commit_push_and_pr_commits_the_chosen_files_and_publishes_the_branch_under_its_own_name() {
         let directory = TestDirectory::new();
         let root = directory.beside("actions");
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
+        let root = lithium_protocol::canonical(root).unwrap();
         let (remote, clone, bin) = (root.join("remote.git"), root.join("clone"), root.join("bin"));
         git(&root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
         git(&root, &["clone", "--quiet", remote.to_str().unwrap(), clone.to_str().unwrap()]);
@@ -664,7 +658,7 @@ mod tests {
                 "esac\n",
             ),
         );
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let path = lithium_testing::path_with(&bin);
         let git_runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
         let list = crate::thread::ListSender::new(16);

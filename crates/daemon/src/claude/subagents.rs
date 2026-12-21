@@ -19,6 +19,13 @@ const EARLY_MESSAGES: usize = 256;
 /// The Agent tool's model for a subagent that is to run on its parent's.
 const INHERIT: &str = "inherit";
 
+/// Signs of model work from the parent or its subagents, including between the parent's turns.
+pub(super) enum Activity {
+    Reply,
+    SubagentProgress,
+    SubagentFinished,
+}
+
 pub(super) struct Natives {
     /// None for an adapter that only answers a question rather than running a thread's session.
     told: Option<Subagents>,
@@ -54,6 +61,8 @@ struct Native {
     background: bool,
     /// Its messages come only after Claude Code says how it ended, and its last reply is its report.
     forked: bool,
+    /// Whether another subagent started it, rather than Claude.
+    nested: bool,
     /// For one in the foreground, held until its call has its result.
     said: Option<(TaskStatus, String)>,
     /// Whether the user asked to stop it since it last started.
@@ -72,15 +81,14 @@ impl Natives {
         self.titles.get(native).map(|title| title.trim()).filter(|title| !title.is_empty())
     }
 
-    pub(super) fn hear(&mut self, line: &str) {
-        if self.told.is_none() {
-            return;
-        }
-        let Ok(mut heard) = serde_json::from_str::<Line>(line) else { return };
+    pub(super) fn hear(&mut self, line: &str) -> Option<Activity> {
+        self.told.as_ref()?;
+        let mut heard = serde_json::from_str::<Line>(line).ok()?;
         let (blocks, model) = heard.message.take().map_or((None, None), |message| (message.content, message.model));
         let blocks = blocks.unwrap_or_default();
         let owner = heard.parent_tool_use_id.take();
-        let message = matches!(heard.kind.as_str(), "assistant" | "user");
+        let reply = heard.kind == "assistant";
+        let message = reply || heard.kind == "user";
         // A forked skill's messages all come before Claude's own turn goes on, or ends.
         if heard.kind == "result" || (message && owner.is_none()) {
             self.forked_ended();
@@ -108,29 +116,30 @@ impl Natives {
                     }
                 }
             }
-            ("system", Some("task_started")) if heard.task_type.as_deref() != Some(SHELL_TASK) => self.started(heard),
+            ("system", Some("task_started")) if heard.starts_a_subagent() => self.started(heard),
             ("system", Some("task_progress")) => {
-                let native = heard.task_id.and_then(|task| self.started.get(&task));
-                if let (Some(native), Some(progress)) = (native.filter(|native| !native.ended), heard.description)
-                    && !progress.trim().is_empty()
-                {
+                let native = self.started.get(&heard.task_id?).filter(|native| !native.ended)?;
+                if let Some(progress) = heard.description.filter(|text| !text.trim().is_empty()) {
                     native.told.progress(progress);
                 }
+                return Some(Activity::SubagentProgress);
             }
             ("system", Some("task_notification")) => {
-                let Some(task) = heard.task_id else { return };
+                let task = heard.task_id?;
                 let status = match heard.status.as_deref() {
                     Some("completed") => TaskStatus::Completed,
                     Some("stopped") => TaskStatus::Cancelled,
                     _ => TaskStatus::Failed,
                 };
                 self.notified(&task, status, heard.summary.unwrap_or_default());
+                return self.started.contains_key(&task).then_some(Activity::SubagentFinished);
             }
             _ => {}
         }
         if let (Some(owner), true) = (owner, message) {
             self.show(&owner, line);
         }
+        reply.then_some(Activity::Reply)
     }
 
     fn launch(&mut self, id: &str, input: &Value, owner: Option<&str>) {
@@ -179,7 +188,7 @@ impl Natives {
             // record knows it by.
             let prompt = heard.prompt.unwrap_or_default();
             let revived = told.revive(task.clone(), call, prompt, Some(self.stops.clone()));
-            self.started.insert(task.clone(), Native::running(revived, None, true, false));
+            self.started.insert(task.clone(), Native::running(revived, None, true));
             self.calls.insert(launch.clone(), task);
             self.shown_early(&launch);
             return;
@@ -187,6 +196,7 @@ impl Natives {
         let launch = call.as_ref().and_then(|call| self.launches.remove(call));
         let (model, background, owner) =
             launch.map_or((None, false, None), |launch| (launch.model, launch.background, launch.owner));
+        let nested = owner.is_some();
         // The call of a subagent's own shows in its conversation only if it starts none.
         let owner = owner.and_then(|owner| self.started.get_mut(self.calls.get(&owner)?));
         if let (Some(owner), Some(call)) = (owner, &call) {
@@ -199,7 +209,8 @@ impl Natives {
         let stops = Some(self.stops.clone());
         let started = NewSubagent { call: request, native: task.clone(), title, prompt, model: model.clone(), stops };
         let background = background || heard.is_backgrounded == Some(true);
-        let native = Native::running(told.start(started), model, background, forked.is_some());
+        let running = Native::running(told.start(started), model, background);
+        let native = Native { forked: forked.is_some(), nested, ..running };
         self.started.insert(task.clone(), native);
         let Some(call) = call else { return };
         self.calls.insert(call.clone(), task);
@@ -238,6 +249,13 @@ impl Natives {
             }
             native.told.show(step.keyed(|Key(key)| key));
         }
+    }
+
+    /// The calls of Claude's own that wait for a subagent to end, and Claude with them.
+    pub(super) fn awaited(&self) -> Vec<String> {
+        let waits = |native: &Native| !(native.ended || native.background || native.forked || native.nested);
+        let awaited = self.calls.iter().filter(|(_, task)| self.started.get(*task).is_some_and(waits));
+        awaited.map(|(call, _)| call.clone()).collect()
     }
 
     pub(super) fn stopping(&mut self, task: &str) {
@@ -307,10 +325,10 @@ impl Natives {
 }
 
 impl Native {
-    fn running(told: Subagent, model: Option<String>, background: bool, forked: bool) -> Self {
+    fn running(told: Subagent, model: Option<String>, background: bool) -> Self {
         let translator = Translator::default();
-        let (said, stopping, ended, replied) = (None, false, false, String::new());
-        Self { told, translator, model, background, forked, said, stopping, ended, replied }
+        let (forked, nested, said, stopping, ended) = (false, false, None, false, false);
+        Self { told, translator, model, background, forked, nested, said, stopping, ended, replied: String::new() }
     }
 
     fn end(&mut self, status: TaskStatus, result: String) {
@@ -434,6 +452,9 @@ struct Line {
     tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     task_type: Option<String>,
+    /// A task that watches rather than works, which Claude Code does not count as working.
+    #[serde(default, deserialize_with = "lenient")]
+    ambient: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     description: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -447,6 +468,14 @@ struct Line {
     status: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     summary: Option<String>,
+}
+
+impl Line {
+    /// A task that only watches, as Claude Code's does for comments on a document Claude wrote, ends with the session
+    /// and not before, so a subagent made of it would hold its thread waiting on nothing.
+    fn starts_a_subagent(&self) -> bool {
+        self.ambient != Some(true) && self.task_type.as_deref() != Some(SHELL_TASK)
+    }
 }
 
 #[derive(Deserialize)]

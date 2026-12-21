@@ -17,6 +17,8 @@ use std::num::NonZeroU32;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
     Item(item::Step<Key>),
+    /// Claude took up the message sent into the turn under this identifier.
+    Steered(String),
     /// Claude's last request, on `model`, filled `used` tokens of its context window.
     Used {
         model: String,
@@ -287,7 +289,8 @@ const NOTHING: &[&str] = &[
     // Answers to the daemon's calls, which the call reads itself, so any that come here are late.
     "call_result",
     "call_error",
-    // Ends the start of a turn and nothing else.
+    // These only advance startup.
+    "registering_tools",
     "initialized",
 ];
 
@@ -448,8 +451,14 @@ pub enum Taking {
     Between(BetweenTurns),
 }
 
-pub fn initialized(line: &str) -> bool {
-    serde_json::from_str(line).is_ok_and(|Kind { kind, .. }| kind == "initialized")
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Startup {
+    RegisteringTools,
+    Initialized {
+        #[serde(default)]
+        tools_unavailable: bool,
+    },
 }
 
 pub fn requests(line: &str) -> bool {
@@ -530,12 +539,20 @@ impl Kind {
         }
     }
 
-    fn dropped(&self) -> Option<&str> {
-        match (self.kind.as_str(), self.state.as_deref()) {
-            ("command_lifecycle", Some("cancelled" | "discarded" | "refused")) => self.command_uuid.as_deref(),
-            _ => None,
-        }
+    /// What has become of the message this names in Claude Code's queue, short of Claude taking it up.
+    fn queue(&self) -> Option<(QueueState, &str)> {
+        let state = match (self.kind.as_str(), self.state.as_deref()?) {
+            ("command_lifecycle", "queued") => QueueState::Holds,
+            ("command_lifecycle", "cancelled" | "discarded" | "refused") => QueueState::Dropped,
+            _ => return None,
+        };
+        Some((state, self.command_uuid.as_deref()?))
     }
+}
+
+enum QueueState {
+    Holds,
+    Dropped,
 }
 
 #[derive(Deserialize)]
@@ -593,9 +610,6 @@ pub const SUBAGENT_TOOL: &str = "Agent";
 /// model Claude runs on.
 pub const SYNTHETIC: &str = "<synthetic>";
 
-const DROPPED: &str =
-    "Claude did not take the message sent into this turn, so it has not read it. Send it again to have it answered.";
-
 /// Feed it each line the adapter writes, in order.
 #[derive(Default)]
 pub struct Translator {
@@ -606,12 +620,14 @@ pub struct Translator {
     steers: Vec<String>,
     /// Those of `steers` Claude has yet to take up.
     unread: Vec<String>,
+    /// Whether Claude Code has said it holds one of `unread` in its queue, which it goes on to as a turn of its ends.
+    queued: bool,
     /// Whether a message has been sent into the turn since a result last ended a stretch of it, so that a result saying
     /// Claude Code broke off what it was doing is its taking that message up, and no end.
     steered: bool,
-    /// Whether Claude has ended the turn well while a message sent into it was unread, which it then answers as a turn
-    /// of its own that comes next. The turn goes on until then, or ends here if Claude Code drops that message.
-    held: bool,
+    /// How Claude ended the turn while a message sent into it was unread, which it then answers as a turn of its own that
+    /// comes next. The turn goes on until then, or ends so if Claude Code drops that message.
+    held: Option<Result<(), String>>,
     /// The turn then ends at Claude's next result, whatever it says.
     interrupted: bool,
     /// In a result that names no message, since the last line that named the turn.
@@ -704,8 +720,8 @@ impl Translator {
     }
 
     /// Every line naming the message is the turn's, and its result may end the turn. Until a line says Claude has taken
-    /// it up, a result that ends the turn well is held, since Claude answers such a message in a turn of its own that
-    /// comes next, which is still this one.
+    /// it up, a result that ends the turn is held, since Claude answers such a message in a turn of its own that comes
+    /// next, which is still this one. It does so after a turn that failed too.
     pub fn steer(&mut self, message: String) {
         self.steers.push(message.clone());
         self.unread.push(message);
@@ -743,30 +759,30 @@ impl Translator {
     /// comes.
     pub fn interrupt(&mut self) -> bool {
         self.interrupted = true;
-        std::mem::take(&mut self.held)
+        self.held.take().is_some()
     }
 
-    /// A message Claude Code drops from its queue is said, in the turn, not to have been read. Once the last is
-    /// dropped, a result held for it ends the turn.
+    /// Once Claude Code has dropped the last from its queue, a result held for it ends the turn.
     fn hear_steers(&mut self, parsed: &Kind, steps: &mut Vec<Step>) {
         if self.unread.is_empty() {
             return;
         }
-        let before = self.unread.len();
-        self.unread.retain(|message| !parsed.took(message));
-        if self.unread.len() < before {
-            self.held = false;
+        let taken: Vec<String> = self.unread.extract_if(.., |message| parsed.took(message)).collect();
+        if !taken.is_empty() {
+            self.held = None;
+            steps.extend(taken.into_iter().map(Step::Steered));
         }
-        let Some(at) = parsed.dropped().and_then(|dropped| self.unread.iter().position(|message| message == dropped))
+        let Some((state, at)) =
+            parsed.queue().and_then(|(state, id)| Some((state, self.unread.iter().position(|message| message == id)?)))
         else {
             return;
         };
-        self.unread.remove(at);
-        let key = self.keys.next();
-        let dropped = item::Step::Start { key, kind: ItemKind::Notice, text: DROPPED.to_owned() };
-        steps.extend([dropped, item::Step::Complete { key }].map(Step::Item));
-        if self.unread.is_empty() && std::mem::take(&mut self.held) {
-            steps.push(Step::TurnEnded(Ok(())));
+        match state {
+            QueueState::Holds => self.queued = true,
+            QueueState::Dropped => drop(self.unread.remove(at)),
+        }
+        if self.unread.is_empty() {
+            steps.extend(self.held.take().map(Step::TurnEnded));
         }
     }
 
@@ -914,9 +930,10 @@ impl Translator {
             Message::Result { subtype, is_error, result, errors, .. } => {
                 self.steered = false;
                 let outcome = outcome(&subtype, is_error, result, errors);
-                // A result that names no message cannot say the message sent into the turn will be answered next.
-                match outcome.is_ok() && !self.interrupted && !self.unread.is_empty() && !unnamed {
-                    true => self.held = true,
+                // A result that names no message, as one of a turn Claude started by itself, does not say by that alone
+                // that the message sent into the turn will be answered next.
+                match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {
+                    true => self.held = Some(outcome),
                     false => steps.push(Step::TurnEnded(outcome)),
                 }
             }

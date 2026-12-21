@@ -2,10 +2,9 @@
 //! from the home folder, or absolute, anywhere the user's account can read, following links, but never the daemon's own
 //! state. A file to read is text, and a picture a reply shows is an image.
 
-use lithium_protocol::Bytes;
+use lithium_protocol::{Bytes, home};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// As T3 Code's viewer shows at most.
@@ -23,27 +22,31 @@ const PICTURE_MOST_SAID: &str = "it is larger than the 64 MB a picture may be";
 const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "jfif", "webp", "gif"];
 
 pub(crate) async fn read(folder: String, path: String, own: PathBuf) -> Result<String, String> {
-    reading(move || text_of(&named(Path::new(&folder), &path).ok_or(NO_HOME)?, &own)).await
+    reading(move || text_of(&named(Path::new(&folder), &path)?, &own)).await
 }
 
 pub(crate) async fn picture(folder: String, path: String, own: PathBuf) -> Result<Bytes, String> {
-    reading(move || picture_of(&named(Path::new(&folder), &path).ok_or(NO_HOME)?, &own).map(Bytes)).await
+    reading(move || picture_of(&named(Path::new(&folder), &path)?, &own).map(Bytes)).await
 }
 
 const NO_HOME: &str = "the home folder is not known";
+const ELSEWHERE: &str = "it is on another machine or a device, which is not read";
 
 async fn reading<T: Send + 'static>(read: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(read).await.unwrap_or_else(|_| Err("the daemon failed in reading it".to_owned()))
 }
 
-/// As written, with `.` and `..` taken away as Node's `path.resolve` takes them, which T3 Code's server reads by.
-fn named(folder: &Path, path: &str) -> Option<PathBuf> {
-    let home = || std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+/// As written, with `.` and `..` taken away as Node's `path.resolve` takes them, which T3 Code's server reads by. Never
+/// a share or device path such as `\\host\share`, as a reply's picture is read unasked.
+fn named(folder: &Path, path: &str) -> Result<PathBuf, &'static str> {
     let joined = match path.strip_prefix("~/") {
-        Some(rest) => home()?.join(rest),
-        None if path == "~" => home()?,
+        Some(rest) => home().ok_or(NO_HOME)?.join(rest),
+        None if path == "~" => home().ok_or(NO_HOME)?,
         None => folder.join(path),
     };
+    if lithium_protocol::share_or_device(&joined) {
+        return Err(ELSEWHERE);
+    }
     let mut named = PathBuf::new();
     for component in joined.components() {
         match component {
@@ -54,7 +57,7 @@ fn named(folder: &Path, path: &str) -> Option<PathBuf> {
             other => named.push(other),
         }
     }
-    Some(named)
+    Ok(named)
 }
 
 fn text_of(path: &Path, own: &Path) -> Result<String, String> {
@@ -78,8 +81,8 @@ fn picture_of(path: &Path, own: &Path) -> Result<Vec<u8>, String> {
 /// The file `path` leads to. `own` is the daemon's state, which T3 Code's server likewise keeps from what its clients
 /// read, with `/dev/fd`, through which macOS would hand back the daemon's own open files.
 fn real(path: &Path, own: &Path) -> Result<PathBuf, String> {
-    let real = std::fs::canonicalize(path).map_err(|error| said(&error))?;
-    let own = std::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned());
+    let real = lithium_protocol::canonical(path).map_err(|error| said(&error))?;
+    let own = lithium_protocol::canonical(own).unwrap_or_else(|_| own.to_owned());
     if real.starts_with(&own) || real.starts_with("/dev/fd") {
         return Err("it is the daemon's own state, which is not shown".to_owned());
     }
@@ -88,7 +91,7 @@ fn real(path: &Path, own: &Path) -> Result<PathBuf, String> {
 
 fn whole(real: &Path, most: u64, too_large: &str) -> Result<Vec<u8>, String> {
     // Not blocking, so that a named pipe is refused below rather than waited on.
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(real).map_err(|error| said(&error))?;
+    let file = lithium_protocol::unwaited(OpenOptions::new().read(true)).open(real).map_err(|error| said(&error))?;
     let metadata = file.metadata().map_err(|error| said(&error))?;
     if metadata.is_dir() {
         return Err("it is a folder".to_owned());
@@ -128,13 +131,23 @@ fn said(error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lithium_testing::TestFolder;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_share_or_device_path_is_refused_before_any_file_is_touched() {
+        let shares = [r"\\host\share\a.png", r"\\?\UNC\host\share\a.png", "//host/share/a.png", r"/\host\share\a.png"];
+        for path in shares.into_iter().chain(["~///host/share/a.png", r"\\.\pipe\lithium"]) {
+            assert_eq!(named(Path::new("project"), path), Err(ELSEWHERE), "{path}");
+        }
+        assert_eq!(named(Path::new("project"), "shot.png"), Ok(Path::new("project").join("shot.png")));
+    }
 
     /// It holds every thread's words and the machines the daemon trusts, which T3 Code likewise keeps from what its
     /// viewer reads; a link is the way a file elsewhere would lead into it.
+    #[cfg(unix)]
     #[test]
     fn the_daemons_own_state_is_never_shown_even_through_a_link() {
-        let folder = TestFolder::new("lithiumd-viewer-test", 32);
+        let folder = lithium_testing::TestFolder::new("lithiumd-viewer-test", 32);
         let own = folder.path().join("userdata");
         std::fs::create_dir(&own).unwrap();
         std::fs::write(own.join("thread.jsonl"), "private").unwrap();

@@ -22,6 +22,7 @@ mod tests {
         let elsewhere = Thread { started_by: Some(SendId::new().unwrap()), ..empty.clone() };
         let mut sent_meanwhile = empty.clone();
         sent_meanwhile.apply(&ThreadEvent::MessageWaiting {
+            agent: None,
             item: ItemId(0),
             text: "From elsewhere".to_owned(),
             send_id: None,

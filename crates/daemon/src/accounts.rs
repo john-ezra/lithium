@@ -9,12 +9,11 @@ use crate::remembered::Remembered;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{AccountChange, Limits};
+use lithium_protocol::{AccountChange, Limits, OptionValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
@@ -24,6 +23,10 @@ const VERSION: u32 = 2;
 
 const LONGEST_ID: usize = 64;
 
+/// The option that sets how fast a provider's models answer, and its value at which they use up an account's limits no
+/// sooner than usual.
+pub type StandardSpeed = (String, OptionValue);
+
 pub struct Provider {
     /// Also the first account's name, until the user renames it.
     pub name: String,
@@ -31,6 +34,8 @@ pub struct Provider {
     pub programs: &'static [&'static str],
     pub hears_limits: bool,
     pub takes_arguments: bool,
+    /// `None` where its models answer at one speed.
+    pub standard_speed: Option<StandardSpeed>,
     pub agent: Arc<dyn Fn(LaunchSetup) -> ProviderParts + Send + Sync>,
 }
 
@@ -44,10 +49,9 @@ pub(crate) fn required_program(provider: &str, name: &str) -> Result<PathBuf, St
     let mut problem = None;
     if let Some(path) = std::env::var_os("PATH") {
         for folder in std::env::split_paths(&path) {
-            let candidate = folder.join(name);
-            match std::fs::metadata(&candidate) {
-                Ok(file) if file.is_file() && file.permissions().mode() & 0o111 != 0 => return Ok(candidate),
-                Ok(_) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
+            match lithium_protocol::check_program(&folder, name.as_ref()) {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) => problem = Some(format!("`{name}` on the daemon's PATH is not executable.")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => problem = Some(format!("Cannot check `{name}` on the daemon's PATH: {error}")),
             }
@@ -368,6 +372,13 @@ impl Accounts {
 
     fn limits(&self, name: &str) -> Option<Limits> {
         self.running().get(name).map(Account::limits)
+    }
+
+    #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]
+    pub(crate) fn enabled_harnesses(&self) -> BTreeSet<lithium_protocol::configuration::Harness> {
+        use lithium_protocol::configuration::Harness;
+        let held = self.lock();
+        Harness::ALL.into_iter().filter(|h| held.takes_work && held.enabled.contains(h.id())).collect()
     }
 
     /// Those whose provider the daemon has.

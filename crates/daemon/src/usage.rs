@@ -136,7 +136,8 @@ impl Usage {
 
 /// Adds up what threads used by the period, the provider, and the model.
 pub(crate) struct Reporting {
-    starts: Vec<u64>,
+    /// Without a requested calendar the period is the UTC hour itself, for the shared catalogue.
+    starts: Option<Vec<u64>>,
     used: BTreeMap<(usize, String, String), (Tokens, Option<Cost>)>,
     threads: BTreeMap<(usize, String), u64>,
 }
@@ -144,12 +145,30 @@ pub(crate) struct Reporting {
 impl Reporting {
     /// As [`lithium_protocol::request::Usage`] gives them.
     pub(crate) fn new(starts: Vec<u64>) -> Self {
-        Self { starts, used: BTreeMap::new(), threads: BTreeMap::new() }
+        Self { starts: Some(starts), used: BTreeMap::new(), threads: BTreeMap::new() }
+    }
+
+    pub(crate) fn hourly() -> Self {
+        Self { starts: None, used: BTreeMap::new(), threads: BTreeMap::new() }
+    }
+
+    pub(crate) fn from_hours(starts: &[u64], hourly: &UsageReport) -> UsageReport {
+        let mut reporting = Self::new(starts.to_vec());
+        for hour in &hourly.threads {
+            reporting.add_threads(hour.period as u64, &hour.provider, hour.threads);
+        }
+        for hour in &hourly.used {
+            if let Some(period) = reporting.period(hour.period as u64) {
+                reporting.add_model(period, &hour.provider, &hour.model, hour.tokens, hour.cost);
+            }
+        }
+        reporting.report()
     }
 
     /// `None` before the first.
     fn period(&self, hour: u64) -> Option<usize> {
-        self.starts.partition_point(|start| *start <= hour * HOUR).checked_sub(1)
+        let Some(starts) = &self.starts else { return usize::try_from(hour).ok() };
+        starts.partition_point(|start| *start <= hour.saturating_mul(HOUR)).checked_sub(1)
     }
 
     pub(crate) fn add(&mut self, thread: &Usage) {
@@ -180,10 +199,14 @@ impl Reporting {
 
     fn add_sum(&mut self, slot: &Slot, sum: &Sum) {
         let Some(period) = self.period(slot.hour) else { return };
-        let of = (period, slot.provider.clone(), slot.model.clone());
+        self.add_model(period, &slot.provider, &slot.model, sum.tokens, slot.cost(sum));
+    }
+
+    fn add_model(&mut self, period: usize, provider: &str, model: &str, count: Tokens, price: Option<Cost>) {
+        let of = (period, provider.to_owned(), model.to_owned());
         let (tokens, cost) = self.used.entry(of).or_insert((Tokens::NONE, None));
-        *tokens += sum.tokens;
-        if let Some(more) = slot.cost(sum) {
+        *tokens += count;
+        if let Some(more) = price {
             *cost.get_or_insert_default() += more;
         }
     }
@@ -194,6 +217,7 @@ impl Reporting {
         UsageReport {
             used: self.used.into_iter().map(said).collect(),
             threads: self.threads.into_iter().map(last_used).collect(),
+            cached: Vec::new(),
         }
     }
 }

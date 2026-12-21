@@ -1,0 +1,22 @@
+[package]
+name = "lithium-local"
+description = "The connection between this machine's daemon and its clients, made and checked the same way by both"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+lithium-protocol.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
+[dev-dependencies]
+lithium-testing.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

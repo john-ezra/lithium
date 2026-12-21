@@ -432,6 +432,7 @@ async fn start(
         id,
         child,
         machine: None,
+        member: None,
         title,
         agent,
         selection,
@@ -531,8 +532,15 @@ fn again(parent: &Thread, run: Task, after: Option<ItemId>, call: &str) -> Optio
 
 fn give(child: &Thread, prompt: String) -> bool {
     let Ok(send_id) = SendId::new() else { return false };
-    let sent =
-        SentMessage { text: prompt, send_id, selection: None, steer: None, attachments: Vec::new(), unattended: true };
+    let sent = SentMessage {
+        agent: None,
+        text: prompt,
+        send_id,
+        selection: None,
+        steer: None,
+        attachments: Vec::new(),
+        unattended: true,
+    };
     if let Err(why) = child.send(sent) {
         eprintln!("lithiumd: a subagent's child thread {} was not given its message: {why}", child.id().0);
         return false;

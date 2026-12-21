@@ -4,7 +4,7 @@ use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::response::project::ProjectResponse;
 use crate::response::{self, Response};
-use lithium_protocol::request::CarriedProject;
+use lithium_protocol::request::ProjectChange;
 use lithium_protocol::{Call, Defaults, ProjectAction, ProjectId, request};
 
 impl Daemons {
@@ -16,7 +16,7 @@ impl Daemons {
 
     /// `title` is trimmed and must not be empty.
     pub fn rename_project(&self, at: ProjectAt, title: String) -> Result<Ticket, NotSent> {
-        self.project_call(at.machine, request::RenameProject { project: at.id, title })
+        self.edit_project(at, ProjectChange::Rename(title))
     }
 
     /// The project that holds the threads without a project, made the first time it is asked for. Refused where the
@@ -44,23 +44,26 @@ impl Daemons {
     /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered once the list
     /// holds them, or refused.
     pub fn set_project_defaults(&self, at: ProjectAt, defaults: Defaults) -> Result<Ticket, NotSent> {
-        self.project_call(at.machine, request::SetProjectDefaults { project: at.id, defaults })
+        self.edit_project(at, ProjectChange::Defaults(defaults))
     }
 
     /// In place of the project's actions. Answered once the list holds them, or refused.
     pub fn set_project_actions(&self, at: ProjectAt, actions: Vec<ProjectAction>) -> Result<Ticket, NotSent> {
-        self.project_call(at.machine, request::SetProjectActions { project: at.id, actions })
+        self.edit_project(at, ProjectChange::Actions(actions))
     }
 
-    /// The folder is kept as a project, which makes its machine the project's home, with `carried` in place of its own
-    /// name, defaults, and actions where a home moved from another machine brings them. Refused on a worker.
-    pub fn make_project_home(&self, at: ProjectAt, carried: Option<CarriedProject>) -> Result<Ticket, NotSent> {
-        self.project_call(at.machine, request::MakeProjectHome { project: at.id, carried })
+    pub fn prefer_checkout(&self, at: ProjectAt) -> Result<Ticket, NotSent> {
+        self.edit_project(at, ProjectChange::Prefer)
     }
 
-    /// The folder is kept as a checkout of a project another machine keeps, with what it held as a project unshown.
-    pub fn make_project_checkout(&self, at: ProjectAt) -> Result<Ticket, NotSent> {
-        self.project_call(at.machine, request::MakeProjectCheckout { project: at.id })
+    /// The local daemon resolves the owner's identity, even when that owner is offline.
+    fn edit_project(&self, at: ProjectAt, change: ProjectChange) -> Result<Ticket, NotSent> {
+        let machines = self.machines();
+        if !machines.has(at.machine) {
+            return Err(NotSent::Down);
+        }
+        let machine = machines.paired_name(at.machine);
+        self.project_call(Machine::HERE, request::EditProject { machine, project: at.id, change })
     }
 
     /// Replied to once the list holds the project.

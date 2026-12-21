@@ -43,9 +43,46 @@ pub(crate) struct Api<'a> {
     pub key: &'a str,
 }
 
+#[derive(Default)]
+pub(super) struct TeamFields {
+    pub states: bool,
+    pub labels: bool,
+    pub members: bool,
+    pub email: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Team {
+    pub id: String,
+    pub name: String,
+    pub states: Vec<Value>,
+    pub labels: Vec<Value>,
+    pub members: Vec<Value>,
+}
+
+const TEAM: &str = "query Team($key: String!, $states: Boolean!, $labels: Boolean!, $workspace: Boolean!,
+    $members: Boolean!, $email: Boolean!, $statesAfter: String, $labelsAfter: String, $workspaceAfter: String,
+    $membersAfter: String) {
+    teams(first: 1, filter: { key: { eq: $key } }) { nodes {
+        id name
+        states(first: 250, after: $statesAfter) @include(if: $states) {
+            nodes { id name type position } pageInfo { hasNextPage endCursor }
+        }
+        labels(first: 250, after: $labelsAfter, filter: { isGroup: { eq: false } }) @include(if: $labels) {
+            nodes { id name } pageInfo { hasNextPage endCursor }
+        }
+        members(first: 250, after: $membersAfter) @include(if: $members) {
+            nodes { id displayName email @include(if: $email) } pageInfo { hasNextPage endCursor }
+        }
+    } }
+    issueLabels(first: 250, after: $workspaceAfter, filter: { team: { null: true }, isGroup: { eq: false } })
+        @include(if: $workspace) { nodes { id name } pageInfo { hasNextPage endCursor } }
+}";
+
 const USER: &str = "id name displayName email";
 const STATE: &str = "id name type position";
-const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } createdAt updatedAt completedAt canceledAt \
+const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } parent { key: identifier title url } \
+                     createdAt updatedAt completedAt canceledAt archivedAt \
                      state { id name type position } team { key } creator { id name displayName email } \
                      botActor { name userDisplayName } assignee { id name displayName email } labels { nodes { name } }";
 
@@ -101,26 +138,41 @@ impl Api<'_> {
         self.call(&query, json!({}))
     }
 
-    pub(crate) fn issues(&self, filter: Value, first: u32, after: Option<&str>) -> Result<Value, Refusal> {
+    pub(crate) fn issues(
+        &self,
+        filter: Value,
+        first: u32,
+        after: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Value, Refusal> {
         let query = format!(
-            "query Issues($first: Int!, $after: String, $filter: IssueFilter!) {{ \
-             issues(first: $first, after: $after, filter: $filter, orderBy: updatedAt) {{ \
+            "query Issues($first: Int!, $after: String, $filter: IssueFilter!, $includeArchived: Boolean!) {{ \
+             issues(first: $first, after: $after, filter: $filter, includeArchived: $includeArchived, orderBy: updatedAt) {{ \
              nodes {{ {ISSUE} }} pageInfo {{ hasNextPage endCursor }} }} }}"
         );
-        let data = self.call(&query, json!({"first": first, "after": after, "filter": filter}))?;
+        let variables = json!({"first": first, "after": after, "filter": filter, "includeArchived": include_archived});
+        let data = self.call(&query, variables)?;
         Ok(data["issues"].clone())
     }
 
     /// `None` where Linear has no issue by it that the key can see.
-    pub(crate) fn issue(&self, identifier: &str, comments: u32) -> Result<Option<Value>, Refusal> {
+    pub(crate) fn issue(
+        &self,
+        identifier: &str,
+        teams: &[String],
+        after: Option<&str>,
+    ) -> Result<Option<Value>, Refusal> {
         let query = format!(
-            "query Issue($id: String!, $comments: Int!) {{ issue(id: $id) {{ {ISSUE} description \
+            "query Issue($id: String!, $children: IssueFilter!, $after: String) {{ issue(id: $id) {{ {ISSUE} description \
              team {{ key states(first: 100) {{ nodes {{ {STATE} }} }} }} \
-             comments(first: $comments, orderBy: createdAt) {{ nodes {{ id body createdAt user {{ {USER} }} \
-             botActor {{ name userDisplayName }} }} pageInfo {{ hasNextPage endCursor }} }} \
+             children(first: 1, filter: $children, includeArchived: true) {{ nodes {{ id }} }} \
+             comments(first: 50, after: $after, orderBy: createdAt) {{ \
+             nodes {{ id parentId body quotedText createdAt user {{ id displayName }} botActor {{ name userDisplayName }} }} \
+             pageInfo {{ hasNextPage endCursor }} }} \
              attachments(first: 50) {{ nodes {{ url title metadata }} }} }} }}"
         );
-        match self.call(&query, json!({"id": identifier, "comments": comments})) {
+        let children = json!({"team":{"key":{"in":teams}}});
+        match self.call(&query, json!({"id": identifier, "children": children, "after": after})) {
             Ok(mut data) => Ok(Some(data["issue"].take()).filter(|issue| issue.is_object())),
             // Linear answers an identifier it does not know with an error and no data.
             Err(refusal) if refusal.reason == Reason::Failed && refusal.detail.to_lowercase().contains("not found") => {
@@ -130,19 +182,51 @@ impl Api<'_> {
         }
     }
 
-    /// The team, with its states, labels, and members, and the workspace's own labels; `None` where no team's key is
-    /// `key`.
-    pub(crate) fn team(&self, key: &str) -> Result<Option<(Value, Vec<Value>)>, Refusal> {
-        let query = format!(
-            "query Team($key: String!) {{ teams(first: 1, filter: {{ key: {{ eq: $key }} }}) {{ nodes {{ id key name \
-             states(first: 100) {{ nodes {{ {STATE} }} }} labels(first: 250) {{ nodes {{ id name }} }} \
-             members(first: 250) {{ nodes {{ {USER} }} }} }} }} \
-             issueLabels(first: 250, filter: {{ team: {{ null: true }} }}) {{ nodes {{ id name }} }} }}"
-        );
-        let mut data = self.call(&query, json!({"key": key}))?;
-        let team = data["teams"]["nodes"][0].take();
-        let labels = data["issueLabels"]["nodes"].as_array().cloned().unwrap_or_default();
-        Ok(team.is_object().then_some((team, labels)))
+    pub(super) fn team(&self, key: &str, fields: TeamFields) -> Result<Team, Refusal> {
+        let mut variables = json!({"key":key.to_uppercase(),"states":fields.states,"labels":fields.labels,
+            "workspace":fields.labels,"members":fields.members,"email":fields.email});
+        let mut team = Team::default();
+        let mut workspace = Vec::new();
+        loop {
+            let data = self.call(TEAM, variables.clone())?;
+            let item = &data["teams"]["nodes"][0];
+            let Some(id) = item["id"].as_str() else {
+                return Err(Refusal::failed(format!("No Linear team has the key \"{key}\".")));
+            };
+            team.id = id.to_owned();
+            team.name = item["name"].as_str().unwrap_or_default().to_owned();
+            let mut more = false;
+            // The connections advance independently. Leave each one out once its last page has arrived.
+            for (field, page, entries) in [
+                ("states", &item["states"], &mut team.states),
+                ("members", &item["members"], &mut team.members),
+                ("labels", &item["labels"], &mut team.labels),
+                ("workspace", &data["issueLabels"], &mut workspace),
+            ] {
+                if variables[field] != true {
+                    continue;
+                }
+                let incomplete = || Refusal::failed("Linear returned incomplete team information.");
+                entries.extend(page["nodes"].as_array().ok_or_else(incomplete)?.iter().cloned());
+                let info = &page["pageInfo"];
+                if info["hasNextPage"].as_bool().ok_or_else(incomplete)? {
+                    let after = format!("{field}After");
+                    let cursor = info["endCursor"].as_str().ok_or_else(incomplete)?;
+                    if variables[&after] == cursor {
+                        return Err(incomplete());
+                    }
+                    variables[after] = json!(cursor);
+                    more = true;
+                } else {
+                    variables[field] = json!(false);
+                }
+            }
+            if !more {
+                // A team label takes precedence over a workspace label of the same name.
+                team.labels.extend(workspace);
+                return Ok(team);
+            }
+        }
     }
 
     /// Gives the issue's identifier and address.
@@ -156,10 +240,16 @@ impl Api<'_> {
         }
     }
 
-    pub(crate) fn comment(&self, issue: &str, body: &str) -> Result<(), Refusal> {
-        let query = "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }";
-        let data = self.call(query, json!({"input": {"issueId": issue, "body": body}}))?;
-        applied(&data["commentCreate"])
+    pub(crate) fn comment(&self, input: Value) -> Result<String, Refusal> {
+        let query = "mutation CommentCreate($input: CommentCreateInput!) {
+            commentCreate(input: $input) { success comment { id } }
+        }";
+        let data = self.call(query, json!({"input": input}))?;
+        let created = &data["commentCreate"];
+        applied(created)?;
+        created["comment"]["id"].as_str().map(str::to_owned).ok_or_else(|| {
+            Refusal::failed("Linear posted the comment without returning its ID. Read the issue before retrying.")
+        })
     }
 
     pub(crate) fn update(&self, identifier: &str, input: Value) -> Result<(), Refusal> {

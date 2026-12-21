@@ -2,9 +2,11 @@
 //! parent's: runtime modes rank by `RuntimeMode`'s order, and planning is narrower than not planning. A daemon that
 //! stops while a child runs comes back with the child's turn failed, which settles the child and so ends its task.
 
+mod choice;
 mod followup;
 pub(crate) mod remote;
 
+pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
 pub(crate) use followup::send;
 
 use crate::agent::ListFuture;
@@ -14,7 +16,7 @@ use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
-    At, Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
+    At, Attachment, Item, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, Task, TaskStatus,
     Thread as Snapshot, ThreadId, ThreadState,
 };
 use std::future::Future;
@@ -36,8 +38,7 @@ pub(crate) struct DelegationRequest {
     pub role: Option<String>,
     /// None means the parent's.
     pub agent: Option<String>,
-    /// By the provider's id. None means the parent's on the same agent, or else the agent's default.
-    pub model: Option<String>,
+    pub model: ModelRequest,
     /// None means the parent's.
     pub mode: Option<RuntimeMode>,
     /// None means as the parent does.
@@ -76,12 +77,8 @@ pub(crate) async fn delegate(
     let mode = asked.mode.unwrap_or(held.mode);
     let plan = asked.plan.unwrap_or(held.plan);
     within(&held, mode, plan)?;
-    // The parent's options go with its model, which they were chosen for.
-    let (model, options) = match asked.model {
-        Some(id) => (Some(id), Options::new()),
-        None if agent == parent_agent => (held.model, held.options),
-        None => (None, Options::new()),
-    };
+    let same_agent = (agent == parent_agent).then_some(&held);
+    let (model, options) = asked.model.settle_here(daemon, &agent, same_agent).await?;
     let selection = daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
     let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
@@ -92,6 +89,7 @@ pub(crate) async fn delegate(
             id,
             child,
             machine: None,
+            member: None,
             title,
             agent,
             selection,

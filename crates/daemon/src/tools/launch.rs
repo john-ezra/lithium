@@ -1,12 +1,14 @@
 //! A launched thread never runs in a mode broader than the caller's.
 
 use super::Caller;
-use super::arguments::{flag, interaction_mode, invalid, number, object, one_of, runtime_mode, text};
+use super::arguments::{
+    flag, interaction_mode, invalid, number, object, one_of, options, options_input, runtime_mode, text,
+};
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::daemon::{Launch, LaunchFailure};
-use crate::delegation::{self, mode_name};
+use crate::delegation::{self, ModelRequest, mode_name, option_ids};
 use crate::setup::AskedBy;
-use lithium_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
+use lithium_protocol::{NewWorktree, ProjectId, RuntimeMode, Selection};
 use serde_json::{Map, Value, json};
 
 /// In characters.
@@ -39,6 +41,7 @@ fn input() -> Value {
                 "properties": {
                     "instanceId": {"type": "string", "description": "An agent `orchestrator_capabilities` lists."},
                     "model": {"type": "string", "description": "A model id of that agent's."},
+                    "options": options_input(),
                 },
                 "required": ["instanceId", "model"],
                 "additionalProperties": false,
@@ -106,12 +109,10 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let plan = interaction_mode(&arguments)?.unwrap_or(held.plan);
         delegation::within(&held, mode, plan).map_err(refused)?;
         let asked_by = AskedBy::agent(&held);
-        // The caller's options go with its model, which they were chosen for.
-        let (model, options) = match text(&model, "model", usize::MAX)? {
-            Some(id) => (Some(id), Options::new()),
-            None if agent == caller_agent => (held.model, held.options),
-            None => (None, Options::new()),
-        };
+        let asked = ModelRequest { model: text(&model, "model", usize::MAX)?, options: options(&model)? };
+        let same_agent = (agent == caller_agent).then_some(&held);
+        let settled = asked.settle_here(&caller.daemon, &agent, same_agent).await;
+        let (model, options) = settled.map_err(refused)?;
         let selection = caller.daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
         let unnamed = |error: std::io::Error| Failure {
             code: "internal_error",
@@ -144,11 +145,12 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             snapshot.runs().into_iter().find(|run| run.id == id)
         };
         let run = thread.read(opened).ok_or_else(gone)?;
-        let model = selection.and_then(|selection| selection.model);
+        let options = selection.as_ref().map(|selection| option_ids(&selection.options));
+        let model = selection.as_ref().and_then(|selection| selection.model.as_ref());
         Ok(json!({
             "threadId": thread.id().0,
             "projectId": thread.project().0,
-            "modelSelection": {"instanceId": agent, "model": model},
+            "modelSelection": {"instanceId": agent, "model": model, "options": options},
             "runId": run.as_ref().map(|run| run.id.0),
             "status": run.map(|run| run.status.name()),
         }))

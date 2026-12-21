@@ -29,7 +29,9 @@ impl Family {
         // A child that names its parent is that parent's, whatever another thread names.
         for (at, thread) in threads.iter().filter(|(_, thread)| !thread.remote_children.is_empty()) {
             for child in &thread.remote_children {
-                let Some(machine) = machines.named(&child.machine) else { continue };
+                let Some(machine) = machines.child_owner(&child.machine, child.member.as_ref()) else {
+                    continue;
+                };
                 let child = ThreadAt::new(machine, child.thread);
                 if threads.get(&child).is_some_and(|held| under(held, thread)) {
                     parents.entry(child).or_insert(*at);
@@ -136,7 +138,7 @@ impl Family {
 
     fn collect(&self, list: &ThreadList, at: ThreadAt, activity: &mut Activity) {
         if let Some(thread) = list.threads.get(&at) {
-            activity.include(at, thread, list.listed.contains(&at.machine));
+            activity.include(at, thread, list.activity_current(at.machine));
         }
         for child in self.children(at) {
             self.collect(list, *child, activity);
@@ -151,6 +153,45 @@ mod tests {
     use lithium_protocol::{RemoteChild, Thread, ThreadId};
 
     #[test]
+    fn a_linked_parent_opens_the_same_child_the_sidebar_groups_even_when_names_and_thread_numbers_collide() {
+        use crate::machine::ChildLocator;
+        use lithium_protocol::{MemberId, Task};
+        let machines = Machines::new(vec![Linked::both("parent"), Linked::both("build")]);
+        let on = machines.named("parent").unwrap();
+        let other = machines.named("build").unwrap();
+        let here = MemberId("here".into());
+        machines.member_names(&[(here.clone(), None)].into());
+        let locator = ChildLocator::new(on, machines.clone(), Default::default());
+        let id = ThreadId(1);
+        let mut parent = Thread::new(id, "test", "/");
+        parent.tasks.push(Task {
+            id: 1,
+            child: id,
+            machine: Some("build".into()),
+            member: Some(here),
+            title: "Compile".into(),
+            agent: "test".into(),
+            selection: None,
+            request: None,
+            after: None,
+            ended: None,
+            delivered: None,
+            native: None,
+            progress: None,
+            started: None,
+        });
+        let mut list = ThreadList::default();
+        list.replace(on, &[], &[parent.summary()]);
+        for owner in [Machine::HERE, other] {
+            list.replace(owner, &[], &[Thread::new(id, "test", "/").summary()]);
+        }
+        let child = ThreadAt::new(Machine::HERE, id);
+        let family = Family::of(&list.threads, &machines);
+        assert_eq!(family.children(ThreadAt::new(on, id)), &[child]);
+        assert_eq!(locator.of(&parent.tasks[0]), Some(child));
+    }
+
+    #[test]
     fn a_grouped_command_and_question_are_current_only_on_the_connection_that_reported_them() {
         let machines = Machines::new(vec![Linked::both("build")]);
         let id = ThreadId(1);
@@ -160,7 +201,7 @@ mod tests {
         let mut list = ThreadList::default();
         let mut parent = Thread::new(id, "test", "/").summary();
         parent.unseen = true;
-        parent.remote_children.push(RemoteChild { machine: "build".into(), thread: id });
+        parent.remote_children.push(RemoteChild { machine: "build".into(), member: None, thread: id });
         list.replace(top.machine, &[], &[parent]);
         let mut job = Thread::new(id, "test", "/").summary();
         job.commands_running = 1;

@@ -3,8 +3,8 @@
 //! [`NOT_ACTIVE`] unless its thread runs a turn as it starts.
 
 use super::{
-    Caller, background, capabilities, delegate, environments, issues, launch, links, pull_requests, queue, schedule,
-    send, threads, watching,
+    Caller, background, capabilities, delegate, environments, issues, launch, links, project_environment,
+    pull_requests, queue, schedule, send, threads, watching,
 };
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,9 @@ pub(super) struct Failure {
 const TOOLS: &[Tool] = &[
     capabilities::TOOL,
     environments::TOOL,
+    environments::CHECKOUT,
+    project_environment::ENVIRONMENT,
+    project_environment::SECRET,
     delegate::DELEGATE,
     delegate::STATUS,
     delegate::CANCEL,
@@ -79,8 +82,18 @@ const TOOLS: &[Tool] = &[
     background::TOOL,
     queue::QUEUE,
     queue::PENDING_REQUEST,
+    schedule::SCHEDULE,
+    schedule::LIST,
+    schedule::DELETE,
+    schedule::RUN_NOW,
+];
+
+/// Listed only for a thread whose project has a team in Linear, the one tracker they reach, so that no other thread's
+/// agent carries them.
+const LINEAR_TOOLS: &[Tool] = &[
     issues::LIST,
     issues::READ,
+    issues::CHOICES,
     issues::PROJECTS,
     issues::planning::STATUSES,
     issues::planning::READ_PROJECT,
@@ -101,24 +114,21 @@ const TOOLS: &[Tool] = &[
     issues::LINK,
     issues::UNLINK,
     issues::LIST_THREAD,
-    schedule::SCHEDULE,
-    schedule::LIST,
-    schedule::DELETE,
-    schedule::RUN_NOW,
 ];
 
 /// Not served to a child thread, whose parent owns its pull requests.
 const PARENTS_TOOLS: &[Tool] = &[watching::WATCH, watching::UNWATCH];
 
-fn served(child: bool) -> impl Iterator<Item = &'static Tool> {
-    TOOLS.iter().chain(PARENTS_TOOLS.iter().filter(move |_| !child))
+fn served(child: bool, linear: bool) -> impl Iterator<Item = &'static Tool> {
+    let linear = LINEAR_TOOLS.iter().filter(move |_| linear);
+    TOOLS.iter().chain(linear).chain(PARENTS_TOOLS.iter().filter(move |_| !child))
 }
 
 /// The tools that only read, which a provider runs without asking whatever the thread's mode. Every other is put to the
 /// user as that mode puts any tool that acts: told to the program as not read-only, and left out of what it is told to
 /// allow.
 pub(crate) fn reading() -> impl Iterator<Item = &'static str> {
-    served(false).filter(|tool| matches!(tool.access, Access::Reads)).map(|tool| tool.name)
+    served(false, true).filter(|tool| matches!(tool.access, Access::Reads)).map(|tool| tool.name)
 }
 
 /// Never `null`.
@@ -131,6 +141,7 @@ pub(super) enum Id {
 
 pub(super) enum Incoming {
     Answer(Value),
+    List(Id),
     Call { id: Id, tool: &'static Tool, arguments: Map<String, Value> },
     Nothing,
 }
@@ -165,12 +176,12 @@ fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Inco
             let version = VERSIONS.iter().find(|&&version| version == protocol_version).unwrap_or(&VERSIONS[0]);
             json!({
                 "protocolVersion": version,
-                "capabilities": {"tools": {"listChanged": false}},
+                "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "lithium", "title": "Lithium", "version": env!("CARGO_PKG_VERSION")},
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": served(child).map(listed).collect::<Vec<_>>()}),
+        "tools/list" => return Incoming::List(id),
         "tools/call" => {
             #[derive(Deserialize)]
             struct Call {
@@ -182,7 +193,9 @@ fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Inco
             let Some(Call { name, arguments }) = call else {
                 return Incoming::Answer(error(Some(&id), INVALID_PARAMS, "Invalid params"));
             };
-            let Some(tool) = served(child).find(|tool| tool.name == name) else {
+            // Linear's tools too, listed or not: a program told of them before its project lost its teams hears from
+            // the tool itself what the project lacks.
+            let Some(tool) = served(child, true).find(|tool| tool.name == name) else {
                 return Incoming::Answer(error(Some(&id), INVALID_PARAMS, "Unknown tool"));
             };
             return Incoming::Call { id, tool, arguments: arguments.unwrap_or_default() };
@@ -190,6 +203,17 @@ fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Inco
         _ => return Incoming::Answer(error(Some(&id), METHOD_NOT_FOUND, "Method not found")),
     };
     Incoming::Answer(json!({"jsonrpc": "2.0", "id": id, "result": answer}))
+}
+
+/// What the thread is served as it asks, which changes with its project's teams in Linear.
+pub(super) fn list(id: &Id, child: bool, linear: bool) -> Value {
+    let tools: Vec<_> = served(child, linear).map(listed).collect();
+    json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}})
+}
+
+/// Has the program ask for the list again.
+pub(super) fn list_changed() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
 }
 
 fn listed(tool: &Tool) -> Value {

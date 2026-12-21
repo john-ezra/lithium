@@ -3,14 +3,13 @@
 //! in it as it starts.
 
 use super::rpc::{self, Calls, Incoming, Refusal};
-use super::{Antigravity, cancelled, translate};
+use super::{Antigravity, cancelled, introduction, translate};
 use crate::child::LineWait;
 use crate::git::actions::Scratch;
 use crate::writer::{WRITING_LIMIT, WriteFn, WriteInput, json_object};
-use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
+    CancelNotification, ContentBlock, ErrorCode, NewSessionRequest, PromptRequest, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, TextContent,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -49,7 +48,8 @@ impl Antigravity {
     async fn write(&self, writing: WriteInput) -> Result<Value, String> {
         let scratch =
             Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-        let folder = std::fs::canonicalize(&scratch.0).map_err(|error| format!("the daemon cannot write: {error}"))?;
+        let folder =
+            lithium_protocol::canonical(&scratch.0).map_err(|error| format!("the daemon cannot write: {error}"))?;
         let text = self.converse(&folder, &writing).await?;
         if !holds_only_its_own(&folder) {
             return Err("Antigravity wrote files during text generation.".to_owned());
@@ -146,7 +146,7 @@ impl Helper {
     pub(super) async fn open(antigravity: &Antigravity, folder: &Path) -> Result<(Self, Box<RawValue>), WriteFailure> {
         let adapter = (antigravity.launch)(None, folder.to_owned(), None).await.map_err(WriteFailure::Unstarted)?;
         let mut helper = Helper { adapter, calls: Calls::default() };
-        let initialized = helper.call("initialize", InitializeRequest::new(ProtocolVersion::V1)).await?;
+        let initialized = helper.call("initialize", introduction()).await?;
         if translate::initialized(&initialized).is_none_or(|agreed| agreed.version != 1) {
             return Err(WriteFailure::Failed);
         }

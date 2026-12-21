@@ -9,6 +9,7 @@ use lithium_protocol::{
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
 };
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::future::Future;
 use std::io;
@@ -51,6 +52,10 @@ pub trait Agent: Send + 'static {
     fn ended(&self, _thread: ThreadId) -> EndedFuture {
         Box::pin(std::future::ready(true))
     }
+
+    /// The thread goes on with another agent, and may come back to this one, which keeps what it holds of the
+    /// conversation. One whose program runs nothing in the background lets the program go.
+    fn rest(&mut self) {}
 
     fn rewinds(&self) -> bool {
         false
@@ -313,6 +318,8 @@ pub struct Turn {
     from_user: mpsc::UnboundedReceiver<FromUser>,
     opening: ItemId,
     chose: Option<Selection>,
+    /// What the thread has said on other agents that this one has yet to hear, in words for it.
+    handoff: Option<String>,
     attached: Vec<Attached>,
     set_aside: bool,
     /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
@@ -322,18 +329,19 @@ pub struct Turn {
 /// Kept with the provider's program; dropped, it tells that none runs.
 pub struct Background {
     record: TurnRecord,
+    agent: String,
 }
 
 impl Background {
     /// In place of those told before.
     pub fn tell(&self, commands: Vec<BackgroundCommand>) {
-        self.record.show_commands(commands);
+        self.record.show_commands(&self.agent, commands);
     }
 }
 
 impl Drop for Background {
     fn drop(&mut self) {
-        self.record.end_commands();
+        self.record.end_commands(&self.agent);
     }
 }
 
@@ -413,21 +421,23 @@ impl Turn {
         store: Store,
         account: Account,
         opening: &TurnOpener,
+        handoff: Option<String>,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
         let attached = match opening {
             TurnOpener::Message(message) => attached(&store, &message.attachments),
             TurnOpener::Woke(_) => Vec::new(),
         };
         let (opening, from_user, interrupted, chose) = record.begin(opening)?;
-        let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
+        let (set_aside, todos) = (false, None);
+        let turn = Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos };
         Some((turn, interrupted))
     }
 
     pub(crate) fn left_running(record: TurnRecord, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        let (chose, attached, set_aside, todos) = (None, Vec::new(), false, None);
-        Some(Self { record, store, account, from_user, opening, chose, attached, set_aside, todos })
+        let (chose, handoff, attached, set_aside, todos) = (None, None, Vec::new(), false, None);
+        Some(Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos })
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
@@ -489,11 +499,20 @@ impl Turn {
         OpenItem(self.record.ask_questions(questions))
     }
 
-    /// Returns the message as it stands, edits and all, once the thread's file records that it joins this turn; only
-    /// then may the agent give it to its program, and never again. `None`: the user removed it or interrupted the turn,
-    /// or the file cannot be written.
+    /// Returns the message as it stands, edits and all, once the thread's file records that the agent has it; only then
+    /// may the agent give it to its program, and never again in this turn. `None`: the user removed it or interrupted
+    /// the turn, or the file cannot be written.
+    ///
+    /// Until the agent says with [`Self::steered`] that its program took the message in, it waits. A turn that ends
+    /// before that leaves it to a turn of its own, so a program that could still take it in then must be let go.
     pub fn steer(&mut self, message: ItemId) -> Option<WaitingMessage> {
         self.record.steer(message)
+    }
+
+    /// The message joins the conversation here. Does nothing for one not given with [`Self::steer`] in this turn, or
+    /// taken in already.
+    pub fn steered(&mut self, message: ItemId) {
+        self.record.steered(message);
     }
 
     pub fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {
@@ -513,6 +532,25 @@ impl Turn {
         self.record.select(selection);
     }
 
+    /// What the agent gives its program ahead of the message: `preface`, a fork's [`Fork::preface`] until the thread has
+    /// a conversation of its own with that program, then what the thread has said on other agents since the program last
+    /// answered in it. The thread gives that again, where it still lacks it, with the next message.
+    pub fn ahead(&self, preface: Option<&str>) -> Option<String> {
+        let parts: Vec<&str> = preface.into_iter().chain(self.handoff.as_deref()).collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// Inline history would turn a command into a prompt. A new session cannot compact history it hasn't received.
+    pub(crate) fn prompt<'a>(&self, text: &'a str, preface: Option<&str>) -> Result<Cow<'a, str>, TurnFailed> {
+        let Some(ahead) = self.ahead(preface) else { return Ok(Cow::Borrowed(text)) };
+        if lithium_protocol::is_compact_command(text, self.attachments()) {
+            return Err(TurnFailed(
+                "Send a message first so this agent receives the conversation before compacting it.".to_owned(),
+            ));
+        }
+        Ok(Cow::Owned(crate::handoff::with_history(&ahead, text)))
+    }
+
     /// In the order attached.
     pub fn attachments(&self) -> &[Attached] {
         &self.attached
@@ -525,7 +563,7 @@ impl Turn {
 
     /// Usable during this turn and after it.
     pub fn background(&self) -> Background {
-        Background { record: self.record.clone() }
+        Background { record: self.record.clone(), agent: self.record.agent() }
     }
 
     /// Usable during this turn and after it. The thread may name its agent by an account of the provider's.

@@ -9,6 +9,7 @@ use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, Source, TerminalActivity,
     TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
+use std::collections::HashMap;
 use std::io;
 use tokio::sync::broadcast;
 
@@ -36,8 +37,8 @@ pub(super) struct Log {
     /// reached the list by then.
     listed: u64,
     activity: Activity,
-    /// What the thread's agent last kept, as its file holds it.
-    kept: Option<String>,
+    /// What each agent the thread has run on last kept, by the agent's name, as its file holds it.
+    kept: HashMap<String, String>,
     /// As its file holds it, conversation set aside or not.
     usage: Usage,
 }
@@ -45,6 +46,7 @@ pub(super) struct Log {
 /// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
 /// only while the daemon runs, or its source says it again.
 pub(super) enum Shown {
+    PrivateRequest(Option<Box<lithium_protocol::PrivateRequest>>),
     Head(Option<Head>),
     Terminal { number: TerminalNumber, running: bool, activity: Option<TerminalActivity> },
     Commands(Vec<BackgroundCommand>),
@@ -60,6 +62,7 @@ pub(super) enum Shown {
 impl From<Shown> for ThreadEvent {
     fn from(shown: Shown) -> Self {
         match shown {
+            Shown::PrivateRequest(request) => Self::PrivateRequest { request },
             Shown::Head(head) => Self::HeadChanged { head },
             Shown::Terminal { number, running, activity } => Self::Terminal { number, running, activity },
             Shown::Commands(commands) => Self::Commands { commands },
@@ -114,7 +117,7 @@ impl Followers {
 impl Log {
     pub(super) fn open(stored: StoredThread, list: ListSender) -> Self {
         let StoredThread { thread, next_item, journal, activity, kept, usage, rested, .. } = stored;
-        let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
+        let summary = ThreadSummary { active: active(&thread, activity), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
         let (rests, count) = (0, 0);
@@ -153,8 +156,8 @@ impl Log {
         self.activity
     }
 
-    pub(super) fn kept(&self) -> Option<&String> {
-        self.kept.as_ref()
+    pub(super) fn kept(&self, agent: &str) -> Option<&String> {
+        self.kept.get(agent)
     }
 
     /// Whether the store has closed, after which the file takes nothing more.
@@ -227,9 +230,10 @@ impl Log {
             ) || matches!(
                 summary.state,
                 lithium_protocol::ThreadState::Asking | lithium_protocol::ThreadState::Waiting
-            )) && thread.activity() != *summary.activity
+            )) && thread.listed_activity() != *summary.activity
         };
         if thread.state() != summary.state
+            || thread.agent != summary.agent
             || thread.project != summary.project
             || thread.title() != summary.title
             || thread.head != summary.head
@@ -237,14 +241,15 @@ impl Log {
             || thread.place != summary.place
             || thread.titling != summary.titling
             || thread.pull_request_badge() != summary.pull_request
+            || matches!(event, ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. })
             || thread.tasks_running() != summary.tasks_running
             || thread.commands_running() != summary.commands_running
             || activity_changed()
             || thread.listed_allows() != summary.allowed
-            || self.activity.sent_or_made() != summary.active
+            || active(thread, self.activity) != summary.active
             || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
         {
-            self.summary = ThreadSummary { active: self.activity.sent_or_made(), ..thread.summary() };
+            self.summary = ThreadSummary { active: active(thread, self.activity), ..thread.summary() };
             // Before the thread's followers, any of whom may change another thread the moment they hear of this.
             self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
         }
@@ -258,10 +263,10 @@ impl Log {
         self.journal.hand_over(message)
     }
 
-    /// For the agent alone, never told: what it last kept.
+    /// For the agent the thread is on alone, never told: what it last kept.
     pub(super) fn keep(&mut self, kept: &str) {
         self.journal.keep(kept);
-        self.kept = Some(kept.to_owned());
+        self.kept.insert(self.thread.agent.clone(), kept.to_owned());
     }
 
     /// The file keeps each count, and the thread's followers are told what they come to.
@@ -269,6 +274,7 @@ impl Log {
         let used = Used { at: crate::projects::now(), provider: provider.to_owned(), counts };
         if self.journal.used(&used) {
             self.usage.add(used);
+            self.list.usage_changed();
             self.show(Shown::Usage(self.usage.by_model()));
         }
     }
@@ -358,6 +364,11 @@ impl Log {
         self.followers = None;
         Ok(At::of(Source::Workspace, self.listed))
     }
+}
+
+/// What [`ThreadSummary::active`] says: a thread counts from its last turn's end until the user sends it another.
+fn active(thread: &Snapshot, activity: Activity) -> Option<u64> {
+    activity.sent_or_made().max(thread.turn_ends.last().map(|end| end.at))
 }
 
 /// The clock is read here alone, as the change is recorded, so that the thread's file keeps the time and a thread read

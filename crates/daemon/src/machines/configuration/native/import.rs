@@ -4,7 +4,7 @@ use super::{
     AgentFolder, Harness, Install, LinkId, Managed, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, plan,
     replacement, source,
 };
-use crate::machines::personal_skills::{Package, header};
+use crate::machines::configuration::personal_skills::{Package, header};
 use lithium_protocol::configuration::{
     Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, NativeConflict, SkillLocation,
 };

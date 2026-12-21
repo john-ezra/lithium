@@ -18,6 +18,11 @@ case "$(uname -s)-$(uname -m)" in
         platform=darwin-arm64
         sha256=c576d7ac40dfa0d9a50343c338da0936e5f89cf4c3f1132f6a830a5873c382b5
         ;;
+    # Git's sh on Windows.
+    MINGW*-x86_64 | MSYS*-x86_64)
+        platform=windows-x64
+        sha256=0fe8e5eacb66baceb9f8114c4bad37e640693a13f42387c98ac71a7b75e71502
+        ;;
     *)
         echo "fetch-opentui: no OpenTUI archive is pinned for $(uname -s) $(uname -m)" >&2
         exit 1
@@ -51,7 +56,11 @@ if [ "$actual" != "$sha256" ]; then
     exit 1
 fi
 
-unzip -q "$work/$archive" -d "$work/unpacked"
+case "$platform" in
+    # Git's sh on Windows has no unzip, and its tar reads no zip, where Windows' own does.
+    windows-x64) mkdir "$work/unpacked" && "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$work/$archive" -C "$work/unpacked" ;;
+    *) unzip -q "$work/$archive" -d "$work/unpacked" ;;
+esac
 printf '%s\n' "$stamp" >"$work/unpacked/.archive"
 mkdir -p "$root/.native"
 rm -rf "$destination"

@@ -10,6 +10,7 @@ use lithium_reach::stand_in::{
 };
 use lithium_reach::{Address, Observation, ObservedProcess, Places, ProgramReach, Reach, ReachPolicy};
 use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
@@ -66,65 +67,105 @@ fn missing(run: &Run) -> Vec<&Expected> {
     run.expected.iter().filter(|expected| !expected.seen_in(&run.observation.reaches)).collect()
 }
 
-pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> ExitCode {
-    let scratch = match Scratch::new() {
-        Ok(scratch) => scratch,
-        Err(error) => return failed(format!("cannot make a directory to run in: {error}")),
-    };
-    let places = match places(&scratch, daemon, interface) {
-        Ok(places) => places,
-        Err(error) => return failed(error),
-    };
-    let daemon_runs = match DaemonRuns::new(&scratch, &places, shell) {
-        Ok(daemon_runs) => daemon_runs,
-        Err(error) => return failed(error),
-    };
-    let claude = match Claude::installed(&daemon_runs, stand_in) {
-        Ok(claude) => claude,
-        Err(error) => return failed(error),
-    };
-    let allowed = match allowed(&places, &daemon_runs, claude.as_ref()) {
-        Ok(allowed) => allowed,
-        Err(error) => return failed(error),
-    };
-    let log = scratch.0.join("daemon.log");
-    let runs = RefCell::new(Vec::new());
-    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs);
-    if let (Ok(others), Some(claude)) = (&conversation, &claude) {
-        conversation =
-            converse_with_claude(&places, &daemon_runs, claude, others, &log, &runs).map(|()| others.clone());
-    }
+struct SessionReport {
+    conversation: Result<(), String>,
+    log: String,
+    runs: Vec<Run>,
+    allowed: ReachPolicy,
+}
 
-    let conversation = conversation.and_then(|_| daemon_runs.require_idle(&runs.borrow(), &DISABLED));
+fn run_session(
+    daemon: &Path,
+    interface: &Path,
+    shell: &Path,
+    stand_in: Option<&Path>,
+) -> Result<SessionReport, String> {
+    let suffix = if stand_in.is_some() { "claude" } else { "test" };
+    let scratch = Scratch::new(suffix).map_err(|error| format!("cannot make a directory to run in: {error}"))?;
+    let places = places(&scratch, daemon, interface)?;
+    let daemon_runs = DaemonRuns::new(&scratch, &places, shell)?;
+    let claude = stand_in.map(|program| Claude::new(&daemon_runs, program)).transpose()?;
+    let allowed = allowed(&places, &daemon_runs, claude.as_ref())?;
+    let log_path = scratch.0.join("daemon.log");
+    let runs = RefCell::new(Vec::new());
+    let conversation = match &claude {
+        Some(claude) => converse_with_claude(&places, &daemon_runs, claude, &log_path, &runs),
+        None => {
+            // A launch before opt-in must be seen without ever running the user's programs.
+            for name in ["node", "claude"] {
+                daemon_runs.put(&daemon_runs.silent, name)?;
+            }
+            converse_with_the_test_agent(&places, &daemon_runs, &log_path, &runs)
+        }
+    };
+    let conversation = conversation.and_then(|()| daemon_runs.require_idle(&runs.borrow(), &DISABLED));
+    let log =
+        if conversation.is_err() { std::fs::read_to_string(&log_path).unwrap_or_default() } else { String::new() };
+    Ok(SessionReport { conversation, log, runs: runs.into_inner(), allowed })
+}
+
+pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> ExitCode {
+    let sdk_installed = match pinned_sdk(&adapter_directory()) {
+        Ok(installed) => installed.is_some(),
+        Err(error) => return failed(error),
+    };
+    let (test_result, claude_result) = std::thread::scope(|scope| {
+        let test_handle = scope.spawn(|| run_session(daemon, interface, shell, None));
+        let claude_handle =
+            sdk_installed.then(|| scope.spawn(|| run_session(daemon, interface, shell, Some(stand_in))));
+        let test_result = test_handle.join().expect("test conversation thread panicked");
+        let claude_result = claude_handle.map(|h| h.join().expect("claude conversation thread panicked"));
+        (test_result, claude_result)
+    });
+
+    let mut reports = Vec::new();
+    match test_result {
+        Ok(report) => reports.push(report),
+        Err(error) => return failed(error),
+    }
+    if let Some(claude_result) = claude_result {
+        match claude_result {
+            Ok(report) => reports.push(report),
+            Err(error) => return failed(error),
+        }
+    }
 
     println!("lithium-reach: what each program reached in the conversations, in the order first reached:");
+    let mut all_ok = true;
     let mut breaches = Vec::new();
     let mut unseen = Vec::new();
-    let runs = runs.into_inner();
-    for run in &runs {
-        println!("  {}", run.name);
-        if let Some(ProgramReach { by, reach }) = &run.observation.ended_at {
-            println!("    ended by the observer, before the kernel ran it, at: {}: {reach}", program(by.as_deref()));
+    for report in &reports {
+        if report.conversation.is_err() {
+            all_ok = false;
         }
-        for (by, reaches) in by_program(&run.observation.reaches) {
-            println!("    {}", program(by));
-            for reach in reaches {
-                println!("      {reach}");
+        for run in &report.runs {
+            println!("  {}", run.name);
+            if let Some(ProgramReach { by, reach }) = &run.observation.ended_at {
+                println!(
+                    "    ended by the observer, before the kernel ran it, at: {}: {reach}",
+                    program(by.as_deref())
+                );
+            }
+            for (by, reaches) in by_program(&run.observation.reaches) {
+                println!("    {}", program(by));
+                for reach in reaches {
+                    println!("      {reach}");
+                }
+            }
+            breaches
+                .extend(report.allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
+            // What a conversation that did not happen did not do proves nothing.
+            if report.conversation.is_ok() {
+                unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
             }
         }
-        breaches.extend(allowed.breaches(&run.observation.reaches).into_iter().map(|breach| (run.name, breach)));
-        // What a conversation that did not happen did not do proves nothing.
-        if conversation.is_ok() {
-            unseen.extend(missing(run).into_iter().map(|expected| (run.name, expected)));
+        if let Err(error) = &report.conversation {
+            eprintln!("lithium-reach: FAILED: the conversation failed: {error}\nthe daemon's log:\n{}", report.log);
         }
     }
-    if let Err(error) = &conversation {
-        let log = std::fs::read_to_string(&log).unwrap_or_default();
-        eprintln!("lithium-reach: FAILED: the conversation failed: {error}\nthe daemon's log:\n{log}");
-    }
-    if conversation.is_ok() && breaches.is_empty() && unseen.is_empty() {
+    if all_ok && breaches.is_empty() && unseen.is_empty() {
         println!("lithium-reach: every file opened, every socket made, and every address reached is allowed");
-        if claude.is_none() {
+        if !sdk_installed {
             println!(
                 "lithium-reach: NOT OBSERVED: what Claude's adapter reaches, since the Agent SDK is not installed \
                  in {}; `(cd adapters/claude && npm ci)` installs it",
@@ -162,21 +203,20 @@ fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -
 }
 
 fn by_program(reaches: &[ProgramReach]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
-    let mut programs: Vec<(Option<&Path>, Vec<&Reach>)> = Vec::new();
+    let mut index: HashMap<Option<&Path>, usize> = HashMap::new();
+    let mut programs: Vec<(Option<&Path>, Vec<&Reach>, HashSet<&Reach>)> = Vec::new();
     for ProgramReach { by, reach } in reaches {
         let by = by.as_deref();
-        let at = match programs.iter().position(|(program, _)| *program == by) {
-            Some(at) => at,
-            None => {
-                programs.push((by, Vec::new()));
-                programs.len() - 1
-            }
-        };
-        if !programs[at].1.contains(&reach) {
+        let at = *index.entry(by).or_insert_with(|| {
+            let at = programs.len();
+            programs.push((by, Vec::new(), HashSet::new()));
+            at
+        });
+        if programs[at].2.insert(reach) {
             programs[at].1.push(reach);
         }
     }
-    programs
+    programs.into_iter().map(|(by, reaches, _)| (by, reaches)).collect()
 }
 
 fn program(by: Option<&Path>) -> String {
@@ -219,13 +259,13 @@ fn opentui_library(interface: &Path) -> Result<PathBuf, String> {
 }
 
 /// Records each program's run as it ends or, if the conversation fails, once it has been ended, so that what each
-/// reached is judged either way. Its result is the thread's id.
+/// reached is judged either way.
 fn converse_with_the_test_agent(
     places: &Places,
     daemon_runs: &DaemonRuns,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = lithiumd::REPLY.split_whitespace().last().expect("the reply has words");
     let connects = || vec![Expected::Connect(places.socket.clone())];
@@ -304,9 +344,8 @@ fn converse_with_the_test_agent(
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
     terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
-    // Drawn only once the key that confirms acts.
-    terminal.wait_for("ctrl+y delete", WAIT)?;
-    terminal.type_keys(CONTROL_Y).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.wait_for("enter choose", WAIT)?;
+    terminal.type_keys(b"\x1b[C\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
     terminal.wait_for("Deleted “", WAIT)?;
     if std::fs::symlink_metadata(&kept).is_ok() {
@@ -319,15 +358,13 @@ fn converse_with_the_test_agent(
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
     second.finish(keeps())?;
-    daemon_runs.require_idle(&runs.borrow(), &["node", "claude"])?;
-    Ok(thread)
+    daemon_runs.require_idle(&runs.borrow(), &["node", "claude"])
 }
 
 fn converse_with_claude(
     places: &Places,
     daemon_runs: &DaemonRuns,
     claude: &Claude,
-    others: &str,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
 ) -> Result<(), String> {
@@ -335,6 +372,9 @@ fn converse_with_claude(
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
     let started = RunRecorder::new("lithiumd, with Claude", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let folder = places.folder.to_str().ok_or("the project path is not UTF-8")?.to_owned();
+    call(started.until_it_answers(&places.socket)?, request::AddProject { folder })
+        .map_err(|error| format!("cannot add the project: {error}"))?;
     let change = AccountChange::SetProviderEnabled { provider: "claude".to_owned(), enabled: true };
     call(started.until_it_answers(&places.socket)?, request::ChangeAccount { change })
         .map_err(|error| format!("cannot enable Claude: {error}"))?;
@@ -343,11 +383,15 @@ fn converse_with_claude(
         RunRecorder::new("lithium, holding turns with Claude: answered, denied, and interrupted", starting, runs);
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
-    let file = ThreadFile::new(&places.lithium.userdata(), &[others]);
-    for (turn, answer) in [(1, CONTROL_Y), (2, CONTROL_N)] {
+    let file = ThreadFile::new(&places.lithium.userdata(), &[]);
+    for (turn, answer) in [(1, b"\x1b[C\r".as_slice()), (2, b"\x1b[C\x1b[C\r")] {
         send(&mut terminal, CALL_A_TOOL)?;
         file.wait_until("a request for permission", |thread| answered(thread) == turn - 1 && asks(thread))?;
-        file.answer(&mut terminal, answer, |thread| answered(thread) == turn)?;
+        terminal.wait_for("tab review", WAIT)?;
+        terminal.type_keys(b"\t").map_err(|error| format!("cannot open review: {error}"))?;
+        terminal.wait_for("Allow once", WAIT)?;
+        terminal.type_keys(answer).map_err(|error| format!("cannot answer: {error}"))?;
+        file.wait_until("the request answered", |thread| answered(thread) == turn)?;
         file.wait_until("the end of its turn", |thread| turns_ended(thread) == turn)?;
     }
     send(&mut terminal, WAIT_TO_BE_INTERRUPTED)?;
@@ -412,8 +456,6 @@ fn woken(thread: &Thread) -> Result<String, String> {
 const DELEGATES_TO: &str = "This thread can delegate to: claude";
 
 const CONTROL_C: &[u8] = b"\x03";
-const CONTROL_Y: &[u8] = b"\x19";
-const CONTROL_N: &[u8] = b"\x0e";
 /// Ctrl+Alt+X, the key that stops a thread.
 const STOP: &[u8] = b"\x1b\x18";
 const ALT_C: &[u8] = b"\x1bc";
@@ -575,21 +617,15 @@ fn adapter_directory() -> PathBuf {
 }
 
 impl Claude {
-    /// Without the SDK the check still puts both programs on PATH to catch any launch before opt-in.
-    fn installed(runs: &DaemonRuns, stand_in: &Path) -> Result<Option<Self>, String> {
+    fn new(runs: &DaemonRuns, stand_in: &Path) -> Result<Self, String> {
         let directory = adapter_directory();
-        if pinned_sdk(&directory)?.is_none() {
-            runs.put(&runs.silent, "node")?;
-            runs.put(&runs.silent, "claude")?;
-            return Ok(None);
-        }
         let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
         let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "node", &here));
         let node = found.ok_or("the Agent SDK is installed, but no `node` is on PATH to run its adapter")?;
         let canonical =
             |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
         let (node, claude) = (runs.put(&node, "node")?, runs.put(&canonical(stand_in)?, "claude")?);
-        Ok(Some(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") }))
+        Ok(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") })
     }
 }
 
@@ -685,9 +721,6 @@ struct ThreadFile {
 /// pressed, so pressing it again cannot hold it up.
 const PRESS_AGAIN: Duration = Duration::from_millis(600);
 
-/// Drawn only once the keys act: a key pressed sooner only starts its wait for them over.
-const ANSWER_KEYS: &str = "ctrl+n deny";
-
 impl ThreadFile {
     fn new(state: &Path, others: &[&str]) -> Self {
         let others = others.iter().map(|other| (*other).to_owned()).collect();
@@ -715,18 +748,6 @@ impl ThreadFile {
 
     fn wait_until(&self, what: &str, holds: impl Fn(&Thread) -> bool) -> Result<(), String> {
         self.until(what, || Ok(()), holds)
-    }
-
-    /// A drawing of the keys that was not the request's last, and a press that came too soon for it, only bring
-    /// another.
-    fn answer(&self, terminal: &mut Terminal, key: &[u8], answered: impl Fn(&Thread) -> bool) -> Result<(), String> {
-        let press = || {
-            if !terminal.take(ANSWER_KEYS) {
-                return Ok(());
-            }
-            terminal.type_keys(key).map_err(|error| format!("cannot type into the interface: {error}"))
-        };
-        self.until("the request answered", press, answered)
     }
 
     fn press_until(
@@ -939,8 +960,8 @@ const SOCKET: &str = "run/lithiumd.sock";
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> std::io::Result<Self> {
-        let name = format!("lithium-reach-{}", std::process::id());
+    fn new(suffix: &str) -> std::io::Result<Self> {
+        let name = format!("lithium-reach-{suffix}-{}", std::process::id());
         let path = temporary_path_for_sockets(&name, "/".len() + SOCKET.len())?;
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))

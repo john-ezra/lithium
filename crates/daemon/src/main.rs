@@ -1,15 +1,20 @@
-use lithium_protocol::{Home, RESTART_PENDING, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
+use lithium_local::local_socket_path;
+use lithium_protocol::{Home, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
     Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
     service, take_login_environment,
 };
+use std::env::consts::EXE_SUFFIX;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::signal::unix::{SignalKind, signal};
+
+#[cfg_attr(unix, path = "stop/unix.rs")]
+#[cfg_attr(windows, path = "stop/windows.rs")]
+mod stop;
 
 /// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
@@ -26,7 +31,7 @@ Run the daemon in the foreground.
 
 Run 'lithiumd service --help' to manage the login service.";
 
-/// `lithiumd tools` starts no runtime.
+/// The tool bridge needs a runtime only for Windows pipes.
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
@@ -55,6 +60,7 @@ fn main() -> ExitCode {
             if login {
                 take_login_environment();
             }
+            #[cfg(unix)]
             raise_open_files_limit();
             daemon()
         }
@@ -96,8 +102,7 @@ async fn daemon() -> ExitCode {
     };
     eprintln!("lithiumd: listening at {}", path.display());
     clear_restart_pending(&home.userdata().join(RESTART_PENDING));
-    let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
-    else {
+    let Ok(stop) = stop::asked() else {
         eprintln!("lithiumd: cannot watch for signals");
         return ExitCode::FAILURE;
     };
@@ -121,8 +126,7 @@ async fn daemon() -> ExitCode {
             eprintln!("lithiumd: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
         }
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
+        () = stop => {}
     }
     // Order matters. Clients stop first; the store then closes, syncing every thread file, after which nothing is
     // recorded; only then are the agents ended, so that a turn cut off reads back as cut off by the stop, and every
@@ -147,6 +151,7 @@ async fn daemon() -> ExitCode {
 
 /// To the hard limit, at most 2^20, as Node does, so that the agents and their builds inherit that room rather than a
 /// login's default, which is 256 on macOS.
+#[cfg(unix)]
 fn raise_open_files_limit() {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: getrlimit only writes this process's own limit into `limit`, and setrlimit only changes it, refusing a
@@ -168,9 +173,9 @@ fn clear_restart_pending(marker: &Path) {
     // Only a service actually running the requested script install can retire its predecessor.
     if awaited.trim() == current
         && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
-        && let Ok(binary) = versions.join("current/bin/lithiumd").canonicalize()
-        && std::env::current_exe().and_then(|p| p.canonicalize()).is_ok_and(|p| p == binary)
-        && let Ok(selected) = versions.join("current/bin/lithium").canonicalize()
+        && let Ok(binary) = canonical(versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")))
+        && std::env::current_exe().and_then(canonical).is_ok_and(|p| p == binary)
+        && let Ok(selected) = canonical(versions.join(format!("current/bin/lithium{EXE_SUFFIX}")))
         && let Ok(script @ lithium_update::Installer::Script { .. }) =
             lithium_update::Installer::of(Path::new("mise"), &selected)
         && script.version().as_deref() == Ok(current)
@@ -231,6 +236,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         programs: &["claude", "node"],
         hears_limits: true,
         takes_arguments: true,
+        standard_speed: Some(Claude::standard_speed()),
         agent: Arc::new(move |launching| {
             let writer = Some(claude_writer(&claude_git, launching.clone()));
             let claude = claude.on(launching);
@@ -244,6 +250,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         programs: &["codex"],
         hears_limits: true,
         takes_arguments: true,
+        standard_speed: Some(Codex::standard_speed()),
         agent: Arc::new(move |launching| {
             let writer = Some(codex_writer(&codex_git, launching.clone()));
             let codex = codex.on(launching);
@@ -258,6 +265,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         programs: &["agy"],
         hears_limits: true,
         takes_arguments: false,
+        standard_speed: None,
         agent: Arc::new(move |launching| {
             let antigravity = antigravity.on(launching);
             let (lister, commander) = (antigravity.lister(), antigravity.commander());

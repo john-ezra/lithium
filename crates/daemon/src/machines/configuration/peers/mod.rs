@@ -1,5 +1,5 @@
-//! Both sides first advertise participation and available skill names. Only participating
-//! machines exchange revision summaries, then the versions missing at the other end.
+//! The hub matches participating members by their selections and revision clocks. Only
+//! selected recipients exchange inventories and the versions missing at the other end.
 //! All rounds recheck membership, the effective kind, the user's selection and the live files.
 
 mod files;
@@ -10,127 +10,27 @@ pub(super) use removal::Removal;
 mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
+use crate::machines::library::{Change, INSTRUCTIONS, Packet, Profile, SKILL, Version};
 use crate::machines::{files::read_key, noise};
 use crate::thread::ListChange;
-use files::{INSTRUCTIONS, SKILL};
-use lithium_protocol::configuration::{AgentFolder, LibraryItem, LibraryMember, PeerPlan, PeerUpdates};
+use lithium_protocol::configuration::{AgentFolder, LibraryItem, PeerPlan, PeerUpdates};
 use lithium_protocol::encode;
 use lithium_protocol::machines::MachineKind;
-use record::{Record, Revision, Version};
+use record::Record;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+fn selection(unit: &str) -> &str {
+    if unit.starts_with("docs/") { "docs" } else { unit }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Approval {
     library: String,
-    plan: PeerPlan,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Profile {
-    plan: PeerPlan,
-    instructions: bool,
-    available: Vec<String>,
-    pending: bool,
-    conflict: bool,
-    ready: bool,
-}
-
-impl Profile {
-    fn permits(&self, unit: &str) -> bool {
-        if unit == INSTRUCTIONS {
-            self.instructions
-        } else {
-            unit.strip_prefix(SKILL).is_none_or(|name| self.plan.skills.includes(name))
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Change {
-    unit: String,
-    version: Version,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub(in crate::machines) struct Packet {
-    profile: Option<Profile>,
-    inventory: Option<BTreeMap<String, Vec<Revision>>>,
-    changes: Vec<Change>,
-    blocked: BTreeSet<String>,
-}
-
-impl Packet {
-    pub(in crate::machines) fn complete(&self, other: &Self) -> bool {
-        !self.ready()
-            || !other.ready()
-            || self.inventory.is_some()
-                && other.inventory.is_some()
-                && self.changes.is_empty()
-                && other.changes.is_empty()
-    }
-
-    fn ready(&self) -> bool {
-        self.profile.as_ref().is_some_and(|p| p.ready)
-    }
-}
-
-#[derive(Default)]
-pub(in crate::machines) struct Reports(Mutex<BTreeMap<PublicKey, Report>>);
-
-#[derive(Default)]
-struct Report {
-    profile: Option<Profile>,
-    offline: bool,
-    pending: bool,
-}
-
-impl Reports {
-    pub(in crate::machines) fn offline(&self, peer: PublicKey) {
-        lock(&self.0).entry(peer).or_default().offline = true;
-    }
-
-    pub(in crate::machines) fn disabled(&self, peer: PublicKey) {
-        lock(&self.0).insert(peer, Report::default());
-    }
-
-    fn members(&self, roster: &Roster, settings: &Settings) -> Vec<LibraryMember> {
-        let reports = lock(&self.0);
-        roster
-            .members()
-            .map(|(entry, local)| {
-                let report = reports.get(&entry.key);
-                let profile = report.and_then(|r| r.profile.as_ref());
-                let status = if local.off || report.is_some_and(|r| r.offline) {
-                    "Offline"
-                } else if report.is_none() {
-                    "Pending"
-                } else if profile.is_none() {
-                    "Off"
-                } else if profile.is_some_and(|p| p.conflict) {
-                    "Conflict"
-                } else if report.is_some_and(|r| r.pending) || profile.is_some_and(|p| p.pending || !p.ready) {
-                    "Pending"
-                } else {
-                    "Current"
-                };
-                LibraryMember {
-                    name: local.name.clone(),
-                    status: status.into(),
-                    plan: match report {
-                        None | Some(Report { offline: true, .. }) if profile.is_none() => {
-                            settings.peer_plans.get(&entry.key).cloned()
-                        }
-                        _ => profile.map(|p| p.plan.clone()),
-                    },
-                    available: profile.map(|p| p.available.clone()).unwrap_or_default(),
-                }
-            })
-            .collect()
-    }
+    pub(super) plan: PeerPlan,
 }
 
 impl Settings {
@@ -138,7 +38,7 @@ impl Settings {
         self.peers.as_ref().is_none_or(|approval| approval.plan.skills.includes(name))
     }
 
-    fn approved_library(&self) -> io::Result<(&Path, &str)> {
+    pub(super) fn approved_library(&self) -> io::Result<(&Path, &str)> {
         let root = self.source.as_deref().ok_or_else(|| io::Error::other("Choose a library."))?;
         let approval = self.peers.as_ref().ok_or_else(|| io::Error::other("Approve peer updates."))?;
         if files::library_id(root)? != approval.library {
@@ -207,12 +107,20 @@ impl Round {
     }
 
     // Stay below the encrypted exchange's 32 MiB frame limit, including JSON and the inventory.
-    fn offer(&mut self, unit: &str, record: &Record, editor: bool, remote: &Packet) {
+    fn offer(&mut self, unit: &str, record: &Record, editor: bool, profile: &mut Profile, remote: &Packet) {
+        let versions = record.versions(editor);
+        let selection = selection(unit);
+        if !versions.is_empty() && remote.direct.is_empty() {
+            let stamp = Version::stamp(&versions, profile.stamps.get(selection));
+            profile.stamps.insert(selection.to_owned(), stamp);
+        }
         let Some(inventory) = self.packet.inventory.as_mut() else { return };
-        if remote.profile.as_ref().is_none_or(|p| !p.permits(unit)) {
+        if remote.profile.as_ref().is_none_or(|p| !p.permits(unit))
+            || !remote.direct.is_empty() && !remote.direct.contains(selection)
+        {
             return;
         }
-        for version in record.versions(editor) {
+        for version in versions {
             inventory.entry(unit.to_owned()).or_default().push(version.revision.clone());
             if !record.incomplete()
                 && !remote.blocked.contains(unit)
@@ -230,20 +138,6 @@ impl Round {
 }
 
 impl Configuration {
-    pub(in crate::machines) fn forget_peer(&self, peer: PublicKey) -> io::Result<()> {
-        let _guard = lock(&self.writing);
-        lock(&self.peer_status.0).remove(&peer);
-        let mut settings = self.read()?;
-        if settings.peer_plans.remove(&peer).is_some() {
-            self.save(settings)?;
-        }
-        Ok(())
-    }
-
-    pub(in crate::machines) fn participating(&self) -> bool {
-        self.read().is_ok_and(|s| s.peers.is_some())
-    }
-
     pub(super) fn peer_updates(
         &self,
         settings: &Settings,
@@ -266,7 +160,7 @@ impl Configuration {
             issues: round.issues,
             conflicts: round.conflicts,
             items: round.items,
-            machines: self.peer_status.members(roster, settings),
+            machines: self.peer_status.members(roster, &settings.peer_plans),
         }))
     }
 
@@ -285,6 +179,7 @@ impl Configuration {
             plan,
             instructions: settings.instructions.is_some(),
             available: vec![],
+            stamps: BTreeMap::new(),
             pending: false,
             conflict: false,
             ready: true,
@@ -296,6 +191,7 @@ impl Configuration {
                 Round { issues: vec![format!("Pending · {e}")], ..Round::default() }
             });
         result.packet.profile = Some(profile);
+        result.packet.direct = remote.direct;
         result
     }
 
@@ -376,7 +272,7 @@ impl Configuration {
                     if remote.profile.as_ref().is_some_and(|p| p.permits(&unit)) {
                         result.packet.blocked.insert(unit.clone());
                     }
-                    result.offer(&unit, &record, false, remote);
+                    result.offer(&unit, &record, false, profile, remote);
                     continue;
                 }
             };
@@ -441,7 +337,7 @@ impl Configuration {
             {
                 profile.available.push(skill.to_owned());
             }
-            result.offer(&unit, &record, offer_edits, remote);
+            result.offer(&unit, &record, offer_edits, profile, remote);
             if record.conflict(editor) {
                 let authors: Vec<_> =
                     record.versions(editor).iter().map(|v| resolve::author(roster, key, v.revision.author)).collect();
@@ -468,19 +364,40 @@ impl Configuration {
 }
 
 impl Machines {
-    // A roster exchange can change membership. Recheck it before every round
-    // and hold it through the local read or install, never across network I/O.
-    fn library_round(&self, peer: PublicKey, remote: Option<Packet>) -> io::Result<Round> {
-        let _writing = lock(&self.writing);
-        let roster = self.roster().map_err(io::Error::other)?;
-        if roster.of(&peer).and_then(|m| m.here.as_ref()).is_none_or(|l| l.off) {
-            return Err(io::Error::other("Machine is unavailable."));
-        }
-        let config = &self.configuration;
+    pub(in crate::machines::configuration) fn peer_round(
+        &self,
+        config: &Configuration,
+        roster: &Roster,
+        peer: PublicKey,
+        contact: bool,
+        mut remote: Option<Packet>,
+    ) -> io::Result<(Packet, bool)> {
         let _guard = lock(&config.writing);
         let mut settings = config.read()?;
+        if let Some(plan) = roster.distribution() {
+            // The hub may route between participants without taking any files itself.
+            // A previous opt-in on either end must never bypass the group switch.
+            if roster.hub() != Some(peer) && !plan.enabled.contains(&peer.member_id()) {
+                config.peer_status.disabled(peer);
+                return Ok(Default::default());
+            }
+            if !settings.following || roster.participation(self)?.is_none() {
+                settings.peers = None;
+            }
+        }
+        if roster.hub() == Some(peer)
+            && let Some(directory) = remote.as_mut().and_then(|r| r.directory.take())
+        {
+            config.peer_status.take_directory(roster, peer, directory);
+        }
+        let initial = remote.as_ref().is_some_and(|r| r.inventory.is_none());
         let report = remote.as_ref().map(|r| r.profile.clone());
-        let round = config.round(&settings, self, &roster, remote.unwrap_or_default(), None);
+        let mut round = config.round(&settings, self, roster, remote.unwrap_or_default(), None);
+        if roster.hub() != Some(peer)
+            && let Some(profile) = &mut round.packet.profile
+        {
+            profile.stamps.clear();
+        }
         if let Some(profile) = report {
             let plan = profile.as_ref().map(|p| &p.plan);
             if settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {
@@ -491,26 +408,9 @@ impl Machines {
                 }
                 config.save(settings)?;
             }
-            lock(&config.peer_status.0)
-                .insert(peer, Report { profile, pending: !round.packet.changes.is_empty(), offline: false });
+            let hub = contact && roster.hub() != Some(peer);
+            round.changed |= config.peer_status.record(roster, peer, profile, hub, initial, &mut round.packet);
         }
-        Ok(round)
-    }
-
-    pub(in crate::machines) async fn library_packet(
-        self: &Arc<Self>,
-        peer: PublicKey,
-        remote: Option<Packet>,
-    ) -> Result<Packet, String> {
-        let machines = self.clone();
-        let round = tokio::task::spawn_blocking(move || machines.library_round(peer, remote))
-            .await
-            .map_err(|_| "Checking the library was interrupted")?
-            .map_err(|e| e.to_string())?;
-        if round.changed {
-            self.list.send(ListChange::ConfigurationChanged);
-            self.library_changed();
-        }
-        Ok(round.packet)
+        Ok((round.packet, round.changed))
     }
 }

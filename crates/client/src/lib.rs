@@ -25,5 +25,6 @@ pub mod new_thread;
 pub mod response;
 pub mod revision;
 pub mod schedules;
+pub mod skills;
 pub mod thread_list;
 pub mod unsent;

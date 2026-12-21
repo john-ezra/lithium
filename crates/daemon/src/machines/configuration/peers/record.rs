@@ -1,11 +1,8 @@
 //! Each document or complete skill has one causal history. Keep incomparable revisions,
 //! even when their bytes match. The next edit of those bytes descends from both.
 
-use super::{
-    PublicKey,
-    files::{Package, SKILL, Working},
-    noise,
-};
+use super::{PublicKey, files::Working, noise};
+use crate::machines::library::{Clock, Package, Revision, SKILL, Version};
 use crate::store;
 use lithium_protocol::{ContentHash, encode};
 use serde::{Deserialize, Serialize};
@@ -28,15 +25,6 @@ struct Recovery {
     package: Package,
 }
 
-type Clock = BTreeMap<String, u64>;
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Revision {
-    pub author: PublicKey,
-    pub digest: ContentHash,
-    clock: Clock,
-}
-
 impl Revision {
     pub(super) fn covers(&self, other: &Self) -> bool {
         other.clock.iter().all(|(actor, n)| self.clock.get(actor).is_some_and(|v| v >= n))
@@ -50,10 +38,12 @@ impl Revision {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct Version {
-    pub revision: Revision,
-    pub package: Package,
+impl Version {
+    // Compare histories without revealing the contents, their hashes or the authors.
+    pub(super) fn stamp(versions: &[&Self], previous: Option<&ContentHash>) -> ContentHash {
+        let clocks: std::collections::BTreeSet<_> = versions.iter().map(|v| &v.revision.clock).collect();
+        ContentHash(Sha256::digest(encode(&(previous, clocks))).into())
+    }
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]

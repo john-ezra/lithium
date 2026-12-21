@@ -1,5 +1,5 @@
 use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, replacement, source};
-use crate::machines::personal_skills::{Discovery, header, provider_synced};
+use crate::machines::configuration::personal_skills::{Discovery, header, provider_synced};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -187,13 +187,26 @@ impl Discovery {
         if self.harness != Harness::Claude && (!described || native.chars().count() > 64) {
             return Err(io::Error::other("Check the name and description in SKILL.md frontmatter."));
         }
-        if self.harness == Harness::Antigravity && self.hidden.iter().any(|n| n == name) {
-            return Err(io::Error::other("Excluded by Antigravity’s skills.json."));
-        }
-        if disabled_at(disabled, target, link) {
-            return Err(io::Error::other("Disabled in Codex settings."));
+        if let Some(reason) = self.exclusion(name, target, link, disabled) {
+            return Err(io::Error::other(reason));
         }
         Ok(native.to_owned())
+    }
+
+    pub(super) fn exclusion(
+        &self,
+        name: &str,
+        target: &Path,
+        link: &Path,
+        disabled: &[PathBuf],
+    ) -> Option<&'static str> {
+        if self.harness == Harness::Antigravity && self.hidden.iter().any(|n| n == name) {
+            Some("Excluded by Antigravity’s skills.json.")
+        } else if disabled_at(disabled, target, link) {
+            Some("Disabled in Codex settings.")
+        } else {
+            None
+        }
     }
 
     // A shared path can activate another harness on creation or break it on removal.

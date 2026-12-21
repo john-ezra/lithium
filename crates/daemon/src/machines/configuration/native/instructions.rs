@@ -13,7 +13,7 @@ pub(super) struct GlobalLink {
 }
 
 impl Profiles {
-    fn locations(&self, harness: Harness) -> (PathBuf, &'static [&'static str]) {
+    pub(super) fn locations(&self, harness: Harness) -> (PathBuf, &'static [&'static str]) {
         match harness {
             Harness::Codex => (self.codex.clone(), &["AGENTS.md", "AGENTS.override.md"]),
             Harness::Claude => (self.claude.clone(), &["CLAUDE.md"]),

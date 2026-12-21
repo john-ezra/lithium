@@ -1,12 +1,12 @@
 //! The agents the daemon can run, each by name: how each is made, the models it offers, the commands it takes, and
 //! whether it writes text for the user.
 
-use crate::accounts::{LaunchSetup, Provider, ProviderParts};
+use crate::accounts::{LaunchSetup, Provider, ProviderParts, StandardSpeed};
 use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
-use lithium_protocol::{CommandList, Model, ModelList};
+use lithium_protocol::{Account, CommandList, ModelList};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -129,6 +129,12 @@ impl Agents {
         self.providers.iter().map(|(kind, provider, launching)| (kind.as_str(), provider, launching))
     }
 
+    /// By the provider `accounts`, this machine's or another's, give the agent.
+    pub(crate) fn standard_speed(&self, accounts: &[Account], agent: &str) -> Option<StandardSpeed> {
+        let account = accounts.iter().find(|account| account.id == agent)?;
+        self.providers().find(|(kind, ..)| *kind == account.provider)?.1.standard_speed.clone()
+    }
+
     pub(crate) fn add(&self, id: &str, kind: &str, launching: LaunchSetup) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
         let ProviderParts { constructor, lister, commander, asker, changed, live, writer } =
@@ -173,6 +179,11 @@ impl Agents {
 
     pub(crate) fn constructor(&self, name: &str) -> Option<Constructor> {
         self.read().active(name)?.constructor.clone()
+    }
+
+    /// Fails, as [`Self::none_named`] says why, unless `name` may take work.
+    pub(crate) fn require(&self, name: &str) -> Result<(), String> {
+        self.constructor(name).map(drop).ok_or_else(|| self.none_named(name))
     }
 
     /// Disabled providers still own their history. Restoring a thread starts no program.
@@ -244,11 +255,8 @@ impl Agents {
         held_or_listed(agent, lister, live, launching, Arc::clone(&self.models))
     }
 
-    pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        match self.models.lock().expect("the models are consistent").get(agent) {
-            Some(ModelList::Listed { models, .. }) => Some(models.clone()),
-            _ => None,
-        }
+    pub(crate) fn held_models(&self, agent: &str) -> Option<ModelList> {
+        self.models.lock().expect("the models are consistent").get(agent).cloned()
     }
 
     /// A provider may report a dated id for an alias, as Claude does for `haiku`. The model listed under the alias is

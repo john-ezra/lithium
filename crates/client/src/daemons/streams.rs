@@ -148,7 +148,7 @@ impl Daemons {
         at.points().iter().all(|point| {
             let stream = daemon.and_then(|daemon| match point.source {
                 Source::Thread(id) => Some(daemon.threads.get(&id)?.stream?.request),
-                Source::Workspace => daemon.workspace,
+                Source::Workspace => daemon.workspace.get(),
                 Source::Schedules => daemon.schedules,
             });
             let following = stream.and_then(|stream| streams?.get(&stream));

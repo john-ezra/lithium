@@ -206,7 +206,6 @@ mod tests {
     use crate::watch::now;
     use lithium_protocol::{PullRequestStanding, SendId};
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
 
     /// The branch `work` has one pull request, open, or, while a file `gh.earlier` is beside it, merged long before any
     /// thread a test makes.
@@ -220,7 +219,7 @@ echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"
         let directory = TestDirectory::new();
         let root = directory.beside("branch");
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
+        let root = lithium_protocol::canonical(root).unwrap();
         let (clone, bin) = (root.join("clone"), root.join("bin"));
         git(&root, &["init", "--quiet", "--initial-branch=work", clone.to_str().unwrap()]);
         git(&clone, &["config", "user.name", "Test"]);
@@ -228,9 +227,8 @@ echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"
         git(&clone, &["commit", "--quiet", "--allow-empty", "-m", "First"]);
         git(&clone, &["remote", "add", "origin", "https://github.com/Owner/Repo.git"]);
         git(&clone, &["update-ref", "refs/remotes/origin/work", "HEAD"]);
-        std::fs::write(bin.join("gh"), GH).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        lithium_testing::program(&bin, "gh", GH);
+        let path = lithium_testing::path_with(&bin);
         let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
