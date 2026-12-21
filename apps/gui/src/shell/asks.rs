@@ -31,7 +31,7 @@ impl Asked for Shell {
             Ask::Close => self.close(by, window, cx),
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
             Ask::Confirm(confirmation) => {
-                self.confirming = Some(super::Confirming::new(by, confirmation));
+                self.confirming = Some(super::Confirming::new(super::confirming::Asker::View(by), confirmation));
                 cx.notify();
             }
             Ask::Run(command) => {

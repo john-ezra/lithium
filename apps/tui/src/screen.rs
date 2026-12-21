@@ -28,7 +28,6 @@ use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
 use crate::interface::Interface;
 use crate::keys_line::KeysLine;
-use crate::launcher::Aside;
 use crate::links::{self, Target};
 use crate::list::{DraftId, List, ListChoice, PageContext, Parked, Spot, choice};
 use crate::marks::{self, Marked, Marks};
@@ -62,7 +61,7 @@ use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, Thread
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::panes::layout::{self, Area, PaneLayout};
-use lithium_client::panes::{self, Companion, FileId, Focus, Pane, PullRequestId};
+use lithium_client::panes::{self, Companion, FileId, Focus, Pane, Panes, PullRequestId};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
@@ -589,9 +588,6 @@ fn column_said(column: Column, shows: bool) -> String {
         false => format!("The {name} column is hidden."),
     }
 }
-
-/// As tmux's resize-pane keys with alt move an edge.
-const RESIZE_STEP: u16 = 5;
 
 const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 const AGES_EVERY: Duration = Duration::from_secs(30);
@@ -1937,9 +1933,14 @@ impl Screen {
     }
 
     fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
+        self.share_for(app, &self.panes, zoomed)
+    }
+
+    /// As [`Screen::share`], were the panes arranged so.
+    fn share_for(&self, app: &App, panes: &Panes, zoomed: bool) -> frame::Columns {
         let (width, height) = app.size();
-        let (columns, rows) = layout::least(self.panes.tree(), &frame::MEASURES);
-        let together = self.panes.has_companions() && !zoomed && rows <= height;
+        let (columns, rows) = layout::least(panes.tree(), &frame::MEASURES);
+        let together = panes.has_companions() && !zoomed && rows <= height;
         let wants = frame::WantedColumns {
             threads: self.interface.shows(Column::Threads),
             details: self.interface.shows(Column::Details),

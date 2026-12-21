@@ -119,7 +119,6 @@ impl Threads {
                     cx.listener(move |threads, _, window, cx| {
                         threads.asking = None;
                         window.focus(&threads.focus, cx);
-                        threads.keyed = true;
                         threads.cursor = Some(spot);
                         threads.said = None;
                         threads.enter(window, cx);

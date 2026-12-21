@@ -6,10 +6,12 @@
 //! and carries out the commands that open and close panes and move the keys among them.
 
 use super::Shell;
+use super::controls::Controls;
+use super::dividers::Grip;
 use crate::daemons::Daemons;
 use crate::feature::{BarPart, Place, Registered};
 use crate::keys::{Column, Command, PaneDirection};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
+use crate::look::{HAIRLINE, Look, SMALL, TEXT, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
@@ -21,13 +23,16 @@ use lithium_client::data::TerminalNumber;
 use lithium_client::machine::Machine;
 use lithium_client::panes::kept::{self, Layouts};
 use lithium_client::panes::layout::{self, PaneLayout};
-use lithium_client::panes::{Focus, Measures, Pane, Panes, PullRequestId, Space, Standing};
+use lithium_client::panes::{Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing, menu};
 use std::collections::HashMap;
 use std::path::Path;
 
 /// The terminal interface's least of 45 columns by 11 rows for a pane, at the width of a character and the height of
-/// a line at the reading size. A pixel looks as tall as it is wide.
-const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220), rule: 1, aspect: 1 };
+/// a line at the reading size, and a step of one of each. A pixel looks as tall as it is wide.
+const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220), rule: 1, aspect: 1, step: (8, 20) };
+
+/// The height of a pane's bar.
+const BAR: Pixels = px(28.);
 
 /// What shows of the thread's pane above a pane shown alone, as the terminal keeps the thread's bar in view: the
 /// page's bar, which says what the thread is.
@@ -39,6 +44,12 @@ pub(super) struct Workspace {
     page: Page,
     views: HashMap<PaneOf, Held>,
     layouts: Layouts,
+    /// Why the panes were left as they were, said over the pane with the keys until the next key or click.
+    refused: Option<&'static str>,
+    /// The pane menu, or resizing by key, over the pane with the keys.
+    pub(super) controls: Controls,
+    /// The line between two panes the pointer holds.
+    pub(super) grip: Option<Grip>,
 }
 
 /// A pane's view, and what gives the pane the keys as GPUI's focus moves into the view.
@@ -50,7 +61,8 @@ struct Held {
 impl Workspace {
     pub(super) fn new(state: Option<&Path>) -> Self {
         let layouts = state.map_or_else(Layouts::kept_nowhere, Layouts::in_state);
-        Self { page: Page::New(Machine::HERE), views: HashMap::new(), layouts }
+        let (views, controls) = (HashMap::new(), Controls::Off);
+        Self { page: Page::New(Machine::HERE), views, layouts, refused: None, controls, grip: None }
     }
 
     pub(super) fn view(&self, pane: PaneOf) -> Option<&Registered> {
@@ -65,6 +77,11 @@ impl Workspace {
     pub(super) fn views(&self) -> impl Iterator<Item = &Registered> {
         self.views.values().map(|held| &held.view)
     }
+
+    /// A key or a click takes away what was said of a change refused.
+    pub(super) fn touched(&mut self) -> bool {
+        self.refused.take().is_some()
+    }
 }
 
 /// Whole pixels, as the arrangement counts.
@@ -73,27 +90,31 @@ fn whole(pixels: Pixels) -> u16 {
 }
 
 impl Shell {
-    /// The height of the keys line under the panes.
-    fn foot() -> Pixels {
-        LINE + MARGIN
-    }
-
     /// What the panes keep side by side, for the columns to give way to, where more than one is to show so.
     pub(super) fn panes_wanted(window: &Window, cx: &App) -> Option<u32> {
-        let panes = Showing::global(cx).panes();
+        Self::wanted_by(Showing::global(cx).panes(), window)
+    }
+
+    /// As [`Shell::panes_wanted`], were the panes arranged so.
+    fn wanted_by(panes: &Panes, window: &Window) -> Option<u32> {
         let (across, down) = layout::least(panes.tree(), &MEASURES);
-        let height = whole(window.viewport_size().height - Self::foot());
+        let height = whole(window.viewport_size().height);
         let together = panes.has_companions() && !panes.zoomed() && down <= height;
         together.then_some(u32::from(across))
     }
 
-    /// The room the panes have: the middle of the window, between the columns and above the keys line.
-    fn space(&self, window: &Window, cx: &App) -> Space {
+    /// The room the panes have: the middle of the window, between the columns, from its top to its bottom.
+    pub(super) fn space(&self, window: &Window, cx: &App) -> Space {
+        self.space_for(Showing::global(cx).panes(), window)
+    }
+
+    /// As [`Shell::space`], were the panes arranged so: the columns give way to them as they need.
+    pub(super) fn space_for(&self, panes: &Panes, window: &Window) -> Space {
         let viewport = window.viewport_size();
-        let shared = self.frame.share(viewport.width, Self::panes_wanted(window, cx));
+        let shared = self.frame.share(viewport.width, Self::wanted_by(panes, window));
         let dividers = [shared.threads, shared.details].into_iter().filter(|wide| *wide > px(0.)).count();
         let width = viewport.width - shared.threads - shared.details - HAIRLINE * dividers as f32;
-        Space { width: whole(width), height: whole(viewport.height - Self::foot()), measures: MEASURES }
+        Space { width: whole(width), height: whole(viewport.height), measures: MEASURES }
     }
 
     fn laid(&self, window: &Window, cx: &App) -> PaneLayout {
@@ -103,9 +124,9 @@ impl Shell {
     /// The page's panes as `change` rearranges them in the room they have; then each pane has its view, the keys go
     /// where the arrangement gives them, the thread's arrangement is kept, and every view hears what shows. As in the
     /// terminal, the column with the keys gives them back to the panes.
-    fn arrange<R>(
+    pub(super) fn arrange<R>(
         &mut self,
-        change: impl FnOnce(&mut Panes, Space) -> R,
+        change: impl FnOnce(&mut Arrangement, Space) -> R,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> R {
@@ -118,6 +139,7 @@ impl Shell {
 
     /// What follows any change to the page's panes, the page turning to another thread's among them.
     pub(super) fn arranged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.refused = None;
         self.fill(window, cx);
         self.keep_panes(cx);
         self.give_keys(window, cx);
@@ -131,6 +153,7 @@ impl Shell {
         if self.workspace.page != page {
             self.workspace.page = page;
             self.workspace.views.clear();
+            self.reset_controls();
         }
         self.workspace.views.retain(|pane, _| shown.contains(pane));
         for pane in shown {
@@ -139,20 +162,22 @@ impl Shell {
             }
             let view = panes::view_of(pane, window, cx);
             let id = view.id;
-            let focus = view
-                .focus(cx)
-                .map(|focus| cx.on_focus_in(&focus, window, move |shell: &mut Self, _, cx| shell.focused(id, cx)));
+            let focus = view.focus(cx).map(|focus| {
+                cx.on_focus_in(&focus, window, move |shell: &mut Self, window, cx| shell.focused(id, window, cx))
+            });
             self.workspace.views.insert(pane, Held { view, _focus: focus });
         }
     }
 
     /// The panes give this one the keys, and nothing over them moves: as GPUI's focus moves into it, as a click does,
-    /// or as a command of the thread's takes the keys back to the thread's pane.
-    pub(super) fn give_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
-        if cx.global_mut::<Showing>().arrange(|panes| panes.give(pane)) {
+    /// or as a command of the thread's takes the keys back to the thread's pane. Whether they moved.
+    pub(super) fn give_pane(&mut self, pane: Pane, cx: &mut Context<Self>) -> bool {
+        let moved = cx.global_mut::<Showing>().arrange(|panes| panes.give(pane));
+        if moved {
             self.keep_panes(cx);
             cx.notify();
         }
+        moved
     }
 
     /// The pane takes the keys, and what has them over the panes gives them up.
@@ -198,11 +223,13 @@ impl Shell {
 
     /// As the view asked, or as its command opens it. A pane showing it already takes the keys.
     pub(super) fn open_pane(&mut self, pane: PaneOf, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_controls();
         self.arrange(|panes, space| panes.open(pane, space), window, cx);
     }
 
     /// The keys it had go to the pane beside it.
     pub(super) fn close_pane(&mut self, pane: PaneOf, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_controls();
         self.arrange(|panes, space| panes.close(pane, space), window, cx);
     }
 
@@ -228,7 +255,14 @@ impl Shell {
             Command::NextPane
                 | Command::PreviousPane
                 | Command::ZoomPane
+                | Command::SplitLeft
+                | Command::SplitUp
+                | Command::SplitRight
+                | Command::SplitDown
+                | Command::ResizePane(_)
                 | Command::ClosePane
+                | Command::PaneMenu
+                | Command::ChoosePane
                 | Command::Changes
                 | Command::Terminal
                 | Command::TerminalNew
@@ -244,6 +278,15 @@ impl Shell {
                 self.arrange(|panes, _| panes.step(back), window, cx);
             }
             Command::ZoomPane => self.arrange(|panes, _| panes.zoom(), window, cx),
+            Command::PaneMenu => self.pane_menu(window, cx),
+            Command::ChoosePane => self.choose_contents(window, cx),
+            Command::SplitLeft => self.split(PaneDirection::Left, window, cx),
+            Command::SplitUp => self.split(PaneDirection::Up, window, cx),
+            Command::SplitRight => self.split(PaneDirection::Right, window, cx),
+            Command::SplitDown => self.split(PaneDirection::Down, window, cx),
+            Command::ResizePane(toward) => {
+                self.arrange(|panes, space| panes.resize(toward, menu::RESIZE_STEP, space), window, cx);
+            }
             Command::ClosePane => {
                 if let Some(pane) = keyed {
                     self.close_pane(pane, window, cx);
@@ -263,6 +306,33 @@ impl Shell {
             },
             _ => {}
         }
+    }
+
+    /// The pane with the keys shares its room with a new pane on that side, which offers what it can show. Where the
+    /// panes have no room across for it, the details column gives way, as it does in the terminal.
+    fn split(&mut self, toward: PaneDirection, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
+        let spare = match shared.details > px(0.) {
+            true => whole(shared.details + HAIRLINE),
+            false => 0,
+        };
+        self.column = None;
+        let split = self.arrange(|panes, space| panes.split(toward, space, spare), window, cx);
+        if let Err(axis) = split {
+            self.refuse(
+                match axis {
+                    Axis::Across => "Split needs a wider window.",
+                    Axis::Down => "Split needs a taller window.",
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Said over the pane with the keys, until the next key or click.
+    pub(super) fn refuse(&mut self, said: &'static str, cx: &mut Context<Self>) {
+        self.workspace.refused = Some(said);
+        cx.notify();
     }
 
     fn toggle_pane(&mut self, pane: PaneOf, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,6 +396,12 @@ impl Shell {
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
         // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
         let reviewing = self.stack(cx).thread.reviewing;
+        // The keys line sits at the foot of the thread's pane, as the terminal draws it in the page, naming the keys of
+        // whichever pane has them; when the thread's pane is not shown, at the foot of the one pane that is.
+        let footed = match laid.area(Pane::Thread) {
+            Some(_) => Pane::Thread,
+            None => Showing::global(cx).panes().keys(),
+        };
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -340,7 +416,8 @@ impl Shell {
                     .bg(colors.background)
                     .flex()
                     .flex_col();
-                match pane {
+                let foot = (*pane == footed).then(|| self.keys_line(cx).into_any_element());
+                let at = match pane {
                     Pane::Thread => {
                         let page = self
                             .features
@@ -348,12 +425,11 @@ impl Shell {
                             .map(|page| page.view.clone().cached(StyleRefinement::default().size_full()));
                         let at = at.child(div().flex_1().min_h_0().children(page));
                         match thread_over {
-                            true => at.into_any_element(),
+                            true => at,
                             false => at
                                 .children(self.at(Place::Activity))
                                 .children(self.at(Place::Request))
-                                .children(self.at(Place::MessageBox).filter(|_| !reviewing))
-                                .into_any_element(),
+                                .children(self.at(Place::MessageBox).filter(|_| !reviewing)),
                         }
                     }
                     Pane::Companion(companion) => {
@@ -361,17 +437,46 @@ impl Shell {
                         let width = px(f32::from(area.width));
                         at.child(self.bar(*companion, keyed == Some(*companion), width, window, cx))
                             .child(div().flex_1().min_h_0().children(view))
-                            .into_any_element()
                     }
-                }
+                };
+                at.children(foot).into_any_element()
             })
             .collect();
-        div().relative().flex_1().min_h_0().w_full().when(!laid.alone, |room| room.bg(colors.border)).children(placed)
+        let keys = Showing::global(cx).panes().keys();
+        let refused = self.workspace.refused.zip(laid.area(keys)).map(|(said, area)| {
+            div()
+                .absolute()
+                .left(px(f32::from(area.x)))
+                .top(px(f32::from(area.y)))
+                .w(px(f32::from(area.width)))
+                .h(BAR)
+                .flex()
+                .items_center()
+                .px(UNIT * 2.)
+                .bg(colors.surface)
+                .text_color(colors.error)
+                .child(div().truncate().child(said))
+        });
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(!laid.alone, |room| room.bg(colors.border))
+            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| {
+                if shell.workspace.touched() {
+                    cx.notify();
+                }
+            }))
+            .children(placed)
+            .children(self.dividers(&laid, cx))
+            .children(refused)
+            .children(self.controls(&laid, cx))
     }
 
     /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them,
     /// and what its view says there beyond its name. A click on it gives the pane the keys, and on a key does what the
-    /// key does.
+    /// key does; a right click opens its pane menu.
     fn bar(&self, pane: PaneOf, lit: bool, width: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::global(cx);
         let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
@@ -422,7 +527,7 @@ impl Shell {
         // reads.
         let quiet = if said.asking { ink } else { colors.muted };
         div()
-            .h(LINE + UNIT * 2.)
+            .h(BAR)
             .flex_none()
             .flex()
             .items_center()
@@ -436,6 +541,13 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, _, window, cx| {
+                    shell.keys_to(Pane::Companion(pane), window, cx);
+                    shell.pane_menu(window, cx);
+                }),
             )
     }
 }
