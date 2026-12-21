@@ -13,8 +13,8 @@ mod folding;
 mod rows;
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Heard, View};
-use crate::keys::{Command, Hint};
+use crate::feature::{Ask, Heard, KeyState, View};
+use crate::keys::{Command, Hint, PageLayer, ThreadPane};
 use crate::look::{LANE, LINE, MARGIN};
 use choosing::Mark;
 use folding::Folding;
@@ -269,13 +269,28 @@ impl View for Conversation {
         }
     }
 
-    /// While choosing, the choosing's own keys first; the keys that scroll scroll whether it chooses or not.
-    fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.scroll_key(keystroke) {
-            cx.notify();
-            return true;
+    /// Its own keys, and while it chooses, the choosing's, which keep it chosen as the conversation scrolls. A key the
+    /// choosing does not use ends it and goes on.
+    fn key_at(
+        &mut self,
+        layer: PageLayer,
+        keystroke: &Keystroke,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match layer {
+            PageLayer::Choosing(_) | PageLayer::Shown if self.scroll_key(keystroke) => {
+                cx.notify();
+                true
+            }
+            PageLayer::Choosing(_) => self.steps_key(keystroke, cx).unwrap_or(false),
+            _ => false,
         }
-        self.steps_key(keystroke, cx).unwrap_or(false)
+    }
+
+    fn key_state(&self, _cx: &App) -> KeyState {
+        let choosing = self.marked.map(|_| Command::Steps);
+        KeyState { page: ThreadPane { choosing, ..ThreadPane::default() }, ..KeyState::default() }
     }
 
     fn hints(&self, _cx: &App) -> Vec<Hint> {

@@ -3,8 +3,8 @@
 
 use crate::conversation::Conversation;
 use crate::daemons::{Daemons, Link};
-use crate::feature::{Ask, Feature, Heard, Place, View};
-use crate::keys::{Command, Hint, KeyContext, Owner, entry_of};
+use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
+use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
 use crate::look::{self, LANE, MARGIN, UNIT};
 use crate::shown::Showing;
 use gpui::{
@@ -58,9 +58,13 @@ impl View for Page {
         }
     }
 
-    fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn key_at(&mut self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((conversation, _)) = &self.conversation else { return false };
-        conversation.update(cx, |conversation, cx| conversation.key(keystroke, window, cx))
+        conversation.update(cx, |conversation, cx| conversation.key_at(layer, keystroke, window, cx))
+    }
+
+    fn key_state(&self, cx: &App) -> KeyState {
+        self.conversation.as_ref().map(|(conversation, _)| conversation.read(cx).key_state(cx)).unwrap_or_default()
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
