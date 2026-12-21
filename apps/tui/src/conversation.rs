@@ -12,7 +12,6 @@ use crate::frame::Room;
 use crate::large;
 use crate::links::Target;
 use crate::list::{ThreadStanding, settle_change, settling};
-use crate::panes::Companion;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
 use crate::theme::{self, BAR, LEFT, RIGHT, Themed};
 use crate::window::Window;
@@ -29,6 +28,7 @@ use lithium_client::data::{
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::message_box;
+use lithium_client::panes::Companion;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;

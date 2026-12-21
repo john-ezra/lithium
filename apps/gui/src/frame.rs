@@ -39,11 +39,11 @@ impl Default for Frame {
 }
 
 impl Frame {
-    /// The columns of a window that wide. Pixels are counted whole, as the rule counts.
-    pub fn share(&self, width: Pixels) -> Shared {
+    /// The columns of a window that wide, beside panes that keep `panes` pixels side by side where more than one is to
+    /// show so. Pixels are counted whole, as the rule counts.
+    pub fn share(&self, width: Pixels, panes: Option<u32>) -> Shared {
         let whole = |pixels: f32| pixels.round().max(0.) as u32;
-        let wants =
-            WantedColumns { threads: self.shows_threads, details: self.shows_details, listing: false, panes: None };
+        let wants = WantedColumns { threads: self.shows_threads, details: self.shows_details, listing: false, panes };
         let widths = Widths { threads: whole(self.threads), details: whole(self.details), page: whole(PAGE_LEAST) };
         let shared = columns::share(whole(f32::from(width)), wants, widths);
         Shared { threads: px(shared.threads as f32), details: px(shared.details as f32) }

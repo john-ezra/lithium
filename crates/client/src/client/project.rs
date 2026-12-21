@@ -77,6 +77,14 @@ impl Snapshot {
     pub fn removing(&self, project: ProjectAt) -> bool {
         self.list.removing.contains(&project)
     }
+
+    /// Whether the thread held is in no project: its project is the folder its daemon keeps such threads in.
+    pub fn without_project(&self, at: ThreadAt) -> bool {
+        let Some(of) = self.thread(at) else { return false };
+        let list = self.list();
+        let Some(project) = list.projects.get(&ProjectAt::new(at.machine, of.thread().project)) else { return false };
+        self.offer(at.machine).is_some_and(|offer| offer.scratch.as_deref() == Some(project.folder.as_str()))
+    }
 }
 
 #[derive(Clone, Debug, Default)]

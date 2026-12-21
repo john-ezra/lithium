@@ -7,7 +7,7 @@ use crate::feature::{KeyState, Place};
 use crate::keys::{Column, Command, DialogKind, Hears, KeyContext, Layer, Shown, Stack};
 use crate::shown::PaneOf;
 use gpui::{App, Context, Keystroke, Window};
-use lithium_client::keys::Press;
+use lithium_client::keys::{PaneKeys, Press};
 
 /// The shell as it stands, for what the library asks of it. `under_dialog` asks as it stands under the dialog shown,
 /// as the palette lists the commands of what it covers.
@@ -36,6 +36,11 @@ impl Shown<PaneOf> for Seen<'_> {
 
     fn context(&self) -> KeyContext {
         self.shell.key_context(self.cx)
+    }
+
+    /// As the pane's view says it.
+    fn pane(&self, pane: PaneOf) -> Option<PaneKeys> {
+        self.shell.workspace.view(pane)?.key_state(self.cx).pane
     }
 
     fn opened_by(&self, dialog: DialogKind) -> Option<Command> {
@@ -83,6 +88,10 @@ impl Shown<PaneOf> for Hearing<'_, '_> {
 
     fn context(&self) -> KeyContext {
         self.seen().context()
+    }
+
+    fn pane(&self, pane: PaneOf) -> Option<PaneKeys> {
+        self.seen().pane(pane)
     }
 
     fn opened_by(&self, dialog: DialogKind) -> Option<Command> {

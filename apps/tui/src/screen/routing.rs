@@ -5,8 +5,8 @@ use super::Screen;
 use crate::details;
 use crate::feature;
 use crate::focus::{Layer, Stack, pane_keys};
-use crate::panes::Companion;
 use lithium_client::keys::{Column, Command, DialogKind, Hears, KeyContext, PaneKeys, Shown};
+use lithium_client::panes::Companion;
 use opentui::input::KeyEvent;
 use opentui::prelude::App;
 
