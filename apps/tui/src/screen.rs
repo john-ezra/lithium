@@ -26,7 +26,7 @@ use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, S
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
-use crate::interface::{Interface, LastProject};
+use crate::interface::Interface;
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
 use crate::links::{self, Target};
@@ -53,10 +53,11 @@ use lithium_client::data::{
 };
 use lithium_client::group::GroupKey;
 use lithium_client::history::Visited;
+use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::{
-    self, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection, Placed,
-    Reach, Reaches, Routed, ThreadPane,
+    self, Answers, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection,
+    PaneKeys, Placed, Reaches, Routed, ThreadPane,
 };
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
@@ -1072,10 +1073,13 @@ impl Screen {
 
     /// A command of the thread takes focus with it, including when chosen from search.
     fn returns_to_thread(&self, command: Command) -> bool {
-        self.stack()
-            .keyed_companion()
-            .and_then(|pane| self.companions.get(pane))
-            .is_some_and(|pane| Reaches::of(pane_keys(pane)).thread(command))
+        keys::returns_to_thread(command, self.keyed().map(|(_, keys)| keys))
+    }
+
+    /// The pane beside the thread's that has the keys, or has them again once the list goes, as the keys see it.
+    fn keyed(&self) -> Option<(Companion, PaneKeys)> {
+        let pane = self.stack().keyed_companion()?;
+        Some((pane, pane_keys(self.companions.get(pane)?)))
     }
 
     /// The pane across that edge of the one that has the keys, and past the panes' own edge the column on that side:
@@ -1232,29 +1236,20 @@ impl Screen {
 
     /// The feature that answers for `owner`'s `command`, as the keys or the page have them.
     fn instance(&self, owner: Owner, command: Command, seat: Seat) -> Option<Instance> {
-        let page = || Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)));
-        // A pane answers only for the commands whose keys reach it, which the page otherwise answers for.
-        let pane = || {
-            let pane = self.stack().keyed_companion()?;
-            let reaches = self.companions.get(pane).is_some_and(|shown| Reaches::of(pane_keys(shown)).pane(command));
-            reaches.then(|| self.companions.opened(pane).map(Instance::Pane)).flatten()
+        // What the page itself shows answers for its own commands, but a pane's commands are the pane's either way.
+        let answers = match seat {
+            Seat::Page if owner != Owner::Pane => Answers::Owner,
+            _ => Answers::of(command, self.keyed())?,
         };
-        match (owner, seat) {
-            (Owner::Shell, _) => None,
-            (Owner::Conversation, Seat::Keys) if self.stack().keyed_companion().is_some() => {
-                if self.returns_to_thread(command) { page() } else { pane() }
+        match (owner, answers) {
+            (_, Answers::Pane(pane)) => self.companions.opened(pane).map(Instance::Pane),
+            (Owner::Shell | Owner::Pane, Answers::Owner) => None,
+            (Owner::Conversation, Answers::Owner) => {
+                Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)))
             }
-            (Owner::Conversation, _) => page(),
-            (Owner::Pane, _) => pane(),
-            (Owner::List, _) => Some(Instance::List),
-            (Owner::MessageBox | Owner::Dialog(DialogKind::Chooser), Seat::Keys)
-                if matches!(self.stack().keyed_companion(), Some(Companion::Child(_)))
-                    && !keys::entry_of(command).reach.holds(Reach::BUT_TERMINAL) =>
-            {
-                pane()
-            }
-            (Owner::MessageBox, _) => Some(Instance::MessageBox),
-            (Owner::Dialog(kind), _) => Some(Instance::Dialog(kind)),
+            (Owner::List, Answers::Owner) => Some(Instance::List),
+            (Owner::MessageBox, Answers::Owner) => Some(Instance::MessageBox),
+            (Owner::Dialog(kind), Answers::Owner) => Some(Instance::Dialog(kind)),
         }
     }
 

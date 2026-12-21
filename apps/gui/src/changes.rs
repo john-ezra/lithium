@@ -26,7 +26,7 @@ use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::comments;
 use lithium_client::diff::{SIDE_BY_SIDE_LEAST, Scrolled, Tone};
 use lithium_client::keys::{PaneKeys, Reach};
-use lithium_client::link::{DROPPED, down_word};
+use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
 use lithium_client::response::Response;
 use lithium_client::response::git::GitResponse;
@@ -69,16 +69,13 @@ fn shown(cx: &App) -> Option<ThreadAt> {
     Showing::global(cx).page().thread()
 }
 
-/// Whether the daemon of the page's thread can be reached, and what is said of it where it cannot.
+/// Whether the daemon of the page's thread can be reached, and what is said of it where it cannot, as a bar says it.
 fn down(cx: &App) -> Option<String> {
     let daemons = Daemons::global(cx);
-    if let Link::Down(_) = daemons.link() {
-        return Some("disconnected".to_owned());
-    }
-    let machine = Showing::global(cx).machine();
-    let state = daemons.snapshot().machines().into_iter().find(|state| state.machine == machine)?;
-    let down = state.down.as_ref()?;
-    Some(down_word(down.outage, state.updating, machine).0.to_owned())
+    let word = daemons.down_word(Showing::global(cx).machine()).map(|(word, _)| word);
+    // With no link at all nothing can be read, whatever was last heard of the machine.
+    let word = word.or_else(|| matches!(daemons.link(), Link::Down(_)).then_some("disconnected"));
+    word.map(str::to_owned)
 }
 
 fn mutations(at: ThreadAt, cx: &App) -> Option<Mutations> {

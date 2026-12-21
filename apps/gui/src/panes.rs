@@ -3,24 +3,63 @@
 //!
 //! A pane is known by what it shows, a [`PaneOf`]: `Changes`, `Terminal(number)`, `Child(thread)` for a subagent or a
 //! side chat, `PullRequest(id)`, `File(id)`, and `Launcher(slot)` for a new pane that offers what it can show. Two
-//! panes never show the same thing, so opening what already shows gives that pane the keys instead.
+//! panes never show the same thing, so opening what already shows gives that pane the keys instead. The `id` of a file
+//! or a pull request is a handle into a table kept on the app's thread, and is neither `Send` nor `Sync`: to read a file
+//! or ask after a pull request on a background task, take its path or name first (`FileId::path`, `PullRequestId::at`)
+//! and send that.
 //!
 //! # Adding a kind of pane
 //!
 //! 1. Write its view in a module of its own, as any view that can show more than once is written ([`crate::feature`]):
 //!    a GPUI entity that implements [`View`], made by a constructor of its own that takes what it shows, as
-//!    `Conversation::new(at, window, cx)` takes its thread. A kind that shows something of the page's thread, as
+//!    `Terminal::new(number, window, cx)` would take its number. A kind that shows something of the page's thread, as
 //!    `Changes` does, reads the thread from [`Showing::global`]. Hear what moved in [`View::heard`].
-//! 2. In [`View::key_state`], set `pane` to what the keys need of it, its kind first (`Reach::CHANGES`, `Reach::FILE`,
-//!    and so on), so that the table's commands for that kind reach it; give [`View::focus`] a handle the view tracks and
-//!    focuses when clicked; and list its keys in [`View::hints`]. Commands the table gives to `Owner::Pane` come to the
-//!    pane that has the keys, through [`View::available`] and [`View::run`].
+//! 2. Answer the shell's questions as a pane's view, which [`NotYet`] below does in the fewest lines:
+//!    - [`View::key_state`] sets `pane`, which says what the keys need of it: its `kind` (`Reach::CHANGES`,
+//!      `Reach::TERMINAL`, `Reach::FILE` and so on), by which the table's commands for that kind reach it; `ending`,
+//!      while it chooses among its rows, the command that ends the choosing; `holds_keys`, while a field or a question
+//!      of its own keeps the keys that would else run the thread's commands; and `running`, for a terminal whose
+//!      program may be running, which then keeps the key that quits.
+//!    - [`View::focus`] returns one handle, made in the constructor and the same from then on, which the view's
+//!      outermost element tracks with `track_focus` and focuses on a click (`on_mouse_down`), so that it wraps every
+//!      field or widget inside the view. The shell reads it once, as the pane is made, to hear GPUI's focus move to
+//!      that handle or anything within it, which is how a click gives the pane the keys; a handle made later is never
+//!      heard. The shell focuses it to give the pane the keys.
+//!    - [`View::key`] takes the keys the view uses itself. A pane is offered keys there, never through
+//!      [`View::key_at`], which is the page's.
+//!    - [`View::hints`] names its keys for the keys line, and [`View::available`] and [`View::run`] answer for the
+//!      commands that come to it, below.
+//!    - A terminal sets `context.terminal_focus` in [`View::context`] while `keyed` is true, so that a rule with
+//!      `"when": "terminalFocus"` in `keybindings.json` holds while it has the keys.
 //! 3. Add one arm to the `match` in [`view_of`], above the stand-in, that makes it:
-//!    `PaneOf::Child(at) => pane(cx.new(|cx| Conversation::new(at, window, cx)), window, cx),`
+//!    `PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),`
 //!    or, for a kind that carries nothing, `PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),`
 //!
 //! Nothing else changes: not the shell, the traits, the layout or the keys. Until a kind has its arm it shows
 //! [`NotYet`], one muted line saying it is not in the desktop app yet.
+//!
+//! The page's conversation is not yet a pane's view: it hears the page's layers through `key_at`, says what it has up
+//! in `KeyState::page`, and has no focus of its own, as the page holds those. To show a subagent's or a side chat's
+//! conversation in a pane, it also takes its keys in `key`, sets `pane` (`Reach::CHILD` or `Reach::SIDE_CHAT`, with
+//! `ending: Some(Command::Steps)` while it chooses) where it is a pane's, and tracks a focus handle of its own.
+//!
+//! # The commands that come to a pane's view
+//!
+//! While the pane has the keys, the client library's router offers a key in this order, and the same rule decides
+//! where a command chosen from search or a hint runs:
+//!
+//! 1. A command that runs anywhere, as search, runs first, but in a terminal, whose keys are its shell's.
+//! 2. A command whose row in the table reaches the pane's kind runs, and for the pane's view where the view is the one
+//!    that does it ([`lithium_client::keys::Answers`]): the pane's own (`Owner::Pane`, as `TerminalClose`), the
+//!    conversation's (`Find` in a file, `Steps` in a subagent's), and, in a subagent's or side chat's pane, the
+//!    message box's and the choosers' (`Model` in a side chat). The view says whether it can now in
+//!    [`View::available`] and does it in [`View::run`]; one it cannot do now runs nowhere, never on the page, and the
+//!    key goes on. Of these, the workspace's (focus, zoom, close, the terminal and the new terminal) run in the shell.
+//! 3. Then [`View::key`] is offered the key.
+//! 4. A key no one has taken runs one of the thread's commands that the kind does not reach, as `alt+v` from Changes,
+//!    on the page, which first takes the keys back to the thread's pane, as the terminal interface does. A terminal, a
+//!    subagent's or side chat's pane, or one with `holds_keys` keeps these, and the key goes on to what GPUI has
+//!    focused within the view, which types it.
 //!
 //! # What the shell does for every pane
 //!
@@ -30,11 +69,14 @@
 //! - It lays the pane out where the library's arrangement places it, with a hairline between panes, and draws a bar along
 //!   its top that names it and fills while the pane has the keys, as the terminal interface marks the pane with the keys.
 //!   The view draws everything under the bar, in whatever room it is given.
-//! - It gives the pane the keys: it focuses the view's [`View::focus`] when the pane takes them, and gives the pane the
-//!   keys when GPUI's focus moves into the view, as a click does. A key reaches the view as the client library routes it
-//!   for a pane, through [`View::key`].
+//! - It gives the pane the keys, as above, and takes them from a column for any change to the panes.
 //! - The view closes its pane with [`crate::feature::Ask::Close`], and opens another with
-//!   [`crate::feature::Ask::OpenPane`]. It hears everything every view hears.
+//!   [`crate::feature::Ask::OpenPane`]. Opened while a launcher shows, the pane takes the launcher's place, the
+//!   launcher with the keys first, rather than taking room of its own, so a launcher asking to open what it offers is
+//!   replaced by it.
+//! - It hears everything every view hears: each notice, the link moving, what shows moving, each word, and
+//!   [`crate::feature::Heard::Confirmed`], with the choice made, once the user goes on with what it asked with
+//!   [`crate::feature::Ask::Confirm`].
 
 use crate::changes::Changes;
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
