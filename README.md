@@ -113,21 +113,21 @@ lithium-gui launcher install
 
 ## First launch
 
-![Startup, providers and the first project or conversation on Linux](docs/FIRST-LAUNCH.png)
+![Choose where to work, then select an installed agent or skip setup](docs/FIRST-LAUNCH.png)
 
 Run `lithium`. On macOS, set your terminal to send Option as Alt.
 
 1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
-2. To [join an existing group](#connect-your-machines), press `J` in the provider picker, or `Enter` on an unpaired controller. For local agents, press `Space` to select providers and `Enter` to enable them. Sign in through each provider’s CLI. Press `Esc` to skip provider setup.
-3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
+2. Choose **Start working on this machine** or [**Connect to another machine**](#connect-your-machines). Connecting needs no local agent.
+3. To work here, select an installed agent and press `Enter` to enable it. You can start typing right away. If you need to sign in, use the agent’s own CLI.
+
+Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 
 After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
 
-If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/TECHNICAL.md#choosing-providers).
-
 ## Your first project
 
-1. Choose **Open a project** during setup or press `Alt+L`, then `A`, and choose a folder.
+1. In a new conversation, press `Ctrl+Alt+K` to choose a folder for your project. You can also press `Alt+L`, then `A`.
 2. Pick an agent and model with `Alt+M`. Set permissions with `Alt+Y`.
 3. Ask “How do I run the tests for this project?” and press `Enter`.
 4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
