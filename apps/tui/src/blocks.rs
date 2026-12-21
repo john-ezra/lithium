@@ -61,7 +61,6 @@ pub fn starts(markdown: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 use lithium_client::conversation::words;
-pub use lithium_client::conversation::words::preview;
 
 /// A reply still being written reads as what it holds so far, as [`pictures::said`] says.
 pub fn read(markdown: &str) -> Reply<'_> {

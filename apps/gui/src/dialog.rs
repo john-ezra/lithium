@@ -135,3 +135,35 @@ pub fn buttons<V: 'static>(
     });
     div().flex().flex_wrap().gap(UNIT * 2.).children(buttons)
 }
+
+/// The most a dialog's list runs down before it scrolls.
+const LISTED: Pixels = px(480.);
+
+/// A dialog that lists lines of text to choose one from, as Edit from here lists messages: its title, what choosing does,
+/// and a line for each, the cursor's lit. Where `follow`, the cursor's line scrolls into view. A click on a line tells
+/// `clicked` which.
+pub fn listing<V: 'static>(
+    title: &'static str,
+    said: &'static str,
+    lines: &[(impl Sized, String)],
+    cursor: usize,
+    (focus, scroll, follow): (&gpui::FocusHandle, &gpui::ScrollHandle, bool),
+    clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> Div {
+    let rows = lines.iter().enumerate().map(|(at, (_, text))| {
+        let clicked = clicked.clone();
+        row(("line", at), at == cursor, crate::look::one_line(text), None, cx)
+            .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))
+    });
+    if follow {
+        scroll.scroll_to_item(cursor);
+    }
+    let list =
+        div().id("lines").max_h(LISTED).overflow_y_scroll().track_scroll(scroll).flex().flex_col().children(rows);
+    frame(title, None::<SharedString>, cx)
+        .track_focus(focus)
+        .child(note(said, cx).pl(MARGIN).pb(UNIT * 2.))
+        .child(list)
+        .child(div().h(MARGIN))
+}
