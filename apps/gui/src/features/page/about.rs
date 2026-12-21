@@ -1,9 +1,11 @@
 //! What the page says of its daemon under its bar, before what was said on it, in the client library's words: why
 //! the daemon cannot be used, as when it is not running or its Lithium speaks another protocol, or that the app is
-//! catching up with it; that a provider is to be chosen; and which threads a daemon keeps and does not list.
+//! catching up with it; that a provider is to be chosen; which threads a daemon keeps and does not list; and how many
+//! machines the check at startup found an update for.
 
 use super::super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
+use crate::features::settings::updates;
 use crate::keys::{self, Command};
 use crate::shown::Showing;
 use gpui::App;
@@ -13,6 +15,7 @@ use lithium_client::down::{self, CATCHING_UP, Down};
 use lithium_client::local::home;
 use lithium_client::machine::Machine;
 use lithium_client::palette::Tone;
+use lithium_client::settings;
 
 /// Each thing said, with how it is meant.
 pub fn about(cx: &App) -> Vec<(String, Tone)> {
@@ -60,5 +63,13 @@ pub fn about(cx: &App) -> Vec<(String, Tone)> {
         let named = snapshot.roster().paired_name(*machine);
         down::not_loaded(&list.not_loaded[machine], home.as_deref(), named.as_deref())
     });
-    link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).collect()
+    let found = match updates::found(cx) {
+        0 => None,
+        count => {
+            let key = key(Command::Updates).unwrap_or_else(|| "Settings > Updates".to_owned());
+            let [said, _] = settings::found(count, &key);
+            Some((said, Tone::Accent))
+        }
+    };
+    link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).chain(found).collect()
 }

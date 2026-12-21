@@ -10,7 +10,7 @@ mod page;
 mod palette;
 mod private;
 mod request;
-mod settings;
+pub mod settings;
 mod threads;
 mod usage;
 mod welcome;

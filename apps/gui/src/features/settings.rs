@@ -6,7 +6,7 @@
 
 mod accounts;
 mod asked;
-mod updates;
+pub mod updates;
 
 use crate::daemons::Daemons;
 use crate::dialog;
@@ -78,7 +78,6 @@ pub struct Settings {
     refreshed: HashMap<Machine, Result<(), String>>,
     /// The launch options, where they show in place of the providers' page.
     accounts: Option<accounts::Accounts>,
-    updates: updates::Updates,
     scroll: ScrollHandle,
     _typed: Subscription,
 }
@@ -100,6 +99,16 @@ impl Fit for DesktopFit {
 }
 
 impl Settings {
+    /// Does what touches updates, and says so where what the check at startup found moved, for the page's notice.
+    fn updates<R>(&mut self, cx: &mut Context<Self>, does: impl FnOnce(&mut App) -> R) -> R {
+        let before = updates::found(cx);
+        let done = does(cx);
+        if updates::found(cx) != before {
+            cx.emit(Ask::Say(Word::Updates));
+        }
+        done
+    }
+
     /// The rows shown now: what the search finds, or the page's.
     fn lines(&self, cx: &App) -> Vec<Line> {
         match self.page {
@@ -161,7 +170,7 @@ impl Settings {
                 };
                 settings::providers(&page, &DesktopFit)
             }
-            Section::Updates => self.updates.lines(cx),
+            Section::Updates => updates::lines(cx),
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => not_yet("Projects, with each project's defaults, setup and environment,"),
             // Put up in Settings' place as the page opens.
@@ -282,7 +291,7 @@ impl Settings {
             Mark::Section(section) => {
                 self.enter(section, window, cx);
                 if section == Section::Updates {
-                    self.updates.entered(cx);
+                    self.updates(cx, updates::entered);
                 }
             }
             found @ Mark::Setting(section, _) => {
@@ -326,7 +335,7 @@ impl Settings {
                 }
             }
             Act::Updates(act) => {
-                if let Some(said) = self.updates.act(act, cx) {
+                if let Some(said) = self.updates(cx, |cx| updates::act(act, cx)) {
                     self.said = Some(said);
                 }
             }
@@ -407,7 +416,7 @@ impl View for Settings {
                 self.enter(*section, window, cx);
             }
             if *section == Section::Updates {
-                self.updates.look(cx);
+                self.updates(cx, updates::opened);
             }
         }
         self.scroll.scroll_to_item(0);
@@ -541,14 +550,15 @@ impl View for Settings {
                 {
                     self.said = Some(said);
                 } else {
-                    self.updates.answered(*ticket, outcome, cx);
+                    self.updates(cx, |cx| updates::answered(*ticket, outcome, cx));
                 }
                 cx.notify();
             }
             Heard::Notice(Notice::Changed(Part::Group | Part::Offers | Part::Machines | Part::Models | Part::List))
             | Heard::Link
             | Heard::Word(Word::Preferences) => {
-                self.updates.followed(self.page == Some(Section::Updates), cx);
+                let showing = self.page == Some(Section::Updates);
+                self.updates(cx, |cx| updates::followed(showing, cx));
                 cx.notify();
             }
             Heard::Confirmed(_) => {
@@ -569,6 +579,7 @@ impl Feature for Settings {
     const PLACE: Place = Place::Dialog;
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        updates::start(cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_ASKS));
         let typed = cx.subscribe(&search, |settings: &mut Self, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -589,7 +600,6 @@ impl Feature for Settings {
             asked: Asked::default(),
             refreshed: HashMap::new(),
             accounts: None,
-            updates: updates::Updates::default(),
             scroll: ScrollHandle::new(),
             _typed: typed,
         }

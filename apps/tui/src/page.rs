@@ -1029,12 +1029,8 @@ impl Page {
         self.updates.visible(show_updates);
         if show_updates {
             let key = facts.key(Command::Updates).unwrap_or_else(|| "Settings > Updates".into());
-            let notice = match facts.updates {
-                1 => format!("Update available for 1 machine · {key}"),
-                n => format!("Updates available for {n} machines · {key}"),
-            };
-            let notice =
-                if columns(app, &notice) <= room { notice } else { format!("Updates ({}) · {key}", facts.updates) };
+            let [notice, short] = lithium_client::settings::found(facts.updates, &key);
+            let notice = if columns(app, &notice) <= room { notice } else { short };
             self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
         }
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);

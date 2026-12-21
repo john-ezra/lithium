@@ -3,7 +3,7 @@
 
 use crate::conversation::Conversation;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
+use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
 use crate::look::{self, LANE, Look, MARGIN, UNIT};
@@ -98,6 +98,7 @@ impl View for Page {
         self.home.0.update(cx, |home, cx| home.heard(heard, window, cx));
         if let Heard::Link
         | Heard::Shown
+        | Heard::Word(Word::Updates)
         | Heard::Notice(Notice::Changed(Part::Machines | Part::List | Part::Offers | Part::NewThread)) = heard
         {
             cx.notify();

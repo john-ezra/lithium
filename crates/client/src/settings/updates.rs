@@ -175,6 +175,19 @@ fn reached(member: &Member, apart: &[String]) -> Result<Availability, &'static s
     availability(member).map(|said| if apart.contains(&member.name) { Availability::Online } else { said })
 }
 
+/// How long an interface waits after it opens before it checks the group at startup, so that its links settle first.
+pub const STARTUP_CHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What the page says once the check at startup has found updates for `count` machines, with the key that opens
+/// Updates: in full, and short where there is no room for that.
+pub fn found(count: usize, key: &str) -> [String; 2] {
+    let full = match count {
+        1 => format!("Update available for 1 machine · {key}"),
+        n => format!("Updates available for {n} machines · {key}"),
+    };
+    [full, format!("Updates ({count}) · {key}")]
+}
+
 impl<T> Default for Updates<T> {
     fn default() -> Self {
         Self {
@@ -205,6 +218,7 @@ impl<T: Copy + Eq> Updates<T> {
         self.check_group(cx);
     }
 
+    /// How many machines the check at startup found an update for, until the user looks at Updates.
     pub fn unseen(&self) -> usize {
         if self.startup == Startup::Checking { self.rows.iter().filter(|row| row.ready()).count() } else { 0 }
     }

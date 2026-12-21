@@ -15,7 +15,7 @@ mod updates;
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
-pub use updates::{Manage, Releases, Updates, availability};
+pub use updates::{Manage, Releases, STARTUP_CHECK_AFTER, Updates, availability, found};
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
 use crate::machine::Machine;

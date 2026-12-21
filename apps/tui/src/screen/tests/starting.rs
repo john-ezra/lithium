@@ -10,7 +10,7 @@ fn startup_checks_require_opt_in_even_on_existing_installations() {
     let checks = || {
         next_interface(Interface::in_state(&state.0));
         let (app, _) = screen();
-        app.advance(STARTUP_CHECK_AFTER);
+        app.advance(lithium_client::settings::STARTUP_CHECK_AFTER);
         let asked = |action| MachinesRequest::Release { machine: None, action };
         if let Some((request, _)) = machine_requests().into_iter().find(|(_, q)| *q == asked(ReleaseAction::Status)) {
             let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Dev, update: None };
