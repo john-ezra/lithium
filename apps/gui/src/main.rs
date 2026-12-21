@@ -4,11 +4,13 @@
 
 mod choices;
 mod daemons;
+mod dialog;
 mod feature;
 mod features;
 mod fonts;
 mod frame;
 mod keys;
+mod listing;
 mod look;
 mod shell;
 mod shown;

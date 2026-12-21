@@ -179,7 +179,7 @@ impl Notifications {
         let mut told = Vec::new();
         let mut watched = HashMap::new();
         for (&id, thread) in &list.threads {
-            if !crate::list::listed_thread(family, id, thread) {
+            if !family.lists(id, thread) {
                 continue;
             }
             let now = WatchedThread {
