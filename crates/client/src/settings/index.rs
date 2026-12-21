@@ -2,16 +2,16 @@
 //! page here is rows of text, so the search reads the pages: a setting is found by what its page says of it, and can
 //! neither be missing from the search nor found where its page does not show it.
 
-use super::{Act, Line, Mark, Section};
-use lithium_client::data::score_search_terms;
+use super::{Line, Mark, Section};
+use crate::data::score_search_terms;
 
-pub(super) const NONE_FOUND: &str = "No matching settings.";
+pub const NONE_FOUND: &str = "No matching settings.";
 
 /// A row the search can list.
-pub(super) struct Entry {
-    mark: Mark,
+pub(super) struct Entry<A> {
+    mark: Mark<A>,
     /// The row a setting's page opens at.
-    opens: Option<Act>,
+    opens: Option<A>,
     name: String,
     /// Where the setting is, or what the section holds.
     said: String,
@@ -19,7 +19,7 @@ pub(super) struct Entry {
     words: Vec<String>,
 }
 
-pub(super) fn section(section: Section) -> Entry {
+pub(super) fn section<A>(section: Section) -> Entry<A> {
     let words = [section.holds()].into_iter().chain(section.words().iter().copied());
     Entry {
         mark: Mark::Section(section),
@@ -31,19 +31,19 @@ pub(super) fn section(section: Section) -> Entry {
 }
 
 /// The settings of a section's page, each marked by the first of its rows, which stays as its value changes.
-pub(super) fn settings(section: Section, page: &[Line]) -> Vec<Entry> {
-    let under_one_heading = |_: &Line, next: &Line| !matches!(next, Line::Heading(_) | Line::Setting(_));
+pub(super) fn settings<A: Copy>(section: Section, page: &[Line<A>]) -> Vec<Entry<A>> {
+    let under_one_heading = |_: &Line<A>, next: &Line<A>| !matches!(next, Line::Heading(_) | Line::Setting(_));
     page.chunk_by(under_one_heading).flat_map(|block| of_block(section, block)).collect()
 }
 
-fn of_block(section: Section, block: &[Line]) -> Vec<Entry> {
+fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
     let rows = || {
         block.iter().filter_map(|line| match line {
             Line::Choice { mark: Mark::Act(act), name, said, chosen } => Some((*act, name, said, *chosen)),
             _ => None,
         })
     };
-    let entry = |first: Act, opens: Act, name: &str, said: String, words: Vec<String>| Entry {
+    let entry = |first: A, opens: A, name: &str, said: String, words: Vec<String>| Entry {
         mark: Mark::Setting(section, first),
         opens: Some(opens),
         name: name.to_owned(),
@@ -84,14 +84,13 @@ fn of_block(section: Section, block: &[Line]) -> Vec<Entry> {
 }
 
 /// The row `page` opens at for a setting found on it.
-pub(super) fn opens_at(found: Mark, page: &[Line]) -> Option<Act> {
+pub(super) fn opens_at<A: Copy + Eq>(found: Mark<A>, page: &[Line<A>]) -> Option<A> {
     let Mark::Setting(section, _) = found else { return None };
     settings(section, page).into_iter().find(|entry| entry.mark == found)?.opens
 }
 
-/// The rows of what `query` finds, best first. `query` is folded as [`lithium_client::data::fold_search_query`] folds
-/// it.
-pub(super) fn found(query: &str, entries: &[Entry]) -> Vec<Line> {
+/// The rows of what `query` finds, best first. `query` is folded as [`crate::data::fold_search_query`] folds it.
+pub(super) fn found<A: Copy + Eq>(query: &str, entries: &[Entry<A>]) -> Vec<Line<A>> {
     let matching = |typos: bool| {
         let scored = entries.iter().filter_map(|entry| {
             let terms: Vec<&str> =
@@ -116,7 +115,7 @@ pub(super) fn found(query: &str, entries: &[Entry]) -> Vec<Line> {
         !matches!(entry.mark, Mark::Section(section) if score.ranges.is_empty() && exact.contains(&section))
     });
     matched.sort_by(|(_, one), (_, other)| other.quality.total_cmp(&one.quality));
-    let row = |(entry, _): (&Entry, _)| Line::Choice {
+    let row = |(entry, _): (&Entry<A>, _)| Line::Choice {
         mark: entry.mark,
         name: entry.name.clone(),
         said: entry.said.clone(),

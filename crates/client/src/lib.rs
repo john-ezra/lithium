@@ -42,6 +42,7 @@ pub mod response;
 pub mod revision;
 pub mod schedules;
 pub mod search;
+pub mod settings;
 pub mod skills;
 pub mod slash;
 pub mod standing;

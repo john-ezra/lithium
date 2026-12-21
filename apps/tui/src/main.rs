@@ -85,7 +85,6 @@ mod worktree;
 mod writer;
 
 use interface::Interface;
-use lithium_client::conversation::StoredVisibility;
 use lithium_client::data::{MachineKind, Project, ThreadId};
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links};
@@ -93,6 +92,7 @@ use lithium_client::local::{
     Home, canonical, home, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
 };
 use lithium_client::machine::{Machine, Machines};
+use lithium_client::settings::StoredToolCalls;
 use notify::Notifications;
 use opentui::prelude::*;
 use reopen::{Left, Replace, Wanted};
@@ -491,7 +491,7 @@ fn show(
         None => Notifications::kept_nowhere(terminal),
     };
     let keys = state.as_deref().map_or_else(lithium_client::keys::Keys::defaults, lithium_client::keys::Keys::in_state);
-    let visibility = state.as_deref().map_or_else(StoredVisibility::kept_nowhere, StoredVisibility::in_state);
+    let visibility = state.as_deref().map_or_else(StoredToolCalls::kept_nowhere, StoredToolCalls::in_state);
     let look = match &state {
         Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
         None => theme::Look::kept_nowhere(),

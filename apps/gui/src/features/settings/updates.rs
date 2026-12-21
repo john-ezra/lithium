@@ -1,0 +1,139 @@
+//! The updates page, whose rules are the client library's ([`lithium_client::settings::Updates`]): each machine's
+//! version and release channel, switched here, and a check for a newer release. The desktop app installs nothing yet,
+//! so the page offers no install and says what `lithium update` does instead.
+
+use super::{DesktopFit, Line};
+use crate::daemons::Daemons;
+use crate::preferences;
+use gpui::App;
+use lithium_client::client::{Client, Outcome, Snapshot, Ticket};
+use lithium_client::data::{Member, ReleaseAction};
+use lithium_client::link::Outage;
+use lithium_client::revision::Revision;
+use lithium_client::settings::{Manage, Releases};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    Manage(Manage),
+    StartupChecks,
+}
+
+impl From<Manage> for super::Act {
+    fn from(manage: Manage) -> Self {
+        super::Act::Updates(Act::Manage(manage))
+    }
+}
+
+impl Act {
+    pub fn does(self) -> &'static str {
+        match self {
+            Act::Manage(_) => "choose",
+            Act::StartupChecks => "toggle",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Updates {
+    model: lithium_client::settings::Updates<Ticket>,
+}
+
+/// What the page asks, through the client, and what it reads of the snapshot.
+struct Releasing<'a> {
+    client: &'a Client,
+    snapshot: &'a Snapshot,
+}
+
+impl Releases for Releasing<'_> {
+    type Ticket = Ticket;
+
+    fn manage_release(&mut self, machine: Option<String>, action: ReleaseAction) -> Ticket {
+        self.client.manage_release(machine, action)
+    }
+
+    fn list_machines(&mut self) -> Ticket {
+        self.client.list_machines()
+    }
+
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.client.stop_hearing(ticket);
+    }
+
+    /// Never asked, as the page offers no install.
+    fn reopen(&mut self) {}
+
+    fn group_told(&mut self) -> Revision {
+        self.snapshot.group_told().0
+    }
+
+    fn members(&mut self) -> Option<Vec<Member>> {
+        self.snapshot.machines_listed().map(|group| group.members)
+    }
+
+    fn apart(&mut self) -> Vec<String> {
+        let machines = self.snapshot.machines().into_iter();
+        let apart = machines
+            .filter(|state| matches!(state.down.as_ref().map(|down| down.outage), Some(Outage::Older | Outage::Newer)));
+        apart.map(|state| state.name).collect()
+    }
+}
+
+impl Updates {
+    /// Runs `ask` with what the page asks through, once the client has started.
+    fn with(&mut self, cx: &App, ask: impl FnOnce(&mut lithium_client::settings::Updates<Ticket>, &mut Releasing)) {
+        let daemons = Daemons::global(cx);
+        if let Some(client) = daemons.client() {
+            let snapshot = daemons.snapshot();
+            ask(&mut self.model, &mut Releasing { client, snapshot });
+        }
+    }
+
+    pub fn lines(&self, cx: &App) -> Vec<Line> {
+        let startup = (super::Act::Updates(Act::StartupChecks), preferences::checks_updates_on_startup(cx));
+        let mut lines = self.model.lines(&DesktopFit, false, false, startup);
+        lines.push(Line::Said(
+            "The desktop app does not install updates yet. lithium update upgrades this machine from its channel, \
+             and asks before restarting the daemon."
+                .to_owned(),
+        ));
+        lines
+    }
+
+    /// The page opens: the versions are read, where nothing is under way.
+    pub fn entered(&mut self, cx: &App) {
+        if self.model.refresh_on_entry() {
+            self.with(cx, |model, releasing| model.run(Manage::Refresh, releasing));
+        }
+    }
+
+    /// Opened by its own key: every machine is checked for a newer release.
+    pub fn look(&mut self, cx: &App) {
+        self.with(cx, |model, releasing| model.look(releasing));
+    }
+
+    pub fn act(&mut self, act: Act, cx: &mut App) -> Option<String> {
+        match act {
+            Act::Manage(manage) => {
+                self.with(cx, |model, releasing| model.run(manage, releasing));
+                None
+            }
+            Act::StartupChecks => (!preferences::toggle_startup_checks(cx))
+                .then(|| "Could not save startup checks. The setting is unchanged.".to_owned()),
+        }
+    }
+
+    /// What came of something the page asked, which shows on its rows.
+    pub fn answered(&mut self, ticket: Ticket, outcome: &Outcome, cx: &App) {
+        let response = match outcome {
+            Outcome::Response(response) => Some(response),
+            Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => None,
+            Outcome::Taken | Outcome::Sent(_) | Outcome::Draft(_) => return,
+        };
+        self.with(cx, |model, releasing| _ = model.heard(ticket, response, releasing));
+    }
+
+    /// The group moved, which the rows follow while the page shows.
+    pub fn followed(&mut self, showing: bool, cx: &App) {
+        self.with(cx, |model, releasing| model.follow_group(releasing, showing));
+    }
+}
