@@ -1,12 +1,12 @@
-use super::{Action, AgentSettings, Answer, Context, Line, Response, Target, Ticket, choice};
-use crate::accounts::provider_name;
-use crate::fit::{cut_end, one_line, pre_wrapped, shown_reason};
-use lithium_client::data::{
+use super::machines::Target;
+use super::{Action, AgentSettings, Configures, Fit, Line, choice, shown_reason};
+use crate::data::{
     Configuration, Import, ImportChange, ImportChoice, ImportLibrary, ImportPlan, PeerUpdates, PersonalSkill,
     PersonalSkills,
 };
-use lithium_client::response::machines::MachinesResponse;
-use opentui::prelude::App;
+use crate::models::provider_name;
+use crate::response::Response;
+use crate::response::machines::MachinesResponse;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,12 +25,12 @@ pub enum Page {
     Apply,
 }
 
-pub(super) fn start() -> Line {
+pub(super) fn start<A: From<Action>>() -> Line<A> {
     choice(Action::Preview(Page::Open), "Import personal skills", "Compare versions and review changes", false)
 }
 
-pub struct Preview {
-    pending: Option<Ticket>,
+pub(super) struct Preview<T> {
+    pending: Option<T>,
     result: Option<Result<Box<PersonalSkills>, String>>,
     detail: Option<Page>,
     draft: Option<Draft>,
@@ -41,8 +41,8 @@ struct Draft {
     choice: ImportChoice,
 }
 
-impl AgentSettings {
-    pub fn preview_back(&mut self) -> Option<Action> {
+impl<T: Copy + Eq> AgentSettings<T> {
+    pub(super) fn preview_back(&mut self) -> Option<Action> {
         let preview = self.preview.as_mut()?;
         if let Some(page) = preview.detail.take() {
             return Some(Action::Preview(page));
@@ -58,11 +58,11 @@ impl AgentSettings {
         Some(Action::Preview(Page::Open))
     }
 
-    pub fn reading_preview(&self) -> bool {
+    pub(super) fn reading_preview(&self) -> bool {
         self.preview.as_ref().is_some_and(|preview| preview.detail.is_some())
     }
 
-    pub(super) fn show(&mut self, page: Page, cx: &mut dyn Context) -> Option<Import> {
+    pub(super) fn show(&mut self, page: Page, cx: &mut dyn Configures<Ticket = T>) -> Option<Import> {
         if matches!(page, Page::Open | Page::Refresh) {
             if self.preview.as_ref().is_some_and(|preview| preview.pending.is_some()) {
                 return None;
@@ -70,8 +70,7 @@ impl AgentSettings {
             if let Some(status) = &mut self.status {
                 status.import_preview = None;
             }
-            let ticket = cx.daemons().personal_skills(self.target.remote().map(str::to_owned));
-            cx.hear(ticket);
+            let ticket = cx.personal_skills(self.target.remote().map(str::to_owned));
             self.preview = Some(Preview { pending: Some(ticket), result: None, detail: None, draft: None });
             return None;
         }
@@ -124,7 +123,7 @@ impl AgentSettings {
     }
 }
 
-impl Preview {
+impl<T: Copy + Eq> Preview<T> {
     pub(super) fn choose_library(&mut self, input: super::FolderInput) {
         if let Some(draft) = &mut self.draft {
             draft.choice.library =
@@ -132,34 +131,31 @@ impl Preview {
         }
     }
 
-    pub(super) fn heard(&mut self, ticket: Ticket, answer: &Answer) -> bool {
+    pub(super) fn heard(&mut self, ticket: T, answer: Option<&Response>) -> bool {
         if self.pending != Some(ticket) {
             return false;
         }
         self.pending = None;
         self.result = Some(match answer {
-            Answer::Response(Response::Machines(MachinesResponse::PersonalSkills(skills))) => Ok(skills.clone()),
-            Answer::Response(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
-                Err(why.clone())
-            }
+            Some(Response::Machines(MachinesResponse::PersonalSkills(skills))) => Ok(skills.clone()),
+            Some(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => Err(why.clone()),
             _ => Err("Connection lost. Refresh to try again.".into()),
         });
         true
     }
 
-    pub(super) fn lines(
+    pub(super) fn lines<A: From<Action>>(
         &self,
-        app: &App,
+        fit: &dyn Fit,
         status: Option<&Configuration>,
-        lines: &mut Vec<Line>,
-        width: usize,
-        target: &Target,
+        lines: &mut Vec<Line<A>>,
+        target: &Target<T>,
     ) {
-        let say = |lines: &mut Vec<Line>, text: &str| {
-            lines.extend(pre_wrapped(app, text, width).into_iter().map(Line::Said));
+        let say = |lines: &mut Vec<Line<A>>, text: &str| {
+            lines.extend(fit.pre_wrapped(text).into_iter().map(Line::Said));
         };
         let row = |page, name: &str, detail: &str| {
-            let name = cut_end(app, name, (width / 3).max(12));
+            let name = fit.cut_name(name);
             choice(Action::Preview(page), &name, detail, false)
         };
         if self.detail.is_none() && self.draft.is_none() {
@@ -182,12 +178,12 @@ impl Preview {
                             say(lines, file);
                         }
                     } else {
-                        review(app, lines, plan, status.peers.as_deref(), width, target);
+                        review(fit, lines, plan, status.peers.as_deref(), target);
                     }
                 } else if self.detail == Some(Page::Compare) {
-                    details(app, lines, skill, width);
+                    details(fit, lines, skill);
                 } else {
-                    draft.lines(app, status, lines, skill, width);
+                    draft.lines(fit, status, lines, skill);
                 }
                 return;
             }
@@ -229,10 +225,10 @@ impl Preview {
                     .collect();
                 let providers = providers.into_iter().collect::<Vec<_>>().join(", ");
                 let detail = format!("{} · {providers}", summary(skill));
-                lines.push(row(Page::Skill(i), &one_line(app, &skill.name), &detail));
+                lines.push(row(Page::Skill(i), &fit.one_line(&skill.name), &detail));
             }
         } else if let Err(reason) = result {
-            say(lines, &shown_reason(app, reason));
+            say(lines, &shown_reason(fit, reason));
             lines.push(row(Page::Refresh, "Refresh", "Try again"));
         }
     }
@@ -255,9 +251,9 @@ fn summary(skill: &PersonalSkill) -> String {
     }
 }
 
-fn details(app: &App, lines: &mut Vec<Line>, skill: &PersonalSkill, width: usize) {
-    let say = |lines: &mut Vec<Line>, text: &str| {
-        lines.extend(pre_wrapped(app, text, width).into_iter().map(Line::Said));
+fn details<A>(fit: &dyn Fit, lines: &mut Vec<Line<A>>, skill: &PersonalSkill) {
+    let say = |lines: &mut Vec<Line<A>>, text: &str| {
+        lines.extend(fit.pre_wrapped(text).into_iter().map(Line::Said));
     };
     lines.push(Line::Heading("Compare personal copies".into()));
     say(lines, &format!("{} · {}", skill.name, summary(skill)));
@@ -293,18 +289,17 @@ fn details(app: &App, lines: &mut Vec<Line>, skill: &PersonalSkill, width: usize
 }
 
 impl Draft {
-    fn lines(
+    fn lines<A: From<Action>>(
         &self,
-        app: &App,
+        fit: &dyn Fit,
         status: Option<&Configuration>,
-        lines: &mut Vec<Line>,
+        lines: &mut Vec<Line<A>>,
         skill: &PersonalSkill,
-        width: usize,
     ) {
-        let say = |lines: &mut Vec<Line>, text: &str| {
-            lines.extend(pre_wrapped(app, text, width).into_iter().map(Line::Said));
+        let say = |lines: &mut Vec<Line<A>>, text: &str| {
+            lines.extend(fit.pre_wrapped(text).into_iter().map(Line::Said));
         };
-        lines.push(Line::Heading(format!("Import skill · {}", one_line(app, &skill.name))));
+        lines.push(Line::Heading(format!("Import skill · {}", fit.one_line(&skill.name))));
         lines.push(choice(Action::Preview(Page::Compare), "Compare copies", &summary(skill), false));
         for (i, version) in skill.versions.iter().enumerate() {
             let group = i + 1;
@@ -352,7 +347,7 @@ impl Draft {
         lines.push(Line::Heading("Library".into()));
         let library = status.and_then(|s| s.source.as_ref());
         if let Some(library) = library {
-            say(lines, &one_line(app, &library.path));
+            say(lines, &fit.one_line(&library.path));
             if library.unavailable {
                 say(lines, "Reconnect the library first.");
                 return;
@@ -371,7 +366,7 @@ impl Draft {
                 matches!(self.choice.library, Some(ImportLibrary::Use(_))),
             ));
             let Some(ImportLibrary::CreateAt(path) | ImportLibrary::Use(path)) = &self.choice.library else { return };
-            say(lines, &one_line(app, path));
+            say(lines, &fit.one_line(path));
         }
         if self.choice.source.is_empty() {
             say(lines, "Choose a complete version first.");
@@ -381,18 +376,17 @@ impl Draft {
     }
 }
 
-fn review(
-    app: &App,
-    lines: &mut Vec<Line>,
+fn review<A: From<Action>, T>(
+    fit: &dyn Fit,
+    lines: &mut Vec<Line<A>>,
     plan: &ImportPlan,
     peers: Option<&PeerUpdates>,
-    width: usize,
-    target: &Target,
+    target: &Target<T>,
 ) {
-    let say = |lines: &mut Vec<Line>, text: &str| {
-        lines.extend(pre_wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
+    let say = |lines: &mut Vec<Line<A>>, text: &str| {
+        lines.extend(fit.pre_wrapped(&fit.one_line(text)).into_iter().map(Line::Said));
     };
-    lines.push(Line::Heading(format!("Review import · {}", one_line(app, &plan.choice.name))));
+    lines.push(Line::Heading(format!("Review import · {}", fit.one_line(&plan.choice.name))));
     say(lines, &format!("From {}", plan.choice.source));
     if let Some(library) = &plan.choice.library {
         say(
