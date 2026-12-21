@@ -243,6 +243,38 @@ impl Palette {
     }
 }
 
+/// A color named by its job, where the library says which a figure or a word is drawn in and each app turns it into its
+/// own: a limit near its end in the warning color, a provider's bars in its own, a thread done in the success color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tone {
+    Foreground,
+    Muted,
+    Accent,
+    Border,
+    Track,
+    Success,
+    Warning,
+    Error,
+    /// This many hundredths of the way from the surface to the text, as the parts of one whole are told apart.
+    Shade(u8),
+}
+
+impl Palette {
+    pub fn tone(&self, tone: Tone) -> Rgb {
+        match tone {
+            Tone::Foreground => self.foreground,
+            Tone::Muted => self.muted,
+            Tone::Accent => self.accent,
+            Tone::Border => self.border,
+            Tone::Track => self.track,
+            Tone::Success => self.success,
+            Tone::Warning => self.warning,
+            Tone::Error => self.error,
+            Tone::Shade(hundredths) => self.surface.mixed(self.foreground, f32::from(hundredths) / 100.0),
+        }
+    }
+}
+
 /// One of the [`Hues`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hue {
@@ -305,3 +337,15 @@ pub const CODE: &[(&[&str], CodeStyle)] = &[
     (&["markup.strikethrough"], CodeStyle { strikethrough: true, ..PLAIN }),
     (&["markup.link.url", "text.uri"], CodeStyle { underline: true, ..hued(Hue::Cyan) }),
 ];
+
+/// How code a highlight query names `name` is set, from its longest dotted prefix in [`CODE`]: `keyword.function` as
+/// `keyword`. `None` where no prefix is named, as `variable`, which takes the text's own color.
+pub fn code_style(name: &str) -> Option<CodeStyle> {
+    let mut prefix = name;
+    loop {
+        if let Some((_, style)) = CODE.iter().find(|(names, _)| names.contains(&prefix)) {
+            return Some(*style);
+        }
+        prefix = &prefix[..prefix.rfind('.')?];
+    }
+}

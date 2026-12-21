@@ -12,7 +12,7 @@ use gpui::{
 };
 use lithium_client::listing::{self, NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
-use lithium_client::standing::{self, SPIN_EVERY, ThreadStanding, pull_requests_word, running_badge};
+use lithium_client::standing::{SPIN_EVERY, ThreadStanding, pull_requests_word, running_badge};
 use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::DraftOf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -179,12 +179,17 @@ impl Threads {
                 // Reading a reply reveals whatever still runs. The dot itself never joins the spinner.
                 let stands = match narrow && thread.unseen {
                     true => ThreadStanding::Done,
-                    false => ThreadStanding::of_row(read.list(), activity, at, thread, self.deleting.contains(&at)),
+                    false => ThreadStanding::listed(
+                        thread,
+                        &activity,
+                        read.list().activity_current(at.machine),
+                        self.deleting.contains(&at),
+                    ),
                 };
-                let (word, hue) = stands.word();
+                let (word, tone) = (stands.word(), stands.tone());
                 let shown = if narrow { stands.mark(self.turn) } else { word };
                 let running = running_badge(activity.tasks, activity.commands, narrow);
-                let kept = standing::kept(&thread.place, now);
+                let kept = listing::kept(&thread.place, now);
                 let pulls = thread.pull_request.map(pull_requests_word);
                 let branch = one_line(&branch_named(thread.head.as_ref(), thread.worktree));
                 let named = one_line(&thread.title);
@@ -196,12 +201,12 @@ impl Threads {
                     .flex()
                     .w_full()
                     .overflow_hidden()
-                    .child(state(shown, look::hue(hue, cx)))
+                    .child(state(shown, look::tone(tone, cx)))
                     .child(named.when(is_open, |named| named.font_weight(FontWeight::SEMIBOLD)))
                     .when_some(*project, |line, project| line.child(muted(one_line(project))))
                     .when(!running.is_empty(), |line| line.child(muted(running)))
                     .when(!kept.is_empty(), |line| line.child(muted(kept)))
-                    .when_some(pulls, |line, (word, hue)| line.child(muted(word).text_color(look::hue(hue, cx))))
+                    .when_some(pulls, |line, (word, tone)| line.child(muted(word).text_color(look::tone(tone, cx))))
                     .when(!narrow && !branch.is_empty(), |line| line.child(muted(branch)))
                     .when(!narrow, |line| line.child(muted(one_line(&thread.agent))));
                 (line.into_any_element(), narrow && stands.turns())

@@ -1,23 +1,13 @@
-//! How a thread stands, as every app shows it beside its title: the word and the mark for its state, the badge for
-//! what it runs, and what keeps it where it is. Each says its color as a [`Hue`], which an app takes from its theme.
+//! How a thread stands, apart from what any app draws for it: which of a few standings it is in, by its state, its
+//! terminal and the commands its agent left running, as its page tells it or as a list of threads does, and the mark,
+//! the word and the color each standing shows, the mark turning for work under way, and the word for its pull requests.
 
+use crate::data::{PullRequestBadge, PullRequestStanding, Thread, ThreadState, ThreadSummary};
 use crate::family::{Activity, ActivityKind};
-use crate::machine::ThreadAt;
-use crate::thread_list::ThreadList;
-use lithium_protocol::{PullRequestBadge, PullRequestStanding, Thread, ThreadPlace, ThreadState, ThreadSummary};
+use crate::palette::Tone;
 use std::time::Duration;
 
-/// Which of the theme's colors a word is shown in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hue {
-    Foreground,
-    Muted,
-    Accent,
-    Success,
-    Warning,
-    Error,
-}
-
+/// How a thread stands, by its own state, its terminal and the commands left running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadStanding {
     Deleting,
@@ -32,18 +22,6 @@ pub enum ThreadStanding {
 }
 
 impl ThreadStanding {
-    pub fn word(self) -> (&'static str, Hue) {
-        match self {
-            ThreadStanding::Deleting => ("deleting", Hue::Muted),
-            ThreadStanding::Unconfirmed => ("unknown", Hue::Warning),
-            ThreadStanding::TerminalBlocked => ("terminal", Hue::Warning),
-            ThreadStanding::TerminalOpen => ("open", Hue::Muted),
-            ThreadStanding::Done => ("done", Hue::Success),
-            ThreadStanding::Running => ("running", Hue::Muted),
-            ThreadStanding::In(state) => state_word(state),
-        }
-    }
-
     /// `turn` counts the spinner's steps, so that every turning mark drawn turns in step with the rest.
     pub fn mark(self, turn: usize) -> &'static str {
         match self {
@@ -59,6 +37,38 @@ impl ThreadStanding {
                 WAITING[turn / WAITING_HOLDS % WAITING.len()]
             }
             ThreadStanding::In(ThreadState::Idle) => "",
+        }
+    }
+
+    /// The word a list of threads or a page says it in.
+    pub fn word(self) -> &'static str {
+        match self {
+            ThreadStanding::Deleting => "deleting",
+            ThreadStanding::Unconfirmed => "unknown",
+            ThreadStanding::TerminalBlocked => "terminal",
+            ThreadStanding::TerminalOpen => "open",
+            ThreadStanding::Done => "done",
+            ThreadStanding::Running => "running",
+            ThreadStanding::In(ThreadState::Idle) => "idle",
+            ThreadStanding::In(ThreadState::Working) => "working",
+            ThreadStanding::In(ThreadState::Asking) => "asking",
+            ThreadStanding::In(ThreadState::Failed) => "failed",
+            ThreadStanding::In(ThreadState::Waiting) => "waiting",
+        }
+    }
+
+    /// The color its word and mark are drawn in.
+    pub fn tone(self) -> Tone {
+        match self {
+            ThreadStanding::Unconfirmed | ThreadStanding::TerminalBlocked => Tone::Warning,
+            ThreadStanding::In(ThreadState::Asking) => Tone::Warning,
+            ThreadStanding::Done => Tone::Success,
+            ThreadStanding::In(ThreadState::Failed) => Tone::Error,
+            ThreadStanding::In(ThreadState::Working) => Tone::Foreground,
+            ThreadStanding::Deleting
+            | ThreadStanding::TerminalOpen
+            | ThreadStanding::Running
+            | ThreadStanding::In(ThreadState::Idle | ThreadState::Waiting) => Tone::Muted,
         }
     }
 
@@ -82,56 +92,31 @@ impl ThreadStanding {
         }
     }
 
-    /// How a thread's row in the projects list stands, with what its children do, as `activity` gathers it.
-    /// `deleting` says whether the app asked to delete it and the daemon has yet to answer.
-    pub fn of_row(list: &ThreadList, activity: Activity, at: ThreadAt, thread: &ThreadSummary, deleting: bool) -> Self {
-        let current = list.activity_current(at.machine);
+    /// How a thread stands in a list of threads, by its summary and what its family is doing. `current` is whether the
+    /// list's activity for the thread's machine is up to date, without which a thread's standing is not known, and
+    /// `deleting` whether the user has asked for the thread to be deleted.
+    pub fn listed(thread: &ThreadSummary, activity: &Activity, current: bool, deleting: bool) -> Self {
         match activity.kind() {
-            _ if deleting => ThreadStanding::Deleting,
-            Some(ActivityKind::Asking) => ThreadStanding::In(ThreadState::Asking),
-            Some(ActivityKind::TerminalBlocked) => ThreadStanding::TerminalBlocked,
-            _ if !current && thread.unseen => ThreadStanding::Done,
-            _ if !current => ThreadStanding::Unconfirmed,
-            _ if thread.state == ThreadState::Failed && thread.unseen => ThreadStanding::In(ThreadState::Failed),
-            _ if thread.state == ThreadState::Working => ThreadStanding::In(ThreadState::Working),
-            Some(ActivityKind::Unconfirmed) => ThreadStanding::Unconfirmed,
-            Some(ActivityKind::Waiting) => ThreadStanding::In(ThreadState::Waiting),
-            Some(ActivityKind::Working) => ThreadStanding::In(ThreadState::Working),
-            Some(ActivityKind::Running | ActivityKind::TerminalWorking) => ThreadStanding::Running,
-            Some(ActivityKind::TerminalOpen) => ThreadStanding::TerminalOpen,
-            None if thread.unseen => ThreadStanding::Done,
-            None => ThreadStanding::In(ThreadState::Idle),
+            _ if deleting => Self::Deleting,
+            Some(ActivityKind::Asking) => Self::In(ThreadState::Asking),
+            Some(ActivityKind::TerminalBlocked) => Self::TerminalBlocked,
+            _ if !current && thread.unseen => Self::Done,
+            _ if !current => Self::Unconfirmed,
+            _ if thread.state == ThreadState::Failed && thread.unseen => Self::In(ThreadState::Failed),
+            _ if thread.state == ThreadState::Working => Self::In(ThreadState::Working),
+            Some(ActivityKind::Unconfirmed) => Self::Unconfirmed,
+            Some(ActivityKind::Waiting) => Self::In(ThreadState::Waiting),
+            Some(ActivityKind::Working) => Self::In(ThreadState::Working),
+            Some(ActivityKind::Running | ActivityKind::TerminalWorking) => Self::Running,
+            Some(ActivityKind::TerminalOpen) => Self::TerminalOpen,
+            None if thread.unseen => Self::Done,
+            None => Self::In(ThreadState::Idle),
         }
     }
 }
 
-/// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/// An ellipsis stood on end that fills and holds, slower than the spinner, so that a thread waiting on others, or on a
-/// command it left running, reads as alive but not itself at work.
-const WAITING: [&str; 4] = ["⠁", "⠃", "⠇", "⠇"];
-
-/// The spinner's steps each waiting mark is held for.
-const WAITING_HOLDS: usize = 4;
-
-pub const SPIN_EVERY: Duration = Duration::from_millis(80);
-
-const RUNNING_MARK: &str = "↳";
-
-const COMMANDS_MARK: &str = "$";
-
-fn state_word(state: ThreadState) -> (&'static str, Hue) {
-    match state {
-        ThreadState::Idle => ("idle", Hue::Muted),
-        ThreadState::Working => ("working", Hue::Foreground),
-        ThreadState::Asking => ("asking", Hue::Warning),
-        ThreadState::Failed => ("failed", Hue::Error),
-        ThreadState::Waiting => ("waiting", Hue::Muted),
-    }
-}
-
-/// What a thread's subagents and commands run, in marks where `narrow`, as `↳2 $1`, and else in words.
+/// What a thread has running beside its own turn: its subagents and the commands left running, as `2 subagents, 1
+/// command running`, or, `narrow`, as `↳2 $1`. Empty where nothing runs.
 pub fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
     let counted = |count: u32, mark: &str, one: &str, many: &str| match (count, narrow) {
         (0, _) => None,
@@ -153,26 +138,21 @@ pub fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
     }
 }
 
-pub fn standing_word(standing: PullRequestStanding) -> (&'static str, Hue) {
-    match standing {
-        PullRequestStanding::Open => ("open", Hue::Success),
-        PullRequestStanding::Draft => ("draft", Hue::Muted),
-        PullRequestStanding::Merged => ("merged", Hue::Accent),
-        PullRequestStanding::Closed => ("closed", Hue::Error),
-    }
-}
+const RUNNING_MARK: &str = "↳";
 
-/// The pull requests of a thread as its row names them, as `#12 open` or `3 PRs merged`.
-pub fn pull_requests_word(badge: PullRequestBadge) -> (String, Hue) {
-    let (named, standing) = match badge {
-        PullRequestBadge::One { number, standing } => (format!("#{number}"), standing),
-        PullRequestBadge::Several { count, standing } => (format!("{count} PRs"), Some(standing)),
-    };
-    match standing.map(standing_word) {
-        Some((word, hue)) => (format!("{named} {word}"), hue),
-        None => (named, Hue::Muted),
-    }
-}
+const COMMANDS_MARK: &str = "$";
+
+/// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// An ellipsis stood on end that fills and holds, slower than the spinner, so that a thread waiting on others, or on a
+/// command it left running, reads as alive but not itself at work.
+const WAITING: [&str; 4] = ["⠁", "⠃", "⠇", "⠇"];
+
+/// The spinner's steps each waiting mark is held for.
+const WAITING_HOLDS: usize = 4;
+
+pub const SPIN_EVERY: Duration = Duration::from_millis(80);
 
 /// What a pull request its agent watches holds the thread for, as `PR #12 checks`.
 pub fn watch_holds_for(thread: &Thread) -> Option<String> {
@@ -183,24 +163,24 @@ pub fn watch_holds_for(thread: &Thread) -> Option<String> {
     Some(format!("PR #{} {reason}", link.number))
 }
 
-/// What keeps a thread where its row is, as `archived 3h ago` or `pinned`, or nothing. `now` is seconds since the
-/// Unix epoch.
-pub fn kept(place: &ThreadPlace, now: u64) -> String {
-    match place.archived {
-        Some(at) => match now.saturating_sub(at / 1000) {
-            seconds if seconds < 60 => "archived just now".to_owned(),
-            seconds => format!("archived {} ago", duration(seconds)),
-        },
-        None if place.pinned.is_some() => "pinned".to_owned(),
-        None => String::new(),
+/// The word a pull request's standing is said in, and its color.
+pub fn pull_request_word(standing: PullRequestStanding) -> (&'static str, Tone) {
+    match standing {
+        PullRequestStanding::Open => ("open", Tone::Success),
+        PullRequestStanding::Draft => ("draft", Tone::Muted),
+        PullRequestStanding::Merged => ("merged", Tone::Accent),
+        PullRequestStanding::Closed => ("closed", Tone::Error),
     }
 }
 
-/// How long, in the fewest letters: days from two, hours from two, and else minutes, at least one.
-pub fn duration(seconds: u64) -> String {
-    match (seconds / 86_400, seconds / 3600, seconds / 60) {
-        (days, ..) if days >= 2 => format!("{days}d"),
-        (_, hours, _) if hours >= 2 => format!("{hours}h"),
-        (.., minutes) => format!("{}m", minutes.max(1)),
+/// The pull requests of a thread as a list of threads names them, as `#12 open` or `3 PRs merged`.
+pub fn pull_requests_word(badge: PullRequestBadge) -> (String, Tone) {
+    let (named, standing) = match badge {
+        PullRequestBadge::One { number, standing } => (format!("#{number}"), standing),
+        PullRequestBadge::Several { count, standing } => (format!("{count} PRs"), Some(standing)),
+    };
+    match standing.map(pull_request_word) {
+        Some((word, tone)) => (format!("{named} {word}"), tone),
+        None => (named, Tone::Muted),
     }
 }

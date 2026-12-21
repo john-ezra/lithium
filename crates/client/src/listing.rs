@@ -6,6 +6,7 @@
 use crate::family::{ActivityKind, Family};
 use crate::group::{self, Group, GroupKey};
 use crate::keys::{Command, entry_of};
+use crate::limits::duration;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
@@ -16,6 +17,19 @@ use std::collections::HashMap;
 pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 pub const NO_THREADS: &str = "No threads yet";
 pub const NO_PROJECTS: &str = "No projects yet";
+
+/// What keeps a thread where its row is, as `archived 3h ago` or `pinned`, or nothing. `now` is seconds since the Unix
+/// epoch.
+pub fn kept(place: &ThreadPlace, now: u64) -> String {
+    match place.archived {
+        Some(at) => match now.saturating_sub(at / 1000) {
+            seconds if seconds < 60 => "archived just now".to_owned(),
+            seconds => format!("archived {} ago", duration(seconds)),
+        },
+        None if place.pinned.is_some() => "pinned".to_owned(),
+        None => String::new(),
+    }
+}
 
 /// A new thread the list shows a row for, before it has started: the page's, or one put aside.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

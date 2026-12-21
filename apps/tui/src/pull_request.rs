@@ -14,8 +14,7 @@ use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::key_named;
 use crate::keys_line::KeysLine;
-use crate::limits::duration;
-use crate::list::painted;
+use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
 use lithium_client::commands::pull_request::PullRequestAt;
@@ -26,11 +25,11 @@ use lithium_client::data::{
     PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
 use lithium_client::keys::{Command, Hint, Reach};
+use lithium_client::limits::duration;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
-use lithium_client::standing::standing_word;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -1087,7 +1086,7 @@ impl Pen<'_> {
     /// last shows the changes, which T3 Code's panel has a tab to click for.
     fn head(&self, read: &PullRequestDetail) -> View {
         let theme = self.theme;
-        let (word, color) = painted(standing_word(read.standing()), theme);
+        let (word, color) = standing_word(read.standing(), theme);
         let mut first: Line = vec![capitalized(word).fg(color).bold()];
         if let Some(author) = &read.author {
             first.extend([" · ".fg(theme.muted), one_line(self.app, author).fg(theme.foreground)]);
@@ -1374,6 +1373,7 @@ impl CompanionPane for PullRequestPane {
 
     /// Its bar names it as the details do, and says how it stands as last read.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
+        let theme = app.theme();
         let lit = model.has_keys();
         let others = [drawing.key(Command::Threads), drawing.key(Command::NextPane)];
         // Until it is read, what the daemon last synced of it stands in.
@@ -1391,7 +1391,7 @@ impl CompanionPane for PullRequestPane {
         let status = match (model.down(model.on()), self.changes_status(), standing) {
             (Some(down), ..) => down.to_owned(),
             (None, Some(changes), _) => changes,
-            (None, None, Some(standing)) => standing_word(standing).0.to_owned(),
+            (None, None, Some(standing)) => standing_word(standing, &theme).0.to_owned(),
             (None, None, None) => "reading".to_owned(),
         };
         let (now, watch) = (model.now(), self.watch(model));

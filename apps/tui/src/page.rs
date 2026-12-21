@@ -5,7 +5,6 @@
 use crate::chooser;
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
-use crate::conversation;
 use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
@@ -13,8 +12,8 @@ use crate::frame::{Lane, Room};
 use crate::issues;
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
-use crate::limits::{self, Form, LimitsText};
-use crate::list::{branch_shown, painted};
+use crate::limits;
+use crate::list::{StandingWord, ThreadStanding, branch_shown, running_badge, watch_holds_for};
 use crate::menu::{self, Then};
 use crate::message_box::{MessageBox, SendMode};
 use crate::recall::Direction;
@@ -22,6 +21,7 @@ use crate::shown::{LeavePermit, PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
+use lithium_client::conversation::words::outcome;
 use lithium_client::daemons::Daemons;
 use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, Selection, TaskStatus, Thread, ThreadId,
@@ -30,11 +30,11 @@ use lithium_client::data::{
 use lithium_client::group::NO_PROJECT;
 use lithium_client::keys::PageLayer;
 use lithium_client::keys::{self, Command, Hint};
+use lithium_client::limits::{Form, LimitsText};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::search::capitalized;
-use lithium_client::standing::{ThreadStanding, running_badge, watch_holds_for};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -267,7 +267,7 @@ fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -
                 parts.push(one_line(app, &reason));
             }
         }
-        own => parts.push(own.word().0.to_owned()),
+        own => parts.push(own.drawn(&app.theme()).0.to_owned()),
     }
     parts.extend(watch_holds_for(thread));
     if let Some((machine, label)) = &facts.child {
@@ -720,7 +720,7 @@ impl Page {
         let status_color = match (&*self.shown, facts.down.is_some() || catching_up) {
             (_, true) => theme.warning,
             (PageContents::Thread(conversation), false) if !rewinding => {
-                painted(ThreadStanding::of(&conversation.borrow().thread()).word(), &theme).1
+                ThreadStanding::of(&conversation.borrow().thread()).drawn(&theme).1
             }
             _ => theme.muted,
         };
@@ -913,10 +913,12 @@ impl Page {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let theme = app.theme();
-        let said = limits::text(&thread.limits, model.now(), &theme);
-        let said = limits::with_context(said, thread.context, &theme);
+        let said = lithium_client::limits::with_context(
+            lithium_client::limits::text(&thread.limits, model.now()),
+            thread.context,
+        );
         session(app, &said, width.saturating_sub(usize::from(LEFT + RIGHT)))
-            .map(|form| form.0.clone())
+            .map(|form| limits::spans(form, &theme))
             .unwrap_or_default()
     }
 
@@ -1484,9 +1486,9 @@ fn ran(thread: &Thread) -> &'static str {
     let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
     match thread.state() {
         ThreadState::Working | ThreadState::Asking | ThreadState::Waiting => "running",
-        ThreadState::Failed => conversation::outcome(TaskStatus::Failed),
-        ThreadState::Idle if stopped => conversation::outcome(TaskStatus::Cancelled),
-        ThreadState::Idle => conversation::outcome(TaskStatus::Completed),
+        ThreadState::Failed => outcome(TaskStatus::Failed),
+        ThreadState::Idle if stopped => outcome(TaskStatus::Cancelled),
+        ThreadState::Idle => outcome(TaskStatus::Completed),
     }
 }
 
@@ -1524,7 +1526,7 @@ fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(S
 
 /// Forms are tried in one order at every width, so a narrower row never shows what a wider one did not.
 fn session<'a>(app: &App, said: &'a LimitsText, room: usize) -> Option<&'a Form> {
-    said.fuller.iter().chain(&said.kept).find(|form| form.columns(app) <= room)
+    said.fuller.iter().chain(&said.kept).find(|form| limits::width(app, form) <= room)
 }
 
 fn primary_word(primary: PrimaryAction) -> String {

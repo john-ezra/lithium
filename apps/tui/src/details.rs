@@ -6,20 +6,22 @@
 //! a mark is on one of those rows, and Enter does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
-use crate::amounts::dollars;
 use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
-use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
+use crate::limits;
 use crate::links;
-use crate::list::painted;
+use crate::list::{StandingWord, ThreadStanding, standing_word};
 use crate::pull_request::{PullRequestId, line_counts};
+use crate::theme::toned;
 use crate::todos;
 use crate::viewer::FileId;
+use lithium_client::amounts::dollars;
 use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, ModelUsage, Thread, ThreadState, Todo};
 use lithium_client::keys::{Command, Hint};
+use lithium_client::limits::{Fill, Gauge, LimitGauges, NOT_YET_KNOWN, fill, gauges};
 use lithium_client::machine::ThreadAt;
-use lithium_client::standing::{ThreadStanding, standing_word};
+use lithium_client::palette::Tone;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -372,10 +374,10 @@ impl Pen<'_> {
     }
 
     fn context(&self, context: Option<ContextUsage>) -> Section {
-        let head = match context.map(|context| limits::fill(context, self.theme)) {
-            Some(Fill { used, of: Some((size, full, color)) }) => vec![
-                self.heading("Context", Some(format!("{full}%").fg(color))),
-                self.meter(full, color),
+        let head = match context.map(fill) {
+            Some(Fill { used, of: Some((size, full, tone)) }) => vec![
+                self.heading("Context", Some(format!("{full}%").fg(toned(self.theme, tone)))),
+                self.meter(full, tone),
                 self.muted(&format!("{used} of {size} tokens")),
             ],
             Some(Fill { used, of: None }) => {
@@ -388,7 +390,7 @@ impl Pen<'_> {
 
     fn limits(&self, limits: &Limits, now: u64) -> Option<Section> {
         let muted = self.theme.muted;
-        let head = match limits::gauges(limits, now, self.theme) {
+        let head = match gauges(limits, now) {
             LimitGauges::Unknown(why) => vec![self.heading("Limits", None), self.muted(why)],
             LimitGauges::Heard { windows, .. } if windows.is_empty() => return None,
             LimitGauges::Heard { windows, age } => {
@@ -424,7 +426,7 @@ impl Pen<'_> {
         let theme = self.theme;
         let entry = |account: &Account| {
             let name = one_line(self.app, &account.name).fg(theme.foreground);
-            match (&account.limits, limits::gauges(&account.limits, now, theme)) {
+            match (&account.limits, gauges(&account.limits, now)) {
                 (Limits::NotYetKnown, LimitGauges::Unknown(why)) => {
                     Some(vec![self.spread(name, Some(why.fg(theme.muted)))])
                 }
@@ -444,8 +446,9 @@ impl Pen<'_> {
         let muted = self.theme.muted;
         let mut rows = Vec::new();
         for Gauge { name, used, reset } in windows {
-            rows.push(self.spread(name.fg(muted), used.map(|(used, color)| format!("{used}%").fg(color))));
-            rows.extend(used.map(|(used, color)| self.meter(used, color)));
+            let percent = |(used, tone): (u8, Tone)| format!("{used}%").fg(toned(self.theme, tone));
+            rows.push(self.spread(name.fg(muted), used.map(percent)));
+            rows.extend(used.map(|(used, tone)| self.meter(used, tone)));
             rows.extend(reset.map(|reset| self.muted(&reset)));
         }
         rows
@@ -454,7 +457,7 @@ impl Pen<'_> {
     fn pull_requests(&self, thread: &Thread) -> Option<Section> {
         let theme = self.theme;
         let entry = |link: &lithium_client::data::PullRequestLink| {
-            let stands = link.standing().map(|standing| painted(standing_word(standing), theme));
+            let stands = link.standing().map(|standing| standing_word(standing, theme));
             let stands = stands.map(|(word, color)| format!(" {word}").fg(color));
             let watched = link.watching().map(|_| " · watched".fg(theme.muted));
             let named = [Some(format!("#{}", link.number).fg(theme.foreground)), stands, watched];
@@ -513,7 +516,7 @@ impl Pen<'_> {
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |(agent, related): (&Agent, bool)| {
             let stands = stands(agent);
-            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(painted(stands.word(), theme).1);
+            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.drawn(theme).1);
             let end = match agent.ran_for() {
                 Some(ran) => ran.fg(theme.muted),
                 None if agent.state == "failed" => agent.state.fg(theme.error),
@@ -659,7 +662,7 @@ impl Pen<'_> {
         line
     }
 
-    fn meter(&self, percent: u8, color: Color) -> Line {
-        limits::meter(self.inside, percent, color, self.theme)
+    fn meter(&self, percent: u8, tone: Tone) -> Line {
+        limits::meter(self.inside, percent, tone, self.theme)
     }
 }

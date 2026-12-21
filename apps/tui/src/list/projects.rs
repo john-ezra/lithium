@@ -1,4 +1,4 @@
-use super::{List, Spot, capitalized, painted};
+use super::{List, Spot, StandingWord, capitalized};
 use crate::fit::{folder_as_shown, one_line, wrapped};
 use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};
 use lithium_client::data::{Project, ProjectId, SendId, ThreadId, ThreadSummary};
@@ -84,7 +84,7 @@ impl OnMachine<'_> {
 
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
         let activity = self.list.family().activity(&self.copy, self.at(thread.id));
-        painted(self.list.row_stands(&self.copy, activity, self.machine, thread).word(), theme)
+        self.list.row_stands(&self.copy, activity, self.machine, thread).drawn(theme)
     }
 }
 

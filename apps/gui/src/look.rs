@@ -13,7 +13,7 @@ use futures::channel::mpsc;
 use gpui::{
     App, Div, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled, WindowAppearance, div, px,
 };
-use lithium_client::palette::{Given, Mode, Palette, Rgb};
+use lithium_client::palette::{Given, Mode, Palette, Rgb, Tone, code_style};
 use lithium_client::theme;
 
 /// The one size text is read at, and set in the chrome: lists, headings, the message box and the conversation.
@@ -149,23 +149,60 @@ fn apply(cx: &mut App) {
     look.palette = palette;
     look.colors = Colors::of(&palette);
     let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
-    kit(&colors, sans, mono, palette.mode, cx);
+    kit(&colors, &palette, sans, mono, cx);
     cx.refresh_windows();
 }
 
 /// The kit's theme from the same palette: flat, square, with no shadow and no ring around what has the keys. Through
 /// the kit's own `update`, which carries it to the layer under the kit that draws its Markdown, selectable text,
 /// scrollbars and resizable panels; a switch of mode loads the kit's theme for that mode, so the palette is set after.
-fn kit(colors: &Colors, sans: SharedString, mono: SharedString, mode: Mode, cx: &mut App) {
+fn kit(colors: &Colors, palette: &Palette, sans: SharedString, mono: SharedString, cx: &mut App) {
     use gpui_component::{Theme, ThemeMode};
-    let mode = match mode {
+    let mode = match palette.mode {
         Mode::Dark => ThemeMode::Dark,
         Mode::Light => ThemeMode::Light,
     };
     if Theme::global(cx).mode != mode {
         Theme::update(cx, |theme| theme.mode = mode);
     }
-    Theme::update(cx, |theme| painted(theme, colors, sans, mono));
+    let code = code(palette);
+    Theme::update(cx, |theme| {
+        painted(theme, colors, sans, mono);
+        if let Some(code) = code {
+            theme.highlight_theme = code;
+        }
+    });
+}
+
+/// Code in a reply colored as the terminal interface colors it: each name the kit's highlight theme sets, as the client
+/// library's table of code styles sets that name. The kit's theme reads its names from JSON, so it is written that way,
+/// and its names are those of its own default theme.
+fn code(palette: &Palette) -> Option<std::sync::Arc<gpui_component::highlighter::HighlightTheme>> {
+    use gpui_component::highlighter::HighlightTheme;
+    use serde_json::{Map, Value, json};
+    let named = serde_json::to_value(&HighlightTheme::default_dark().style.syntax).ok()?;
+    let mut syntax = Map::new();
+    for name in named.as_object()?.keys() {
+        let Some(style) = code_style(name) else { continue };
+        let mut set = Map::new();
+        if let Some(hue) = style.hue {
+            let Rgb { r, g, b } = palette.hues.of(hue);
+            set.insert("color".to_owned(), json!(format!("#{r:02x}{g:02x}{b:02x}")));
+        }
+        if style.italic {
+            set.insert("font_style".to_owned(), json!("italic"));
+        }
+        if style.bold {
+            set.insert("font_weight".to_owned(), json!(700));
+        }
+        syntax.insert(name.clone(), Value::Object(set));
+    }
+    let appearance = match palette.mode {
+        Mode::Dark => "dark",
+        Mode::Light => "light",
+    };
+    let theme = json!({ "name": "Lithium", "appearance": appearance, "style": { "syntax": syntax } });
+    serde_json::from_value(theme).ok().map(std::sync::Arc::new)
 }
 
 fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedString, mono: SharedString) {
@@ -219,16 +256,7 @@ pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
 }
 
-/// The palette's color for a word the client library says in that hue.
-pub fn hue(hue: lithium_client::standing::Hue, cx: &App) -> Hsla {
-    use lithium_client::standing::Hue;
-    let colors = Look::global(cx).colors;
-    match hue {
-        Hue::Foreground => colors.foreground,
-        Hue::Muted => colors.muted,
-        Hue::Accent => colors.accent,
-        Hue::Success => colors.success,
-        Hue::Warning => colors.warning,
-        Hue::Error => colors.error,
-    }
+/// The palette's color for what the client library says is drawn in that tone.
+pub fn tone(tone: Tone, cx: &App) -> Hsla {
+    hsla(Look::global(cx).palette.tone(tone))
 }

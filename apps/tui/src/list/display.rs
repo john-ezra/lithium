@@ -2,15 +2,28 @@ use super::rows::Visible;
 use super::{GUTTER, List, Presentation, TITLE_LEAST};
 use crate::feature::Model;
 use crate::fit::{columns, cut_end, one_line, wrapped};
-use lithium_client::data::{Head, ThreadSummary};
+use crate::theme::toned;
+use lithium_client::data::{Head, PullRequestStanding, ThreadSummary};
 use lithium_client::family::Activity;
-use lithium_client::listing::{NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row};
+use lithium_client::listing::{self, NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::standing::{self, Hue, ThreadStanding, pull_requests_word, running_badge};
+use lithium_client::palette::Tone;
+use lithium_client::standing::{self, ThreadStanding, running_badge};
 use lithium_client::thread_list::{ThreadList, branch_named};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
+
+/// How a thread's standing reads in a word, and the color that word is drawn in.
+pub trait StandingWord {
+    fn drawn(self, theme: &Theme) -> (&'static str, Color);
+}
+
+impl StandingWord for ThreadStanding {
+    fn drawn(self, theme: &Theme) -> (&'static str, Color) {
+        painted((self.word(), self.tone()), theme)
+    }
+}
 
 /// The longest word and a gap.
 const STATE_COLUMNS: usize = 9;
@@ -20,17 +33,13 @@ const MARK_COLUMNS: usize = 2;
 
 const WORD_LEAST: usize = 48;
 
-/// The theme's color for a word said in that hue.
-pub fn painted<T>((word, hue): (T, Hue), theme: &Theme) -> (T, Color) {
-    let color = match hue {
-        Hue::Foreground => theme.foreground,
-        Hue::Muted => theme.muted,
-        Hue::Accent => theme.accent,
-        Hue::Success => theme.success,
-        Hue::Warning => theme.warning,
-        Hue::Error => theme.error,
-    };
-    (word, color)
+/// The theme's color for a word the client library says in that tone.
+fn painted<T>((word, tone): (T, Tone), theme: &Theme) -> (T, Color) {
+    (word, toned(theme, tone))
+}
+
+pub fn standing_word(standing: PullRequestStanding, theme: &Theme) -> (&'static str, Color) {
+    painted(standing::pull_request_word(standing), theme)
 }
 
 pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
@@ -45,8 +54,8 @@ impl List {
         machine: Machine,
         thread: &ThreadSummary,
     ) -> ThreadStanding {
-        let at = ThreadAt::new(machine, thread.id);
-        ThreadStanding::of_row(list, activity, at, thread, self.removal.is_deleting(at))
+        let deleting = self.removal.is_deleting(ThreadAt::new(machine, thread.id));
+        ThreadStanding::listed(thread, &activity, list.activity_current(machine), deleting)
     }
 
     fn across(&self) -> usize {
@@ -185,7 +194,7 @@ impl List {
                     } else {
                         self.row_stands(&list, activity, *machine, thread)
                     };
-                    let (word, color) = painted(stands.word(), &theme);
+                    let (word, color) = stands.drawn(&theme);
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(self.turn), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
@@ -210,9 +219,9 @@ impl List {
                         shows
                     };
                     let project = project.map(|title| one_line(app, title)).filter(|title| shows(title));
-                    let kept = standing::kept(&thread.place, (self.now)());
+                    let kept = listing::kept(&thread.place, (self.now)());
                     let shows_kept = !kept.is_empty() && shows(&kept);
-                    let pulls = thread.pull_request.map(|badge| painted(pull_requests_word(badge), &theme));
+                    let pulls = thread.pull_request.map(|badge| painted(standing::pull_requests_word(badge), &theme));
                     let pulls = pulls.filter(|(word, _)| shows(word));
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || (!narrow && shows(&branch));

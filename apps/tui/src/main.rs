@@ -1,7 +1,6 @@
 mod accounts;
 mod actions;
 mod agents;
-mod amounts;
 mod asked;
 mod attach;
 mod blocks;
@@ -28,7 +27,6 @@ mod frame;
 mod handoff;
 mod highlight;
 mod home;
-mod input;
 mod interface;
 mod issues;
 mod keys;
@@ -69,7 +67,6 @@ mod shown;
 mod skills;
 mod slash;
 mod startup;
-mod steps;
 mod terminal;
 #[cfg(test)]
 mod testing;
@@ -81,7 +78,6 @@ mod tray;
 mod update;
 mod usage;
 mod viewer;
-mod visibility;
 mod waker;
 mod welcome;
 mod window;
@@ -89,6 +85,7 @@ mod worktree;
 mod writer;
 
 use interface::Interface;
+use lithium_client::conversation::StoredVisibility;
 use lithium_client::data::{MachineKind, Project, ThreadId};
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links};
@@ -494,9 +491,7 @@ fn show(
         None => Notifications::kept_nowhere(terminal),
     };
     let keys = state.as_deref().map_or_else(lithium_client::keys::Keys::defaults, lithium_client::keys::Keys::in_state);
-    let visibility = state
-        .as_deref()
-        .map_or_else(visibility::StoredVisibility::kept_nowhere, visibility::StoredVisibility::in_state);
+    let visibility = state.as_deref().map_or_else(StoredVisibility::kept_nowhere, StoredVisibility::in_state);
     let look = match &state {
         Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
         None => theme::Look::kept_nowhere(),

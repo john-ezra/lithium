@@ -377,7 +377,7 @@ fn built(
         home,
         machines,
         notifications,
-        crate::visibility::StoredVisibility::kept_nowhere(),
+        lithium_client::conversation::StoredVisibility::kept_nowhere(),
         Look::kept_nowhere(),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         NEXT_INTERFACE.take().unwrap_or_else(Interface::kept_nowhere),
