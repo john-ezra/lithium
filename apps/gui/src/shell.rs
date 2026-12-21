@@ -38,8 +38,9 @@ use gpui::{
     WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
-use lithium_client::keys::{PaneKeys, Press};
+use lithium_client::keys::{PaneKeys, Press, Reaches};
 use lithium_client::launch::Request;
+use lithium_client::machine::ThreadAt;
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 use navigation::Navigation;
@@ -87,6 +88,8 @@ pub struct Shell {
     dialog_wide: Pixels,
     /// The thread the page is to show once the library holds it.
     wanted: Option<Wanted>,
+    /// A side chat to open beside its thread once the page shows that thread.
+    side_chat_wanted: Option<ThreadAt>,
     /// While the page's new thread starts: whether a new thread's page follows, rather than the thread it makes.
     then_new: Option<bool>,
     navigation: Navigation,
@@ -140,6 +143,7 @@ impl Shell {
             confirming: None,
             dialog_wide: crate::dialog::WIDE,
             wanted: None,
+            side_chat_wanted: None,
             then_new: None,
             navigation: Navigation::default(),
             own: cx.focus_handle(),
@@ -184,7 +188,7 @@ impl Shell {
     /// The library follows what the window shows.
     fn follow(&self, cx: &App) {
         if let Some(client) = Daemons::global(cx).client() {
-            client.show(Showing::global(cx).shown());
+            client.show(Showing::global(cx).shown(crate::features::answering(cx)));
         }
     }
 
@@ -553,28 +557,41 @@ impl Shell {
         let under = Seen { shell: self, window, cx, under_dialog: true };
         let bindings = keys::bindings(cx);
         let snapshot = Daemons::global(cx).snapshot();
+        let titled = |at| snapshot.thread(at).map(|of| of.thread().title().into_owned());
         let thread = Showing::global(cx).page().thread();
-        let target = match thread.and_then(|at| snapshot.thread(at)) {
-            Some(of) => of.thread().title().into_owned(),
-            None => "New thread".to_owned(),
-        };
+        let page = thread.map_or_else(|| Some("New thread".to_owned()), titled);
+        // As the terminal's search has it: a conversation's pane with the keys, and not under the projects list.
+        let pane = under.stack().companion().and_then(|pane| Some((pane, under.pane(pane)?)));
         let covered = self.dialog.is_some_and(|kind| !matches!(kind, DialogKind::Search | DialogKind::Keys));
-        let standing = |command| Standing {
-            place: under.stack().place(),
-            covered: covered || under.list_asks(),
-            side_chat_lacks: false,
-            composer: under.context().composer,
-            reviews: keys::can_review(&under),
-            works: keys::works(command, &under),
-            own: None,
-            thread: thread.is_some(),
-            reachable: Daemons::global(cx).link() == Link::Linked,
-        };
         let listed = COMMANDS.iter().filter(|entry| entry.listed && self.does(entry.command, window, cx).is_some());
         listed
             .map(|entry| {
                 let command = entry.command;
-                let unavailable = search::unavailable(command, &standing(command));
+                let answers = Answers::of(command, self.keyed_pane(cx));
+                // A slash command's own reason is said by the box that would send it: a side chat's, in its pane.
+                let speaks = match answers {
+                    Some(Answers::Pane(pane)) => self.workspace.view(pane),
+                    _ => self.features.owning(Owner::MessageBox),
+                };
+                let standing = Standing {
+                    place: under.stack().place(),
+                    covered: covered || under.list_asks(),
+                    side_chat_lacks: pane.is_some_and(|(_, keys)| Reaches::of(keys).lacks(command)),
+                    composer: under.context().composer,
+                    reviews: keys::can_review(&under),
+                    works: keys::works(command, &under),
+                    own: speaks.and_then(|view| view.why_not(command, cx)),
+                    thread: thread.is_some(),
+                    reachable: Daemons::global(cx).link() == Link::Linked,
+                };
+                let unavailable = search::unavailable(command, &standing);
+                let target = match answers {
+                    _ if unavailable.is_some() => None,
+                    Some(Answers::Pane(PaneOf::Child(at))) => titled(at),
+                    Some(Answers::Pane(_)) => None,
+                    _ if search::acts_on_page(command) => page.clone(),
+                    _ => None,
+                };
                 Offered {
                     command,
                     title: match (self.answering(command, cx), command) {
@@ -587,7 +604,7 @@ impl Shell {
                     },
                     key: unavailable.is_none().then(|| keys::key_shown(&bindings, command, &under)).flatten(),
                     slash: lithium_client::slash::name(command),
-                    target: (unavailable.is_none() && search::acts_on_page(command)).then(|| target.clone()),
+                    target,
                     unavailable,
                 }
             })

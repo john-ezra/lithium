@@ -4,7 +4,7 @@
 
 use super::{Threads, current_draft};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Confirmation, Opening};
+use crate::feature::{Ask, Confirmation, Opening, Question};
 use crate::keys::Command;
 use crate::listing::Listed;
 use crate::look::one_line;
@@ -14,7 +14,7 @@ use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{OrganizeAction, RemovableWorktree};
 use lithium_client::group::GroupKey;
 use lithium_client::link::{DROPPED, UNREACHED};
-use lithium_client::listing::{self, Chosen, Shelving, Spot};
+use lithium_client::listing::{self, Chosen, DraftId, Shelving, Spot};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
@@ -58,6 +58,7 @@ pub(super) enum Removal {
         asked: bool,
     },
     Project(ProjectAt, String),
+    Draft(DraftId),
 }
 
 impl Threads {
@@ -99,8 +100,6 @@ impl Threads {
                 let chosen = Chosen { shelf: !listing::on_shelf(&rows).is_empty(), ..self.chosen(&read) };
                 self.keyed && listing::offers(command, &chosen)
             }
-            // The page's draft is the message box's to discard, and its actions menu would offer only that.
-            Command::Delete | Command::ThreadActions if matches!(self.cursor, Some(Spot::Draft(_))) => false,
             command => self.keyed && listing::offers(command, &self.chosen(&read)),
         }
     }
@@ -314,6 +313,7 @@ impl Threads {
         let at = match self.cursor {
             Some(Spot::Thread(at)) => at,
             Some(Spot::Project(key)) => return self.ask_removal(read, key, cx),
+            Some(Spot::Draft(id)) => return self.ask_discard(read, id, cx),
             _ => return,
         };
         let Some(thread) = read.list().threads.get(&at) else { return };
@@ -358,8 +358,7 @@ impl Threads {
         says.extend(offer);
         let choices = listing::deletion_choices(removable.is_some()).iter().copied();
         let asked = Confirmation::new(question, says.join("\n\n"), choices).warning(losing.flatten());
-        self.confirming = Some(Removal::Thread { at, named: listing::named(&title), asked: true });
-        cx.emit(Ask::Confirm(asked));
+        self.confirm(Removal::Thread { at, named: listing::named(&title), asked: true }, asked, cx);
     }
 
     /// Of the project the page's machine acts on in the group chosen.
@@ -370,8 +369,27 @@ impl Threads {
             return self.say("It is being removed already: the daemon has yet to answer.".to_owned(), true);
         }
         let Some(removal) = read.removal(at) else { return };
-        self.confirming = Some(Removal::Project(at, removal.named));
-        cx.emit(Ask::Confirm(Confirmation::new(removal.question, removal.says, ["Keep", "Remove"])));
+        let asked = Confirmation::new(removal.question, removal.says, ["Keep", "Remove"]);
+        self.confirm(Removal::Project(at, removal.named), asked, cx);
+    }
+
+    /// By the words typed in it where it is put aside, as the terminal's list asks: the page's own it asks of by none.
+    fn ask_discard(&mut self, read: &Listed, id: DraftId, cx: &mut Context<Self>) {
+        let asked = listing::DRAFT_DELETION;
+        let parked = read.snapshot().new_thread().aside.get(id).map(|parked| one_line(&parked.input.text));
+        let question = match parked.filter(|words| !words.is_empty()) {
+            Some(words) => Question::naming(asked.before, words, asked.after),
+            None => asked.unnamed.into(),
+        };
+        self.confirm(Removal::Draft(id), Confirmation::new(question, asked.says, asked.choices), cx);
+    }
+
+    /// The shell asks it over everything, with the keys, and gives them back once it is answered, when the list keeps
+    /// the row it asked of, as the terminal's list keeps its row through its own question.
+    fn confirm(&mut self, removal: Removal, asked: Confirmation, cx: &mut Context<Self>) {
+        self.confirming = Some(removal);
+        self.questioned = true;
+        cx.emit(Ask::Confirm(asked));
     }
 
     /// The user went on with the deletion or removal asked, by its choice at `choice`: of a thread's, the third
@@ -393,6 +411,8 @@ impl Threads {
             Removal::Project(at, named) => {
                 self.awaiting.insert(client.remove_project(at), Awaiting::Remove(named));
             }
+            Removal::Draft(id) if id == current_draft(&Listed::of(cx)) => cx.emit(Ask::DiscardDraft),
+            Removal::Draft(id) => client.discard_parked(id),
         }
     }
 

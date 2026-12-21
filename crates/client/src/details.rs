@@ -138,9 +138,13 @@ pub struct Listed<T> {
 impl<T> Listed<T> {
     /// What the row after the last entry shown says of those left out, where any are.
     pub fn rest(&self, shown: usize) -> Option<String> {
-        let rest = self.entries.len().saturating_sub(shown);
-        (rest > 0).then(|| format!("{rest} more"))
+        more(self.entries.len().saturating_sub(shown))
     }
+}
+
+/// What the row after the last entry shown says of the `rest` left out, where there are any.
+pub fn more(rest: usize) -> Option<String> {
+    (rest > 0).then(|| format!("{rest} more"))
 }
 
 /// What choosing an entry does, by a click or by Enter on the row marked.

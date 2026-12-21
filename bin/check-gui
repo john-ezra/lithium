@@ -3,6 +3,9 @@
 # and the tests. It lints the app's own code only; the crates it shares with the rest are linted by bin/check, on the
 # Rust the rest is built with. It uses whichever cargo is first on PATH, which must be as new as the app's
 # rust-version, since GPUI follows the newest stable Rust.
+#
+# Last, on Linux, it watches the app through a conversation with the daemon's test agent, on a desktop of the check's
+# own, and fails on anything the app reaches that Lithium's data rules do not allow; see crates/reach.
 set -eu
 
 # The terminals' emulator is OpenTUI's native library, which the app loads beside it, fetched at its pinned checksum as the
@@ -23,4 +26,21 @@ fi
 cargo fmt --check
 cargo clippy --locked --all-targets -- --deny warnings
 cargo test --locked
-echo "bin/check-gui: passed with cargo $found"
+
+if [ "$(uname -s)" != Linux ]; then
+    echo "bin/check-gui: passed with cargo $found, but what the app reaches was NOT observed on this system; only Linux checks it"
+    exit 0
+fi
+
+# The daemon and the watcher are the main workspace's, built here on this newer Rust apart from what bin/check builds.
+cargo build --locked
+watcher=../../target/check-gui
+(cd ../.. && cargo build --locked --target-dir target/check-gui --bin lithiumd --bin lithium-reach --bin reach-shell)
+status=0
+"$watcher/debug/lithium-reach" --desktop "$watcher/debug/lithiumd" target/debug/lithium-gui "$watcher/debug/reach-shell" ||
+    status=$?
+case $status in
+    0) echo "bin/check-gui: passed with cargo $found, and everything the app reached was observed and allowed" ;;
+    2) echo "bin/check-gui: passed with cargo $found, but what the app reaches was NOT observed on this system" ;;
+    *) exit "$status" ;;
+esac

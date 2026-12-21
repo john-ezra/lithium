@@ -252,7 +252,7 @@ pub enum SaidIn {
 /// choice is offered only where it does something, as the terminal's list does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirmation {
-    pub question: String,
+    pub question: Question,
     /// What going on costs, under the question.
     pub says: String,
     /// The word of each button, left to right: first the safe one, as "Keep", then each way on, as "Delete".
@@ -264,7 +264,7 @@ pub struct Confirmation {
 
 impl Confirmation {
     pub fn new(
-        question: impl Into<String>,
+        question: impl Into<Question>,
         says: impl Into<String>,
         choices: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
@@ -274,6 +274,33 @@ impl Confirmation {
 
     pub fn warning(self, warns: Option<String>) -> Self {
         Self { warns, ..self }
+    }
+}
+
+/// A confirmation's question: its words, with what it names among them held to the line and cut where it runs long, as
+/// the terminal's questions cut a name typed at length.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Question {
+    pub before: String,
+    pub named: String,
+    pub after: String,
+}
+
+impl Question {
+    pub fn naming(before: impl Into<String>, named: impl Into<String>, after: impl Into<String>) -> Self {
+        Self { before: before.into(), named: named.into(), after: after.into() }
+    }
+}
+
+impl From<String> for Question {
+    fn from(before: String) -> Self {
+        Self { before, ..Self::default() }
+    }
+}
+
+impl From<&str> for Question {
+    fn from(before: &str) -> Self {
+        before.to_owned().into()
     }
 }
 
@@ -366,6 +393,8 @@ pub enum Ask {
     New { machine: Machine, folder: String, text: Option<String> },
     /// The page shows the new thread put aside, putting aside the one it showed.
     OpenDraft(DraftId),
+    /// What the page's new thread holds goes, and so does its row, as it is no longer one the user asked for.
+    DiscardDraft,
     /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
     ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
@@ -458,6 +487,13 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         false
     }
 
+    /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, as the message box
+    /// that would send it says. Search shows it where the command does not work. `None`, the default, leaves search
+    /// to say why.
+    fn why_not(&self, _command: Command, _cx: &App) -> Option<&'static str> {
+        None
+    }
+
     /// Of a view in a pane, what the pane's bar says beyond its name: the one way a pane says more there. The shell
     /// asks each time it draws the pane, so read what is said from what the view holds, and keep it cheap. `None`, the
     /// default, shows the pane's name alone. See [`PaneBar`].
@@ -479,7 +515,9 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     fn closed(&mut self, _cx: &mut Context<Self>) {}
 
     /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
-    /// here of what it held only while it showed, as something typed.
+    /// here of what it held only while it showed, as something typed. A view in a pane is put away as it goes, as its
+    /// pane closes or the page turns from it, before the library is told what the window shows: it keeps here what the
+    /// user began that outlives it, as GPUI tells of its going only later.
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
@@ -519,6 +557,7 @@ trait Held {
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn has_input(&self, cx: &App) -> bool;
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str>;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn files_named(&self, cx: &App) -> Vec<String>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
@@ -569,6 +608,10 @@ impl<V: View> Held for Entity<V> {
 
     fn has_input(&self, cx: &App) -> bool {
         self.read(cx).has_input(cx)
+    }
+
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        self.read(cx).why_not(command, cx)
     }
 
     fn bar(&self, cx: &App) -> Option<PaneBar> {
@@ -649,6 +692,10 @@ impl Registered {
 
     pub fn has_input(&self, cx: &App) -> bool {
         self.held.has_input(cx)
+    }
+
+    pub fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        self.held.why_not(command, cx)
     }
 
     pub fn bar(&self, cx: &App) -> Option<PaneBar> {
