@@ -31,7 +31,7 @@ A controller needs the local daemon and terminal interface. It can use the agent
 
 You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Claude Code (`claude`), Codex (`codex`) and Antigravity (`agy`) directly.
 
-Lithium no longer bundles or requires the Claude Agent SDK. Choose [Claude Code’s native installer](https://code.claude.com/docs/en/setup) to run Claude Code without Node.js or npm.
+For Claude Code, use the [native installer](https://code.claude.com/docs/en/setup). You don’t need Node.js, npm or the Claude Agent SDK.
 
 Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
 
@@ -63,11 +63,7 @@ Fast mode uses up your limits sooner, so a thread an agent starts runs at its pr
 
 Under **Launch options** you can name a preset and give Claude or Codex launch arguments. Presets share the CLI’s sign-in. Keep credentials out of the arguments, which are visible to linked interfaces.
 
-#### Upgrading from a version without provider switches
-
-Update the daemon and interface together on each machine. Lithium keeps providers used by local threads, remembered choices, scheduled tasks and an explicitly saved text generation model enabled. A provider stays unavailable while its executable is missing. If you only installed a provider, enable it in Settings.
-
-Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carries forward names and launch arguments. The original may contain API keys or environment variables. Keep it private. Lithium no longer supplies those values or manages a separate Antigravity sign-in. Set any environment variables you still need outside Lithium. If you used a saved key or a different configuration directory, sign in through the CLI before resuming work. A provider may need its original configuration directory to resume an old session. The conversation in Lithium remains readable.
+Set any environment variables your provider needs outside Lithium. To resume a session, sign in through the provider’s CLI and use the same configuration directory. You can still read the conversation in Lithium if the provider cannot resume it.
 
 ### The install script
 
@@ -140,7 +136,7 @@ Known gaps:
 
 ### Homebrew on Apple silicon
 
-Starting with Stable 0.28.0, you can install from a local tap. The terminal formula includes the daemon. To install just the daemon, set `package=lithiumd` instead. Choose one because both supply the same daemon command.
+Install the Stable release from a local tap. The terminal formula includes the daemon. To install just the daemon, set `package=lithiumd` instead. Choose one because both supply the same daemon command.
 
 ```sh
 brew tap-new --no-git local/lithium
@@ -152,10 +148,6 @@ brew install "local/lithium/$package"
 The tap stays on your computer. For a later Stable release, repeat the download with the same package name and run `brew upgrade "local/lithium/$package"`. Finish active work and restart the daemon to use the new build. Homebrew checks the signed archive against the SHA-256 in the formula. Installing the formula does not start a service.
 
 ### mise
-
-**Upgrading an existing installation.** Remove the `postinstall` option that runs `npm ci` from the Lithium entry in `~/.config/mise/config.toml`. It tries to enter `lib/claude`, which no longer exists. That step can fail after the download and leave mise pointing at the old version.
-
-If this happened, retry the update after removing the option. For Stable, run `mise install github:john-ezra/lithium@latest`. For Dev, use the full version from the release tag without its leading `v`, as in `mise install github:john-ezra/lithium@0.28.0-build.706`. Check the selected version with `lithiumd --version`. A running daemon keeps its previous version until you [restart it](#upgrading).
 
 The [README's mise settings](../README.md#installing) control how mise finds and installs releases.
 
@@ -317,6 +309,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
     library-peers/       private revision records and copies of synchronized skills and documents
     library-merges/      private review copies and unfinished proposals
     accounts.json        enabled providers and launch presets on this machine
+    accounts.v1.json     a backup, if present, that may contain API keys or environment variables
     defaults.json        the permission mode new threads start in, and whether agents may start others in fast mode
     usage.json           what deleted threads used, as hourly totals by model
     linear.json          the group's Linear key, team selections and changes, including a disconnect
@@ -330,7 +323,7 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
   scratch/               the folders of threads started without a project
 ```
 
-Lithium relies on operating system permissions to protect these files. It adds no encryption on disk. Other programs running under your account can read them and connect to the daemon.
+Keep these files private. Lithium relies on operating system permissions to protect them. It adds no encryption on disk. Other programs running under your account can read them and connect to the daemon.
 
 A terminal's history file in `userdata/terminals/<id>/<n>` holds its output, including any passwords or secrets printed on screen. Lithium removes it when you end the terminal, its shell exits or you archive or delete the thread.
 
