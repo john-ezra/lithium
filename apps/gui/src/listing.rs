@@ -64,6 +64,12 @@ impl Listed {
     pub fn group(&self, key: GroupKey) -> Option<Group<'_>> {
         group::group(&self.list.projects, self.key_of(), key)
     }
+
+    /// The projects a new thread on the machine seen from could start in, the group of `current` first.
+    pub fn pickable_from(&self, current: Option<ProjectAt>) -> Vec<PickableProject> {
+        let current = current.map(|at| self.group_of(at));
+        group::pickable(self.groups(), &self.roster, self.machine, current)
+    }
 }
 
 impl Listing for Listed {
@@ -86,8 +92,7 @@ impl Listing for Listed {
     }
 
     fn pickable(&self) -> Vec<PickableProject> {
-        let groups = group::groups(&self.list.projects, self.key_of());
-        group::pickable(groups, &self.roster, self.machine, None)
+        self.pickable_from(None)
     }
 
     fn name(&self, machine: Machine) -> String {

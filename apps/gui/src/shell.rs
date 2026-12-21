@@ -362,6 +362,10 @@ impl Shell {
         match entry_of(command).owner {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
+                // A command of the list's that runs from the page shows the list, with the keys, first.
+                if owner == Owner::List && entry_of(command).from_page && self.column != Some(Column::Threads) {
+                    self.show_threads(window, cx);
+                }
                 if let Some(view) = self.owning(owner, command, cx) {
                     view.run(command, window, cx);
                 }

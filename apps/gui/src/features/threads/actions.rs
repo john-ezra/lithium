@@ -42,6 +42,8 @@ pub(super) enum Awaiting {
     RenameProject,
     /// With the folder as typed, to ask for again if the daemon does not add it.
     AddProject(Machine, String),
+    /// The folders of the path typed, which the browser tells apart by their tickets.
+    Browse(Machine),
 }
 
 /// What the list asked to confirm, with its name as the list tells of it once it is gone.
@@ -73,11 +75,13 @@ impl Threads {
     }
 
     /// Of the list's commands, and of the shell's that step among its rows, whether one runs now. The list's own act on
-    /// the row chosen, so only while it has the keys, but for starting a thread without a project.
+    /// the row chosen, so only while it has the keys, but for starting a thread without a project and adding one.
     pub(super) fn works(&self, command: Command, cx: &App) -> bool {
         let read = Listed::of(cx);
         match command {
             Command::NewWithoutProject => self.starts_alone(&read).is_some(),
+            // Run from the page too, as the shell then gives the list the keys.
+            Command::AddProject => listing::offers(command, &self.chosen(&read)),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
             command if command.cycles() => self.destination(&read, command, cx).is_some(),
             Command::ArchiveSettled => {
@@ -350,6 +354,10 @@ impl Threads {
             _ => None,
         };
         match (awaited, outcome) {
+            (Awaiting::Browse(machine), Outcome::Response(Response::Project(ProjectResponse::Browsed(listed)))) => {
+                self.browsed(machine, ticket, listed.clone());
+            }
+            (Awaiting::Browse(_), _) => {}
             (
                 Awaiting::Organize { thread, change, leaving },
                 Outcome::Response(Response::Thread(ThreadResponse::Organized)),
