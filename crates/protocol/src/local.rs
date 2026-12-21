@@ -94,6 +94,9 @@ impl Home {
     }
 }
 
+/// Private launcher flag shared by the apps and the daemon.
+pub const ON_OPEN: &str = "--on-open";
+
 /// Left in the state directory by `lithium update`, holding the installed version, before it asks the daemon to
 /// restart. The daemon removes it as it starts, unless it names a version newer than its own.
 pub const RESTART_PENDING: &str = "restart-pending";
@@ -123,23 +126,28 @@ pub fn started_as() -> io::Result<PathBuf> {
     Ok(given.filter(|given| crate::canonical(given).is_ok_and(|given| given == this)).unwrap_or(this))
 }
 
+/// Serialize apps sharing this home while starting a daemon or changing interface settings.
+pub fn lock_userdata(state: &Path) -> io::Result<std::fs::File> {
+    crate::private_folder().recursive(true).create(state)?;
+    // Windows opens no folder as a file, so a file in it is locked in its place.
+    let guard = if cfg!(windows) {
+        crate::private_file().create(true).truncate(false).write(true).open(state.join("interface.lock"))?
+    } else {
+        std::fs::File::open(state)?
+    };
+    guard.lock()?;
+    Ok(guard)
+}
+
 /// The daemon can change the channel while an interface saves its panes. Lock the directory
 /// across read and rename, since a lock on the replaced file stays with the old inode.
 pub fn edit_interface<T>(state: &Path, change: impl FnOnce(&mut T)) -> io::Result<()>
 where
     T: Default + serde::de::DeserializeOwned + serde::Serialize,
 {
-    use std::fs::File;
     use std::io::Write;
 
-    crate::private_folder().recursive(true).create(state)?;
-    // Windows opens no folder as a file, so a file in it is locked in its place.
-    let guard = if cfg!(windows) {
-        crate::private_file().create(true).truncate(false).write(true).open(state.join("interface.lock"))?
-    } else {
-        File::open(state)?
-    };
-    guard.lock()?;
+    let _guard = lock_userdata(state)?;
     let path = state.join("interface.json");
     let mut settings = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,

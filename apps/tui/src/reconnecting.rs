@@ -777,7 +777,8 @@ fn updated_daemon(runtime: &Runtime, socket: &Path) {
     let listener = runtime.block_on(async { LocalSocket::bind(socket) }).unwrap();
     runtime.spawn(async move {
         while let Ok(mut stream) = listener.accept().await {
-            let _ = stream.write_all(&encode(&Hello { protocol: PROTOCOL_VERSION + 1 })).await;
+            let _ =
+                stream.write_all(&encode(&Hello { protocol: PROTOCOL_VERSION + 1, capabilities: Vec::new() })).await;
             // Held open, as a daemon holds a connection whose hello it refuses until the client closes it.
             tokio::spawn(async move {
                 let mut ignored = Vec::new();

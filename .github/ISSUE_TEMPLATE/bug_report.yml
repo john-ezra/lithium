@@ -1,0 +1,42 @@
+name: Bug report
+description: Tell us what went wrong and how to reproduce it.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [existing issues](https://github.com/john-ezra/lithium/issues) for the same problem first.
+
+        **This report is public.** Leave out private code, conversations, logs and credentials.
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If it only happened once, tell us what you were doing just before it happened.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Lithium version
+      description: Check **Settings > Updates** or run `lithiumd --version`. If you built from source, include the commit if you know it.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Include the OS and version of each machine involved.
+      placeholder: Arch Linux on the desktop, macOS 15.3 on the laptop
+    validations:
+      required: true

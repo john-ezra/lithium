@@ -915,7 +915,9 @@ impl Page {
                 Some(Note { said: down_said(app, model, facts, disconnected), tone })
             }
             None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
-            None if model.needs_provider() => Some(choose_provider(facts.key(Command::Model).as_deref()).into()),
+            None if model.needs_provider() => {
+                Some(Note { said: choose_provider(facts.key(Command::Model).as_deref()), tone: Tone::Muted })
+            }
             None => None,
         };
         let not_listed = facts.not_listed.iter().cloned().map(Note::from);

@@ -11,28 +11,39 @@ const LINK_SCHEME: &str = "lithium://";
 
 pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
 
-/// `lithium://`, the address, `#`, and the code as shown, as `lithium://192.0.2.7:7300#ABCDE-FGHJK-...`. It carries no
-/// name.
-pub fn pairing_link(address: SocketAddr, code: &PairingCode) -> String {
-    format!("{LINK_SCHEME}{address}#{}", code.written())
+/// `lithium://`, the addresses between commas, `#`, and the code as shown, as
+/// `lithium://100.64.0.7:7300,192.168.1.7:7300#ABCDE-FGHJK-...`. It carries no name.
+pub fn pairing_link(addresses: &[SocketAddr], code: &PairingCode) -> String {
+    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+    format!("{LINK_SCHEME}{}#{}", addresses.join(","), code.written())
 }
 
 pub fn is_pairing_link(typed: &str) -> bool {
     typed.trim().starts_with(LINK_SCHEME)
 }
 
-/// The error never holds what was typed, which holds the code.
-pub fn read_pairing_link(typed: &str) -> Result<(SocketAddr, PairingCode), String> {
-    let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
-    let Some((address, code)) = carried else {
-        return Err("a pairing link is lithium://, an address, #, and a code".to_owned());
-    };
-    let address = address.trim_end_matches('/').parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
-    Ok((address, PairingCode::read(code)?))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingLink {
+    pub address: SocketAddr,
+    pub alternates: Vec<SocketAddr>,
+    pub code: PairingCode,
 }
 
-pub fn paired(name: &str, address: SocketAddr) -> String {
-    format!("Paired: {name} is in this machine's group, dialed at {address}.")
+/// The error never holds what was typed, which holds the code.
+pub fn read_pairing_link(typed: &str) -> Result<PairingLink, String> {
+    let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
+    let Some((addresses, code)) = carried else {
+        return Err("a pairing link is lithium://, addresses between commas, #, and a code".to_owned());
+    };
+    let mut addresses =
+        addresses.trim_end_matches('/').split(',').map(|address| address.parse().map_err(|_| ADDRESS_FAULT));
+    let address = addresses.next().ok_or(ADDRESS_FAULT)??;
+    let alternates = addresses.collect::<Result<_, _>>()?;
+    Ok(PairingLink { address, alternates, code: PairingCode::read(code)? })
+}
+
+pub fn paired(name: &str) -> String {
+    format!("Paired: {name} is in this machine's group.")
 }
 
 pub fn forgot(name: &str) -> String {
@@ -124,4 +135,29 @@ pub fn connections(member: &Member, shown: impl Fn(&str) -> String) -> Option<St
     let others = member.other_links.iter().flatten().map(|name| shown(name));
     let names = here.into_iter().chain(others).collect::<Vec<_>>();
     (!names.is_empty()).then(|| format!("Connected to {}", names.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PairingLink, pairing_link, read_pairing_link};
+    use crate::data::PairingCode;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn a_pairing_link_carries_every_address_in_order_and_reads_back_whole() {
+        let code = PairingCode::from_bytes([7; 16]);
+        let addresses: Vec<SocketAddr> = vec!["100.64.0.7:7300".parse().unwrap(), "192.168.1.7:7300".parse().unwrap()];
+        let link = pairing_link(&addresses, &code);
+        assert_eq!(link, format!("lithium://100.64.0.7:7300,192.168.1.7:7300#{}", code.written()));
+        assert_eq!(
+            read_pairing_link(&link),
+            Ok(PairingLink { address: addresses[0], alternates: vec![addresses[1]], code: code.clone() })
+        );
+        let one = format!("lithium://192.168.1.7:7300/#{}", code.written());
+        assert_eq!(
+            read_pairing_link(&one),
+            Ok(PairingLink { address: addresses[1], alternates: vec![], code: code.clone() })
+        );
+        assert!(read_pairing_link(&format!("lithium://192.168.1.7:7300,home#{}", code.written())).is_err());
+    }
 }
