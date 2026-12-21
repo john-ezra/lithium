@@ -177,6 +177,9 @@ pub struct StartFailed {
     /// Whether trying again can bring the link, as a drop says it: a daemon that is not running yet can be started,
     /// and one whose Lithium is older can be updated, while one whose Lithium is newer waits for a newer app.
     pub outage: Outage,
+    /// Nothing listens at the socket, as where no daemon runs: what a first launch offers to start one on, as
+    /// [`crate::startup`] says.
+    pub absent: bool,
 }
 
 impl std::fmt::Display for StartFailed {
@@ -218,9 +221,16 @@ impl Client {
                 Err(failed) => _ = started.send(Err(failed)),
             }
         });
-        let owner = owner.map_err(|error| StartFailed { reason: error.to_string(), outage: Outage::Retrying })?;
-        let ended =
-            || StartFailed { reason: "the client's thread ended as it started".to_owned(), outage: Outage::Retrying };
+        let owner = owner.map_err(|error| StartFailed {
+            reason: error.to_string(),
+            outage: Outage::Retrying,
+            absent: false,
+        })?;
+        let ended = || StartFailed {
+            reason: "the client's thread ended as it started".to_owned(),
+            outage: Outage::Retrying,
+            absent: false,
+        };
         starting.recv().map_err(|_| ended())??;
         Ok(Self { posts, published, tickets: AtomicU64::new(0), owner: Some(owner) })
     }

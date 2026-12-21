@@ -3,6 +3,7 @@
 //! [`Snapshot`] and send through its client, both from [`Daemons::global`], and hear each notice as
 //! [`crate::feature::Heard::Notice`]. The app never touches a socket, a wire message or the library's insides.
 
+use crate::reopen;
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
@@ -33,6 +34,8 @@ pub struct Daemons {
     client: Option<Arc<Client>>,
     /// Why the client could not start, the last time it tried.
     failed: Option<Disconnected>,
+    /// Whether, that time, nothing listened at the socket: no daemon ran.
+    absent: bool,
     snapshot: Arc<Snapshot>,
 }
 
@@ -58,6 +61,11 @@ impl Daemons {
 
     pub fn entity(cx: &App) -> Entity<Self> {
         cx.global::<Held>().0.clone()
+    }
+
+    /// Whether no daemon ran on this machine the last time the client tried to start, as it has yet to.
+    pub fn absent(&self) -> bool {
+        self.client.is_none() && self.absent
     }
 
     /// Through which a view sends, once the client has started.
@@ -94,23 +102,34 @@ impl Daemons {
     }
 
     /// What a view of what the machine's daemon has says of it while the link is down, as a bar says it.
-    pub fn down_word(&self, machine: Machine) -> Option<(&'static str, Tone)> {
+    pub fn down_word(&self, machine: Machine, cx: &App) -> Option<(&'static str, Tone)> {
         let outage = self.down(machine)?.outage;
         let updating = self.snapshot.machines().iter().any(|state| state.machine == machine && state.updating);
-        // The app does not replace itself on an update, as the terminal interface does.
-        Some(down::word(machine, outage, updating, false))
+        Some(down::word(machine, outage, updating, reopen::reopens(cx)))
     }
 
     /// Each machine whose link is down, with what is said of it, in the order of the machines.
-    pub fn down_words(&self) -> Vec<(Machine, &'static str, Tone)> {
+    pub fn down_words(&self, cx: &App) -> Vec<(Machine, &'static str, Tone)> {
         let machines = match self.client {
             None => vec![Machine::HERE],
             Some(_) => self.snapshot.machines().into_iter().map(|state| state.machine).collect(),
         };
         let mut words: Vec<_> =
-            machines.into_iter().filter_map(|machine| Some((machine, self.down_word(machine)?))).collect();
+            machines.into_iter().filter_map(|machine| Some((machine, self.down_word(machine, cx)?))).collect();
         words.sort_unstable_by_key(|(machine, _)| *machine);
         words.into_iter().map(|(machine, (word, tone))| (machine, word, tone)).collect()
+    }
+
+    /// This machine's daemon is given up on, for the reason given, as one that runs a newer Lithium that could not
+    /// take the app's place: the link is refused, which no try brings back.
+    pub fn give_up(reason: String, cx: &mut App) {
+        Self::entity(cx).update(cx, |daemons, cx| match &daemons.client {
+            Some(client) => client.give_up(Machine::HERE, reason),
+            None => {
+                daemons.failed = Some(Disconnected { reason, outage: Outage::Refused });
+                cx.emit(Told::Link);
+            }
+        });
     }
 }
 
@@ -127,7 +146,7 @@ impl Observer for Forward {
 /// bring the snapshot up to date and go to whatever hears it. Nothing is drawn again here: each view redraws itself
 /// from what it hears. With `on`, a linked machine's name, it opens on that machine.
 pub fn start(on: Option<String>, cx: &mut App) {
-    let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
+    let daemons = cx.new(|_| Daemons { client: None, failed: None, absent: false, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
     cx.spawn(async move |cx| {
         let Some((client, mut notices)) = started(&daemons, on, cx).await else { return };
@@ -155,6 +174,8 @@ async fn started(
     cx: &mut AsyncApp,
 ) -> Option<(Arc<Client>, UnboundedReceiver<Notice>)> {
     let socket = local_socket_path().to_string_lossy().into_owned();
+    // As the terminal interface's, a launch on a linked machine offers no login service here.
+    let here = on.is_none();
     loop {
         let (told, notices) = mpsc::unbounded();
         let (socket, on) = (socket.clone(), on.clone());
@@ -171,11 +192,12 @@ async fn started(
                 });
                 return Some((client, notices));
             }
-            Err(StartFailed { reason, outage }) => {
+            Err(StartFailed { reason, outage, absent }) => {
                 let failed = Disconnected { reason, outage };
                 daemons.update(cx, |daemons, cx| {
                     if daemons.failed.as_ref() != Some(&failed) {
                         daemons.failed = Some(failed);
+                        daemons.absent = absent && here;
                         cx.emit(Told::Link);
                     }
                 });

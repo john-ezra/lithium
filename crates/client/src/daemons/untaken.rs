@@ -57,6 +57,11 @@ impl Untaken {
     pub fn new_folder(&self) -> Option<&str> {
         self.new.as_ref().map(|(new, _)| new.folder.as_str())
     }
+
+    /// Whether a new thread was starting, which starts again as this is taken up.
+    pub fn starts(&self) -> bool {
+        self.starting.is_some()
+    }
 }
 
 impl Daemons {

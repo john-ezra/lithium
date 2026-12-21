@@ -5,7 +5,7 @@
 //! these are those.
 
 use gpui::{App, Global, Keystroke};
-use lithium_client::keys::{Host, KeyCode, Keys, Modifiers, Press};
+use lithium_client::keys::{Host, KeyCode, Keys, Modifiers, Placed, Press};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -14,6 +14,15 @@ pub use lithium_client::keys::{
     PageLayer, PaneDirection, Routed, Shown, Stack, ThreadPane, can_review, entry_of, key_shown, returns_to_thread,
     route, works,
 };
+
+/// The owner that answers the command in the window: the table's, but the projects column for each command the
+/// table places among the list's. Each of those acts on the row marked in the column, which only the column holds;
+/// the terminal's screen hands that row to whichever feature the table names, as it does to Settings for a
+/// project's defaults.
+pub fn owner_of(command: Command) -> Owner {
+    let entry = entry_of(command);
+    if entry.placed == Placed::List { Owner::List } else { entry.owner }
+}
 
 /// Shared, so that a key can be routed through them while the views it reaches change the app.
 pub struct Bindings(Rc<Keys>);
