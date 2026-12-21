@@ -77,7 +77,7 @@ impl Palette {
 
     /// Carries out the chosen row, where it does anything.
     fn choose(&mut self, cx: &mut Context<Self>) {
-        let listed = listed(cx);
+        let listed = Listed::of(cx);
         let Some(chosen) = self.palette.chosen(&listed) else { return };
         // The new thread being started holds its first message, so it keeps the page, as when the projects list is
         // asked for.
@@ -100,7 +100,7 @@ impl Palette {
 
     /// Keeps the chosen row in view.
     fn follow(&self, cx: &App) {
-        let listed = listed(cx);
+        let listed = Listed::of(cx);
         let sections = self.palette.sections(&listed);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, rows)| rows.iter().cloned()).collect();
         let Some(at) = self.palette.at(&choices, &listed) else { return };
@@ -210,11 +210,6 @@ impl Palette {
     }
 }
 
-/// The page's machine's list, as search reads it.
-fn listed(cx: &App) -> Listed {
-    Listed::new(Daemons::global(cx).snapshot().clone(), Showing::global(cx).machine())
-}
-
 /// The words found, what matched in the foreground and weighted, the rest muted.
 fn marked(text: &str, marks: &[MarkedSpan], cx: &App) -> StyledText {
     let colors = Look::global(cx).colors;
@@ -240,8 +235,8 @@ impl View for Palette {
         match keystroke.key.as_str() {
             "escape" => cx.emit(Ask::Close),
             "enter" => self.choose(cx),
-            "up" => self.palette.up(&listed(cx)),
-            "down" => self.palette.down(&listed(cx)),
+            "up" => self.palette.up(&Listed::of(cx)),
+            "down" => self.palette.down(&Listed::of(cx)),
             _ => return false,
         }
         self.follow(cx);
@@ -250,7 +245,7 @@ impl View for Palette {
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
-        self.palette.hints(&listed(cx)).to_vec()
+        self.palette.hints(&Listed::of(cx)).to_vec()
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -327,7 +322,7 @@ impl Render for Palette {
         // The keys view lists anew, so that a key the keybindings file has just rebound is named as it is bound now.
         self.palette.relist(&keys::bindings(cx));
         let colors = Look::global(cx).colors;
-        let listed = listed(cx);
+        let listed = Listed::of(cx);
         let sections = self.palette.sections(&listed);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, rows)| rows.iter().cloned()).collect();
         let chosen = self.palette.at(&choices, &listed).map(|at| self.palette.choice_key(&choices[at], &listed));

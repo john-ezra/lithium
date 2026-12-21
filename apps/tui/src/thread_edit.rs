@@ -8,6 +8,7 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::asking;
 use lithium_client::data::{Goal, GoalStatus, ItemId};
 use lithium_client::keys::{Command, Hint};
 use lithium_client::machine::{Machine, ThreadAt};
@@ -135,16 +136,13 @@ impl ThreadEdit {
             return Err(reason);
         }
         if self.target.is_none() || self.target != Target::read(self.command, model) {
-            return Err("The thread changed. Reopen this action to review it.");
+            return Err(asking::THREAD_CHANGED);
         }
         let input = self.input.value();
-        let text = input.trim();
         if let Some(Target::Title(thread, title)) = &self.target {
-            if text.is_empty() {
-                return Err("Enter a thread title.");
-            }
-            return Ok((text != title).then(|| Ask::Rename { thread: *thread, title: text.to_owned() }));
+            return Ok(asking::retitled(title, &input)?.map(|title| Ask::Rename { thread: *thread, title }));
         }
+        let text = input.trim();
         let turn = model.thread_shown().and_then(|thread| thread.running_turn);
         if turn.is_some() && turn != self.turn {
             return Err("A new turn started. Review the action before continuing.");

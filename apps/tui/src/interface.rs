@@ -11,6 +11,7 @@
 use lithium_client::data::Channel;
 use lithium_client::data::SendId;
 use lithium_client::keys::Column;
+use lithium_client::listing;
 use lithium_client::local::edit_interface;
 use lithium_client::panes::kept::Layouts;
 use lithium_client::panes::{Panes, StoredChild};
@@ -200,15 +201,9 @@ impl Interface {
     }
 
     pub fn remember(&mut self, starts: &[SendId], current: Option<SendId>) {
-        let change = |file: &mut InterfaceFile| {
-            file.last_threads.retain(|id| !starts.contains(id));
-            file.last_threads.extend(current);
-        };
-        if current.is_none() && !self.kept.last_threads.iter().any(|id| starts.contains(id)) {
-            return;
+        if listing::remember(&mut self.kept.last_threads, starts, current) {
+            self.write(|file| _ = listing::remember(&mut file.last_threads, starts, current));
         }
-        change(&mut self.kept);
-        self.write(change);
     }
 
     pub fn last_project(&self) -> Option<&LastProject> {

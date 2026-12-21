@@ -21,18 +21,21 @@ use crate::not_loaded;
 use crate::window::Window;
 pub use display::{StandingWord, branch_shown, standing_word};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Action, OrganizeAction, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary};
+use lithium_client::data::{OrganizeAction, Thread, ThreadId, ThreadState};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
-use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys, entry_of};
+use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys};
 use lithium_client::link::{DROPPED, UNREACHED};
+pub use lithium_client::listing::REMOVE_DROPPED;
+use lithium_client::listing::{self, Chosen, Shelving};
+pub(crate) use lithium_client::listing::{DraftId, Spot};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
 pub(crate) use lithium_client::standing::running_badge;
-pub use lithium_client::standing::{SPIN_EVERY, ThreadStanding, watch_holds_for};
+pub use lithium_client::standing::{ThreadStanding, watch_holds_for};
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use lithium_client::unsent::Draft;
 use opentui::input::KeyEvent;
@@ -41,10 +44,9 @@ use opentui::prelude::*;
 pub use projects::{NO_START_ON_MACHINE, OnMachine, projects_in_order};
 use prompts::ListPrompt;
 use question::Question;
-pub use removal::REMOVE_DROPPED;
 use removal::Removal;
 use rows::Rows;
-pub(crate) use rows::Spot;
+pub(crate) use rows::choice;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -91,9 +93,6 @@ pub struct Parked {
     pub input: Arc<Draft>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DraftId(u64);
-
 pub struct List {
     pub view: View,
     room: Room,
@@ -135,44 +134,12 @@ pub struct List {
     bindings: Rc<RefCell<Keys>>,
     turn: usize,
     /// The turning marks drawn, which a turn of the spinner changes without drawing the rows again.
-    spinning: Vec<(Text, ThreadStanding)>,
+    spinning: Vec<(Text, lithium_client::standing::ThreadStanding)>,
 }
 
 struct StatusLine {
     text: String,
     refusing: bool,
-}
-
-/// The settled threads archived together, told of in one line once each has its answer.
-#[derive(Default)]
-struct Shelving {
-    /// Each named as when the shelf was archived, since an archived thread leaves the list before it is told of.
-    left: HashMap<ThreadAt, String>,
-    archived: usize,
-    refused: Vec<String>,
-    dropped: usize,
-}
-
-impl Shelving {
-    fn said(&self) -> StatusLine {
-        let threads = |count: usize| match count {
-            1 => "1 settled thread".to_owned(),
-            count => format!("{count} settled threads"),
-        };
-        let mut said = Vec::new();
-        if self.archived > 0 {
-            said.push(format!("Archived {}.", threads(self.archived)));
-        }
-        said.extend(self.refused.iter().cloned());
-        if self.dropped > 0 {
-            said.push(format!(
-                "The link to the daemon dropped before it answered for {}, which it may have archived: the list shows \
-                 which once the link is back.",
-                threads(self.dropped)
-            ));
-        }
-        StatusLine { text: said.join(" "), refusing: !self.refused.is_empty() || self.dropped > 0 }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,11 +393,13 @@ impl List {
         if self.answered_on_shelf(app, thread, change, None) {
             return;
         }
-        if let (OrganizeAction::Archive | OrganizeAction::Unarchive, Some(summary)) =
-            (change, self.copy.read().threads.get(&thread))
-        {
-            let (_, done) = organizing(change);
-            let text = format!("{} {}.", capitalized(done), named(app, &summary.title));
+        let said = self
+            .copy
+            .read()
+            .threads
+            .get(&thread)
+            .and_then(|summary| listing::organized_said(change, &one_line(app, &summary.title)));
+        if let Some(text) = said {
             self.said = Some(StatusLine { text, refusing: false });
         }
     }
@@ -456,20 +425,17 @@ impl List {
         let Some(shelving) = self.shelving.as_mut().filter(|_| *change == OrganizeAction::Archive) else {
             return false;
         };
-        let Some(title) = shelving.left.remove(&thread) else { return false };
-        match refused {
-            None => shelving.archived += 1,
-            Some(reason) => {
-                shelving.refused.push(format!("Cannot archive {}: {}", named(app, &title), shown_reason(app, reason)));
-            }
+        if !shelving.answered(thread, refused.map(|reason| shown_reason(app, reason)).as_deref()) {
+            return false;
         }
         self.shelved();
         true
     }
 
     fn shelved(&mut self) {
-        if let Some(shelving) = self.shelving.take_if(|shelving| shelving.left.is_empty()) {
-            self.said = Some(shelving.said());
+        if let Some((text, refusing)) = self.shelving.as_ref().and_then(Shelving::said) {
+            self.shelving = None;
+            self.said = Some(StatusLine { text, refusing });
         }
     }
 
@@ -575,50 +541,28 @@ impl List {
 
     /// Of its own commands that act on the row chosen, whether one would while the list has the keys.
     fn offers(&self, app: &App, command: Command) -> bool {
-        let (chosen, list) = (self.chosen(app), self.copy.read());
-        let thread = self.chosen_thread(app, &list).map(|(_, thread)| thread);
-        let project = matches!(chosen, Some(Spot::Project(_)));
-        let shown = !self.shows_archive();
-        let draft = matches!(chosen, Some(Spot::Draft(_)));
-        let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
-        match command {
-            Command::NewThread => {
-                shown && (thread.is_some() || project || draft || (chosen.is_none() && !self.page.folder.is_empty()))
-            }
-            Command::Rename => shown && (thread.is_some() || project),
-            Command::Retitle => shown && thread.is_some(),
-            Command::Pin => shown && allows(Action::Pin),
-            Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
-            Command::Archive => shown && allows(Action::Archive),
-            Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
-            Command::Unread => shown && allows(Action::MarkUnread),
-            Command::Unarchive => self.shows_archive() && allows(Action::Unarchive),
-            Command::TurnIntoProject => {
-                let moves =
-                    |(at, thread): (ThreadAt, &ThreadSummary)| self.alone(at) && thread.allows(Action::ChangeProject);
-                shown && self.chosen_thread(app, &list).is_some_and(moves)
-            }
-            Command::Delete => thread.is_some() || (shown && (project || draft)),
-            Command::ThreadActions => thread.is_some() || (shown && draft),
-            Command::AddProject => shown,
-            _ => false,
+        let list = self.copy.read();
+        let mut chosen = self.chosen_for(app, &list);
+        // Ordering every row to count the shelf is left to the one command that needs it.
+        chosen.shelf = command == Command::ArchiveSettled && !self.on_shelf().is_empty();
+        listing::offers(command, &chosen)
+    }
+
+    /// The row chosen, as its commands act on it.
+    fn chosen_for<'a>(&self, app: &App, list: &'a ThreadList) -> Chosen<'a> {
+        let thread = self.chosen_thread(app, list);
+        Chosen {
+            spot: self.chosen(app),
+            thread: thread.map(|(_, thread)| thread),
+            alone: thread.is_some_and(|(at, _)| self.alone(at)),
+            archive: self.shows_archive(),
+            page_folder: !self.page.folder.is_empty(),
+            shelf: false,
         }
     }
 
     pub fn title(&self, app: &App, command: Command) -> &'static str {
-        let list = self.copy.read();
-        let thread = self.chosen_thread(app, &list).map(|(_, thread)| thread);
-        let chosen = self.chosen(app);
-        let project = matches!(chosen, Some(Spot::Project(_)));
-        match command {
-            Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
-            Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
-            Command::Delete if project => "Remove project",
-            Command::Delete if matches!(chosen, Some(Spot::Draft(_))) => "Delete draft",
-            Command::Rename if project => "Rename project",
-            Command::Rename => "Rename thread",
-            command => entry_of(command).title,
-        }
+        listing::title(command, &self.chosen_for(app, &self.copy.read()))
     }
 
     fn inside(&self) -> usize {
@@ -686,22 +630,10 @@ impl List {
     /// The word its keys line names one of its own commands by, where it would act on the row chosen.
     fn word(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         let list = self.copy.read();
-        let thread = self.chosen_thread(app, &list).map(|(_, thread)| thread);
-        let place = thread.map(|thread| thread.place).unwrap_or_default();
-        let project = matches!(self.cursor(), Some(Spot::Project(_)));
-        match command {
-            // Named among the threads and on the shelf it archives, not on a project's row.
-            Command::ArchiveSettled if project => None,
-            // Of the two ways to start, only the one its rows lead to: in a project where it lists one, else without.
-            Command::NewThread if !self.lists_projects() => None,
-            Command::NewWithoutProject if self.lists_projects() => None,
-            _ if !self.works(app, command, model) => None,
-            Command::Pin if place.pinned.is_some() => Some("unpin"),
-            Command::Settle if place.settled.is_some() => Some("un-settle"),
-            Command::Retitle if thread.is_some_and(|thread| thread.titling) => Some("regenerating…"),
-            Command::Delete if project => Some("remove"),
-            command => Some(entry_of(command).hint),
-        }
+        let mut chosen = self.chosen_for(app, &list);
+        // Its project's row names its commands whether or not a row fits.
+        chosen.spot = self.cursor().filter(|cursor| matches!(cursor, Spot::Project(_))).or(chosen.spot);
+        listing::hint(command, &chosen, self.lists_projects(), self.works(app, command, model))
     }
 
     /// While the list asks, its rows of keys stay as they were named with the keyboard, empty, so nothing under the dialog
@@ -739,48 +671,19 @@ impl List {
 }
 
 fn named(app: &App, title: &str) -> String {
-    match one_line(app, title).as_str() {
-        "" => "the new thread".to_owned(),
-        title => format!("“{title}”"),
-    }
-}
-
-pub fn cycle(len: usize, current: Option<usize>, previous: bool) -> Option<usize> {
-    match (len, current, previous) {
-        (0, _, _) | (1, Some(_), _) => None,
-        (_, None, true) => Some(len - 1),
-        (_, None, false) => Some(0),
-        (_, Some(i), true) => Some((i + len - 1) % len),
-        (_, Some(i), false) => Some((i + 1) % len),
-    }
+    listing::named(&one_line(app, title))
 }
 
 fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
-    match change {
-        OrganizeAction::Rename(_) => ("rename", "renamed"),
-        OrganizeAction::Pin => ("pin", "pinned"),
-        OrganizeAction::Unpin => ("unpin", "unpinned"),
-        OrganizeAction::Settle => ("settle", "settled"),
-        OrganizeAction::Unsettle => ("un-settle", "un-settled"),
-        OrganizeAction::Archive => ("archive", "archived"),
-        OrganizeAction::Unarchive => ("unarchive", "unarchived"),
-    }
+    listing::organized_words(change)
 }
 
-fn capitalized(word: &str) -> String {
+pub(crate) fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
-/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon to allow.
-pub(crate) fn settling(place: &ThreadPlace) -> Action {
-    if place.settled.is_some() { Action::Unsettle } else { Action::Settle }
-}
-
-/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon.
-pub(crate) fn settle_change(place: &ThreadPlace) -> OrganizeAction {
-    if place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
-}
+pub(crate) use lithium_client::listing::{settle_change, settling};
 
 pub(crate) fn runs(state: ThreadState) -> bool {
     matches!(state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
@@ -815,8 +718,8 @@ impl List {
             return self.tell("They are being archived already: a daemon has yet to answer.".to_owned());
         }
         let (threads, list) = (self.on_shelf(), self.copy.read());
-        let left = threads.iter().filter_map(|at| Some((*at, list.threads.get(at)?.title.clone()))).collect();
-        self.shelving = Some(Shelving { left, ..Shelving::default() });
+        let left = threads.iter().filter_map(|at| Some((*at, one_line(app, &list.threads.get(at)?.title)))).collect();
+        self.shelving = Some(Shelving::of(left));
         for thread in threads {
             if !self.organize(thread, OrganizeAction::Archive, cx) {
                 self.answered_on_shelf(app, thread, &OrganizeAction::Archive, Some(UNREACHED));
@@ -828,11 +731,7 @@ impl List {
         let list = self.copy.read();
         let Some(thread) = list.threads.get(&id) else { return };
         let change = match command {
-            Command::Pin if thread.place.pinned.is_some() => OrganizeAction::Unpin,
-            Command::Pin => OrganizeAction::Pin,
-            Command::Settle => settle_change(&thread.place),
-            Command::Archive => OrganizeAction::Archive,
-            Command::Unarchive => OrganizeAction::Unarchive,
+            command if let Some(change) = listing::organizing(command, &thread.place) => change,
             Command::Rename => {
                 let title = thread.title.clone();
                 return self.ask_rename(Target::Thread(id), &title);
@@ -965,9 +864,8 @@ impl Feature for List {
             }
             (Awaiting::Organize { thread, change: OrganizeAction::Archive, .. }, Answer::Dropped) => {
                 if let Some(shelving) = &mut self.shelving
-                    && shelving.left.remove(&thread).is_some()
+                    && shelving.dropped(thread)
                 {
-                    shelving.dropped += 1;
                     self.shelved();
                 }
             }
