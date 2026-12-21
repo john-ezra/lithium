@@ -10,14 +10,14 @@
 mod rows;
 
 use crate::daemons::{Daemons, Link};
-use crate::feature::{Ask, Heard, KeyState, View};
+use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT, note};
 use crate::shown::Showing;
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, Keystroke, ListAlignment, ListOffset, ListState, MouseButton, ParentElement, Pixels, Render,
-    ScrollStrategy, SharedString, Styled, Subscription, UniformListScrollHandle, Window, canvas, div, font, list,
+    App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    Keystroke, ListAlignment, ListOffset, ListState, MouseButton, ParentElement, Pixels, Render, ScrollStrategy,
+    SharedString, Styled, Subscription, UniformListScrollHandle, Window, canvas, div, font, list,
     prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{Textarea, TextareaState};
@@ -337,6 +337,15 @@ impl View for Changes {
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 
+    /// As the terminal interface's changes pane says in its bar: which changes show in place of its name, and on the
+    /// right what is said of the machine where it cannot be reached, else how many files changed.
+    fn bar(&self, cx: &App) -> Option<PaneBar> {
+        let status = down(cx).unwrap_or_else(|| self.state.diff.status());
+        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
+        let parts = parts.into_iter().collect();
+        Some(PaneBar { title: Some(self.state.title()), detail: None, parts, asking: false })
+    }
+
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let reachable = down(cx).is_none();
         let own = self.state.hints(self.wide(), self.scrolls, reachable);
@@ -398,19 +407,6 @@ impl Render for Changes {
         )
         .absolute()
         .size_full();
-        let status = down(cx).unwrap_or_else(|| self.state.diff.status());
-        // What is said is read as prose, in the face the rest of the app is read in; paths and code are monospace.
-        let bar = div()
-            .font_family(sans.clone())
-            .h(LINE + UNIT * 2.)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(UNIT * 4.)
-            .px(UNIT * 2.)
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.state.title()))
-            .child(div().flex_none().text_color(colors.muted).child(status));
         let wide = self.wide();
         let notes: Vec<String> = self.state.diff.partial().into_iter().chain(self.state.diff.narrow(wide)).collect();
         let notes = (!notes.is_empty()).then(|| {
@@ -418,7 +414,7 @@ impl Render for Changes {
             div()
                 .flex_none()
                 .px(UNIT * 2.)
-                .pb(UNIT)
+                .py(UNIT)
                 .font_family(sans.clone())
                 .text_color(colors.warning)
                 .children(notes)
@@ -429,7 +425,7 @@ impl Render for Changes {
                     Tone::Quiet => colors.muted,
                     Tone::Fault => colors.error,
                 };
-                div().px(UNIT * 2.).font_family(sans).text_color(color).child(said).into_any_element()
+                div().px(UNIT * 2.).pt(UNIT).font_family(sans).text_color(color).child(said).into_any_element()
             }
             None => self.files_and_change(window, cx).into_any_element(),
         };
@@ -446,7 +442,6 @@ impl Render for Changes {
             .text_color(colors.foreground)
             .child(measure)
             .on_mouse_down(MouseButton::Left, cx.listener(|changes, _, window, cx| window.focus(&changes.focus, cx)))
-            .child(bar)
             .children(notes)
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .when(self.state.writes(), |pane| pane.child(self.writing(cx)))
