@@ -57,14 +57,35 @@ if tar --version 2>/dev/null | grep -q 'GNU tar'; then
 else
     set -- --uid 0 --gid 0 --numeric-owner --no-mac-metadata --no-xattrs
 fi
-tar "$@" -czf "$work/$name.tar.gz" -C "$work" "$name"
-mkdir -p "$dest"
-mv "$work/$name.tar.gz" "$dest/"
-# The upload runner compares the entire line. Git Bash can mark a binary file with '*'.
-if command -v sha256sum >/dev/null 2>&1; then
-    sum=$(sha256sum -b < "$dest/$name.tar.gz")
-else
-    sum=$(shasum -a 256 < "$dest/$name.tar.gz")
+archive() {
+    name=$1
+    shift
+    tar "$@" -czf "$work/$name.tar.gz" -C "$work" "$name"
+    mkdir -p "$dest"
+    mv "$work/$name.tar.gz" "$dest/"
+    # The upload runner compares the entire line. Git Bash can mark a binary file with '*'.
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum -b < "$dest/$name.tar.gz")
+    else
+        sum=$(shasum -a 256 < "$dest/$name.tar.gz")
+    fi
+    printf '%s  %s\n' "${sum%% *}" "$name.tar.gz" > "$dest/$name.tar.gz.sha256"
+    echo "package: made $dest/$name.tar.gz and its .sha256" >&2
+}
+
+archive "$name" "$@"
+case "$name" in
+    *-windows-x64) exit 0 ;;
+esac
+
+# Reuse the same signed daemon bundle on macOS. The headless installation has no OpenTUI library.
+headless="lithiumd-${name#lithium-}"
+daemon="$work/$headless"
+mkdir -p "$daemon/bin" "$daemon/lib"
+cp -RP "$root/bin/lithiumd" "$daemon/bin/"
+cp -R "$root/lib/claude" "$daemon/lib/"
+if [ -d "$root/lib/Lithium.app" ]; then
+    cp -RP "$root/lib/Lithium.app" "$daemon/lib/"
 fi
-printf '%s  %s\n' "${sum%% *}" "$name.tar.gz" > "$dest/$name.tar.gz.sha256"
-echo "package: made $dest/$name.tar.gz and its .sha256" >&2
+cp -R "$root/licenses" "$root/LICENSE.md" "$root/install.sh" "$daemon/"
+archive "$headless" "$@"
