@@ -10,8 +10,8 @@ use super::folding::Folding;
 use crate::look::{self, LINE, Look, SMALL, UNIT, one_line};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_component::text::{TextView, TextViewState};
 use lithium_client::comments;
@@ -20,6 +20,7 @@ use lithium_client::conversation::words::{self, size_in_words};
 use lithium_client::conversation::{input, todos};
 use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
 use lithium_client::machine::ThreadAt;
+use lithium_client::review::{self, RowSaid, question};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -132,10 +133,17 @@ fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState
     (cx.new(|cx| TextViewState::markdown(&held, cx)), text.len())
 }
 
-/// Whether the item draws anything: a reply only once it says something, and a message, a thought or a list only once
-/// it holds something.
+/// Whether the item draws anything: a reply only once it says something, a message, a thought or a list only once it
+/// holds something, and an approval about a call never, since it shows in the call's place.
 pub(super) fn shows(item: &Item, thread: &Thread) -> bool {
     match item.kind {
+        ItemKind::PermissionRequest
+            if item.request.as_ref().and_then(|request| request.call).is_some_and(|call| {
+                thread.items.iter().any(|item| item.id == call && item.kind == ItemKind::ToolCall)
+            }) =>
+        {
+            false
+        }
         ItemKind::Todos => !item.todos.is_empty(),
         ItemKind::UserMessage if !thread.is_wake(item.id) && !item.requests_compaction() => {
             !comments::shown(&item.text).is_empty() || !item.attachments.is_empty()
@@ -190,14 +198,15 @@ fn body(
                 .map(|said| div().pl(UNIT * 4.).text_color(colors.muted).child(TextView::new(said)));
             div().pl(UNIT * 3.).child(line).children(whole).into_any_element()
         }
-        ItemKind::ToolCall => div().pl(UNIT * 3.).child(call(item, drawing, cx)).into_any_element(),
+        ItemKind::ToolCall => match open_request_about(thread, item.id) {
+            Some(request) => div().pl(UNIT * 3.).child(request_line(request, thread, cx)).into_any_element(),
+            None => div().pl(UNIT * 3.).child(call(item, drawing, cx)).into_any_element(),
+        },
         ItemKind::Todos => div().pl(UNIT * 3.).child(todo_list(item, drawing, cx)).into_any_element(),
         ItemKind::Setup => div().pl(UNIT * 3.).child(setup(item, drawing, cx)).into_any_element(),
-        // Answered where they are asked, which the part of the app that reviews them draws; until then, what they ask
-        // shows.
-        ItemKind::PermissionRequest | ItemKind::Question => {
-            note(one_line(&item.text), colors.warning, colors.muted).into_any_element()
-        }
+        // Answered where they are asked, in the request over the message box; here, what they ask and how it ended.
+        ItemKind::PermissionRequest => quoted(item, thread, request_line(item, thread, cx), cx),
+        ItemKind::Question => quoted(item, thread, questions(item, thread, cx), cx),
         ItemKind::Notice => note(item.text.clone(), colors.warning, colors.warning).into_any_element(),
         ItemKind::Failure => note(words::failure(&item.text), colors.error, colors.error).into_any_element(),
         ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared | ItemKind::Switched => {
@@ -205,6 +214,72 @@ fn body(
             note(said, colors.muted, colors.muted).children(attachments(item, colors.muted)).into_any_element()
         }
     }
+}
+
+/// The oldest request still open about the call, which shows in the call's place.
+fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
+    let after = thread.items.iter().rposition(|item| item.id == call)?;
+    thread.items[after + 1..].iter().find(|item| {
+        item.state == ItemState::Open && item.request.as_ref().is_some_and(|request| request.call == Some(call))
+    })
+}
+
+/// Whether the item is the request that asks now, of those the thread holds open.
+fn asks_now(item: &Item, thread: &Thread) -> bool {
+    review::asking(thread).is_some_and(|asking| asking.id == item.id)
+}
+
+/// A request on a bar, which stands out while it asks.
+fn quoted(item: &Item, thread: &Thread, inside: Div, cx: &Context<Conversation>) -> AnyElement {
+    let colors = Look::global(cx).colors;
+    let bar = if asks_now(item, thread) { colors.warning } else { colors.muted };
+    div().border_l(px(2.)).border_color(bar).pl(UNIT * 3.).child(inside).into_any_element()
+}
+
+/// An approval's line: its mark, what it asks, and how it stands; once answered, what it held.
+fn request_line(request: &Item, thread: &Thread, cx: &Context<Conversation>) -> Div {
+    let colors = Look::global(cx).colors;
+    let said = review::approval_row(request, asks_now(request, thread));
+    let line = said_line(&said, &request.text, cx);
+    let held = if request.state == ItemState::Open { Vec::new() } else { attachments(request, colors.muted) };
+    div().child(line).children(held)
+}
+
+/// Each question whole, with its reply under it; questions that ended without one say each was not answered.
+fn questions(item: &Item, thread: &Thread, cx: &Context<Conversation>) -> Div {
+    let colors = Look::global(cx).colors;
+    let Some(asked) = &item.questions else { return div() };
+    let asks = asks_now(item, thread);
+    let each = asked.asked.iter().enumerate().map(|(at, question)| {
+        let (said, reply) = review::question_row(item, at, asks);
+        let reply = reply.map(|reply| {
+            let words = question::reply_words(question, reply, one_line);
+            div().pl(UNIT * 4.).line_height(LINE).text_color(colors.muted).child(words)
+        });
+        div().child(said_line(&said, &question.text, cx)).children(reply)
+    });
+    div().flex().flex_col().gap(UNIT).children(each)
+}
+
+/// A request's mark, bold in the warning color while it asks, then what it asks, and after it how it stands.
+fn said_line(said: &RowSaid, text: &str, cx: &Context<Conversation>) -> Div {
+    let colors = Look::global(cx).colors;
+    let (mark, color) = if said.asks { (colors.warning, colors.foreground) } else { (colors.muted, colors.muted) };
+    let after =
+        (!said.after.is_empty()).then(|| div().flex_none().text_color(colors.muted).child(format!("· {}", said.after)));
+    div()
+        .flex()
+        .gap(UNIT * 2.)
+        .line_height(LINE)
+        .child(
+            div()
+                .flex_none()
+                .text_color(mark)
+                .when(said.asks, |mark| mark.font_weight(FontWeight::BOLD))
+                .child(said.mark),
+        )
+        .child(div().min_w_0().text_color(color).child(one_line(text)))
+        .children(after)
 }
 
 /// On a bar of its color, as the terminal quotes a note.
@@ -220,7 +295,7 @@ fn attachments(item: &Item, color: Hsla) -> Vec<Div> {
 }
 
 /// What an attachment holds, where it is held here, and else what says what it is.
-fn held(attachment: &Attachment) -> Result<String, String> {
+pub(crate) fn held(attachment: &Attachment) -> Result<String, String> {
     match attachment {
         Attachment::Inline { text, .. } => Ok(text.clone()),
         Attachment::Stored { media_type, size, preview, .. } => {

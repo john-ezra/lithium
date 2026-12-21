@@ -8,6 +8,8 @@ mod details;
 mod message_box;
 mod page;
 mod palette;
+mod private;
+mod request;
 mod settings;
 mod threads;
 mod usage;
@@ -20,6 +22,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<threads::Threads, S>(window, cx);
     features.add::<page::Page, S>(window, cx);
     features.add::<activity::Activity, S>(window, cx);
+    features.add::<request::Request, S>(window, cx);
     features.add::<message_box::MessageBox, S>(window, cx);
     features.add::<details::Details, S>(window, cx);
     features.add::<settings::Settings, S>(window, cx);
@@ -27,6 +30,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
     features.add::<palette::Palette, S>(window, cx);
+    features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
     features.add::<welcome::Welcome, S>(window, cx);
 }
