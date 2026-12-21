@@ -545,12 +545,12 @@ When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its det
 
 Page shortcuts also work from Changes, a pull request, a file or an empty pane. The pane uses its own keys first. For example, Ctrl+F searches the file in the file viewer and the thread from Changes. A thread command gives the conversation the keyboard, and it keeps it when you close the dialog. Sending, pasting and reviewing a request stay with the message box. A side chat or subagent has its own conversation. A terminal keeps the shell’s keys.
 
-The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table every app reads, in `crates/client/src/keys/table.rs`, so a change to a command there changes its row here.
+The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key in the terminal interface. It is a copy of the one table every app reads, in `crates/client/src/keys/table.rs`, so a change to a command there changes its row here. The desktop app keeps a window's keys where they differ, as its rows say.
 
 | Command | Name | Default key | Where |
 | --- | --- | --- | --- |
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
-| Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
+| Quit Lithium | `app.quit` | Ctrl+C; Ctrl+Q in the desktop app | Outside a live terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page, the list and panes except terminals |
 | Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
 | Stop thread | `thread.stop` | Ctrl+Alt+X | The page or a running side chat |
@@ -604,7 +604,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
-| Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
+| Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V; none in the desktop app, where Ctrl+V pastes and attaches an image pasted | The page and side chats |
 | Preview or remove an attached image | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page, an agent's or side chat's pane, a file, and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page and side chats |
@@ -906,7 +906,8 @@ The window is a shell and the views that fill it. The shell, `apps/gui/src/shell
 - **It sends** through `Daemons::global(cx).client()`, whose commands return a ticket at once. The outcome comes back to every view as a `Notice::Answered` with that ticket.
 - **It asks the shell** by emitting an `Ask`: show a thread, start or enter a new thread, run a command, put up a dialog with what it is to show (`Opening`), ask for a confirmation, say a note on the page, open a pane, or pass a word to the other views.
 - **A dialog** is a feature at `Place::Dialog` whose `OWNERS` name the kinds of dialog it is shown as. It sets itself up only in `View::opened`, from the `Opening` it was put up with; the palette's opening carries every listed command with its title, its key, and whether it can run now. The layer under a dialog takes every click.
-- **Keys**: a view says which of the commands it owns can run (`available`), runs them (`run`), names its keys (`hints`), and says what is true of it for a binding's `when` (`context`). The view that has the keys is the one GPUI has focused, so a view takes them by focusing itself, and one that can be clicked does so on the click.
+- **Keys** are routed by the client library, as for the terminal interface: the shell (`shell/routing.rs`) says what is up and carries out what each layer does with a key it is offered. A view says which of the commands it owns can run (`available`), runs them (`run`), takes a key it is offered (`key`, or `key_at` for the page's layers), names its keys (`hints`), says what is true of it for a binding's `when` (`context`), and says what it has up that changes where a key goes (`key_state`): find, a menu, a choosing or a review on the page, a question the projects column asks, a row marked in the details. The view that has the keys is the one GPUI has focused, so a view takes them by focusing itself, and one that can be clicked does so on the click. A key GPUI marks as typing a character, as AltGr gives on many layouts, is typed and never matched against a command.
+- **A window's keys.** The shared table gives a window its own keys where they differ from a terminal's (`Host::Window`): Ctrl+C copies rather than quitting, Ctrl+Q quits, and Ctrl+V is the text field's paste, which in the message box attaches an image when the clipboard holds one. A rule in `keybindings.json` rebinds a command in both apps, and the keys view shows the window's keys.
 
 The daemons are reached only through the client library's `Client`, which `apps/gui/src/daemons.rs` starts on the daemon at the usual socket, or at `LITHIUM_SOCKET`. Where no daemon answers yet it tries again every two seconds, quietly, and links when one appears. Its notices come on the library's own thread; that module carries each to the app's thread, keeps the snapshot views read, and hands the notice to the shell, which passes it to every view. Nothing redraws the whole window but a change of look.
 

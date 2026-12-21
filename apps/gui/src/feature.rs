@@ -59,13 +59,21 @@
 //!
 //! # Keys
 //!
-//! A key reaches the table's commands first, as `keybindings.json` binds them, then the view that has the keys
-//! ([`View::key`]), then whatever GPUI has focused in it, which types it. A view says which of the commands it owns
-//! can run now ([`View::available`]), runs them ([`View::run`]), names its keys for the keys line ([`View::hints`]),
-//! and says what is true of it for a rule's `when` ([`View::context`]). The view that has the keys is the one whose
-//! [`View::focus`] holds GPUI's focus, or holds a widget that has it: a view takes the keys by focusing itself, and
-//! one that can be clicked focuses itself on the click, so the keys always go where the user last put them.
-
+//! Where a key goes is the client library's to say, as it says it for the terminal interface: it offers the key down
+//! what has the keys, top first (the dialog, a column, then the page's layers), each in turn after the table's
+//! commands it lets through, until a command runs, a view takes it, or it goes on to what GPUI has focused, which types
+//! it. A view says which of the commands it owns can run now ([`View::available`]), runs them ([`View::run`]), takes
+//! a key it is offered ([`View::key`]), names its keys for the keys line ([`View::hints`]), says what is true of it
+//! for a rule's `when` ([`View::context`]), and says what it has up that changes where a key goes
+//! ([`View::key_state`]): the conversation its find, choosing or review, the message box its menu, the projects column
+//! a question it asks, the details column a row marked, a dialog the command that put it up. The page's layers are
+//! offered to the conversation or the message box with [`View::key_at`], which a view with more than one of them uses
+//! to tell them apart. The view that has the keys is the one whose [`View::focus`] holds GPUI's focus, or holds a
+//! widget that has it: a view takes the keys by focusing itself, and one that can be clicked focuses itself on the
+//! click, so the keys always go where the user last put them.
+//!
+//! The keys are a window's: Ctrl+C copies and Ctrl+Q quits, and Ctrl+V pastes text into a field, or an image into
+//! the message box as an attachment. Cut, select all and undo are the text field's own, which no command takes.
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
