@@ -816,13 +816,14 @@ Daemons also share reports of live connections over encrypted links, identifying
 
 ### Layout
 
-The repository is one Cargo workspace with eight crates, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
+The repository is one Cargo workspace with eight crates, the desktop app in a workspace of its own, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
 
 - `apps/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
+- `apps/gui`, the program `lithium-gui`, is the desktop app, built on GPUI, Zed's interface toolkit. It is a Cargo workspace of its own, with its own lockfile, because GPUI needs a newer Rust than the rest; the main workspace leaves it out, and `bin/check` never builds it. It reaches the daemons through the client crate. [The desktop app](#the-desktop-app) says how to build and check it.
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
 - `crates/local`, the crate `lithium-local`, holds where this machine's daemon and its clients meet, how each side makes the connection, and who is at the other end. What is particular to a system is in a file of its own, `unix.rs` for Linux and macOS.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
-- `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It depends on the protocol and local crates and on nothing of a terminal's.
+- `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It also holds what every app shows alike that is not drawing: Lithium's palette and the user's choice of theme, the command table, and which columns show beside the page. It depends on the protocol and local crates and on nothing of a terminal's.
 - `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
@@ -880,6 +881,23 @@ Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
 The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A repository ruleset requires `bin/check` on `dev` and `main`. A separate [Windows check](../.github/workflows/windows.yml) runs Clippy and the tests on the same events. Windows is experimental. Its result is advisory, pull requests and watches do not wait on it, and the release trigger follows only the Linux check.
+
+### The desktop app
+
+The desktop app needs Rust 1.100 or newer, as GPUI follows the newest stable Rust; `rust-version` in `apps/gui/Cargo.toml` says which. The rest of Lithium keeps building with the Rust the development machines run. On Linux, GPUI's build links the libraries of `xkbcommon`, `xcb`, Wayland, fontconfig and FreeType, which a desktop system has. Build and run it from its folder, with that Rust's cargo first on `PATH`:
+
+```sh
+cd apps/gui
+cargo run
+```
+
+```sh
+bin/check-gui
+```
+
+It checks the app's formatting, runs Clippy on the app's own code with warnings denied, builds the app and runs its tests, with whichever cargo is first on `PATH`, and stops with a plain message where that cargo is older than the app needs. The crates the app shares with the rest are linted by `bin/check`. The same check runs in GitHub Actions on Rust 1.100.1 for every pull request and push that changes the app, the crates it is built from, or the root manifest. Move that pin in `.github/workflows/check-gui.yml` with the app's `rust-version`.
+
+The window is a shell and the features that fill it. The shell, `apps/gui/src/shell.rs`, lays the frame out as the terminal interface lays out its screen, offers each key down the stack of what has the keys (`focus.rs`), and carries out what features ask. Each region, dialog and pane is a feature: one module under `apps/gui/src/features/`, registered with one line in its `mod.rs`. A feature owns its view and state, says which of its commands can run and runs them, takes the keys no command took while it has them, and asks the shell for anything beyond itself, such as putting up a dialog, by emitting an `Ask`. `apps/gui/src/feature.rs` holds that contract. Keys reach commands only through the shared table (`keys.rs`), and the daemons only through the client library's `Client` (`daemons.rs`). The text input, Markdown and diff views come from `gpui-component`, drawn in Lithium's palette (`look.rs`); everything else the app draws is its own.
 
 ### Measuring
 

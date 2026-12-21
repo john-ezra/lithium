@@ -1,0 +1,212 @@
+//! How the app looks: Lithium's palette, which the client library works out from the theme the user chose, in GPUI's
+//! colors; the system's faces; and the few sizes the type is set in. Views read it from the [`Look`] global where they
+//! draw and keep no copy, since it changes while the app runs: with the desktop's light or dark appearance, and with
+//! Omarchy's theme where the user chose it.
+//!
+//! The parts of `gpui-component` the app uses (its text input, Markdown and diff views) draw in that kit's own theme,
+//! which is set here from the same palette, so that they look Lithium's and not the kit's.
+
+use crate::Places;
+use crate::fonts;
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{
+    App, Div, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled, WindowAppearance, div, px,
+};
+use lithium_client::palette::{Given, Mode, Palette, Rgb};
+use lithium_client::theme;
+
+/// The one size text is read at, and set in the chrome: lists, headings, the message box and the conversation.
+pub const TEXT: Pixels = px(14.);
+/// Lines of text, and rows of a list, stand this far apart.
+pub const LINE: Pixels = px(20.);
+/// Text set apart by its place: the keys line and the notes under a heading. One step under [`TEXT`].
+pub const SMALL: Pixels = px(12.);
+/// The unit every space is counted in.
+pub const UNIT: Pixels = px(4.);
+/// A column's margin, and the page's.
+pub const MARGIN: Pixels = px(16.);
+/// Hairline dividers between the columns.
+pub const HAIRLINE: Pixels = px(1.);
+/// The most a line of the page runs: about ninety characters, as the terminal interface's lane of a hundred columns holds
+/// within its margins.
+pub const LANE: Pixels = px(760.);
+
+/// The palette in GPUI's colors, each named by its job, as [`Palette`] names them.
+#[derive(Clone, Copy)]
+pub struct Colors {
+    pub background: Hsla,
+    pub surface: Hsla,
+    pub foreground: Hsla,
+    pub muted: Hsla,
+    pub accent: Hsla,
+    pub border: Hsla,
+    pub selection: Hsla,
+    pub highlight: Hsla,
+    pub raised: Hsla,
+    pub track: Hsla,
+    pub thumb: Hsla,
+    pub success: Hsla,
+    pub warning: Hsla,
+    pub error: Hsla,
+}
+
+pub struct Look {
+    pub colors: Colors,
+    pub palette: Palette,
+    pub sans: SharedString,
+    pub mono: SharedString,
+    chosen: theme::Look,
+    appearance: Mode,
+}
+
+impl Global for Look {}
+
+pub fn hsla(color: Rgb) -> Hsla {
+    Rgba { r: f32::from(color.r) / 255., g: f32::from(color.g) / 255., b: f32::from(color.b) / 255., a: 1. }.into()
+}
+
+impl Colors {
+    fn of(palette: &Palette) -> Self {
+        Self {
+            background: hsla(palette.background),
+            surface: hsla(palette.surface),
+            foreground: hsla(palette.foreground),
+            muted: hsla(palette.muted),
+            accent: hsla(palette.accent),
+            border: hsla(palette.border),
+            selection: hsla(palette.selection),
+            highlight: hsla(palette.highlight),
+            raised: hsla(palette.raised),
+            track: hsla(palette.track),
+            thumb: hsla(palette.thumb),
+            success: hsla(palette.success),
+            warning: hsla(palette.warning),
+            error: hsla(palette.error),
+        }
+    }
+}
+
+fn mode(appearance: WindowAppearance) -> Mode {
+    match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => Mode::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => Mode::Dark,
+    }
+}
+
+impl Look {
+    pub fn global(cx: &App) -> &Self {
+        cx.global::<Self>()
+    }
+
+    /// The palette chosen: Omarchy's theme where chosen and found, and else Lithium's own in the desktop's appearance,
+    /// which stands in for a terminal's own colors.
+    fn palette(&self) -> Palette {
+        self.chosen.palette(&Given { mode: Some(self.appearance), ..Given::default() })
+    }
+}
+
+/// Reads the choice kept in the state directory, sets the look from it, and follows what changes it.
+pub fn start(places: &Places, cx: &mut App) {
+    let chosen = match &places.state {
+        Some(state) => theme::Look::in_state(state, places.home.as_deref()),
+        None => theme::Look::kept_nowhere(),
+    };
+    let faces = fonts::system();
+    let appearance = mode(cx.window_appearance());
+    let palette = Palette::own(appearance);
+    let look = Look { colors: Colors::of(&palette), palette, sans: faces.sans, mono: faces.mono, chosen, appearance };
+    cx.set_global(look);
+    follow(cx);
+    apply(cx);
+}
+
+/// Omarchy's switches come on a thread of the client library's, and are carried to the app's own.
+fn follow(cx: &mut App) {
+    let (switched, mut switches) = mpsc::unbounded();
+    cx.global_mut::<Look>().chosen.follow(move || switched.unbounded_send(()).is_ok());
+    cx.spawn(async move |cx| {
+        while switches.next().await.is_some() {
+            cx.update(apply);
+        }
+    })
+    .detach();
+}
+
+/// The desktop's appearance changed, as a window was told.
+pub fn appeared(appearance: WindowAppearance, cx: &mut App) {
+    let appearance = mode(appearance);
+    if cx.global::<Look>().appearance != appearance {
+        cx.global_mut::<Look>().appearance = appearance;
+        apply(cx);
+    }
+}
+
+/// Sets the palette in force, in the app's colors and the kit's, and draws every window again in it.
+fn apply(cx: &mut App) {
+    let look = cx.global_mut::<Look>();
+    let palette = look.palette();
+    look.palette = palette;
+    look.colors = Colors::of(&palette);
+    let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
+    kit(&colors, sans, mono, palette.mode, cx);
+    cx.refresh_windows();
+}
+
+/// The kit's theme from the same palette: flat, square, with no shadow and no ring around what has the keys.
+fn kit(colors: &Colors, sans: SharedString, mono: SharedString, mode: Mode, cx: &mut App) {
+    use gpui_component::{Theme, ThemeMode};
+    let theme = Theme::global_mut(cx);
+    theme.mode = match mode {
+        Mode::Dark => ThemeMode::Dark,
+        Mode::Light => ThemeMode::Light,
+    };
+    theme.font_family = sans;
+    // The kit's root sets the window's rem to this, and sets its fields at 0.875 rem, which at GPUI's own rem of 16
+    // pixels is the reading size.
+    theme.font_size = px(16.);
+    theme.mono_font_family = mono;
+    theme.mono_font_size = TEXT;
+    theme.radius = px(0.);
+    theme.radius_lg = px(0.);
+    theme.shadow = false;
+    theme.focus_ring = false;
+    let kit = &mut theme.colors;
+    kit.background = colors.background;
+    kit.foreground = colors.foreground;
+    kit.border = colors.border;
+    kit.input = colors.border;
+    kit.ring = colors.accent;
+    kit.caret = colors.foreground;
+    kit.selection = colors.selection;
+    kit.muted = colors.raised;
+    kit.muted_foreground = colors.muted;
+    kit.accent = colors.highlight;
+    kit.accent_foreground = colors.foreground;
+    kit.primary = colors.accent;
+    kit.primary_foreground = colors.background;
+    kit.secondary = colors.raised;
+    kit.secondary_foreground = colors.foreground;
+    kit.popover = colors.surface;
+    kit.popover_foreground = colors.foreground;
+    kit.link = colors.accent;
+    kit.link_hover = colors.accent;
+    kit.link_active = colors.accent;
+    kit.scrollbar = colors.track;
+    kit.scrollbar_thumb = colors.thumb;
+    kit.scrollbar_thumb_hover = colors.thumb;
+    kit.danger = colors.error;
+    kit.warning = colors.warning;
+    kit.success = colors.success;
+    kit.overlay = colors.background.opacity(0.45);
+}
+
+/// A heading in a column or a dialog: the reading size, set apart by weight alone.
+pub fn heading(text: impl Into<SharedString>) -> Div {
+    div().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
+}
+
+/// What is said of a part with nothing in it yet, or in the margin of what is: muted, at the reading size.
+pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
+}

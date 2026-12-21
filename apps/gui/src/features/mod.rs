@@ -1,0 +1,21 @@
+//! Every feature of the window, each a module of its own. A new one is registered here with one line; what a feature is
+//! and may do is in [`crate::feature`].
+
+mod activity;
+mod details;
+mod keys_line;
+mod message_box;
+mod page;
+mod threads;
+
+use crate::feature::{Asked, Features};
+use gpui::{Context, Window};
+
+pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut Context<S>) {
+    features.add::<threads::Threads, S>(window, cx);
+    features.add::<page::Page, S>(window, cx);
+    features.add::<activity::Activity, S>(window, cx);
+    features.add::<message_box::MessageBox, S>(window, cx);
+    features.add::<details::Details, S>(window, cx);
+    features.add::<keys_line::KeysLine, S>(window, cx);
+}

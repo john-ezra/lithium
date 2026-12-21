@@ -1,0 +1,56 @@
+name: Check the desktop app
+
+# The desktop app is a Cargo workspace of its own on a newer Rust, so it is checked apart from bin/check, which never
+# builds it: on a change to the app, or to the crates and manifests it is built from.
+on:
+  pull_request:
+    paths: &paths
+      - apps/gui/**
+      - crates/client/**
+      - crates/local/**
+      - crates/protocol/**
+      - Cargo.toml
+      - rustfmt.toml
+      - bin/check-gui
+      - .github/workflows/check-gui.yml
+  push:
+    branches: [main, dev]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-gui-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-gui:
+    name: bin/check-gui
+    runs-on: ubuntu-24.04
+    env:
+      # GPUI follows the newest stable Rust. Move it with the rust-version in apps/gui/Cargo.toml.
+      RUST_VERSION: 1.100.1
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # What GPUI's Linux build links: the X and Wayland clients' keyboard handling and the font libraries.
+      - name: Install the libraries GPUI builds against
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig-dev libfreetype-dev
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/gui
+
+      - run: bin/check-gui

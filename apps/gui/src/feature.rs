@@ -1,0 +1,168 @@
+//! What a feature is, and what it may ask of the shell.
+//!
+//! Each region, dialog and pane of the window is one feature: a module under [`crate::features`] that owns its view
+//! and its state. A feature is a GPUI entity that implements [`Feature`]: it says where it shows ([`Feature::PLACE`]),
+//! draws itself ([`gpui::Render`]), says which of its commands can run now ([`Feature::available`]), runs them
+//! ([`Feature::run`]), takes the keys no command took while it has the keys ([`Feature::key`]), and redraws itself with
+//! `cx.notify()` when what it draws from moves. Adding one is a new module and one line in
+//! [`crate::features::register`].
+//!
+//! A feature never reaches past itself. What it wants of the shell around it, such as putting up a dialog or taking
+//! the keys, it emits as an [`Ask`]; GPUI delivers it once the feature has returned, and the shell carries it out.
+//! What it knows of the daemons it reads from [`crate::daemons::Daemons`], which names nothing of GPUI's.
+
+use crate::keys::Command;
+use gpui::{
+    AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Keystroke, Render, Subscription, Window,
+};
+use std::any::TypeId;
+
+/// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The projects and their threads, in the column on the left.
+    Threads,
+    /// The thread's own page in the middle: its bar and its conversation.
+    Page,
+    /// The fixed line under the conversation that says what the agent is doing.
+    Activity,
+    MessageBox,
+    /// The column on the right.
+    Details,
+    /// The foot of the page, under the message box, naming the keys of what has them.
+    KeysLine,
+    /// The layer over everything, which shows one dialog at a time, the palette and confirmations among them.
+    Dialog,
+}
+
+/// What a feature asks of the shell. Asked by `cx.emit(ask)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Show this dialog over everything, with the keys. Name it by [`Ask::put_up`].
+    PutUp(TypeId),
+    /// The dialog asking goes, and the keys go back to what had them before it.
+    Close,
+    /// The feature asking has the keys, as a click on it gives them.
+    TakeKeys,
+}
+
+impl Ask {
+    pub fn put_up<F: Feature>() -> Self {
+        Ask::PutUp(TypeId::of::<F>())
+    }
+}
+
+pub trait Feature: Render + EventEmitter<Ask> + Sized + 'static {
+    const PLACE: Place;
+
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self;
+
+    /// Asked only of the commands the shared table says the feature owns.
+    fn available(&self, _command: Command, _cx: &App) -> bool {
+        false
+    }
+
+    fn run(&mut self, _command: Command, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// A key the table's commands did not take, while the feature has the keys. Says whether it took it; one it does
+    /// not take goes on to what is focused in it, so that it is typed.
+    fn key(&mut self, _keystroke: &Keystroke, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+
+    /// What GPUI focuses while the feature has the keys, so that what is typed reaches it.
+    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
+        None
+    }
+}
+
+/// A feature as the shell holds it, whatever its type.
+pub struct Registered {
+    pub place: Place,
+    pub id: TypeId,
+    pub view: AnyView,
+    held: Box<dyn Held>,
+    _asks: Subscription,
+}
+
+/// The shell carries out a feature's asks, told which feature asked.
+pub trait Asked: Sized + 'static {
+    fn asked(&mut self, by: TypeId, ask: Ask, window: &mut Window, cx: &mut Context<Self>);
+}
+
+/// [`Feature`]'s methods, callable on a feature of any type.
+trait Held {
+    fn available(&self, command: Command, cx: &App) -> bool;
+    fn run(&self, command: Command, window: &mut Window, cx: &mut App);
+    fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
+    fn focus(&self, cx: &App) -> Option<FocusHandle>;
+}
+
+impl<F: Feature> Held for Entity<F> {
+    fn available(&self, command: Command, cx: &App) -> bool {
+        self.read(cx).available(command, cx)
+    }
+
+    fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
+        self.update(cx, |feature, cx| feature.run(command, window, cx));
+    }
+
+    fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |feature, cx| feature.key(keystroke, window, cx))
+    }
+
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.read(cx).focus(cx)
+    }
+}
+
+impl Registered {
+    pub fn available(&self, command: Command, cx: &App) -> bool {
+        self.held.available(command, cx)
+    }
+
+    pub fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
+        self.held.run(command, window, cx);
+    }
+
+    pub fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
+        self.held.key(keystroke, window, cx)
+    }
+
+    pub fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.held.focus(cx)
+    }
+}
+
+/// Every feature there is, in the order registered.
+#[derive(Default)]
+pub struct Features {
+    all: Vec<Registered>,
+}
+
+impl Features {
+    /// Makes the feature, and has the shell hear what it asks.
+    pub fn add<F: Feature, S: Asked>(&mut self, window: &mut Window, cx: &mut Context<S>) {
+        let entity = cx.new(|cx| F::new(window, cx));
+        let id = TypeId::of::<F>();
+        let asks = cx.subscribe_in(&entity, window, move |shell: &mut S, _, ask: &Ask, window, cx| {
+            shell.asked(id, *ask, window, cx);
+        });
+        self.all.push(Registered {
+            place: F::PLACE,
+            id,
+            view: entity.clone().into(),
+            held: Box::new(entity),
+            _asks: asks,
+        });
+    }
+
+    /// The one feature shown at a place, where one is registered.
+    pub fn at(&self, place: Place) -> Option<&Registered> {
+        self.all.iter().find(|feature| feature.place == place)
+    }
+
+    pub fn get(&self, id: TypeId) -> Option<&Registered> {
+        self.all.iter().find(|feature| feature.id == id)
+    }
+}

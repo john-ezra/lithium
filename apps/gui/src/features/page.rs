@@ -1,0 +1,37 @@
+//! The thread's own page: its bar, which names the thread and how it stands, and its conversation. With no thread
+//! there is a new one, which has said nothing yet.
+
+use crate::daemons::{Daemons, Link};
+use crate::feature::{Ask, Feature, Place};
+use crate::look::{self, LANE, MARGIN};
+use gpui::{Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Window, div};
+
+pub struct Page;
+
+impl EventEmitter<Ask> for Page {}
+
+impl Feature for Page {
+    const PLACE: Place = Place::Page;
+
+    fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        Self
+    }
+}
+
+impl Render for Page {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let stands = match Daemons::global(cx).link() {
+            Link::NotLinked => "not linked",
+        };
+        let bar =
+            div().flex().flex_row().justify_between().child(look::heading("New thread")).child(look::note(stands, cx));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(MARGIN * 2.)
+            .pt(MARGIN)
+            .child(div().w_full().max_w(LANE).child(bar))
+    }
+}
