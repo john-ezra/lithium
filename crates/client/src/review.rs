@@ -105,14 +105,14 @@ pub fn approval_row(item: &Item, asking: bool) -> RowSaid {
     match item.state {
         ItemState::Open if asking => RowSaid::ASKS,
         ItemState::Open => RowSaid::WAITS,
-        ItemState::Complete | ItemState::Failed => RowSaid::ended(
-            match item.request.as_ref().and_then(|request| request.answer.as_ref()) {
+        ItemState::Complete | ItemState::Failed => {
+            RowSaid::ended(match item.request.as_ref().and_then(|request| request.answer.as_ref()) {
                 Some(Answer::Allow) => "Allowed:",
                 Some(Answer::AllowForSession) => "Allowed for the session:",
                 Some(Answer::Deny | Answer::DenyWith(_)) => "Denied:",
                 None => "Not answered:",
-            },
-        ),
+            })
+        }
     }
 }
 

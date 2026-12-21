@@ -351,3 +351,18 @@ pub fn reply_words(question: &Question, reply: &Reply, one_line: impl Fn(&str) -
         Reply::Wrote(words) => one_line(words),
     }
 }
+
+/// Before a choice of a question that takes several, ticked or not.
+pub const TICKED: &str = "[✓] ";
+pub const UNTICKED: &str = "[ ] ";
+
+/// After the choice picked where only one may be.
+pub const PICKED: &str = " ✓";
+
+/// A question's name on its tab: its header, or where it has none, its place.
+pub fn tab_name(at: usize, header: &str) -> String {
+    match header.trim() {
+        "" => format!("Question {}", at + 1),
+        header => header.to_owned(),
+    }
+}

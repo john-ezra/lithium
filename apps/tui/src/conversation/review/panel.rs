@@ -2,7 +2,7 @@
 use super::*;
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::theme::BLOCK_SIDES;
-use lithium_client::review::question;
+use lithium_client::review::question::{self, PICKED, TICKED, UNTICKED};
 use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, PRIVATE_REQUEST, SUBMIT, WHY_DENY, unanswered};
 use opentui::widget::Input as Field;
 
@@ -313,9 +313,8 @@ fn question_heading(
         };
     }
     let lead = asker.map(|asker| format!("{asker} · ")).unwrap_or_default();
-    let label = |at: usize, question: &Question| match one_line(app, &question.header) {
-        header if header.is_empty() => format!("Question {}", at + 1),
-        header => cut_end(app, &header, TAB_MOST),
+    let label = |at: usize, question: &Question| {
+        cut_end(app, &question::tab_name(at, &one_line(app, &question.header)), TAB_MOST)
     };
     let answered = (0..questions.len()).filter(|&at| call.reply(at).is_some()).count();
     let mut tabs: Vec<(String, bool)> = questions
@@ -464,10 +463,3 @@ fn answer_rows(call: &Call, questions: &[Question], room: usize) -> usize {
 
 /// Above and below inside the panel, as the message box it stands in for has.
 const QUESTION_PADDING: u16 = 1;
-
-const TICKED: &str = "[✓] ";
-
-const UNTICKED: &str = "[ ] ";
-
-/// After the choice picked where only one may be.
-const PICKED: &str = " ✓";

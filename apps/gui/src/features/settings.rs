@@ -531,7 +531,7 @@ impl View for Settings {
                 self.updates.followed(self.page == Some(Section::Updates), cx);
                 cx.notify();
             }
-            Heard::Confirmed => {
+            Heard::Confirmed(_) => {
                 if let Some(accounts) = &mut self.accounts {
                     accounts.confirmed(cx);
                     if let Some(said) = accounts.take_said() {

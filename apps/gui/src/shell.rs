@@ -5,20 +5,22 @@
 //! [`routing`], runs its own commands, and carries out what views ask, in [`asks`].
 
 mod asks;
+mod confirming;
 mod routing;
 
 use crate::Places;
 use crate::daemons::{self, Daemons, Link, Told};
-use crate::feature::{Confirmation, Features, Heard, Opening, Place, Registered};
+use crate::feature::{Features, Heard, Opening, Place, Registered};
 use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
-    self, COMMANDS, Column, Command, CommandPlace, DialogKind, Hint, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, PaneDirection, Routed, Shown, Stack, ThreadPane, entry_of,
+    self, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner, PageLayer,
+    PaneDirection, Routed, Shown, Stack, ThreadPane, entry_of,
 };
 use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
+use confirming::Confirming;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, ParentElement,
@@ -62,8 +64,8 @@ pub struct Shell {
     /// The key last pressed, until it is let go: GPUI tells the shell no key held down, so a press of it again is the
     /// key repeating.
     down: Option<Keystroke>,
-    /// Asked by the view of this id, over everything while the user decides.
-    confirming: Option<(EntityId, Confirmation)>,
+    /// Asked by a view, over everything while the user decides.
+    confirming: Option<Confirming>,
     /// The thread the page is to show once the library holds it.
     wanted: Option<Wanted>,
     /// While the page's new thread starts: whether a new thread's page follows, rather than the thread it makes.
@@ -148,7 +150,7 @@ impl Shell {
     /// What can have the keys, as it stands: the dialog, the column, and what the page's views have open.
     fn stack(&self, cx: &App) -> Stack<PaneOf> {
         let mut thread = ThreadPane::default();
-        for place in [Place::Page, Place::MessageBox] {
+        for place in [Place::Page, Place::Request, Place::MessageBox] {
             let Some(view) = self.features.at(place) else { continue };
             let open = view.key_state(cx).page;
             thread.finding |= open.finding;
@@ -170,6 +172,7 @@ impl Shell {
             Layer::Page(PageLayer::Menu | PageLayer::MessageBox | PageLayer::Typing) => {
                 self.features.at(Place::MessageBox)
             }
+            Layer::Page(PageLayer::Review) => self.features.at(Place::Request),
             Layer::Page(_) => self.features.at(Place::Page),
         }
     }
@@ -205,11 +208,7 @@ impl Shell {
         let repeat = self.down.as_ref() == Some(keystroke);
         self.down = Some(keystroke.clone());
         if self.confirming.is_some() {
-            match keystroke.key.as_str() {
-                "enter" => self.decided(true, window, cx),
-                "escape" => self.decided(false, window, cx),
-                _ => {}
-            }
+            self.confirming_key(keystroke, repeat, window, cx);
             return true;
         }
         if event.input_preference == InputPreference::CharacterInput {
@@ -289,7 +288,7 @@ impl Shell {
     fn does(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
         match entry_of(command).owner {
             Owner::Shell => self.shell_can(command, window),
-            owner => self.features.owning(owner).map(|feature| feature.available(command, cx)),
+            owner => self.features.doing(owner, command, cx).map(|feature| feature.available(command, cx)),
         }
     }
 
@@ -318,7 +317,7 @@ impl Shell {
         match entry_of(command).owner {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
-                if let Some(feature) = self.features.owning(owner) {
+                if let Some(feature) = self.features.doing(owner, command, cx) {
                     feature.run(command, window, cx);
                 }
             }
@@ -458,15 +457,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// The user went on with the confirmation, or backed out.
-    fn decided(&mut self, go_on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((by, _)) = self.confirming.take() else { return };
-        if go_on && let Some(asker) = self.features.get(by) {
-            asker.heard(Heard::Confirmed, window, cx);
-        }
-        cx.notify();
-    }
-
     /// A column, drawn as a cached view, so that it is drawn again only as it says it moved.
     fn column(&self, column: Column, wide: Pixels, cx: &App) -> impl IntoElement {
         let place = match column {
@@ -516,7 +506,7 @@ impl Shell {
         let look = Look::global(cx);
         let (colors, mono) = (look.colors, look.mono.clone());
         let hints = match &self.confirming {
-            Some(_) => vec![Hint::own("esc", "back"), Hint::own("enter", "go on")],
+            Some(_) => confirming::hints(),
             None => self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default(),
         };
         let named = hints.into_iter().enumerate().map(|(at, hint)| {
@@ -546,8 +536,8 @@ impl Shell {
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
     /// covers and keeps the pointer from it.
     fn layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let shown: AnyElement = match &self.confirming {
-            Some((_, confirmation)) => self.confirmation(confirmation, cx).into_any_element(),
+        let shown: AnyElement = match self.confirmation(cx) {
+            Some(confirmation) => confirmation.into_any_element(),
             None => self.dialog_view(self.dialog?)?.view.clone().into_any_element(),
         };
         let colors = Look::global(cx).colors;
@@ -563,42 +553,6 @@ impl Shell {
             .pt(px(96.))
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())
-    }
-
-    /// The question, what going on costs, and a button for each way out, as T3 Code's confirm dialog asks.
-    fn confirmation(&self, confirmation: &Confirmation, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        let button = |id: &'static str, word: String, go_on: bool| {
-            div()
-                .id(id)
-                .px(UNIT * 3.)
-                .py(UNIT)
-                .border(HAIRLINE)
-                .border_color(if go_on { colors.accent } else { colors.border })
-                .cursor_pointer()
-                .child(word)
-                .on_click(cx.listener(move |shell, _, window, cx| shell.decided(go_on, window, cx)))
-        };
-        div()
-            .w(px(440.))
-            .p(MARGIN)
-            .flex()
-            .flex_col()
-            .gap(UNIT * 2.)
-            .bg(colors.surface)
-            .border(HAIRLINE)
-            .border_color(colors.border)
-            .child(look::heading(confirmation.question.clone()))
-            .child(look::note(confirmation.says.clone(), cx))
-            .child(
-                div()
-                    .pt(UNIT * 2.)
-                    .flex()
-                    .justify_end()
-                    .gap(UNIT * 2.)
-                    .child(button("back", "Cancel".to_owned(), false))
-                    .child(button("go-on", confirmation.go_on.clone(), true)),
-            )
     }
 }
 
@@ -617,7 +571,8 @@ impl Render for Shell {
             .flex_col()
             .child(div().flex_1().min_h_0().children(page))
             .children(self.at(Place::Activity))
-            .children(self.at(Place::MessageBox))
+            .children(self.at(Place::Request))
+            .children(self.at(Place::MessageBox).filter(|_| !self.stack(cx).thread.reviewing))
             .child(self.keys_line(cx));
         let mut row = div().size_full().flex().flex_row();
         if shared.threads > px(0.) {
