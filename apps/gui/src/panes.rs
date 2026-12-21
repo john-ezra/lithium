@@ -75,7 +75,7 @@
 //!   launcher with the keys first, rather than taking room of its own, so a launcher asking to open what it offers is
 //!   replaced by it.
 //! - It hears everything every view hears: each notice, the link moving, what shows moving, each word, and
-//!   [`crate::feature::Heard::Confirmed`] once the user goes on with what it asked with
+//!   [`crate::feature::Heard::Confirmed`], with the choice made, once the user goes on with what it asked with
 //!   [`crate::feature::Ask::Confirm`].
 
 use crate::feature::{Ask, Asked, KeyState, Registered, View};

@@ -5,6 +5,7 @@ use crate::fit::pre_wrapped;
 use crate::todos;
 use lithium_client::conversation::input;
 use lithium_client::data::Todo;
+use lithium_client::review as asked;
 use std::iter;
 
 pub(super) struct Items {
@@ -835,27 +836,12 @@ impl Lines {
     }
 
     fn show_request(&self, app: &App, room: usize, request: &Item, asking: bool, theme: &Theme) {
-        match request.state {
-            // The panel shows the rest.
-            ItemState::Open if asking => {
-                self.show(app, room, "?".fg(theme.warning).bold(), &request.text, "asking", false);
-                self.glance(app, room, &[], theme.muted);
-            }
-            ItemState::Open => {
-                self.show(app, room, "?".fg(theme.muted), &request.text, "waits its turn", true);
-                self.glance(app, room, &[], theme.muted);
-            }
-            ItemState::Complete | ItemState::Failed => {
-                let answered = match request.request.as_ref().and_then(|request| request.answer.as_ref()) {
-                    Some(Answer::Allow) => "Allowed:",
-                    Some(Answer::AllowForSession) => "Allowed for the session:",
-                    Some(Answer::Deny | Answer::DenyWith(_)) => "Denied:",
-                    None => "Not answered:",
-                };
-                self.show(app, room, answered.fg(theme.muted), &request.text, "", true);
-                self.glance(app, room, &request.attachments, theme.muted);
-            }
-        }
+        let said = asked::approval_row(request, asking);
+        let mark = if said.asks { said.mark.fg(theme.warning).bold() } else { said.mark.fg(theme.muted) };
+        self.show(app, room, mark, &request.text, said.after, !said.asks);
+        // While it is open, the panel shows the rest.
+        let attachments = if request.state == ItemState::Open { &[][..] } else { &request.attachments };
+        self.glance(app, room, attachments, theme.muted);
     }
 }
 /// Each shown whole, since it is something the user reads. Questions that ended without a reply to each say each was
@@ -865,13 +851,9 @@ fn questions_shown(app: &App, room: usize, item: &Item, asking: bool, theme: &Th
     let indent = " ".repeat(GLANCE_INDENT.into());
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     for (at, question) in questions.asked.iter().enumerate() {
-        let reply = questions.replies.get(at).filter(|_| item.state != ItemState::Failed);
-        let (mark, note, muted) = match (item.state, reply) {
-            (_, Some(_)) => ("Answered:".fg(theme.muted), "", true),
-            (ItemState::Open, None) if asking => ("?".fg(theme.warning).bold(), "asking", false),
-            (ItemState::Open, None) => ("?".fg(theme.muted), "waits its turn", true),
-            (_, None) => ("Not answered:".fg(theme.muted), "", true),
-        };
+        let (said, reply) = asked::question_row(item, at, asking);
+        let (note, muted) = (said.after, !said.asks);
+        let mark = if said.asks { said.mark.fg(theme.warning).bold() } else { said.mark.fg(theme.muted) };
         let paint = |text: String| if muted { text.fg(theme.muted) } else { text.into() };
         let text = format!("{} {}", mark.content, one_line(app, &question.text));
         let mut lines = noted(app, wrapped(app, &text, room), note, room).into_iter();

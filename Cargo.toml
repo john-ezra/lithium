@@ -37,6 +37,7 @@ shlex = "2.0.1"
 snow = { version = "0.10.0", default-features = false, features = ["use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom"] }
 tokio = "1.54"
 # Grammars for highlighting code by its language, beyond those OpenTUI bundles, each compiled into the interface.
+tree-sitter = "0.27.2"
 tree-sitter-bash = "0.25.1"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"

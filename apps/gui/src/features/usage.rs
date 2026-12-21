@@ -6,7 +6,7 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::look::{self, LINE, Look, MARGIN, SMALL, STROKE, UNIT};
 use crate::shown::Showing;
 use crate::tabs;
 use gpui::{
@@ -15,7 +15,7 @@ use gpui::{
     div, point, px, relative,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
-use lithium_client::limits::{AccountLimits, AccountShows, Gauge, NO_LIMITS_HERE, filled, of_accounts};
+use lithium_client::limits::{AccountLimits, AccountShows, Gauge, NO_LIMITS_HERE, of_accounts};
 use lithium_client::link::DROPPED;
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
@@ -28,8 +28,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const PLOT: Pixels = px(160.);
 /// The axis's labels, beside the chart.
 const AXIS: Pixels = px(56.);
-/// A meter's, and the line of the split by type.
-const STROKE: Pixels = px(4.);
 const MARK: Pixels = px(8.);
 /// The columns of figures, right of the name each row takes the rest for.
 const FIGURE: Pixels = px(104.);
@@ -361,11 +359,7 @@ fn gauge_row(Gauge { name, used, reset }: Gauge, cx: &App) -> AnyElement {
     let colors = Look::global(cx).colors;
     let percent = used.map(|(used, _)| format!("{used}%")).unwrap_or_default();
     let percent_color = used.map_or(colors.muted, |(_, tone)| look::tone(tone, cx));
-    let meter = used.map(|(used, tone)| {
-        // In hundredths of the meter, any use at all showing.
-        let share = filled(100, used) as f32 / 100.;
-        div().h(STROKE).w_full().bg(colors.track).child(div().h_full().w(relative(share)).bg(look::tone(tone, cx)))
-    });
+    let meter = used.map(|(used, tone)| look::meter(used, tone, cx));
     div()
         .flex()
         .items_center()

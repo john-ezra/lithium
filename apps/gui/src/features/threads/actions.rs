@@ -7,6 +7,7 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Confirmation};
 use crate::keys::Command;
 use crate::listing::Listed;
+use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::client::{Outcome, Ticket};
@@ -286,7 +287,7 @@ impl Threads {
         };
         let says = listing::deletion_says(read.list(), read.family(), at).join("\n\n");
         self.confirming = Some(Removal::Thread(at, listing::named(&title)));
-        cx.emit(Ask::Confirm(Confirmation { question, says, go_on: "Delete".to_owned() }));
+        cx.emit(Ask::Confirm(Confirmation::new(question, says, ["Keep", "Delete"])));
     }
 
     /// Of the project the page's machine acts on in the group chosen.
@@ -305,7 +306,7 @@ impl Threads {
         let path = format!("Path: {}", one_line(&project.folder));
         let says = [path.as_str()].into_iter().chain(asked.says).collect::<Vec<_>>().join("\n\n");
         self.confirming = Some(Removal::Project(at, listing::removed_named(read.list(), at, &title, &on)));
-        cx.emit(Ask::Confirm(Confirmation { question, says, go_on: "Remove".to_owned() }));
+        cx.emit(Ask::Confirm(Confirmation::new(question, says, ["Keep", "Remove"])));
     }
 
     /// The user went on with the deletion or removal asked.
@@ -478,9 +479,4 @@ impl Threads {
             }
         }
     }
-}
-
-/// Text from outside on one line, as a row or the status line shows it.
-pub(super) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
