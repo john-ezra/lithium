@@ -1186,7 +1186,7 @@ impl Screen {
 
     fn shell_title(&self, command: Command) -> &'static str {
         match command {
-            Command::PreviousAgents if self.previous_open() => "Hide previous agents",
+            Command::PreviousAgents if self.previous_open() => lithium_client::agents::HIDE_PREVIOUS,
             Command::Threads if self.stack().place() == CommandPlace::List => "Hide projects",
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",

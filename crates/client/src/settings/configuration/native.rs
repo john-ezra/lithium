@@ -1,8 +1,7 @@
-use super::{Action, AgentSettings, Configuration, Line, Target, choice};
-use crate::accounts::provider_name;
-use crate::fit::{one_line, wrapped};
-use lithium_client::data::{Harness, InstructionChange, NativeSkills, SkillChange, SkillPlan, SkillSelection};
-use opentui::prelude::App;
+use super::machines::Target;
+use super::{Action, AgentSettings, Fit, Line, choice};
+use crate::data::{Configuration, Harness, InstructionChange, NativeSkills, SkillChange, SkillPlan, SkillSelection};
+use crate::models::provider_name;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -19,7 +18,7 @@ pub enum Page {
     Stop,
 }
 
-pub(in crate::settings) struct Draft {
+pub(super) struct Draft {
     harness: Harness,
     selection: SkillSelection,
     instructions: bool,
@@ -28,11 +27,11 @@ pub(in crate::settings) struct Draft {
     repair: bool,
 }
 
-fn row(page: Page, name: &str, detail: &str, selected: bool) -> Line {
+fn row<A: From<Action>>(page: Page, name: &str, detail: &str, selected: bool) -> Line<A> {
     choice(Action::Native(page), name, detail, selected)
 }
 
-pub(super) fn repairs(status: &Configuration, lines: &mut Vec<Line>) {
+pub(super) fn repairs<A: From<Action>>(status: &Configuration, lines: &mut Vec<Line<A>>) {
     let Some(report) = &status.report else { return };
     for &harness in &report.providers {
         if let Some(plan) = status.native_skills.get(&harness)
@@ -47,7 +46,7 @@ pub(super) fn repairs(status: &Configuration, lines: &mut Vec<Line>) {
     }
 }
 
-pub(super) fn choices(status: &Configuration, lines: &mut Vec<Line>) {
+pub(super) fn choices<A: From<Action>>(status: &Configuration, lines: &mut Vec<Line<A>>) {
     lines.push(Line::Heading("Harnesses".into()));
     lines.push(Line::Said("Choose a harness to manage its links.".into()));
     for harness in Harness::ALL {
@@ -85,7 +84,7 @@ pub(super) fn choices(status: &Configuration, lines: &mut Vec<Line>) {
     }
 }
 
-impl AgentSettings {
+impl<T: Copy + Eq> AgentSettings<T> {
     pub(super) fn native(&mut self, page: Page) -> Option<NativeSkills> {
         let status = self.status.as_mut()?;
         if let Page::Open(harness) = page {
@@ -160,7 +159,7 @@ impl AgentSettings {
         None
     }
 
-    pub(in crate::settings) fn native_back(&mut self) -> Option<Action> {
+    pub(super) fn native_back(&mut self) -> Option<Action> {
         let draft = self.draft.as_mut()?;
         if self.status.as_mut()?.skill_preview.take().is_some() && !draft.repair {
             draft.detail = None;
@@ -171,17 +170,16 @@ impl AgentSettings {
 }
 
 impl Draft {
-    pub(super) fn lines(
+    pub(super) fn lines<A: From<Action>, T>(
         &self,
-        app: &App,
+        fit: &dyn Fit,
         status: &Configuration,
-        lines: &mut Vec<Line>,
-        width: usize,
-        target: &Target,
+        lines: &mut Vec<Line<A>>,
+        target: &Target<T>,
     ) {
         let provider = provider_name(self.harness.id());
-        let say = |lines: &mut Vec<Line>, text: &str| {
-            lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
+        let say = |lines: &mut Vec<Line<A>>, text: &str| {
+            lines.extend(fit.wrapped(&fit.one_line(text)).into_iter().map(Line::Said));
         };
         if let Some(plan) = &status.skill_preview {
             lines.push(Line::Heading(format!("Review changes · {provider}")));
@@ -249,7 +247,7 @@ impl Draft {
                     SkillChange::Conflict(original) => ("Conflict · details", Some(&original.backup)),
                     SkillChange::Blocked(problem) => ("Blocked · details", Some(problem)),
                 };
-                lines.push(row(Page::Item(i), &one_line(app, name), label, false));
+                lines.push(row(Page::Item(i), &fit.one_line(name), label, false));
                 if self.detail == Some(i) {
                     say(lines, &format!("{}/{}", target.path(&plan.destination), name));
                     if let Some(reason) = detail {
@@ -307,7 +305,7 @@ impl Draft {
         } else {
             "Leave as is"
         };
-        lines.push(row(Page::Global, "Global file", &one_line(app, label), self.instructions));
+        lines.push(row(Page::Global, "Global file", &fit.one_line(label), self.instructions));
         let all = self.selection == SkillSelection::All;
         lines.push(row(Page::All, "All skills", "Include future skills", all));
         lines.push(row(Page::Selected, "Selected skills", "Only the skills you pick", !all));
@@ -319,7 +317,7 @@ impl Draft {
             lines.push(Line::Heading("Select skills".into()));
             for (i, name) in self.names.iter().enumerate() {
                 let on = self.selection.includes(name);
-                lines.push(row(Page::Toggle(i), &one_line(app, name), if on { "Included" } else { "Excluded" }, on));
+                lines.push(row(Page::Toggle(i), &fit.one_line(name), if on { "Included" } else { "Excluded" }, on));
             }
         }
     }

@@ -42,10 +42,9 @@
 //! Nothing else changes: not the shell, the traits, the layout or the keys. Until a kind has its arm it shows
 //! [`NotYet`], one muted line saying it is not in the desktop app yet.
 //!
-//! The page's conversation is not yet a pane's view: it hears the page's layers through `key_at`, says what it has up
-//! in `KeyState::page`, and has no focus of its own, as the page holds those. To show a subagent's or a side chat's
-//! conversation in a pane, it also takes its keys in `key`, sets `pane` (`Reach::CHILD` or `Reach::SIDE_CHAT`, with
-//! `ending: Some(Command::Steps)` while it chooses) where it is a pane's, and tracks a focus handle of its own.
+//! A subagent's or a side chat's pane, [`ChildPane`], holds the page's own views made for its thread: the
+//! conversation, and a side chat's request and message box. It offers each key down their layers in the order the
+//! thread's pane has them, [`lithium_client::keys::ThreadPane::layers`], as the shell does for the page.
 //!
 //! # The commands that come to a pane's view
 //!
@@ -75,6 +74,8 @@
 //!   and says there what the view gives in [`View::bar`]. The view draws everything under the bar, in whatever room it
 //!   is given.
 //! - It gives the pane the keys, as above, and takes them from a column for any change to the panes.
+//! - It tells the view in [`View::closed`] as its pane closes or another takes its place, but not as the page shows
+//!   another thread.
 //! - The view closes its pane with [`crate::feature::Ask::Close`], and opens another with
 //!   [`crate::feature::Ask::OpenPane`]. Opened while a launcher shows, the pane takes the launcher's place, the
 //!   launcher with the keys first, rather than taking room of its own, so a launcher asking to open what it offers is
@@ -86,6 +87,7 @@
 mod launcher;
 
 use crate::changes::Changes;
+use crate::child::ChildPane;
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
 use crate::pull_request::PullRequest;
@@ -108,6 +110,7 @@ pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -
         PaneOf::Launcher(_) => pane(cx.new(Launcher::new), window, cx),
         PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
+        PaneOf::Child(at) => pane(cx.new(|cx| ChildPane::new(at, window, cx)), window, cx),
         PaneOf::PullRequest(id) => pane(cx.new(|cx| PullRequest::new(id, window, cx)), window, cx),
         PaneOf::File(id) => pane(cx.new(|cx| Viewer::new(id, window, cx)), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),

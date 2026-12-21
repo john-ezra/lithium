@@ -3,7 +3,7 @@
 //! does, so nothing under it is typed into.
 
 use super::Shell;
-use super::confirming::{Asker, Confirming};
+use super::confirming::Asker;
 use crate::daemons::Daemons;
 use crate::feature::Confirmation;
 use crate::keys::{self, Command, CommandPlace, KeyResolution, PaneDirection, entry_of};
@@ -93,7 +93,7 @@ impl Shell {
             Then::Do(Action::End(old, new)) => {
                 let question = format!("End {} and discard its history?", Pane::Companion(old).name());
                 let confirmation = Confirmation::new(question, "", ["Cancel", "End terminal"]);
-                self.confirming = Some(Confirming::new(Asker::EndTerminal(old, new), confirmation));
+                self.confirm(Asker::EndTerminal(old, new), confirmation, window, cx);
             }
             Then::Do(Action::Replace(old, new) | Action::Keep(old, new)) => {
                 self.replace_view(old, new, false, window, cx)
