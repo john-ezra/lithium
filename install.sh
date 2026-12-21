@@ -25,11 +25,11 @@ fail() {
     exit 1
 }
 
-# A 404 is told apart so that a release still waiting for this system's archive says so.
+# A 404 is told apart so that a release still waiting for this system's archive says so, or what is given instead.
 fetch() {
     code=$(curl -sSL -o "$2" -w '%{http_code}' "$1") || fail "cannot download $1"
     case "$code" in
-        404) fail "release $version has no archive for $platform, or not yet: $1 is not there" ;;
+        404) fail "${3:-release $version has no archive for $platform, or not yet: $1 is not there}" ;;
         [45]??) fail "$1 answered HTTP $code" ;;
     esac
 }
@@ -49,7 +49,8 @@ stage() {
 lay_app() {
     archive=$app-$version-$platform.tar.gz
     printf 'Downloading the desktop app %s\n' "$version" >&2
-    fetch "$base/v$version/$archive.sha256" "$staging/$app.sha256"
+    fetch "$base/v$version/$archive.sha256" "$staging/$app.sha256" \
+        "Lithium $version was released without the desktop app for $platform, so nothing was changed"
     fetch "$base/v$version/$archive" "$staging/$archive"
     expected=$(cut -d' ' -f1 < "$staging/$app.sha256")
     [ -n "$expected" ] && [ "$(checksum "$staging/$archive")" = "$expected" ] ||

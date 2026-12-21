@@ -132,8 +132,7 @@ jobs:
       - name: Set the release version in this checkout
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          sed -E -i.bak "s/^version = \"0[.][0-9]+[.][0-9]+\"$/version = \"$VERSION\"/" Cargo.toml
-          cargo update --workspace
+          bin/set-version "$VERSION" .
 
       - name: Build the release archive
         run: bin/package
@@ -150,7 +149,7 @@ jobs:
       - name: Save the tested archive and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ needs.version.outputs.draft }}-${{ matrix.platform }}
+          name: lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}
           path: |
             target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz
             target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
@@ -158,9 +157,21 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  # The build runs candidate code. Only a fresh runner may write its files to the draft.
+  # The desktop app's archives for Linux, built and tried by the same steps a pull request's check runs.
+  package-gui:
+    needs: version
+    if: needs.version.outputs.draft != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package-gui.yml
+    with:
+      commit: ${{ needs.version.outputs.commit }}
+      version: ${{ needs.version.outputs.version }}
+
+  # The builds run candidate code. Only a fresh runner may write their files to the draft: every archive this run tested
+  # for its platform, Lithium's and, on Linux, the desktop app's.
   upload:
-    needs: [version, package]
+    needs: [version, package, package-gui]
     strategy: *platforms
     runs-on: ubuntu-24.04
     permissions:
@@ -176,10 +187,12 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
-          gh run download "$GITHUB_RUN_ID" --name "$DRAFT-$PLATFORM" --dir files
-          archive="lithium-$VERSION-$PLATFORM.tar.gz"
-          (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
-          gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256"
+          gh run download "$GITHUB_RUN_ID" --pattern "*-$VERSION-$PLATFORM" --dir files
+          for sum in files/*/*.tar.gz.sha256; do
+            archive=${sum%.sha256}
+            (cd "${archive%/*}" && sha256sum "${archive##*/}" | cmp - "${sum##*/}")
+            gh release upload "v$VERSION" "$archive" "$sum"
+          done
 
   sign:
     needs: [version, upload]
@@ -229,7 +242,7 @@ jobs:
         run: gh release upload "v$VERSION" "signed/$NAME.tar.gz" "signed/$NAME.tar.gz.sha256" --clobber
 
   publish:
-    needs: [version, package, upload, sign]
+    needs: [version, package, package-gui, upload, sign]
     if: always() && needs.version.outputs.draft != ''
     runs-on: ubuntu-24.04
     permissions:
@@ -250,8 +263,9 @@ jobs:
             .draft and .prerelease == ($ENV.BRANCH == "dev") and
             .target_commitish == $sha and .tag_name == "v\($v)" and
             ([.assets[] | select(.state == "uploaded") | .name] | sort) ==
-            ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
-              "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
+            ([("linux-x64", "linux-arm64", "macos-arm64") as $platform | "lithium-\($v)-\($platform).tar.gz"] +
+             [("linux-x64", "linux-arm64") as $platform | "lithium-gui-\($v)-\($platform).tar.gz"] |
+              map(., . + ".sha256") | sort)'
           latest=false
           if [[ "$BRANCH" == main ]]; then latest=true; fi
           gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false -f make_latest="$latest" --jq .html_url

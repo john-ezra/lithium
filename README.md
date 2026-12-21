@@ -77,7 +77,7 @@ On Linux, the desktop app installs beside Lithium and updates with it. This adds
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- app
 ```
 
-No release carries the desktop app yet. Until one does, [build its archive](docs/TECHNICAL.md#the-desktop-app) on Linux.
+A release made before the desktop app was packaged carries none, and the script says so.
 
 <details>
 <summary>Install with mise instead</summary>

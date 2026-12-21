@@ -1,0 +1,29 @@
+#!/bin/sh
+# Writes a release's version into this checkout, to build it: as Lithium's workspace version and as the desktop app's,
+# which is released at the same version while the two are released together. Then it updates the lockfile of each
+# Cargo workspace named, with the cargo first on PATH, so that their builds pass with --locked. The app's lockfile
+# records the crates it shares with Lithium, so it names their version too. Nothing is committed.
+#
+#   bin/set-version <version> <workspace folder>...
+set -eu
+cd "$(dirname "$0")/.."
+
+[ "$#" -ge 2 ] || { echo "usage: bin/set-version <version> <workspace folder>..." >&2; exit 1; }
+version=$1
+shift
+case "$version" in
+    "" | *[!0-9A-Za-z.-]*) echo "set-version: $version is not a version" >&2; exit 1 ;;
+esac
+
+# Each manifest names its own version on one line of its own, which a checkout leaves at 0.0.0.
+for manifest in Cargo.toml apps/gui/Cargo.toml; do
+    grep -q '^version = "0\.0\.0"$' "$manifest" || {
+        echo "set-version: $manifest names no version 0.0.0 to replace; is the version already set?" >&2
+        exit 1
+    }
+    sed "s/^version = \"0\.0\.0\"$/version = \"$version\"/" "$manifest" > "$manifest.new"
+    mv "$manifest.new" "$manifest"
+done
+for workspace in "$@"; do
+    (cd "$workspace" && cargo update --workspace)
+done

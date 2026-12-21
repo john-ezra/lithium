@@ -1,0 +1,115 @@
+name: Package the desktop app
+
+# The desktop app's archive for each Linux platform, built and tried on the runners a release uses. Release runs these
+# steps for the archives it publishes, and a pull request that could change how they are built runs the same steps,
+# so that a release's first run of a change is not its first run at all. Nothing here publishes: a release takes the
+# tested archive from this run's artifacts.
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: The commit to build
+        type: string
+        required: true
+      version:
+        description: The version to build it as
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - apps/gui/Cargo.toml
+      - apps/gui/Cargo.lock
+      - apps/gui/build.rs
+      - crates/*/Cargo.toml
+      - Cargo.toml
+      - .cargo/**
+      - bin/package-gui
+      - bin/set-version
+      - bin/crate-notices
+      - bin/fetch-opentui
+      - licenses/**
+      - .github/workflows/package-gui.yml
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      # On a pull request, a version no release has, so that writing the version is tried too.
+      VERSION: ${{ inputs.version || '0.0.1-build.1' }}
+      PLATFORM: ${{ matrix.platform }}
+      # Moves with the rust-version in apps/gui/Cargo.toml, as check-gui.yml's does.
+      RUST_VERSION: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      # bin/crate-notices, which writes the archive's notices, is a Node script.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      # What GPUI's Linux build links, as check-gui.yml installs it.
+      - name: Install the libraries GPUI builds against
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig-dev libfreetype-dev
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Set the release version in this checkout
+        run: bin/set-version "$VERSION" apps/gui
+
+      - name: Build the app's archive
+        run: bin/package-gui
+
+      # The app's version needs no display. What it links and the newest C library it asks for are what a machine
+      # needs to run it.
+      - name: Check the archive, run the app from it, and say what it needs
+        working-directory: target/dist
+        run: |
+          name="lithium-gui-$VERSION-$PLATFORM"
+          sha256sum --check "$name.tar.gz.sha256"
+          mkdir unpacked
+          tar -xzf "$name.tar.gz" -C unpacked
+          test "$(unpacked/bin/lithium-gui --version)" = "lithium-gui $VERSION"
+          {
+            echo "### $name"
+            echo '```'
+            echo "Size: $(du -h "$name.tar.gz" | cut -f1)"
+            echo "Links: $(readelf -d unpacked/bin/lithium-gui | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
+            echo "Newest C library symbols asked for: $(objdump -T unpacked/bin/lithium-gui |
+              grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            echo "Image: $ImageOS $ImageVersion, $(ldd --version | head -1)"
+            ldd unpacked/bin/lithium-gui
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the tested archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lithium-gui-${{ env.VERSION }}-${{ matrix.platform }}
+          path: |
+            target/dist/lithium-gui-${{ env.VERSION }}-${{ matrix.platform }}.tar.gz
+            target/dist/lithium-gui-${{ env.VERSION }}-${{ matrix.platform }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
