@@ -36,6 +36,7 @@ use std::path::Path;
 
 pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
+    crate::conversation::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
     daemons::start(cx);
     let state = places.state.clone();

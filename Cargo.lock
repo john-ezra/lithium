@@ -728,6 +728,7 @@ dependencies = [
  "lithium-protocol",
  "lithium-testing",
  "lithiumd",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "tokio",

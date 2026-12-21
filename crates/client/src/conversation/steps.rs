@@ -1,8 +1,8 @@
 //! Drawn only from the thread and the folds the user opened, so a client that opens a thread late shows what one that
 //! watched it shows.
 
-use crate::visibility::Visibility;
-use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use super::Visibility;
+use crate::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -23,6 +23,12 @@ pub fn layout(thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility)
     let closed = folds.iter().filter(|fold| !opened.contains(&fold.under));
     let hidden: HashSet<ItemId> = closed.flat_map(|fold| fold.hides.iter().copied()).collect();
     Layout { runs: runs(thread, &hidden, &left_out, &delegations), folds, delegations, left_out }
+}
+
+/// What `visibility` leaves out of the thread, as [`layout`] says, for what needs no more of the layout.
+pub fn left_out_by(thread: &Thread, visibility: Visibility) -> HashSet<ItemId> {
+    let opens = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+    left_out(thread, visibility, &opens)
 }
 
 /// The calls an open request asks about, which show whatever the mode so that the request does.
@@ -319,7 +325,8 @@ fn is_work(item: &Item) -> bool {
     )
 }
 
-fn shows(item: &Item) -> bool {
+/// Whether the item says anything yet: a reply or a thought only once it holds more than white space.
+pub fn shows(item: &Item) -> bool {
     match item.kind {
         ItemKind::AssistantText => !item.text.trim().is_empty() || !item.attachments.is_empty(),
         ItemKind::Thinking => !item.text.trim().is_empty(),

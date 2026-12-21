@@ -1,26 +1,125 @@
-//! The fixed line under the conversation, which says what the agent is doing while a turn runs. It keeps its row when
-//! there is nothing to say, so that the message box never moves.
+//! The fixed line under the conversation, which says what the agent is doing, as the library's activity rule says it:
+//! thinking while a turn runs and nothing of it shows yet, compacting context, or what the thread waits on between
+//! turns, led by the thread's turning mark and followed by how long the turn has run. It keeps its row when there is
+//! nothing to say, so that the message box never moves. Under Zen, which hides the work, the opening of what the agent
+//! last thought or said shows above it.
 
-use crate::feature::{Ask, Feature, Place, View};
-use crate::look::{LANE, LINE, MARGIN, UNIT};
-use gpui::{Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Window, div};
+use crate::conversation::{now_ms, tool_calls};
+use crate::daemons::Daemons;
+use crate::feature::{Ask, Feature, Heard, Place, View};
+use crate::look::{LANE, LINE, Look, MARGIN, UNIT};
+use crate::shown::Showing;
+use gpui::{Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
+use lithium_client::client::{Notice, Part};
+use lithium_client::conversation::activity::{self, Activity as Now, Seen};
+use lithium_client::conversation::steps;
+use lithium_client::conversation::words::elapsed;
+use lithium_client::standing::SPIN_EVERY;
 
-pub struct Activity;
+pub struct Activity {
+    now: Option<Now>,
+    /// Of the turning mark, counted from when it began to turn.
+    turn: usize,
+    /// While the mark turns or the time counts, a tick each step of the mark.
+    ticking: Option<Task<()>>,
+}
 
 impl EventEmitter<Ask> for Activity {}
 
-impl View for Activity {}
+impl Activity {
+    /// What the line says of the page's thread now.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let at = Showing::global(cx).page().thread();
+        let of = at.and_then(|at| Daemons::global(cx).snapshot().thread(at));
+        let now = of.and_then(|of| {
+            let thread = of.thread();
+            let visibility = tool_calls(cx);
+            let left_out = steps::left_out_by(&thread, visibility);
+            let seen = Seen {
+                reachable: of.follows(),
+                submitting_compaction: of.submitting_compaction(),
+                visibility,
+                left_out: &left_out,
+            };
+            activity::now(&thread, &seen)
+        });
+        if now == self.now {
+            return;
+        }
+        let moves = now.as_ref().is_some_and(|now| now.stands.turns() || now.since.is_some());
+        match (moves, self.ticking.is_some()) {
+            (true, false) => {
+                self.turn = 0;
+                self.ticking = Some(cx.spawn(async move |activity, cx| {
+                    loop {
+                        cx.background_executor().timer(SPIN_EVERY).await;
+                        let ticked = activity.update(cx, |activity, cx| {
+                            activity.turn += 1;
+                            cx.notify();
+                        });
+                        if ticked.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            (false, true) => self.ticking = None,
+            _ => {}
+        }
+        self.now = now;
+        cx.notify();
+    }
+}
+
+impl View for Activity {
+    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+        match heard {
+            Heard::Notice(Notice::Thread(at)) if Showing::global(cx).page().thread() == Some(*at) => self.follow(cx),
+            Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) | Heard::Shown | Heard::Link => {
+                self.follow(cx)
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Feature for Activity {
     const PLACE: Place = Place::Activity;
 
-    fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self
+    fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut activity = Self { now: None, turn: 0, ticking: None };
+        activity.follow(cx);
+        activity
     }
 }
 
 impl Render for Activity {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().w_full().flex().justify_center().px(MARGIN * 2.).py(UNIT).child(div().w_full().max_w(LANE).h(LINE))
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = Look::global(cx).colors.muted;
+        let lane = div().w_full().max_w(LANE).flex().flex_col().line_height(LINE).text_color(muted);
+        let preview = self.now.as_ref().and_then(|now| now.preview.clone());
+        let preview = preview.map(|preview| {
+            let opening = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+            div().pl(UNIT * 3.).line_clamp(THOUGHT_ROWS).child(format!("∴ {opening}"))
+        });
+        let line = self.now.as_ref().map(|now| {
+            let time = now.since.map(|since| elapsed(now_ms().saturating_sub(since)));
+            let said = match (&now.said, &time) {
+                (Some(said), Some(_)) => Some(format!("{said} ·")),
+                (said, _) => said.clone(),
+            };
+            div()
+                .flex()
+                .gap(UNIT * 2.)
+                .pl(UNIT * 3.)
+                .child(div().flex_none().child(now.stands.mark(self.turn)))
+                .children(said.map(|said| div().min_w_0().truncate().child(said)))
+                .children(time.map(|time| div().flex_none().child(time)))
+        });
+        let line = div().h(LINE).children(line);
+        div().w_full().flex().justify_center().px(MARGIN * 2.).py(UNIT).child(lane.children(preview).child(line))
     }
 }
+
+/// As many rows of what the agent last said as Zen shows.
+const THOUGHT_ROWS: usize = 2;

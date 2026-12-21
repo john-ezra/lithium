@@ -11,7 +11,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits;
 use crate::links;
-use crate::list::{ThreadStanding, standing_word};
+use crate::list::{StandingWord, ThreadStanding, standing_word};
 use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
@@ -516,7 +516,7 @@ impl Pen<'_> {
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |(agent, related): (&Agent, bool)| {
             let stands = stands(agent);
-            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.word(theme).1);
+            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.drawn(theme).1);
             let end = match agent.ran_for() {
                 Some(ran) => ran.fg(theme.muted),
                 None if agent.state == "failed" => agent.state.fg(theme.error),
