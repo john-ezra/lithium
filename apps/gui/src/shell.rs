@@ -11,6 +11,7 @@ mod controls;
 mod dividers;
 mod keys_line;
 mod navigation;
+mod not_taken;
 mod notified;
 mod quitting;
 mod reopening;

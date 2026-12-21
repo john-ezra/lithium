@@ -35,7 +35,7 @@ use lithium_client::beside;
 use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
-use lithium_client::data::{CommandList, OrganizeAction, Upload};
+use lithium_client::data::{CommandList, OrganizeAction, ThreadId, Upload};
 use lithium_client::keys::Reach;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
@@ -255,6 +255,15 @@ impl MessageBox {
     fn replaced(&mut self, cx: &mut Context<Self>) {
         self.typed.clear();
         cx.emit(Ask::Say(Word::Typed));
+    }
+
+    /// Of words the library put back in the box, `here` where it is this box's draft: the box shows what the library
+    /// holds, whatever was typed before, which the library had taken. Whether it is.
+    fn put_back(&mut self, here: bool) -> bool {
+        if here {
+            self.typed.clear();
+        }
+        here
     }
 
     /// The box holds what the library holds for the page, and what the line under it says follows.
@@ -1076,11 +1085,18 @@ impl View for MessageBox {
             Heard::Notice(Notice::Changed(part)) => {
                 matches!(part, Part::Drafts | Part::Machines | Part::Models | Part::NewThread | Part::Offers)
             }
-            Heard::Notice(Notice::Dropped { .. }) => {
+            Heard::Notice(Notice::Dropped { machine, given_back, start_given_back, .. }) => {
                 self.menu.unasked();
+                let of = |thread: &ThreadId| DraftOf::Thread(ThreadAt::new(*machine, *thread));
+                let back = given_back.iter().any(|thread| of(thread) == self.of);
+                self.put_back(back || (*start_given_back && self.of == DraftOf::New));
                 true
             }
-            Heard::Notice(Notice::Reconnected(_) | Notice::NotStarted { .. } | Notice::NotChanged { .. }) => true,
+            Heard::Notice(Notice::NotKept { at, .. } | Notice::NotChanged { at, .. }) => {
+                self.put_back(self.of == DraftOf::Thread(*at))
+            }
+            Heard::Notice(Notice::NotStarted { .. }) => self.put_back(self.of == DraftOf::New),
+            Heard::Notice(Notice::Reconnected(_)) => true,
             // It keeps to the lane in force.
             heard if preferences::moved(heard) => {
                 cx.notify();

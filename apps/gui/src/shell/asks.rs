@@ -7,6 +7,7 @@
 use super::Shell;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Asked, Heard, Place};
+use crate::features::ChooserPage;
 use crate::keys::Owner;
 use crate::shown::{PaneOf, Showing};
 use gpui::{App, Context, EntityId, Window};
@@ -14,10 +15,11 @@ use lithium_client::client::{Notice, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ItemId;
 use lithium_client::launch::Request;
+use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::panes::kept;
-use lithium_client::unsent::DraftOf;
+use lithium_client::unsent::{DraftOf, Opens};
 
 /// A thread the page is to show once the library holds it, as it opens it.
 pub(super) struct Wanted {
@@ -50,11 +52,15 @@ impl Asked for Shell {
             Ask::Leave { .. } => {}
             Ask::NewHere => self.new_here(window, cx),
             Ask::New { machine, folder, text } => self.new_in(machine, folder, text, window, cx),
-            Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, window, cx),
+            Ask::OpenDraft(id) => self.open_draft(id, window, cx),
+            Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, true, window, cx),
             Ask::Enter(project) => self.enter(project, window, cx),
             Ask::MoveNew { machine, folder } => {
                 if matches!(Showing::global(cx).page(), Page::New(_)) {
-                    self.new_in(machine, folder, None, window, cx);
+                    if let Some(client) = Daemons::global(cx).client() {
+                        client.move_new(machine, folder);
+                    }
+                    self.turn_to(Page::New(machine), None, false, window, cx);
                 }
             }
             Ask::Start { alone, then_new, text } => self.start(alone, then_new, text, window, cx),
@@ -115,24 +121,25 @@ impl Shell {
                 if let (Some(agent), Some(client)) = (agent, daemons.client()) {
                     client.open_new_thread(NewThread::named(Some(agent), String::new()));
                 }
-                self.turn_to(Page::New(machine), None, window, cx);
+                self.turn_to(Page::New(machine), None, false, window, cx);
             }
             Request::Open(thread) => self.open(ThreadAt::new(machine, thread), None, window, cx),
             Request::Resume(_) => self.resume(window, cx),
         }
     }
 
-    /// The page shows the thread, or a new thread, with the thread's panes as it last had them.
+    /// The page shows the thread, or a new thread, `asked` for by the user, with the thread's panes as it last had them.
     pub(super) fn turn_to(
         &mut self,
         page: Page,
         find: Option<(String, ItemId)>,
+        asked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let turns = Showing::global(cx).page() != page;
         let panes = self.remembered(page, cx);
-        cx.global_mut::<Showing>().turn_to(page, find, panes);
+        cx.global_mut::<Showing>().turn_to(page, find, panes, asked);
         if turns {
             self.column = None;
         }
@@ -164,7 +171,8 @@ impl Shell {
         let daemons = Daemons::global(cx);
         if daemons.snapshot().thread(at).is_some() {
             self.let_wanted_go(cx);
-            return self.turn_to(Page::Thread(at), find, window, cx);
+            leave_new(cx);
+            return self.turn_to(Page::Thread(at), find, false, window, cx);
         }
         let Some(client) = daemons.client() else {
             return self.showing(|showing| showing.note("The daemon is not linked yet".to_owned()), window, cx);
@@ -193,7 +201,7 @@ impl Shell {
         let project = thread.as_ref().and_then(|thread| project_folder(ProjectAt::new(at.machine, thread.project), cx));
         match project.or_else(|| thread.map(|thread| thread.folder.clone())) {
             Some(folder) => self.new_in(at.machine, folder, None, window, cx),
-            None => self.turn_to(Page::New(at.machine), None, window, cx),
+            None => self.turn_to(Page::New(at.machine), None, false, window, cx),
         }
     }
 
@@ -206,12 +214,43 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let Some(client) = Daemons::global(cx).client() {
-            client.move_new(machine, folder);
+            let snapshot = Daemons::global(cx).snapshot();
+            let (page, new, input) = (Showing::global(cx).page(), snapshot.new_thread(), snapshot.draft(DraftOf::New));
+            let shown = matches!(page, Page::New(_)).then(|| (new.machine, &new.choices, &input));
+            match new.aside.opens(shown, machine, &folder) {
+                Opens::Shown => {}
+                Opens::Parked(id) => {
+                    leave_new(cx);
+                    client.take_up_parked(id);
+                }
+                Opens::Fresh => {
+                    let agent = match page {
+                        Page::Thread(at) => snapshot.thread(at).and_then(|of| of.agent()),
+                        Page::New(_) => new.choices.asked_agent(),
+                    };
+                    let listed = snapshot.list().listed.contains(&machine);
+                    let fresh = NewThread::from_page(&ChooserPage::of(None, cx), agent, machine, folder, listed);
+                    leave_new(cx);
+                    client.open_new_thread(fresh);
+                }
+            }
             if let Some(text) = text {
                 client.type_into(DraftOf::New, text);
             }
         }
-        self.turn_to(Page::New(machine), None, window, cx);
+        self.turn_to(Page::New(machine), None, true, window, cx);
+    }
+
+    /// The page shows the new thread put aside, once it has put aside its own.
+    fn open_draft(&mut self, id: DraftId, window: &mut Window, cx: &mut Context<Self>) {
+        let daemons = Daemons::global(cx);
+        let (Some(client), Some(parked)) = (daemons.client(), daemons.snapshot().new_thread().aside.get(id).cloned())
+        else {
+            return;
+        };
+        leave_new(cx);
+        client.take_up_parked(id);
+        self.turn_to(Page::New(parked.machine), None, true, window, cx);
     }
 
     fn start(
@@ -241,7 +280,8 @@ impl Shell {
         if let Some(wanted) = &self.wanted {
             if Daemons::global(cx).snapshot().thread(wanted.at).is_some() {
                 let Wanted { at, find, .. } = self.wanted.take().expect("wanted, as read above");
-                self.turn_to(Page::Thread(at), find, window, cx);
+                leave_new(cx);
+                self.turn_to(Page::Thread(at), find, false, window, cx);
             } else if let Notice::Answered { ticket, last: true, .. } = notice
                 && *ticket == wanted.ticket
             {
@@ -252,16 +292,13 @@ impl Shell {
         match notice {
             Notice::Started(at) => {
                 if self.then_new.take() == Some(false) {
-                    self.turn_to(Page::Thread(*at), None, window, cx);
+                    self.turn_to(Page::Thread(*at), None, false, window, cx);
                 }
             }
-            Notice::NotStarted { reason } => {
-                self.then_new = None;
-                let reason = reason.clone();
-                self.showing(|showing| showing.note(reason), window, cx);
-            }
+            Notice::NotStarted { .. } => self.then_new = None,
             _ => {}
         }
+        self.not_taken(notice, window, cx);
     }
 }
 
@@ -272,6 +309,14 @@ fn side_chat_parent(at: ThreadAt, cx: &App) -> Option<ThreadAt> {
     kept::side_chat_parent(at, &snapshot.list(), held.as_deref())
 }
 
-fn project_folder(project: ProjectAt, cx: &App) -> Option<String> {
+/// The page's new thread, as the page leaves it, is put aside under its place where the library keeps it.
+fn leave_new(cx: &App) {
+    let showing = Showing::global(cx);
+    if let (Page::New(machine), Some(client)) = (showing.page(), Daemons::global(cx).client()) {
+        client.leave_new(machine, showing.asked());
+    }
+}
+
+pub(super) fn project_folder(project: ProjectAt, cx: &App) -> Option<String> {
     Daemons::global(cx).snapshot().list().projects.get(&project).map(|project| project.folder.clone())
 }

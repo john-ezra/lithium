@@ -37,7 +37,7 @@ impl Launcher {
     }
 }
 
-/// What the page's thread has to show in a new pane, or in place of what a pane shows, as the library lists it.
+/// What the page's thread has to show in a new pane, as the library lists it.
 pub fn offered(cx: &App) -> Vec<Offer> {
     let showing = Showing::global(cx);
     let Some(at) = showing.page().thread() else { return Vec::new() };
@@ -145,4 +145,16 @@ impl Render for Launcher {
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| window.focus(&view.focus, cx)))
             .child(div().w(px(ROW)).max_w_full().flex().flex_col().children(rows))
     }
+}
+
+/// What a pane can show in place of what it shows, as "Show in this pane" lists it: what a new pane offers, then the
+/// files `named`, the paths the page's replies shown name in the order they read.
+pub fn offered_in_place(named: Vec<String>, cx: &App) -> Vec<Offer> {
+    let mut offers = offered(cx);
+    let showing = Showing::global(cx);
+    let snapshot = Daemons::global(cx).snapshot();
+    if let Some(of) = showing.page().thread().and_then(|at| snapshot.thread(at)) {
+        offers.extend(offers::files(named, &of.thread().folder, showing.panes(), &look::one_line));
+    }
+    offers
 }
