@@ -10,6 +10,7 @@
 //! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, change notices,
 //! and commands in.
 
+pub mod amounts;
 mod catch_up;
 pub mod change;
 pub mod client;
@@ -24,6 +25,7 @@ pub mod files;
 pub mod group;
 pub mod inbox;
 pub mod keys;
+pub mod limits;
 pub mod link;
 pub mod local;
 pub mod machine;
@@ -37,6 +39,7 @@ pub mod skills;
 pub mod theme;
 pub mod thread_list;
 pub mod unsent;
+pub mod usage;
 
 /// Lithium's version, which every app carries: the one the repository's manifest sets for all its parts.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

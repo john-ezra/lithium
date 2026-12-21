@@ -57,27 +57,7 @@ enum AccountPrompt {
     },
 }
 
-/// `kind` is the id of the provider's first account.
-pub fn provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-}
-
-/// Each provider's together, its first account first, so that the view heads each provider once.
-pub(crate) fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
-    let mut providers: Vec<String> = Vec::new();
-    for account in &accounts {
-        if !providers.contains(&account.provider) {
-            providers.push(account.provider.clone());
-        }
-    }
-    accounts.sort_by_key(|account| (providers.iter().position(|kind| *kind == account.provider), !account.is_first()));
-    accounts
-}
+pub use lithium_client::limits::{by_provider, provider_name};
 
 pub struct Accounts {
     pub view: View,
@@ -383,13 +363,16 @@ impl Accounts {
     fn account_line(&self, app: &App, account: &Account, row: &Row, inside: usize) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
-        let said = limits::text(&account.limits, (self.now)(), &theme);
+        let said = lithium_client::limits::text(&account.limits, (self.now)());
         let name = one_line(app, &account.name);
         let room = inside.saturating_sub(4);
-        let fits =
-            said.fuller.iter().chain(&said.kept).find(|form| columns(app, &name) + 2 + form.columns(app) <= room);
-        let right: Vec<Span<'static>> = fits.map(|form| form.0.clone()).unwrap_or_default();
-        let taken = fits.map_or(0, |form| form.columns(app) + 2);
+        let fits = said
+            .fuller
+            .iter()
+            .chain(&said.kept)
+            .find(|form| columns(app, &name) + 2 + limits::width(app, form) <= room);
+        let right: Vec<Span<'static>> = fits.map(|form| limits::spans(form, &theme)).unwrap_or_default();
+        let taken = fits.map_or(0, |form| limits::width(app, form) + 2);
         view.add(&Text::new(app, cut_end(app, &name, room.saturating_sub(taken))).grow(1.0).wrap(WrapMode::None));
         view.add(&Text::new(app, right).wrap(WrapMode::None));
         view
