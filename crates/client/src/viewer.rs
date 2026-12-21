@@ -85,6 +85,23 @@ pub fn shown_at(line: &str, at: usize) -> usize {
     line[..at].chars().map(|character| shows_as(character).map_or(character.len_utf8(), str::len)).sum()
 }
 
+/// Where byte `at` of a line as it shows is in the line as read, so that what is copied is the file's own text: inside
+/// a tab's spaces, the nearer side of the tab; at the end, before a carriage return.
+pub fn read_at(line: &str, at: usize) -> usize {
+    let mut shown = 0;
+    for (byte, character) in line.char_indices() {
+        if at <= shown {
+            return byte;
+        }
+        let width = shows_as(character).map_or(character.len_utf8(), str::len);
+        if at < shown + width {
+            return byte + if at - shown > width / 2 { character.len_utf8() } else { 0 };
+        }
+        shown += width;
+    }
+    line.len()
+}
+
 /// The file as its daemon read it, with where each line starts.
 pub struct FileText {
     text: Arc<str>,
@@ -361,5 +378,24 @@ pub fn status(read: Read, standing: &Standing, on: Option<&str>, down: Option<&s
         Some(on) if status.is_empty() => format!("on {on}"),
         Some(on) => format!("on {on} · {status}"),
         None => status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A selection in Source is made over the line as it shows and copied from the file as read, so a tab, a carriage
+    /// return or a control character between the two must not change what is copied.
+    #[test]
+    fn a_selection_copies_the_characters_it_covers() {
+        let line = "\tfé\u{7}x\r";
+        let copied = |from: usize, to: usize| &line[read_at(line, from)..read_at(line, to)];
+        assert_eq!(shown(line), "    fé•x");
+        assert_eq!(copied(0, shown(line).len()), "\tfé\u{7}x");
+        assert_eq!(copied(4, 7), "fé");
+        assert_eq!(copied(1, 5), "\tf");
+        assert_eq!(copied(3, 5), "f");
+        assert_eq!(copied(7, 10), "\u{7}");
     }
 }
