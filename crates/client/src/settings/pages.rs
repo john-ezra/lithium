@@ -2,10 +2,10 @@
 //! words of each and its choices, the one in force marked chosen.
 
 use super::{Choice, Line, Mark};
+use crate::chooser::{mode_description, mode_name};
 use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values, Writer};
 use crate::machine::Machine;
 use crate::models::provider_name;
-use crate::names::{mode_description, mode_name};
 use crate::theme::ThemeChoice;
 use std::collections::HashMap;
 
