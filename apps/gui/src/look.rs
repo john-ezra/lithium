@@ -99,6 +99,11 @@ impl Look {
         cx.global::<Self>()
     }
 
+    /// The theme chosen, and those offered.
+    pub fn theme(&self) -> (theme::ThemeChoice, Vec<theme::ThemeChoice>) {
+        (self.chosen.choice(), self.chosen.offered())
+    }
+
     /// The palette chosen: Omarchy's theme where chosen and found, and else Lithium's own in the desktop's appearance,
     /// which stands in for a terminal's own colors.
     fn palette(&self) -> Palette {
@@ -131,6 +136,13 @@ fn follow(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// The user chose the theme, which is kept for every app and in force at once.
+pub fn choose(choice: theme::ThemeChoice, cx: &mut App) {
+    cx.global_mut::<Look>().chosen.choose(choice);
+    follow(cx);
+    apply(cx);
 }
 
 /// The desktop's appearance changed, as a window was told.

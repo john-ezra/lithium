@@ -77,23 +77,7 @@ pub enum ChooserSubject {
     },
 }
 
-pub fn mode_name(mode: RuntimeMode) -> &'static str {
-    match mode {
-        RuntimeMode::ApprovalRequired => "Supervised",
-        RuntimeMode::AutoAcceptEdits => "Auto-accept edits",
-        RuntimeMode::Auto => "Auto",
-        RuntimeMode::FullAccess => "Full access",
-    }
-}
-
-pub fn mode_description(mode: RuntimeMode) -> &'static str {
-    match mode {
-        RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
-        RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
-        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
-        RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
-    }
-}
+pub use lithium_client::names::{mode_description, mode_name};
 
 pub const PLAN: &str = "Plan";
 const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything.";

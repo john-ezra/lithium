@@ -1,12 +1,8 @@
-//! `interface.json` in the state directory holds `threads_column` and `details_column`, in `every_project` whether the
-//! list shows a folder for each project, in `loaded_skills` whether details list skills (on by default),
-//! in `update_channel` the local release choice (Stable by default),
-//! in `check_updates_on_startup` whether opening this interface checks the group (off by default),
-//! in `readable_line_length` whether a thread keeps to the lane, in `panes` the panes of each thread that has
-//! companions, under the identifier of the start that made it, and in `last_project` the project the user last sent a
-//! message in. `last_threads` stores one start ID per project visited, like the keys in `panes`.
-//! A missing column key means its column shows, a missing `every_project` means only projects with active
-//! threads are listed, and a missing `readable_line_length` means a thread keeps to the lane. A file that is missing,
+//! `interface.json` in the state directory holds `threads_column` and `details_column`, in `panes` the panes of each
+//! thread that has companions, under the identifier of the start that made it, and in `last_project` the project the
+//! user last sent a message in. `last_threads` stores one start ID per project visited, like the keys in `panes`. It
+//! also holds the preferences every app on the machine keeps, which [`Kept`] reads and writes.
+//! A missing column key means its column shows. A file that is missing,
 //! cannot be read, or is not that shape means all of those, and that no thread has panes and no project was used. A
 //! thread's panes that cannot be read are taken as none, and so is a last project. The interface reads it on launch
 //! and rechecks permission when Settings opens and before a startup lookup. A write changes one key, or one
@@ -18,6 +14,7 @@ use crate::panes::{Panes, StoredChild};
 use lithium_client::data::Channel;
 use lithium_client::data::SendId;
 use lithium_client::local::edit_interface;
+use lithium_client::settings::Kept;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -31,16 +28,6 @@ struct InterfaceFile {
     threads_column: bool,
     #[serde(default = "on")]
     details_column: bool,
-    #[serde(default)]
-    every_project: bool,
-    #[serde(default = "on")]
-    loaded_skills: bool,
-    #[serde(default)]
-    update_channel: Channel,
-    #[serde(default)]
-    check_updates_on_startup: bool,
-    #[serde(default = "on")]
-    readable_line_length: bool,
     #[serde(default, deserialize_with = "threads", skip_serializing_if = "Map::is_empty")]
     panes: Map<String, Value>,
     #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
@@ -81,11 +68,6 @@ impl Default for InterfaceFile {
         Self {
             threads_column: true,
             details_column: true,
-            every_project: false,
-            loaded_skills: true,
-            update_channel: Channel::Stable,
-            check_updates_on_startup: false,
-            readable_line_length: true,
             panes: Map::new(),
             last_project: None,
             last_threads: Vec::new(),
@@ -124,17 +106,18 @@ impl InterfaceFile {
 
 pub struct Interface {
     kept: InterfaceFile,
+    preferences: Kept,
     state: Option<PathBuf>,
 }
 
 impl Interface {
     pub fn in_state(state: &Path) -> Self {
-        Self { kept: InterfaceFile::read(state), state: Some(state.to_owned()) }
+        Self { kept: InterfaceFile::read(state), preferences: Kept::in_state(state), state: Some(state.to_owned()) }
     }
 
     /// For where no state directory can be named.
     pub fn kept_nowhere() -> Self {
-        Self { kept: InterfaceFile::default(), state: None }
+        Self { kept: InterfaceFile::default(), preferences: Kept::kept_nowhere(), state: None }
     }
 
     /// Initialize the ordinary preferences once, even when the user skips setup without changing a setting.
@@ -163,54 +146,49 @@ impl Interface {
         shows
     }
 
+    /// The preferences every app on the machine keeps.
+    pub fn kept(&self) -> &Kept {
+        &self.preferences
+    }
+
     pub fn lists_every_project(&self) -> bool {
-        self.kept.every_project
+        self.preferences.lists_every_project()
     }
 
     pub fn list_every_project(&mut self, every: bool) {
-        self.kept.every_project = every;
-        self.write(|kept| kept.every_project = every);
+        self.preferences.list_every_project(every);
     }
 
     pub fn shows_loaded_skills(&self) -> bool {
-        self.kept.loaded_skills
+        self.preferences.shows_loaded_skills()
     }
 
     pub fn show_loaded_skills(&mut self, show: bool) {
-        self.kept.loaded_skills = show;
-        self.write(|kept| kept.loaded_skills = show);
+        self.preferences.show_loaded_skills(show);
     }
 
     pub fn update_channel(&self) -> Channel {
-        self.kept.update_channel
+        self.preferences.update_channel()
     }
 
     pub fn checks_updates_on_startup(&self) -> bool {
-        self.kept.check_updates_on_startup
+        self.preferences.checks_updates_on_startup()
     }
 
     pub fn refresh_startup_checks(&mut self) -> bool {
-        self.kept.check_updates_on_startup =
-            self.state.as_deref().is_some_and(|state| InterfaceFile::read(state).check_updates_on_startup);
-        self.kept.check_updates_on_startup
+        self.preferences.refresh_startup_checks()
     }
 
     pub fn toggle_startup_checks(&mut self) -> bool {
-        let enabled = !self.kept.check_updates_on_startup;
-        if !self.write(|kept| kept.check_updates_on_startup = enabled) {
-            return false;
-        }
-        self.kept.check_updates_on_startup = enabled;
-        true
+        self.preferences.toggle_startup_checks()
     }
 
     pub fn keeps_readable(&self) -> bool {
-        self.kept.readable_line_length
+        self.preferences.keeps_readable()
     }
 
     pub fn keep_readable(&mut self, readable: bool) {
-        self.kept.readable_line_length = readable;
-        self.write(|kept| kept.readable_line_length = readable);
+        self.preferences.keep_readable(readable);
     }
 
     /// A child's pane names the child by the number of its task.

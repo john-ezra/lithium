@@ -57,27 +57,10 @@ enum AccountPrompt {
     },
 }
 
-/// `kind` is the id of the provider's first account.
-pub fn provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-}
+pub use lithium_client::names::provider_name;
 
-/// Each provider's together, its first account first, so that the view heads each provider once.
-pub(crate) fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
-    let mut providers: Vec<String> = Vec::new();
-    for account in &accounts {
-        if !providers.contains(&account.provider) {
-            providers.push(account.provider.clone());
-        }
-    }
-    accounts.sort_by_key(|account| (providers.iter().position(|kind| *kind == account.provider), !account.is_first()));
-    accounts
-}
+pub(crate) use lithium_client::settings::by_provider;
+use lithium_client::settings::{LaunchAsk, removal_question};
 
 pub struct Accounts {
     pub view: View,
@@ -305,13 +288,11 @@ impl Accounts {
         let accounts = self.accounts();
         let name = |id: &str| accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
         let question = match asking {
-            AccountPrompt::NewName(provider) => format!("Name of the new {} preset: ", provider_name(provider)),
-            AccountPrompt::Rename(id) => format!("New name for {}: ", name(id)),
-            AccountPrompt::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
+            AccountPrompt::NewName(provider) => LaunchAsk::NewName.question(provider_name(provider)),
+            AccountPrompt::Rename(id) => LaunchAsk::Rename.question(name(id)),
+            AccountPrompt::Arguments(id) => LaunchAsk::Arguments.question(name(id)),
             AccountPrompt::Remove { name: account, provider, .. } => {
-                return Some(format!(
-                    "Remove the {provider} preset {account}? Its threads will be unavailable after restart."
-                ));
+                return Some(removal_question(provider, account));
             }
         };
         let typed = one_line(app, typed);

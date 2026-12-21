@@ -247,7 +247,7 @@ pub fn build(
             let mut screen = screen.borrow_mut();
             if screen.interface.refresh_startup_checks() {
                 screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.check_on_startup(around);
+                    dialogs.settings.updates.check_on_startup(&mut crate::settings::Releasing(around));
                 });
             }
         });

@@ -438,6 +438,7 @@ impl Shell {
             .bg(colors.background.opacity(0.45))
             .flex()
             .justify_center()
+            .items_start()
             .pt(px(96.))
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())

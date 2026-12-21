@@ -3,6 +3,7 @@
 //! everything the app knows of the daemons apart from drawing.
 
 mod daemons;
+mod dialog;
 mod feature;
 mod features;
 mod focus;
@@ -10,6 +11,7 @@ mod fonts;
 mod frame;
 mod keys;
 mod look;
+mod preferences;
 mod shell;
 mod shown;
 
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         look::start(&places, cx);
+        preferences::start(places.state.as_deref(), cx);
         shell::open(places, cx);
     });
     ExitCode::SUCCESS
