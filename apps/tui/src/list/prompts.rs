@@ -1,9 +1,10 @@
 use super::{Awaiting, GUTTER, List, ListChoice, Spot, TITLE_LEAST, Target};
-use crate::browse::{Browser, NEEDS_PROJECT, Step};
+use crate::browse::{Browser, Step};
 use crate::click::{PointerAction, RowClick};
 use crate::feature::{Answer, Ask, Context, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::keys;
+use lithium_client::asking::{self, ADD_FROM};
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{FolderListing, OrganizeAction};
 use lithium_client::keys::{Command, CommandPlace, KeyContext, KeyResolution};
@@ -39,23 +40,8 @@ pub(super) struct ThreadActionsMenu {
     on: Command,
 }
 
-const ADD_FROM: &str = "~/";
-
 /// The menu's padding at each side, and the mark before each entry.
 const MENU_SIDES: usize = 4;
-
-/// In T3 Code's order; the menu offers those that work.
-const ACTIONS: &[Command] = &[
-    Command::Pin,
-    Command::Settle,
-    Command::Rename,
-    Command::Retitle,
-    Command::Unread,
-    Command::TurnIntoProject,
-    Command::Archive,
-    Command::Unarchive,
-    Command::Delete,
-];
 
 impl List {
     pub(super) fn ask_to_add(&mut self) {
@@ -131,7 +117,7 @@ impl List {
     }
 
     fn actions(&self, app: &App) -> Vec<Command> {
-        ACTIONS.iter().copied().filter(|command| self.offers(app, *command)).collect()
+        asking::THREAD_ACTIONS.iter().copied().filter(|command| self.offers(app, *command)).collect()
     }
 
     /// The command chosen runs as its key would, the menu gone.
@@ -157,14 +143,7 @@ impl List {
     }
 
     fn can_add_on(&self) -> Vec<Machine> {
-        let mut up: Vec<Machine> = self
-            .machines
-            .all()
-            .into_iter()
-            .filter(|machine| !self.down.contains_key(machine) && !self.machines.is_controller(*machine))
-            .collect();
-        up.sort_by_cached_key(|machine| (*machine != Machine::HERE, self.machines.name(*machine).to_lowercase()));
-        up
+        asking::add_on(&self.machines.read(), |machine| self.down.contains_key(&machine))
     }
 
     pub(super) fn machine_choices(&self, at: Machine) -> (Vec<Machine>, usize) {
@@ -228,11 +207,10 @@ impl List {
                     },
                 }
             }
-            ListPrompt::Name(Target::Thread(_)) if value.trim().is_empty() => {
-                Some("A thread's title cannot be empty.".to_owned())
-            }
-            ListPrompt::Name(Target::Project(_)) if value.trim().is_empty() => {
-                Some("A project's name cannot be empty.".to_owned())
+            ListPrompt::Name(target)
+                if let Some(why) = asking::name_refused(matches!(target, Target::Project(_)), &value) =>
+            {
+                Some(why.to_owned())
             }
             ListPrompt::Name(target) => {
                 self.hide_question(app);
@@ -247,15 +225,8 @@ impl List {
         None
     }
 
-    /// Any path not from `.` goes as typed: only the daemon knows its home directory.
     fn folder_from(&self, machine: Machine, typed: &str) -> Result<String, String> {
-        let typed = typed.trim();
-        let relative = matches!(typed, "." | "..") || typed.starts_with("./") || typed.starts_with("../");
-        if !relative {
-            return Ok(typed.to_owned());
-        }
-        let from = self.start_from(machine).ok_or(NEEDS_PROJECT)?;
-        Ok(format!("{}/{typed}", from.trim_end_matches('/')))
+        asking::folder_from(typed, self.start_from(machine).as_deref()).map_err(str::to_owned)
     }
 
     fn start_from(&self, machine: Machine) -> Option<String> {

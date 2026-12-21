@@ -1,11 +1,14 @@
-//! The projects list as search reads it, from the client library's snapshot: the threads that have a row of their own,
-//! the projects grouped as the library groups them, and each machine's name. The rules are the library's; this only
-//! hands them what the snapshot holds.
+//! The projects list as the app reads it, from the client library's snapshot: the threads that have a row of their
+//! own, the projects grouped as the library groups them, and each machine's name, for the projects column and for
+//! search. The rules are the library's; this only hands them what the snapshot holds.
 
+use crate::daemons::Daemons;
+use crate::shown::Showing;
+use gpui::App;
 use lithium_client::client::Snapshot;
 use lithium_client::data::{Project, ThreadSummary};
 use lithium_client::family::Family;
-use lithium_client::group::{self, GroupKey, PickableProject};
+use lithium_client::group::{self, Group, GroupKey, PickableProject};
 use lithium_client::machine::{Machine, ProjectAt, Roster, ThreadAt};
 use lithium_client::search::Listing;
 use lithium_client::thread_list::ThreadList;
@@ -28,8 +31,38 @@ impl Listed {
         Self { snapshot, list, roster, family, machine }
     }
 
-    fn key_of(&self) -> impl Fn(ProjectAt, &Project) -> GroupKey + '_ {
-        |at, _| self.snapshot.group_of(at).unwrap_or(GroupKey::Own(at))
+    /// As the window stands: the daemons' snapshot, seen from the page's machine.
+    pub fn of(cx: &App) -> Self {
+        Self::new(Daemons::global(cx).snapshot().clone(), Showing::global(cx).machine())
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    pub fn list(&self) -> &ThreadList {
+        &self.list
+    }
+
+    pub fn family(&self) -> &Family {
+        &self.family
+    }
+
+    /// A project's group, as the daemons last said: one not listed then is a group of its own.
+    pub fn group_of(&self, at: ProjectAt) -> GroupKey {
+        self.snapshot.group_of(at).unwrap_or(GroupKey::Own(at))
+    }
+
+    pub fn key_of(&self) -> impl Fn(ProjectAt, &Project) -> GroupKey + '_ {
+        |at, _| self.group_of(at)
+    }
+
+    pub fn groups(&self) -> Vec<Group<'_>> {
+        group::groups(&self.list.projects, self.key_of())
+    }
+
+    pub fn group(&self, key: GroupKey) -> Option<Group<'_>> {
+        group::group(&self.list.projects, self.key_of(), key)
     }
 }
 

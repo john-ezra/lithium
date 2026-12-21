@@ -6,6 +6,7 @@
 //! middle, in [`workspace`].
 
 mod asks;
+mod navigation;
 mod routing;
 mod workspace;
 
@@ -31,6 +32,7 @@ use lithium_client::daemons::Page;
 use lithium_client::keys::Press;
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
+use navigation::Navigation;
 use routing::{Hearing, Seen};
 use std::path::Path;
 
@@ -73,6 +75,7 @@ pub struct Shell {
     wanted: Option<Wanted>,
     /// While the page's new thread starts: whether a new thread's page follows, rather than the thread it makes.
     then_new: Option<bool>,
+    navigation: Navigation,
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
     workspace: workspace::Workspace,
@@ -92,9 +95,10 @@ impl Shell {
             }
         });
         let appearance = cx.observe_window_appearance(window, |_, window, cx| look::appeared(window.appearance(), cx));
-        let activation = cx.observe_window_activation(window, |_, window, cx| {
+        let activation = cx.observe_window_activation(window, |shell: &mut Self, window, cx| {
             if window.is_window_active() {
                 keys::read_again(cx);
+                shell.navigation.visit(window, cx);
             }
         });
         let told = cx.subscribe_in(&Daemons::entity(cx), window, |shell: &mut Self, _, told, window, cx| {
@@ -117,6 +121,7 @@ impl Shell {
             confirming: None,
             wanted: None,
             then_new: None,
+            navigation: Navigation::default(),
             own: cx.focus_handle(),
             workspace: workspace::Workspace::new(state),
             _subscriptions: subscriptions,
@@ -140,6 +145,7 @@ impl Shell {
             }
             Told::Notice(notice) => {
                 self.page_hears(notice, window, cx);
+                self.navigation.visit(window, cx);
                 self.tell_all(Heard::Notice(notice), window, cx);
             }
         }
@@ -323,8 +329,15 @@ impl Shell {
 
     /// Whether each of the shell's own commands that is built can run.
     fn shell_can(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
+        // As the terminal's screen has it, nothing moves the page while its new thread starts.
+        let starting = Daemons::global(cx).snapshot().new_thread().starting;
         match command {
             Command::Quit | Command::ThreadsColumn | Command::DetailsColumn => Some(true),
+            Command::Threads => Some(self.column == Some(Column::Threads) || !starting),
+            Command::Back | Command::Forward => Some(!starting && self.navigation.destination(command, cx).is_some()),
+            // The list knows its rows, which these step among.
+            Command::Jump(_) => self.list_can(command, cx).map(|can| !starting && can),
+            command if command.cycles() => self.list_can(command, cx).map(|can| !starting && can),
             Command::Palette | Command::Keys => {
                 let kind = Self::shows(command)?;
                 self.dialog_view(kind).map(|_| self.dialog != Some(kind))
@@ -333,6 +346,10 @@ impl Shell {
             command if Self::runs_pane(command) => Some(self.pane_works(command, window, cx)),
             _ => None,
         }
+    }
+
+    fn list_can(&self, command: Command, cx: &App) -> Option<bool> {
+        self.features.at(Place::Threads).map(|list| list.available(command, cx))
     }
 
     /// Whether the command runs now where the keys are, as a key would run it.
@@ -356,6 +373,10 @@ impl Shell {
         match command {
             Command::Quit => cx.quit(),
             Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
+            Command::Threads => self.show_threads(window, cx),
+            Command::Back | Command::Forward => self.step(command, window, cx),
+            command @ Command::Jump(_) => self.list_runs(command, window, cx),
+            command if command.cycles() => self.list_runs(command, window, cx),
             Command::DetailsColumn => self.toggle(Column::Details, window, cx),
             Command::Palette | Command::Keys => {
                 if let Some(kind) = Self::shows(command) {
@@ -447,6 +468,26 @@ impl Shell {
         };
         let hints = self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default();
         KeysOrigin { heading: here.heading(), own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
+    }
+
+    /// The projects list takes the keys, showing its column where it is hidden; with them, it gives them back.
+    fn show_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column == Some(Column::Threads) {
+            self.column = None;
+        } else {
+            if !self.frame.shows(Column::Threads) {
+                self.frame.toggle(Column::Threads);
+            }
+            self.column = Some(Column::Threads);
+        }
+        self.give_keys(window, cx);
+    }
+
+    /// One of the shell's commands the projects list carries out, as it knows its rows.
+    fn list_runs(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(list) = self.features.at(Place::Threads) {
+            list.run(command, window, cx);
+        }
     }
 
     /// A column hidden while it has the keys gives them back to the page.

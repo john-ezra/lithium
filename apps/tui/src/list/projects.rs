@@ -1,9 +1,9 @@
-use super::rows::Row;
-use super::{List, Spot, StandingWord, capitalized, cycle};
+use super::{List, Spot, StandingWord, capitalized};
 use crate::fit::{folder_as_shown, one_line, wrapped};
 use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};
 use lithium_client::data::{Project, ProjectId, SendId, ThreadId, ThreadSummary};
 use lithium_client::group::{self, Group, GroupKey, PickableProject};
+use lithium_client::listing::{self, Row, cycle};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::Listing;
 use lithium_client::thread_list::ThreadList;
@@ -11,7 +11,7 @@ use opentui::prelude::{App, Color, Theme};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-pub const NO_START_ON_MACHINE: &str = "Choose a machine set to Both to start a conversation.";
+pub use lithium_client::listing::NO_START_ON_MACHINE;
 
 /// Search reads the list as the projects column shows it.
 impl Listing for OnMachine<'_> {
@@ -118,17 +118,14 @@ impl List {
     /// The name of the project `id` is, or is a checkout of, and its machine by the rule of [`Self::placed`]: said
     /// unless it is this machine's project.
     pub fn project_named(&self, app: &App, id: ProjectAt) -> Option<(String, String)> {
-        let list = self.copy.read();
-        let (group, kept) = (self.group(&list, self.key_of(id)?)?, list.projects.get(&id)?);
-        let on = match id.machine != Machine::HERE || kept.checkout {
-            true => format!(" on {}", one_line(app, &self.machines.name(id.machine))),
-            false => String::new(),
-        };
-        let title = match kept.checkout || group.key == GroupKey::NoProject {
-            true => group.title(),
-            false => &kept.title,
-        };
-        Some((one_line(app, title), on))
+        let name = |machine| one_line(app, &self.machines.name(machine));
+        let (title, on) = listing::project_named(
+            &self.copy.read(),
+            |at, project| self.grouping.key_of(at, &project.folder),
+            id,
+            name,
+        )?;
+        Some((one_line(app, &title), on))
     }
 
     /// A matching repository can briefly have two preferred folders before registration settles.
@@ -239,40 +236,17 @@ impl List {
             .max_by_key(|at| at.id.0)
     }
 
-    fn in_project<'a>(
-        &self,
-        list: &'a ThreadList,
-        key: GroupKey,
-    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
-        let group = self.group(list, key);
-        list.threads.iter().filter_map(move |(at, thread)| {
-            let member =
-                group.as_ref()?.members().any(|(project, _)| project == ProjectAt::new(at.machine, thread.project));
-            member.then_some((*at, thread))
-        })
-    }
-
     pub fn project_starts(&self, at: ThreadAt) -> Option<Vec<SendId>> {
         let list = self.copy.read();
         let thread = list.threads.get(&at)?;
-        let project = ProjectAt::new(at.machine, thread.project);
-        if thread.place.settled.is_some() || !self.family().lists(at, thread) {
-            return None;
-        }
-        let starts =
-            self.in_project(&list, self.key_of(project)?).filter_map(|(_, t)| t.started_by).collect::<Vec<_>>();
-        (!starts.is_empty()).then_some(starts)
+        let group = self.group(&list, self.key_of(ProjectAt::new(at.machine, thread.project))?)?;
+        listing::project_starts(&list, &self.family(), &group, at)
     }
 
     pub fn project_threads(&self, key: GroupKey) -> Vec<(ThreadAt, Option<SendId>)> {
         let list = self.copy.read();
-        let family = self.family();
-        let mut threads: Vec<_> = self
-            .in_project(&list, key)
-            .filter(|(at, thread)| thread.place.settled.is_none() && family.lists(*at, thread))
-            .collect();
-        threads.sort_unstable_by_key(|(at, t)| std::cmp::Reverse((t.active, at.machine, at.id.0)));
-        threads.into_iter().map(|(at, t)| (at, t.started_by)).collect()
+        let Some(group) = self.group(&list, key) else { return Vec::new() };
+        listing::project_threads(&list, &self.family(), &group)
     }
 
     pub fn adjacent_project(&self, current: Option<GroupKey>, previous: bool) -> Option<GroupKey> {
