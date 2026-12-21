@@ -12,7 +12,7 @@ use crate::keys::key_named;
 use crate::keys_line::{self, Line, NamedKeys};
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
-use lithium_client::data::{TerminalEvent, TerminalHint, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadState};
+use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadState};
 use lithium_client::keys::{Command, Hint, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -26,20 +26,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use lithium_client::page_bar;
-pub(crate) use lithium_client::terminal_pane::status;
-
-/// Program-controlled text belongs in a labelled detail, away from any keys or approval prompts.
-pub(crate) fn detail(app: &App, thread: &Thread, hint: TerminalHint) -> Option<String> {
-    let activity = thread.reports(hint.number)?;
-    let report = activity.primary()?;
-    let source = activity.app(report).or_else(|| (!report.id.is_empty()).then_some(report.id.as_str()));
-    let text = [source, report.title.as_deref(), report.message.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-    (!text.is_empty()).then(|| one_line(app, &text))
-}
 
 pub struct TerminalFocused(pub TerminalNumber);
 
