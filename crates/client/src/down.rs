@@ -6,26 +6,18 @@ use crate::data::{NotLoadedReason, ThreadNotLoaded};
 use crate::link::{Disconnected, Outage};
 use crate::local::folder_as_shown;
 use crate::machine::Machine;
+use crate::palette::Tone;
 use std::path::Path;
 
-/// How what is said is meant, which its color shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    News,
-    /// Something is the user's to do.
-    Wanting,
-    Fault,
-}
-
 /// What a view of what the machine's daemon has says of it while the link is down: a word, as a list of machines or a
-/// bar says it. `updating` where an update asked from here is being installed on it.
-pub fn word(machine: Machine, outage: Outage, updating: bool) -> (&'static str, Tone) {
+/// bar says it. `updating` where an update asked from here is being installed on it, and `reopens` as [`Down`] has it.
+pub fn word(machine: Machine, outage: Outage, updating: bool, reopens: bool) -> (&'static str, Tone) {
     match outage {
-        _ if updating => ("updating", Tone::News),
-        Outage::Newer if machine == Machine::HERE => ("reopening", Tone::News),
-        Outage::Older | Outage::Newer => ("needs update", Tone::Wanting),
-        Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Fault),
-        Outage::Refused => ("disconnected", Tone::Fault),
+        _ if updating => ("updating", Tone::Muted),
+        Outage::Newer if reopens && machine == Machine::HERE => ("reopening", Tone::Muted),
+        Outage::Older | Outage::Newer => ("needs update", Tone::Warning),
+        Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Error),
+        Outage::Refused => ("disconnected", Tone::Error),
     }
 }
 
@@ -83,7 +75,7 @@ impl Down<'_> {
     }
 
     pub fn tone(&self) -> Tone {
-        word(self.machine, self.disconnected.outage, self.updating).1
+        word(self.machine, self.disconnected.outage, self.updating, self.reopens).1
     }
 }
 

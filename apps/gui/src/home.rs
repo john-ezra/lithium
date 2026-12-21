@@ -77,7 +77,8 @@ impl Home {
         };
         // A new thread whose project went goes home, or else to no folder at all.
         let found = finding.found().or_else(|| gone.then(|| (Machine::HERE, String::new())));
-        let Some(found) = found.filter(|found| *found != here) else { return };
+        // Asked once: the library moves the new thread on its own thread, so the snapshot may not show it moved yet.
+        let Some(found) = found.filter(|found| *found != here && self.placed.as_ref() != Some(found)) else { return };
         self.homing = found.1.is_empty() || scratch(found.0).as_deref() == Some(found.1.as_str());
         self.placed = Some(found.clone());
         cx.emit(Ask::MoveNew { machine: found.0, folder: found.1 });
@@ -99,7 +100,8 @@ impl Home {
             worktree: new.choices.worktree,
             alone: !new.choices.folder.is_empty() && scratch == Some(new.choices.folder.clone()),
             unplaced: new.choices.folder.is_empty(),
-            awaiting: self.homing && unlisted(snapshot),
+            // Nothing is known of the projects before the client starts.
+            awaiting: self.homing && (Daemons::global(cx).client().is_none() || unlisted(snapshot)),
             project,
             pairing,
         })

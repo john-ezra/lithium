@@ -18,28 +18,21 @@ use lithium_client::data::{
     ThreadId,
 };
 use lithium_client::down;
-pub use lithium_client::down::{Tone, apart as apart_said};
+pub use lithium_client::down::apart as apart_said;
 use lithium_client::group::GroupKey;
 use lithium_client::home;
 use lithium_client::keys::{Command, DialogKind, entry_of};
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
+pub use lithium_client::palette::Tone;
 use lithium_client::panes::Companion;
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
-use opentui::prelude::{App, Color, Theme};
+use opentui::prelude::App;
 use std::sync::Arc;
 
 /// What a view of what the machine's daemon has says of it while the link is down.
 pub fn down_word(daemons: &Daemons, machine: Machine) -> Option<(&'static str, Tone)> {
-    Some(down::word(machine, daemons.down(machine)?.outage, daemons.updating(machine)))
-}
-
-pub fn tone_color(tone: Tone, theme: &Theme) -> Color {
-    match tone {
-        Tone::News => theme.muted,
-        Tone::Wanting => theme.warning,
-        Tone::Fault => theme.error,
-    }
+    Some(down::word(machine, daemons.down(machine)?.outage, daemons.updating(machine), true))
 }
 
 pub trait Feature {

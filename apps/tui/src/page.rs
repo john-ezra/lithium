@@ -313,7 +313,7 @@ pub struct Note {
 
 impl From<String> for Note {
     fn from(said: String) -> Self {
-        Self { said, tone: Tone::Fault }
+        Self { said, tone: Tone::Error }
     }
 }
 
@@ -969,7 +969,7 @@ impl Page {
     fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Vec<Note> {
         let link = match &facts.down {
             Some(disconnected) => {
-                let tone = model.down_tone(model.on()).unwrap_or(Tone::Fault);
+                let tone = model.down_tone(model.on()).unwrap_or(Tone::Error);
                 Some(Note { said: down_said(app, model, facts, disconnected), tone })
             }
             None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
@@ -1443,7 +1443,7 @@ fn about_shown(app: &App, mut lines: Vec<(String, Tone)>, room: usize, rows: usi
     let count = lines.len();
     let ended = |(at, (line, tone)): (usize, (String, Tone))| {
         let end = if at + 1 < count { "\n" } else { "" };
-        format!("{line}{end}").fg(feature::tone_color(tone, &theme))
+        format!("{line}{end}").fg(crate::theme::toned(&theme, tone))
     };
     lines.into_iter().enumerate().map(ended).collect()
 }

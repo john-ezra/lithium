@@ -2,7 +2,7 @@
 //! its conversation. With no thread there is a new one, which has said nothing yet.
 
 use crate::conversation::Conversation;
-use crate::daemons::{Daemons, Link};
+use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
@@ -14,6 +14,8 @@ use gpui::{
 };
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page as Shows;
+
+mod about;
 
 pub struct Page {
     focus: FocusHandle,
@@ -93,7 +95,10 @@ impl View for Page {
             conversation.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
         }
         self.home.0.update(cx, |home, cx| home.heard(heard, window, cx));
-        if let Heard::Link | Heard::Shown | Heard::Notice(Notice::Changed(Part::Machines)) = heard {
+        if let Heard::Link
+        | Heard::Shown
+        | Heard::Notice(Notice::Changed(Part::Machines | Part::List | Part::Offers | Part::NewThread)) = heard
+        {
             cx.notify();
         }
     }
@@ -114,10 +119,11 @@ impl Feature for Page {
 impl Render for Page {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (daemons, showing) = (Daemons::global(cx), Showing::global(cx));
-        let stands = match daemons.link() {
-            Link::Starting => "linking".to_owned(),
-            Link::Down(_) => "not linked".to_owned(),
-            Link::Linked => {
+        let machine = showing.machine();
+        let stands = match daemons.down_word(machine) {
+            Some((word, _)) => word.to_owned(),
+            None if daemons.client().is_none() => "linking".to_owned(),
+            None => {
                 let machine = showing.machine();
                 let machines = daemons.snapshot().machines();
                 machines.into_iter().find(|state| state.machine == machine).map(|state| state.name).unwrap_or_default()
@@ -130,7 +136,9 @@ impl Render for Page {
             }
         };
         let bar = div().flex().flex_row().justify_between().child(look::heading(title)).child(look::note(stands, cx));
-        let notes = showing.notes().iter().map(|note| look::note(note.clone(), cx));
+        let about =
+            about::about(cx).into_iter().map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
+        let notes = about.chain(showing.notes().iter().map(|note| look::note(note.clone(), cx)));
         let head = div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).pb(UNIT * 3.);
         let conversation = match &self.conversation {
             Some((conversation, _)) => gpui::AnyView::from(conversation.clone()),
