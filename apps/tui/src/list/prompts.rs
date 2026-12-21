@@ -1,5 +1,5 @@
 use super::{Awaiting, GUTTER, List, ListChoice, Spot, TITLE_LEAST, Target};
-use crate::browse::{Browser, Step};
+use crate::browse::{self, Browser, Step};
 use crate::click::{PointerAction, RowClick};
 use crate::feature::{Answer, Ask, Context, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
@@ -108,7 +108,7 @@ impl List {
     }
 
     pub fn passes(&self, key: &KeyEvent) -> bool {
-        let browses = matches!(self.asking, Some(ListPrompt::Folder(_))) && Browser::takes(key);
+        let browses = matches!(self.asking, Some(ListPrompt::Folder(_))) && browse::takes(key);
         self.types() && !self.removal.confirming() && !key.matches("enter") && !key.matches("escape") && !browses
     }
 
@@ -191,7 +191,8 @@ impl List {
             ListPrompt::Actions(actions) => return self.act(app, key, *actions),
             ListPrompt::Folder(browser) => {
                 let machine = browser.machine();
-                match browser.key(key, &value) {
+                let step = browse::key(key).map_or(Step::Stays, |taken| browser.key(taken, &value));
+                match step {
                     Step::Stays => None,
                     Step::Types(value) => {
                         self.question.input.set_value(&value);
@@ -248,7 +249,10 @@ impl List {
 
     pub fn browse(&mut self, cx: &mut dyn Context) {
         if let Some(ListPrompt::Folder(browser)) = &mut self.asking
-            && let Some(ticket) = browser.ask(&self.question.input.value(), cx.daemons())
+            && let Some(ticket) =
+                browser.ask(&self.question.input.value(), cx.daemons().up(browser.machine()), |machine, path, from| {
+                    cx.daemons().browse_folders(machine, path, from).ok()
+                })
         {
             cx.hear(ticket);
             self.awaiting.insert(ticket, Awaiting::Prompt(Request::Browse));

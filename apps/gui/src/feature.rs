@@ -54,10 +54,11 @@
 //!
 //! A dialog is a feature at [`Place::Dialog`] whose [`View::OWNERS`] name each kind of dialog it is shown as. Anything
 //! puts one up with [`Ask::PutUp`] and an [`Opening`] that says what it is to show, and the dialog sets itself up from
-//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`]. The layer under it takes every
-//! click, so nothing behind a dialog can be reached while it is up. A confirmation, [`Ask::Confirm`], is drawn by the
-//! shell itself, with its named choices, and the view that asked hears [`Heard::Confirmed`] with the choice made if the
-//! user goes on.
+//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`], and however it goes, by asking, by
+//! another dialog put up or by the key that put it up, it lets go in [`View::put_away`] of what it held only while it
+//! showed, as a secret typed. The layer under it takes every click, so nothing behind a dialog can be reached while it
+//! is up. A confirmation, [`Ask::Confirm`], is drawn by the shell itself, with its named choices, and the view that
+//! asked hears [`Heard::Confirmed`] with the choice made if the user goes on.
 //!
 //! # Keys
 //!
@@ -80,15 +81,17 @@
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Keystroke, Render, Subscription,
-    Window,
+    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Image, Keystroke, Render,
+    Subscription, Window,
 };
 use lithium_client::client::Notice;
-use lithium_client::data::{ItemId, OrganizeAction, SendId};
+use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
+use lithium_client::unsent::DraftOf;
+use std::sync::Arc;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
 /// [`KeyState::default`] has it.
@@ -198,6 +201,9 @@ pub enum Word {
     Organize(ThreadAt, OrganizeAction),
     /// The projects list says the project, by the name it showed by, is removed.
     Removed(String),
+    /// The message box sends the `/goal` command the goal dialog made, to the page's thread or as the first message of
+    /// the new thread the page shows, where it still can.
+    Goal(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
@@ -205,13 +211,16 @@ pub enum Word {
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
+    /// The check for updates as the app opened found one for so many machines, which the page tells of.
+    UpdatesFound(usize),
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum SaidIn {
-    /// The projects list's status line, whether or not the list shows.
+    /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
+    /// the list has the keys, until the list's next key.
     List,
     /// Settings' notice line where Settings shows, and else a note on the page.
     Settings,
@@ -273,23 +282,45 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// Issues, at the personal API key that connects Linear, as Settings > Source control & issues opens it.
+    LinearKey,
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
+    /// The chooser, choosing the model and mode new threads of the project start on, from Settings' projects page,
+    /// which it goes back to as [`Opening::Project`].
+    Defaults(ProjectAt),
+    /// Settings, open at the projects page on the project's row for its new threads.
+    Project(ProjectAt),
+    /// Pictures shown large, one at a time.
+    Large(Enlarged),
+}
+
+/// Pictures shown large, as [`lithium_client::pictures::Large`] looks through them: each with its line of words, and
+/// what it shows where it has come. Of a draft, each is one of the draft's files, which can be taken off it from there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Enlarged {
+    pub pictures: Vec<(String, Option<Arc<Image>>)>,
+    /// Which shows first.
+    pub at: usize,
+    /// Whose draft they are of, and the draft's file each one is.
+    pub draft: Option<(DraftOf, Vec<Upload>)>,
 }
 
 impl Opening {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
-            Self::Chooser(..) => DialogKind::Chooser,
-            Self::Settings(_) => DialogKind::Settings,
+            Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
+            Self::Settings(_) | Self::Project(_) => DialogKind::Settings,
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
+            Self::LinearKey => DialogKind::Issues,
+            Self::Large(_) => DialogKind::Large,
         }
     }
 }
@@ -297,7 +328,6 @@ impl Opening {
 /// What a view wants of the shell, carried out in the order asked once the view has returned, as the terminal
 /// interface's features ask of its screen.
 #[derive(Clone, Debug, PartialEq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Ask {
     /// The view asking goes: its dialog is put away, or its pane closes; of a column, the keys go back to the page.
     Close,
@@ -317,13 +347,15 @@ pub enum Ask {
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
     New { machine: Machine, folder: String, text: Option<String> },
+    /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
+    ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },
-    /// The new thread the page shows starts, with what its box holds as its first message: `alone` in no project, and
-    /// with `then_new` a new thread's page follows once it has, in place of the thread it makes.
-    Start { alone: bool, then_new: bool },
+    /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in
+    /// no project, and with `then_new` a new thread's page follows once it has, in place of the thread it makes.
+    Start { alone: bool, then_new: bool, text: Option<String> },
     /// Said on the page, under its bar.
     Note(String),
     /// What is said on the page goes.
@@ -378,7 +410,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         KeyState::default()
     }
 
-    /// The keys it names while it has the keys, the most useful first, for the keys line at the foot of the page.
+    /// The keys it names, the most useful first, as the last give way where room runs short. The shell names them where
+    /// the view is, while it has the keys: inside the projects column, under a dialog's panel, or on the line at the
+    /// foot of the thread's pane. A pane beside the thread names its own at its foot whether or not it has the keys, as
+    /// the terminal interface's do.
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         Vec::new()
     }
@@ -403,6 +438,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
+    /// here of what it held only while it showed, as something typed.
+    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
 /// A view the window has one of, in one place, made once as the window opens.
@@ -442,6 +481,7 @@ trait Held {
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
+    fn put_away(&self, window: &mut Window, cx: &mut App);
 }
 
 impl<V: View> Held for Entity<V> {
@@ -491,6 +531,10 @@ impl<V: View> Held for Entity<V> {
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.opened(opening, window, cx));
+    }
+
+    fn put_away(&self, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.put_away(window, cx));
     }
 }
 
@@ -555,6 +599,10 @@ impl Registered {
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.held.opened(opening, window, cx);
+    }
+
+    pub fn put_away(&self, window: &mut Window, cx: &mut App) {
+        self.held.put_away(window, cx);
     }
 
     pub fn owns(&self, owner: Owner) -> bool {

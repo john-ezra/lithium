@@ -67,7 +67,7 @@ use lithium_client::panes::{self, Companion, FileId, Focus, Pane, Panes, PullReq
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
-use lithium_client::settings::StoredToolCalls;
+use lithium_client::settings::{STARTUP_CHECK_AFTER, StoredToolCalls};
 use lithium_client::standing::SPIN_EVERY;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -510,9 +510,6 @@ use workspace::SIDE_CHAT_PLACEHOLDER;
 
 const DELETED: &str = "this conversation was deleted";
 
-const REWIND_DROPPED: &str = "The link to the daemon dropped before it said whether the thread was rewound, so your \
-                              prompt is back in the box; look at the thread before sending it again.";
-
 const GAVE_UP: &str = "The connection dropped before the send was confirmed. The daemon may or may not have it, so check the thread before trying again.";
 
 struct Screen {
@@ -591,7 +588,6 @@ fn column_said(column: Column, shows: bool) -> String {
     }
 }
 
-const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 const AGES_EVERY: Duration = Duration::from_secs(30);
 
 const COUNTS_EVERY: Duration = Duration::from_secs(1);
@@ -2077,7 +2073,7 @@ impl Screen {
             }
             self.handoffs.remove(&id);
             let Briefing::Ready(text) = result else {
-                self.tell(id, "No briefing was completed. No new thread was started.");
+                self.tell(id, lithium_client::handoff::FAILED);
                 continue;
             };
             let project = self
@@ -2093,9 +2089,9 @@ impl Screen {
                 && !self.daemons.unsent().holds(id)
             {
                 self.open_draft(app, draft);
-                self.note("Review the briefing before sending it to the new thread.".to_owned());
+                self.note(lithium_client::handoff::REVIEW.to_owned());
             } else {
-                self.tell(id, "The briefing is ready in a new draft in the thread list.");
+                self.tell(id, lithium_client::handoff::READY);
                 self.list_changed(app);
             }
         }
@@ -2150,13 +2146,11 @@ impl Screen {
     /// The prompt goes back to the box, unless the thread was not rewound, when the reason is told.
     fn rewound(&mut self, app: &App, id: ThreadAt, prompt: String, refused: Option<&str>) {
         match refused {
-            Some(reason) => self.tell(id, &format!("Not rewound: {reason}")),
+            Some(reason) => self.tell(id, &lithium_client::rewind::refused(reason)),
             None => {
                 let of = DraftOf::Thread(id);
                 let draft = self.daemons.unsent().draft(of);
-                let held = draft.shown();
-                let text = if held.is_empty() { prompt } else { format!("{held}\n\n{prompt}") };
-                self.daemons.type_into(of, text);
+                self.daemons.type_into(of, lithium_client::rewind::returned(&draft.shown(), prompt));
                 self.show_draft(app, of);
             }
         }
@@ -2442,7 +2436,7 @@ impl Screen {
     }
 
     fn send_notice(&self, of: DraftOf, why: &str) -> String {
-        match crate::thread_edit::refused_goal(self.daemons.refused_action(of)) {
+        match lithium_client::goal::refused(self.daemons.refused_action(of)) {
             Some(_) => format!("{why} Reopen Goal to recover the objective."),
             None => why.to_owned(),
         }
@@ -2558,7 +2552,7 @@ impl Screen {
                 // Whether or not it was done, the words are not lost.
                 PendingRequest::Rewind { thread, prompt } => {
                     self.rewound(app, ThreadAt::new(machine, thread), prompt, None);
-                    self.tell(ThreadAt::new(machine, thread), REWIND_DROPPED);
+                    self.tell(ThreadAt::new(machine, thread), lithium_client::rewind::DROPPED);
                 }
                 PendingRequest::Heard { .. } | PendingRequest::Delete(_) => {}
             }
