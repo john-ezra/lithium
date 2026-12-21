@@ -722,8 +722,9 @@ fn pictures(files: &[Upload], mut before: Vec<(String, usize, Arc<Image>)>) -> V
         .collect()
 }
 
-/// What the page's next message runs on, as the library holds it.
-fn runs_on(page: Page, cx: &App) -> Option<RunSettings> {
+/// What the page's next message runs on, as the library holds it. The details column says it from here too, so that
+/// the two cannot differ.
+pub(super) fn runs_on(page: Page, cx: &App) -> Option<RunSettings> {
     let snapshot = Daemons::global(cx).snapshot();
     let machine = Showing::global(cx).machine();
     let (thread, agent, selection) = match page {

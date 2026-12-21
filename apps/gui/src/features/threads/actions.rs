@@ -7,6 +7,7 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Confirmation};
 use crate::keys::Command;
 use crate::listing::Listed;
+use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::client::{Outcome, Ticket};
@@ -480,9 +481,4 @@ impl Threads {
             }
         }
     }
-}
-
-/// Text from outside on one line, as a row or the status line shows it.
-pub(super) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

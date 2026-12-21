@@ -30,14 +30,10 @@ impl Welcome {
         Setup::<Ticket>::listed(offer.as_ref().map_or(&[][..], |offer| &offer.accounts[..]))
     }
 
-    fn up(&self, cx: &App) -> bool {
-        let daemons = Daemons::global(cx);
-        daemons.client().is_some() && daemons.down(self.state.on()).is_none()
-    }
-
     fn step(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
         let daemons = Daemons::global(cx);
-        let (accounts, on, up) = (self.accounts(daemons.snapshot()), self.state.on(), self.up(cx));
+        let on = self.state.on();
+        let (accounts, up) = (self.accounts(daemons.snapshot()), daemons.reaches(on));
         let client = daemons.client();
         let step = self.state.key(key, &accounts, up, |change| Some(client?.change_account(on, change)));
         self.taken(step, cx)
@@ -166,7 +162,7 @@ impl Render for Welcome {
             welcome.step(key, cx);
         };
         let rows = choices::rows(lines.collect(), &self.scroll, true, clicked, cx);
-        let (said, tone) = self.state.said(&accounts, self.up(cx), &host);
+        let (said, tone) = self.state.said(&accounts, Daemons::global(cx).reaches(on), &host);
         let said = look::note(said, cx).text_color(look::tone(tone, cx));
         choices::panel(self.state.title(name.as_deref()), cx).child(rows).child(said)
     }

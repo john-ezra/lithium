@@ -1,11 +1,10 @@
 //! How the list draws: its bar, its rows as [`lithium_client::listing::ordered`] gives them with what each says, and
 //! the status line at its foot. A click on a row chooses it and does what enter does.
 
-use super::actions::one_line;
 use super::{DRAFT, Threads, WORDS_FROM};
 use crate::daemons::Daemons;
 use crate::listing::Listed;
-use crate::look::{self, LINE, Look, MARGIN, UNIT};
+use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
 use crate::shown::Showing;
 use gpui::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,

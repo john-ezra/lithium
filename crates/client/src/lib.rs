@@ -5,14 +5,16 @@
 //! key goes among what is shown, in [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and
 //! [`theme`]; which columns show beside the page, in [`columns`]; how a thread stands, on its page and in a list, with
 //! its word, color and mark, in [`standing`]; what a conversation shows of a thread and how it folds the agent's work,
-//! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; and each
-//! thread's workspace of panes, in [`panes`].
+//! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; each
+//! thread's workspace of panes, in [`panes`]; what the details column says beside the page, in [`details`]; and where
+//! a file or web address a thread names leads, in [`addresses`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
 //! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, change notices,
 //! and commands in.
 
+pub mod addresses;
 pub mod amounts;
 pub mod asking;
 pub mod branches;
@@ -27,6 +29,7 @@ pub mod comments;
 pub mod conversation;
 pub mod daemons;
 pub mod data;
+pub mod details;
 pub mod down;
 pub mod family;
 pub mod files;

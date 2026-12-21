@@ -70,6 +70,12 @@ impl Daemons {
         &self.snapshot
     }
 
+    /// Whether that machine's daemon can be reached now.
+    pub fn reaches(&self, machine: Machine) -> bool {
+        let up = self.snapshot.machines().into_iter().find(|state| state.machine == machine);
+        self.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
+    }
+
     pub fn link(&self) -> Link {
         match self.down(Machine::HERE) {
             Some(Disconnected { reason, .. }) => Link::Down(reason),
