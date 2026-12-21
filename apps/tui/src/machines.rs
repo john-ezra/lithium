@@ -2,10 +2,12 @@
 //! machines page.
 
 use crate::fit::printable_line;
-use lithium_client::data::{
-    Availability, HubAction, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
-};
+use lithium_client::data::{HubAction, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Link;
+use lithium_client::pairing::{
+    ADDRESS_FAULT, NOT_ASKED, a_kind, answered, availability, connections, forgot, kind_set, lasting, paired,
+    pairing_link, read_pairing_link, revoked, switched,
+};
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
 use std::net::SocketAddr;
@@ -45,56 +47,6 @@ Manage machines:
 Kinds: controller (send), worker (receive), both
 Modes: code, tailscale
 By default, all kinds let your Tailscale devices pair without a code.";
-
-const LINK_SCHEME: &str = "lithium://";
-
-pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
-
-/// `lithium://`, the address, `#`, and the code as shown, as `lithium://192.0.2.7:7300#ABCDE-FGHJK-...`. It carries no
-/// name.
-pub fn pairing_link(address: SocketAddr, code: &PairingCode) -> String {
-    format!("{LINK_SCHEME}{address}#{}", code.written())
-}
-
-pub fn is_pairing_link(typed: &str) -> bool {
-    typed.trim().starts_with(LINK_SCHEME)
-}
-
-/// The error never holds what was typed, which holds the code.
-pub fn read_pairing_link(typed: &str) -> Result<(SocketAddr, PairingCode), String> {
-    let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
-    let Some((address, code)) = carried else {
-        return Err("a pairing link is lithium://, an address, #, and a code".to_owned());
-    };
-    let address = address.trim_end_matches('/').parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
-    Ok((address, PairingCode::read(code)?))
-}
-
-pub fn paired(name: &str, address: SocketAddr) -> String {
-    format!("Paired: {} is in this machine's group, dialed at {address}.", printable_line(name))
-}
-
-pub fn forgot(name: &str) -> String {
-    format!(
-        "Removed {} from the group, for every machine in it: it keeps a group of itself alone.",
-        printable_line(name)
-    )
-}
-
-pub fn revoked(code: u64) -> String {
-    format!("Revoked code {code}: no machine can pair with it.")
-}
-
-pub const NOT_ASKED: &str = "the daemon answered with what was not asked";
-
-/// A refusal, and no answer, fail alike, each with why.
-pub fn answered(response: Response) -> Result<MachinesResponse, String> {
-    match response {
-        Response::Refused(reason) | Response::Machines(MachinesResponse::Unanswered(reason)) => Err(reason),
-        Response::Machines(answer) => Ok(answer),
-        _ => Err(NOT_ASKED.to_owned()),
-    }
-}
 
 /// What `lithium pair` asks, each as its arguments name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,18 +104,16 @@ impl PairCommand {
 
     fn done(&self) -> Option<String> {
         match self {
-            Self::Pair { name, address, .. } => Some(paired(name, *address)),
-            Self::Forget(name) => Some(forgot(name)),
+            Self::Pair { name, address, .. } => Some(paired(&printable_line(name), *address)),
+            Self::Forget(name) => Some(forgot(&printable_line(name))),
             Self::Revoke(code) => Some(revoked(*code)),
             _ => None,
         }
     }
 }
 
-pub const THIS_MACHINE: &str = "This machine";
-
 /// Follows the member's name. For a member with no known address.
-pub const CANNOT_BE_DIALED: &str = "cannot be dialed";
+const CANNOT_BE_DIALED: &str = "cannot be dialed";
 
 pub fn kind_name(kind: MachineKind) -> &'static str {
     match kind {
@@ -173,61 +123,7 @@ pub fn kind_name(kind: MachineKind) -> &'static str {
     }
 }
 
-/// What the machine asked to set its kind answered, which is its kind as it then stands.
-pub fn kind_set(machine: Option<&str>, asked: MachineKind, kind: MachineKind) -> Result<String, String> {
-    let name = machine.map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
-    if kind != asked {
-        return Err(format!("{name} could not keep the change and is still {}", a_kind(kind)));
-    }
-    let work = match kind {
-        MachineKind::Controller => "sends work and hosts no projects",
-        MachineKind::Worker => "takes delegated work and hosts no projects",
-        MachineKind::Both => "sends and takes work and can host projects",
-    };
-    Ok(format!("{name} is {} now. It {work}.", a_kind(kind)))
-}
-
-fn a_kind(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Controller => "a controller",
-        MachineKind::Worker => "a worker",
-        MachineKind::Both => "both",
-    }
-}
-
-pub fn switched(name: &str, on: bool, told: u32, not_told: u32) -> String {
-    let name = printable_line(name);
-    if on {
-        return format!("Switched on {name}: this machine links to it again.");
-    }
-    let tasks = |count: u32| if count == 1 { "1 task".to_owned() } else { format!("{count} tasks") };
-    let were = if told == 1 { "was" } else { "were" };
-    let came = match (told, not_told) {
-        (0, 0) => "it is kept, its threads are not shown, and no agent here works there".to_owned(),
-        (_, 0) => format!("{} delegated there {were} told to stop", tasks(told)),
-        (0, _) => {
-            format!("{} delegated there could not be told to stop, and may still be running there", tasks(not_told))
-        }
-        _ => format!(
-            "{} delegated there {were} told to stop, and {not_told} could not be told to stop and may still be \
-             running there",
-            tasks(told)
-        ),
-    };
-    format!("Switched off {name}: {came}.")
-}
-
-pub fn lasting(seconds: u64) -> String {
-    let (days, hours, minutes) = (seconds / 86_400, seconds / 3_600 % 24, seconds / 60 % 60);
-    match () {
-        () if days > 0 => format!("{days}d {hours}h"),
-        () if hours > 0 => format!("{hours}h {minutes}m"),
-        () if minutes > 0 => format!("{minutes}m {}s", seconds % 60),
-        () => format!("{seconds}s"),
-    }
-}
-
-pub use lithium_client::amounts::clock;
+use lithium_client::amounts::clock;
 
 pub fn command(args: &[&str]) -> Result<(PairCommand, Option<MachineKind>), String> {
     let (args, kind) = match args {
@@ -417,9 +313,11 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         }
         (command, MachinesResponse::Done) if let Some(said) = command.done() => Ok(said),
         (PairCommand::Switch { name, on }, MachinesResponse::Switched { told, not_told }) => {
-            Ok(switched(&name, on, told, not_told))
+            Ok(switched(&printable_line(&name), on, told, not_told))
         }
-        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, address)),
+        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => {
+            Ok(paired(&printable_line(&name), address))
+        }
         (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
             Ok(reachability(kind, by, &listening))
         }
@@ -435,7 +333,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::SetKind { machine, kind: asked }, MachinesResponse::Kind { machine: of, kind })
             if machine == of =>
         {
-            kind_set(machine.as_deref(), asked, kind)
+            kind_set(machine.as_deref().map(printable_line).as_deref(), asked, kind)
         }
         (PairCommand::Kinds, MachinesResponse::Machines { members, .. }) => {
             match answered(link.read_reachability().await)? {
@@ -482,21 +380,6 @@ fn kinds_listed(here: MachineKind, needs_kind: bool, members: &[Member]) -> Stri
     listed
 }
 
-pub fn availability(status: Availability) -> &'static str {
-    match status {
-        Availability::Online => "Online",
-        Availability::Offline => "Offline",
-        Availability::Unknown => "Unknown",
-    }
-}
-
-pub fn connections(member: &Member) -> Option<String> {
-    let here = member.connected.then(|| "this machine".to_owned());
-    let others = member.other_links.iter().flatten().map(|name| printable_line(name));
-    let names = here.into_iter().chain(others).collect::<Vec<_>>();
-    (!names.is_empty()).then(|| format!("Connected to {}", names.join(", ")))
-}
-
 fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
     let rows: Vec<[String; 4]> = members
         .iter()
@@ -504,7 +387,7 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
             let addresses: Vec<String> = member.addresses.iter().map(ToString::to_string).collect();
             let addresses = if member.can_be_dialed() { addresses.join(", ") } else { CANNOT_BE_DIALED.to_owned() };
             let mut status = availability(member.availability()).to_owned();
-            if let Some(links) = connections(member) {
+            if let Some(links) = connections(member, printable_line) {
                 status += &format!("  {links}");
             }
             if member.off {

@@ -25,7 +25,7 @@ use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub(crate) use lithium_client::terminal_pane::label;
+use lithium_client::page_bar;
 
 pub struct TerminalFocused(pub TerminalNumber);
 
@@ -451,7 +451,7 @@ impl CompanionPane for TerminalPage {
             close: bindings.key_of(Command::TerminalClose, works),
             several: drawing.terminals > 1,
         };
-        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some("refreshing"));
+        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some(page_bar::REFRESHING));
         TerminalPage::draw(self, app, &folder, &thread, down, &keys, model.has_keys());
     }
 

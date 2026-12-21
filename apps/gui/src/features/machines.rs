@@ -1,0 +1,485 @@
+//! The machines page, Settings > Environments, and pairing, a dialog as the terminal interface's: the group's
+//! members, this machine's kind and how it can be reached, a member's connections and switches, and adding a machine by
+//! a Tailscale device or a code. What it shows, what its keys do, what it asks and the words of each are the client
+//! library's ([`lithium_client::machines_page`]); this draws its lines, hands it the keys, and asks the shell to
+//! confirm what cannot be taken back.
+//!
+//! A pairing code is a secret while it lives. The library holds the one made here while the page shows it, and what
+//! is typed where a code goes, which no text field sees; a click on the code or a pairing link copies it, as selecting
+//! it in a terminal does. Nothing of either is noted, logged or kept.
+
+use crate::daemons::{Daemons, Link};
+use crate::dialog;
+use crate::feature::{Ask, Confirmation, Feature, Heard, KeyState, Opening, Place, View};
+use crate::keys::{self, Command, DialogKind, Hint, Owner};
+use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, Keystroke, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task,
+    Window, div, px,
+};
+use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
+use lithium_client::daemons::{MachinesListed, Reachability};
+use lithium_client::data::ReleaseAction;
+use lithium_client::home::pairing_title;
+use lithium_client::keys::{Key, KeyCode, Modifiers, Press};
+use lithium_client::link::Disconnected;
+use lithium_client::machine::Machine;
+use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark};
+use lithium_client::revision::Revision;
+use lithium_client::settings::{Fit, Section};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How wide a setting's name is set, so that the values beside the names line up.
+const NAMES: Pixels = px(200.);
+
+/// How often the page counts down a code and how long a connection has stood, while it shows.
+const TICK: Duration = Duration::from_secs(1);
+
+pub struct Machines {
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    model: machines_page::MachinesPage<Ticket>,
+    /// Said under the lines once a click copied the code or a link, until the next key or the code is gone.
+    copied: bool,
+    /// When the page was last drawn: the ticks stop once it no longer is, as it no longer shows.
+    drawn: Instant,
+    ticking: Option<Task<()>>,
+}
+
+/// What the page asks, through the client, and what it reads of the snapshot.
+struct Asks<'a> {
+    client: &'a Client,
+    snapshot: &'a Snapshot,
+}
+
+impl Asking for Asks<'_> {
+    type Ticket = Ticket;
+
+    fn ask(&mut self, asked: Asked) -> Ticket {
+        let client = self.client;
+        match asked {
+            Asked::Refresh => client.refresh_machines(),
+            Asked::Devices => client.list_tailnet(),
+            Asked::Allow(name) => client.make_pairing_code(name),
+            Asked::Pair { name, address, code } => client.pair_machine(name, address, code),
+            Asked::PairTailnet(device) => client.pair_tailnet_device(device, None, None),
+            asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
+                client.hub(asked.hub().expect("a command of the hub"))
+            }
+            Asked::Forget(name) => client.forget_machine(name),
+            Asked::Switch { name, on } => client.switch_machine(name, on),
+            Asked::SetReachability(by) => client.set_reachability(by),
+            Asked::SetKind { machine, kind } => client.set_kind(machine, kind),
+            Asked::Revoke(code) => client.revoke_pairing_code(code),
+        }
+    }
+
+    fn release_status(&mut self) -> Ticket {
+        self.client.manage_release(None, ReleaseAction::Status)
+    }
+
+    fn startup(&mut self, machine: Option<String>, enabled: Option<bool>) -> Ticket {
+        self.client.startup(machine, enabled)
+    }
+
+    fn group_told(&mut self) -> (Revision, Revision) {
+        self.snapshot.group_told()
+    }
+
+    fn machines_listed(&mut self) -> Option<MachinesListed> {
+        self.snapshot.machines_listed()
+    }
+
+    fn reachability(&mut self) -> Option<Reachability> {
+        self.snapshot.reachability()
+    }
+}
+
+/// A name on one line, and a reason as it is, which its line wraps.
+struct DesktopFit;
+
+impl Fit for DesktopFit {
+    fn one_line(&self, text: &str) -> String {
+        look::one_line(text)
+    }
+
+    fn wrapped(&self, text: &str) -> Vec<String> {
+        vec![self.one_line(text)]
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs())
+}
+
+impl Machines {
+    /// Runs `ask` with what the page asks through, once the client has started.
+    fn with<R>(
+        &mut self,
+        cx: &App,
+        ask: impl FnOnce(&mut machines_page::MachinesPage<Ticket>, &mut Asks) -> R,
+    ) -> Option<R> {
+        let daemons = Daemons::global(cx);
+        let client = daemons.client()?;
+        Some(ask(&mut self.model, &mut Asks { client, snapshot: daemons.snapshot() }))
+    }
+
+    /// A question the library asks to confirm goes to the shell, which asks it over everything.
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some(asked) = self.model.confirming(&DesktopFit) {
+            self.model.ask_apart();
+            let choices = asked.choices();
+            cx.emit(Ask::Confirm(Confirmation::new(asked.question, asked.says, choices)));
+        }
+    }
+
+    fn press(&mut self, press: &Press, cx: &mut Context<Self>) {
+        self.copied = false;
+        // As the terminal does after every event, what moved is taken and what the page shows now is read.
+        let leave = self
+            .with(cx, |model, asks| {
+                let leave = model.key(press, asks);
+                model.follow(asks);
+                leave
+            })
+            .flatten();
+        self.confirm(cx);
+        self.leave(leave, cx);
+        self.scroll_to_cursor();
+        cx.notify();
+    }
+
+    fn leave(&mut self, leave: Option<Leave>, cx: &mut Context<Self>) {
+        match leave {
+            None => {}
+            Some(Leave::Back) => {
+                self.model.hidden();
+                match self.model.from_settings() {
+                    true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
+                    false => cx.emit(Ask::Close),
+                }
+            }
+            Some(Leave::Updates) => {
+                self.model.hidden();
+                cx.emit(Ask::PutUp(Opening::Settings(Section::Updates)));
+            }
+            Some(Leave::Providers(name)) => {
+                let daemons = Daemons::global(cx);
+                match daemons.snapshot().roster().named(&name).filter(|on| daemons.reaches(*on)) {
+                    Some(on) => {
+                        self.model.hidden();
+                        cx.emit(Ask::PutUp(Opening::Welcome { on, first: false }));
+                    }
+                    None => self.model.not_reached(),
+                }
+            }
+        }
+    }
+
+    /// The row the cursor is on comes into view, with the line over it where going up.
+    fn scroll_to_cursor(&self) {
+        let lines = self.model.lines(&DesktopFit, &|_| None);
+        if let Some(at) = lines.iter().position(chosen) {
+            self.scroll.scroll_to_item(at.saturating_sub(1));
+            self.scroll.scroll_to_item(at);
+        }
+    }
+
+    /// Counts down while the page is drawn, and stops once it has not been for a while, as it is put away.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.drawn = Instant::now();
+        self.ticking = Some(cx.spawn(async move |page, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let shown = page.update(cx, |page, cx| {
+                    let shown = page.drawn.elapsed() < TICK * 3;
+                    if shown {
+                        cx.notify();
+                    }
+                    shown
+                });
+                if !matches!(shown, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn line(&self, at: usize, line: &Line, cx: &mut Context<Self>) -> AnyElement {
+        let colors = Look::global(cx).colors;
+        let cell = |cell: &Cell| div().flex_none().text_color(look::tone(cell.tone, cx)).child(cell.text.clone());
+        let row = |mark: &Mark, chosen: bool, name: AnyElement, cx: &mut Context<Self>| {
+            let mark = mark.clone();
+            dialog::row(("machines", at), chosen, name, None, cx)
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    window.focus(&page.focus, cx);
+                    if page.model.point(&mark) {
+                        page.press(&Press::of(Key::new(KeyCode::Enter, Modifiers::NONE)), cx);
+                    }
+                }))
+                .into_any_element()
+        };
+        match line {
+            Line::Machine { mark, chosen, name, beside, right } => {
+                let name = div()
+                    .flex()
+                    .gap(UNIT * 4.)
+                    .child(div().w(NAMES).flex_none().truncate().child(name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().children(beside.as_ref().map(cell)))
+                    .children(right.as_ref().map(cell))
+                    .into_any_element();
+                match mark {
+                    Some(mark) => row(mark, *chosen, name, cx),
+                    None => div().px(MARGIN).py(UNIT / 2.).line_height(LINE).child(name).into_any_element(),
+                }
+            }
+            Line::Setting { mark, chosen, name, cells, .. } => {
+                let name = div()
+                    .flex()
+                    .gap(UNIT * 4.)
+                    .child(div().w(NAMES).flex_none().child(name.clone()))
+                    .child(
+                        div().flex().min_w_0().gap(UNIT * 4.).children(cells.iter().map(|each| cell(each).truncate())),
+                    )
+                    .into_any_element();
+                row(mark, *chosen, name, cx)
+            }
+            Line::Detail { name, value } => div()
+                .pl(MARGIN + UNIT * 5.)
+                .pr(MARGIN)
+                .flex()
+                .gap(UNIT * 4.)
+                .line_height(LINE)
+                .child(div().w(NAMES - UNIT * 5.).flex_none().text_color(colors.muted).child(name.clone()))
+                .child(div().min_w_0().truncate().child(value.clone()))
+                .into_any_element(),
+            Line::Action { mark, chosen, name } => row(mark, *chosen, div().child(name.clone()).into_any_element(), cx),
+            Line::Value { mark, chosen, in_force, name } => {
+                let name = dialog::valued(*in_force, name.clone(), "", cx).into_any_element();
+                row(mark, *chosen, name, cx)
+            }
+            Line::Heading { cells, right } => {
+                let mut cells = cells.iter();
+                let first = cells.next().map(|first| cell(first).font_weight(FontWeight::SEMIBOLD));
+                div()
+                    .px(MARGIN)
+                    .pt(UNIT * 2.)
+                    .flex()
+                    .gap(UNIT * 4.)
+                    .line_height(LINE)
+                    .children(first)
+                    .child(div().flex_1().min_w_0().flex().gap(UNIT * 4.).children(cells.map(cell)))
+                    .children(right.as_ref().map(cell))
+                    .into_any_element()
+            }
+            Line::Said { text, indent, tone } => div()
+                .pl(if *indent == 0 { MARGIN } else { MARGIN + UNIT * 5. })
+                .pr(MARGIN)
+                .line_height(LINE)
+                .text_color(look::tone(*tone, cx))
+                .child(text.clone())
+                .into_any_element(),
+            Line::Gap => div().h(UNIT * 2.).into_any_element(),
+            Line::Secret { text, code } => {
+                let mono = Look::global(cx).mono.clone();
+                let copied = text.clone();
+                div()
+                    .id(("secret", at))
+                    .pl(MARGIN + UNIT * 5.)
+                    .pr(MARGIN)
+                    .py(UNIT / 2.)
+                    .line_height(LINE)
+                    .font_family(mono)
+                    .cursor_pointer()
+                    .when(!*code, |link| link.text_color(colors.muted))
+                    .child(text.clone())
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                        page.copied = true;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+fn chosen(line: &Line) -> bool {
+    match line {
+        Line::Machine { chosen, .. }
+        | Line::Setting { chosen, .. }
+        | Line::Action { chosen, .. }
+        | Line::Value { chosen, .. } => *chosen,
+        _ => false,
+    }
+}
+
+impl EventEmitter<Ask> for Machines {}
+
+impl View for Machines {
+    const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Machines)];
+
+    fn available(&self, command: Command, cx: &App) -> bool {
+        command == Command::Pair && Daemons::global(cx).link() == Link::Linked
+    }
+
+    fn title(&self, command: Command, cx: &App) -> &'static str {
+        match command {
+            Command::Pair => {
+                Daemons::global(cx).snapshot().machines_listed().as_ref().map_or("Pair a machine", pairing_title)
+            }
+            command => keys::entry_of(command).title,
+        }
+    }
+
+    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+        if command == Command::Pair {
+            cx.emit(Ask::PutUp(Opening::Pairing));
+        }
+    }
+
+    fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
+        let pairing = match opening {
+            Opening::Pairing => true,
+            Opening::Plain(DialogKind::Machines) => false,
+            _ => return,
+        };
+        self.copied = false;
+        self.with(cx, |model, asks| {
+            model.follow(asks);
+            model.open(pairing, asks);
+        });
+        self.scroll.scroll_to_item(0);
+        window.focus(&self.focus, cx);
+        self.tick(cx);
+        cx.notify();
+    }
+
+    fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(press) = keys::typed(keystroke, false) else { return true };
+        if press.matches("ctrl+v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|clipboard| clipboard.text()) {
+                self.model.paste(&text);
+            }
+            cx.notify();
+            return true;
+        }
+        self.press(&press, cx);
+        true
+    }
+
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { opened_by: Some(Command::Pair), ..KeyState::default() }
+    }
+
+    fn hints(&self, _cx: &App) -> Vec<Hint> {
+        self.model.hints()
+    }
+
+    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.focus.clone())
+    }
+
+    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+        match heard {
+            Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
+                let answer = match outcome {
+                    Outcome::Response(response) => Some(response.clone()),
+                    Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => None,
+                    Outcome::Taken | Outcome::Sent(_) | Outcome::Draft(_) => return,
+                };
+                if self.with(cx, |model, asks| model.heard(*ticket, answer, asks, &DesktopFit)) == Some(true) {
+                    self.scroll_to_cursor();
+                }
+                cx.notify();
+            }
+            Heard::Notice(Notice::Changed(Part::Group)) => {
+                self.with(cx, |model, asks| model.follow(asks));
+                cx.notify();
+            }
+            Heard::Notice(Notice::Changed(Part::Machines)) => cx.notify(),
+            Heard::Link => {
+                match Daemons::global(cx).link() {
+                    Link::Down(_) => self.model.daemon_lost(),
+                    Link::Linked => _ = self.with(cx, |model, asks| model.follow(asks)),
+                    Link::Starting => {}
+                }
+                cx.notify();
+            }
+            Heard::Confirmed(choice) => {
+                self.with(cx, |model, asks| model.confirmed(choice == 1, asks));
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Feature for Machines {
+    const PLACE: Place = Place::Dialog;
+
+    fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            model: machines_page::MachinesPage::default(),
+            copied: false,
+            drawn: Instant::now(),
+            ticking: None,
+        }
+    }
+}
+
+impl Render for Machines {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn = Instant::now();
+        self.model.at(now());
+        let colors = Look::global(cx).colors;
+        let snapshot = Daemons::global(cx).snapshot();
+        let machines = snapshot.machines();
+        let down = |name: &str| -> Option<Disconnected> {
+            machines.iter().find(|state| state.machine != Machine::HERE && state.name == name)?.down.clone()
+        };
+        let lines = self.model.lines(&DesktopFit, &down);
+        let rows: Vec<AnyElement> = lines.iter().enumerate().map(|(at, line)| self.line(at, line, cx)).collect();
+        let list = div()
+            .id("machines-rows")
+            .max_h(window.viewport_size().height * 0.6)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .pb(UNIT * 2.)
+            .children(rows);
+        let prompt = self.model.prompt(&DesktopFit).map(|(question, typed)| {
+            div()
+                .mx(MARGIN)
+                .mb(UNIT * 2.)
+                .px(UNIT * 2.)
+                .py(UNIT)
+                .border_1()
+                .border_color(colors.border)
+                .line_height(LINE)
+                .flex()
+                .child(div().flex_none().text_color(colors.muted).child(question))
+                .child(div().min_w_0().truncate().child(typed))
+                .child(div().flex_none().text_color(colors.accent).child("▏"))
+        });
+        let notice = match (self.model.notice(), self.copied) {
+            (Some((said, refusing)), _) => Some((said, refusing)),
+            (None, true) if self.model.counts_down() => {
+                Some(("Copied. Paste it on the other machine while the code is good.".to_owned(), false))
+            }
+            (None, _) => None,
+        };
+        let notice: Option<Div> = notice.map(|(said, refusing)| {
+            dialog::said(said, cx).when(refusing, |said| said.text_color(colors.error)).whitespace_normal()
+        });
+        dialog::frame("Machines", None::<gpui::SharedString>, cx)
+            .track_focus(&self.focus)
+            .text_size(TEXT)
+            .child(list)
+            .children(prompt)
+            .children(notice)
+    }
+}
