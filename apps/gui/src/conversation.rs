@@ -10,6 +10,7 @@
 mod cards;
 mod choosing;
 mod folding;
+mod gallery;
 mod rows;
 
 pub(crate) use rows::held;
@@ -17,7 +18,8 @@ pub(crate) use rows::held;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View, Word};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane};
-use crate::look::{LANE, LINE, MARGIN};
+use crate::look::{LANE, LINE, MARGIN, UNIT};
+use crate::pictures::Pictures;
 use choosing::Mark;
 use folding::Folding;
 use gpui::{
@@ -56,6 +58,8 @@ pub struct Conversation {
     marked: Option<Mark>,
     /// The message last copied, while it is still the one marked.
     copied: Option<Mark>,
+    /// Those of what it shows that show as pictures, whose bytes the thread's daemon gives.
+    pictures: Pictures,
 }
 
 impl EventEmitter<Ask> for Conversation {}
@@ -76,7 +80,9 @@ impl Conversation {
             ticking: None,
             marked: None,
             copied: None,
+            pictures: Pictures::default(),
         };
+        cx.on_release(|conversation, cx| conversation.pictures.release(cx)).detach();
         conversation.draw_since(cx);
         conversation
     }
@@ -291,16 +297,28 @@ impl View for Conversation {
             Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) | Heard::Word(Word::Preferences) => {
                 self.follow_tool_calls(cx)
             }
-            Heard::Link => cx.notify(),
+            Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
+                if self.pictures.answered(*ticket, outcome, cx) {
+                    cx.notify();
+                }
+            }
+            Heard::Link => {
+                self.pictures.retry();
+                cx.notify();
+            }
             _ => {}
         }
     }
 }
 
 impl Render for Conversation {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
-        let row = cx.processor(move |conversation: &mut Self, at: usize, _window, cx| {
+        self.pictures.frame(window, cx);
+        // Within the lane, past a message's bar and its padding.
+        let lane = (self.list.viewport_bounds().size.width - MARGIN * 4.).min(LANE);
+        let room = (lane - UNIT * 8.).max(LINE);
+        let row = cx.processor(move |conversation: &mut Self, at: usize, window, cx| {
             let Some(thread) = conversation.thread.clone() else { return div() };
             let drawing = Drawing {
                 at: conversation.at,
@@ -308,8 +326,13 @@ impl Render for Conversation {
                 folding: &conversation.folding,
                 now,
                 marked: conversation.marked,
+                pictures: &conversation.pictures,
+                room,
             };
             let drawn = conversation.rows.draw(at, &drawing, cx);
+            if conversation.pictures.wants() {
+                cx.defer_in(window, |conversation, _, cx| conversation.pictures.ask(conversation.at, cx));
+            }
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(drawn))
         });
         div()
