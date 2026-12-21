@@ -9,8 +9,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Where the C library of Debian, Ubuntu, and Fedora asks first who a user is, before it reads `/etc/passwd`, for any
-/// program that looks its user up, as the Agent SDK does. A system that runs nscd answers host lookups here too, which
-/// the check then does not see.
+/// program that looks its user up. A system that runs nscd answers host lookups here too, which the check then does
+/// not see.
 const NAME_SERVICE_CACHE: &str = "/run/nscd/socket";
 
 #[derive(Clone)]
@@ -208,7 +208,7 @@ mod tests {
             lithium: Home::at("/home/user/.lithium"),
             socket: "/run/user/1000/lithium/lithiumd.sock".into(),
             folder: "/home/user/Projects/app".into(),
-            programs: vec!["/home/user/.local/bin/node".into()],
+            programs: vec!["/home/user/.local/bin/claude".into()],
             libraries: vec!["/home/user/src/lithium/.native/opentui".into()],
             git: vec!["/usr/bin/git".into()],
             desktop: None,
@@ -231,7 +231,7 @@ mod tests {
             "/home/user/.lithium/userdata/threads/1.jsonl",
             "/home/user/.lithium/worktrees/app/lithium-1/src/main.rs",
             "/home/user/Projects/app/src/main.rs",
-            "/home/user/.local/bin/node",
+            "/home/user/.local/bin/claude",
             "/home/user/src/lithium/.native/opentui/libopentui.so",
             "/etc/hostname",
         ] {

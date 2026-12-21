@@ -81,10 +81,10 @@ esac
 # Reuse the same signed daemon bundle on macOS. The headless installation has no OpenTUI library.
 headless="lithiumd-${name#lithium-}"
 daemon="$work/$headless"
-mkdir -p "$daemon/bin" "$daemon/lib"
+mkdir -p "$daemon/bin"
 cp -RP "$root/bin/lithiumd" "$daemon/bin/"
-cp -R "$root/lib/claude" "$daemon/lib/"
 if [ -d "$root/lib/Lithium.app" ]; then
+    mkdir -p "$daemon/lib"
     cp -RP "$root/lib/Lithium.app" "$daemon/lib/"
 fi
 cp -R "$root/licenses" "$root/LICENSE.md" "$root/install.sh" "$daemon/"

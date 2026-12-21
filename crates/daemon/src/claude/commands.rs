@@ -5,9 +5,6 @@ use lithium_protocol::{Command, CommandList, Skill};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub const COMMAND_FIELDS: [&str; 3] = ["name", "description", "argumentHint"];
-pub const SKILL_FIELDS: [&str; 2] = ["name", "description"];
-
 pub fn listed(commands: Option<Value>, skills: Option<Value>) -> CommandList {
     let Some(Value::Array(commands)) = commands else {
         return CommandList::Unavailable { reason: "Claude did not say which commands it offers.".to_owned() };

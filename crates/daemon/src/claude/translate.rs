@@ -32,7 +32,7 @@ pub enum Step {
     /// in `detail`. `removal` is Claude Code's warning on a dangerous removal, by no rule of the user's.
     Ask {
         key: Key,
-        request: u64,
+        request: String,
         text: String,
         detail: Option<String>,
         input: serde_json::Value,
@@ -41,18 +41,18 @@ pub enum Step {
         for_session: Option<serde_json::Value>,
     },
     Proposed {
-        request: u64,
+        request: String,
         plan: Option<String>,
     },
     /// The replies are added to `input`, the tool's input as Claude gave it.
     Questions {
         key: Key,
-        request: u64,
+        request: String,
         questions: Vec<Question>,
         input: serde_json::Value,
     },
     Refuse {
-        request: u64,
+        request: String,
         why: &'static str,
     },
     Session(String),
@@ -70,8 +70,8 @@ pub enum Step {
     Background(Background),
     /// The failure's reason is in words for the user. The adapter is then ready for the next message.
     TurnEnded(Result<(), String>),
-    /// The reason is in words for the user.
-    AdapterFailed(String),
+    Decline(String),
+    Unsupported(String),
     Skipped(SkipReason),
     /// What a call of one of [`TODO_TOOLS`] that ran did to the list, which [`Todos`] keeps.
     Todos(TodoChange),
@@ -270,7 +270,7 @@ pub enum BetweenTurns {
     Skipped(&'static str),
 }
 
-/// The system's `init` begins a turn. `permission_request` and `permission_withdrawn` are not here: a request may come
+/// The system's `init` begins a turn. `control_request` and `control_cancel_request` are not here: a request may come
 /// at any time, from a subagent of Claude's working in the background.
 const OF_A_TURN: &[&str] = &["stream_event", "assistant", "user", "result"];
 
@@ -287,11 +287,8 @@ const NOTHING: &[&str] = &[
     "active_goal",
     "autocompact_state",
     // Answers to the daemon's calls, which the call reads itself, so any that come here are late.
-    "call_result",
-    "call_error",
-    // These only advance startup.
-    "registering_tools",
-    "initialized",
+    "control_response",
+    "keep_alive",
 ];
 
 /// A task's start, progress, and changes are among them, since Lithium shows what Claude says of a task, not the task.
@@ -338,7 +335,7 @@ pub fn between(line: &str) -> BetweenTurns {
 }
 
 fn between_turns(parsed: Kind) -> BetweenTurns {
-    let Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tasks, .. } = parsed;
+    let Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, request_id, tasks, .. } = parsed;
     match (kind.as_str(), subtype.as_deref()) {
         // A subagent's line is part of a task of Claude's, of which the conversation shows nothing.
         _ if parent_tool_use_id.is_some() => BetweenTurns::Nothing,
@@ -351,12 +348,11 @@ fn between_turns(parsed: Kind) -> BetweenTurns {
         ("system", Some("background_tasks_changed")) => BetweenTurns::Background(Background::of(tasks)),
         ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => BetweenTurns::Nothing,
         ("system", _) => BetweenTurns::Skipped("a system message of a subtype the daemon does not know"),
-        ("adapter_error", _) => BetweenTurns::Failed,
-        ("permission_request", _) => match id {
+        ("control_request", _) => match request_id {
             Some(_) => BetweenTurns::Asked,
             None => BetweenTurns::Skipped("a permission request of no id"),
         },
-        ("permission_withdrawn", _) => BetweenTurns::Withdrawn,
+        ("control_cancel_request", _) => BetweenTurns::Withdrawn,
         (kind, _) if OF_A_TURN.contains(&kind) => BetweenTurns::Skipped("a line of a turn that had ended"),
         (kind, _) if NOTHING.contains(&kind) => BetweenTurns::Nothing,
         _ => BetweenTurns::Skipped("a message of a type the daemon does not know"),
@@ -423,7 +419,6 @@ pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
             // lines before then, and the turn is most likely the message's.
             false => Taking::Up,
         },
-        ("adapter_error", _) => Taking::Own,
         _ if begun && reply => Taking::Another,
         // Claude Code's own account of a failure, if it is one, says nothing of whether it took the message.
         ("result", _) => Taking::Own,
@@ -431,7 +426,7 @@ pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
         _ if reply => Taking::Up,
         // Claude asks in a turn only once it has replied in it, so a request before then is one made in the
         // background, which cannot wait for the turn to say whose it is.
-        _ if begun && kind != "permission_request" => Taking::Held,
+        _ if begun && kind != "control_request" => Taking::Held,
         _ => Taking::Between(between_turns(parsed)),
     }
 }
@@ -449,16 +444,6 @@ pub enum Taking {
     /// The message's turn hears it at once, after the lines of the turn begun.
     Own,
     Between(BetweenTurns),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Startup {
-    RegisteringTools,
-    Initialized {
-        #[serde(default)]
-        tools_unavailable: bool,
-    },
 }
 
 pub fn requests(line: &str) -> bool {
@@ -498,7 +483,7 @@ struct Kind {
     #[serde(default, deserialize_with = "lenient")]
     parent_tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
-    id: Option<u64>,
+    request_id: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     claude_code_version: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -509,8 +494,6 @@ struct Kind {
     /// Only on the lines of a turn Claude Code re-runs after a restart.
     #[serde(default, deserialize_with = "lenient")]
     resume_reason: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    tool_name: Option<String>,
     /// The whole list, which Claude Code sends each time it changes.
     #[serde(default, deserialize_with = "lenient")]
     tasks: Option<Vec<Task>>,
@@ -640,7 +623,7 @@ pub struct Translator {
     /// what came of it, unless a subagent started.
     unshown: HashMap<String, String>,
     /// By the adapter's id for each, with the id of the call each is about, if the turn holds that call.
-    requests: HashMap<u64, (Key, Option<String>)>,
+    requests: HashMap<String, (Key, Option<String>)>,
     /// Calls of [`TODO_TOOLS`] by the id their results name, each with its tool's name and its input.
     listing: HashMap<String, (String, serde_json::Value)>,
     keys: Keys,
@@ -662,29 +645,52 @@ struct StreamedMessage {
 
 #[derive(Debug, PartialEq)]
 pub enum CallAnswer {
-    /// As much of it as the daemon asked for.
     With(serde_json::Value),
     Refused,
 }
 
-pub fn answer(line: &str, id: u64) -> Option<CallAnswer> {
+pub fn answer(line: &str, id: &str) -> Option<CallAnswer> {
+    if !line.contains("\"control_response\"") {
+        return None;
+    }
     #[derive(Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
-    enum Answer {
-        CallResult { id: u64, result: serde_json::Value },
-        CallError { id: u64 },
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(borrow)]
+        response: Reply<'a>,
     }
-    match serde_json::from_str(line).ok()? {
-        Answer::CallResult { id: answered, result } if answered == id => Some(CallAnswer::With(result)),
-        Answer::CallError { id: answered } if answered == id => Some(CallAnswer::Refused),
-        _ => None,
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        request_id: &'a str,
+        subtype: &'a str,
+        #[serde(default)]
+        response: serde_json::Value,
     }
+    let envelope: Envelope = serde_json::from_str(line).ok()?;
+    let reply = envelope.response;
+    if envelope.kind != "control_response" || reply.request_id != id {
+        return None;
+    }
+    // Errors can quote account data or tool credentials.
+    Some(match reply.subtype {
+        "success" => CallAnswer::With(reply.response),
+        _ => CallAnswer::Refused,
+    })
 }
 
 /// What a request for permission, or questions, asks, read apart from any turn. `None` for any other line.
 pub fn request(line: &str) -> Option<Step> {
     let asks = |step: &Step| {
-        matches!(step, Step::Ask { .. } | Step::Questions { .. } | Step::Proposed { .. } | Step::Refuse { .. })
+        matches!(
+            step,
+            Step::Ask { .. }
+                | Step::Questions { .. }
+                | Step::Proposed { .. }
+                | Step::Refuse { .. }
+                | Step::Decline(_)
+                | Step::Unsupported(_)
+        )
     };
     Translator::default().read(line).ok()?.into_iter().find(asks)
 }
@@ -693,18 +699,13 @@ pub fn request(line: &str) -> Option<Step> {
 pub fn asker(line: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Asking {
-        options: Asker,
+        request: Asker,
     }
     #[derive(Deserialize)]
     struct Asker {
-        #[serde(rename = "agentID")]
-        agent: String,
+        agent_id: String,
     }
-    Some(serde_json::from_str::<Asking>(line).ok()?.options.agent)
-}
-
-pub fn reports_failure(line: &str) -> bool {
-    matches!(decode(line), Ok(Message::AdapterError { .. }))
+    Some(serde_json::from_str::<Asking>(line).ok()?.request.agent_id)
 }
 
 impl Translator {
@@ -937,37 +938,43 @@ impl Translator {
                     false => steps.push(Step::TurnEnded(outcome)),
                 }
             }
-            Message::PermissionRequest { id, tool_name, input, .. } if tool_name == QUESTION_TOOL => {
+            Message::ControlRequest { request_id: id, request: Control::CanUseTool { tool_name, input, .. } }
+                if tool_name == QUESTION_TOOL =>
+            {
                 let input = input.into_value();
                 let questions = asked_questions(&input);
                 if questions.is_empty() {
                     steps.push(Step::Refuse { request: id, why: UNREADABLE_QUESTIONS });
                 } else {
                     let key = self.keys.next();
-                    self.requests.insert(id, (key, None));
+                    self.requests.insert(id.clone(), (key, None));
                     steps.push(Step::Questions { key, request: id, questions, input });
                 }
             }
-            Message::PermissionRequest { id, tool_name, input, .. } if tool_name == PLAN_EXIT_TOOL => {
+            Message::ControlRequest { request_id: id, request: Control::CanUseTool { tool_name, input, .. } }
+                if tool_name == PLAN_EXIT_TOOL =>
+            {
                 let input = input.into_value();
                 let plan = input["plan"].as_str().map(str::trim).filter(|plan| !plan.is_empty());
                 steps.push(Step::Proposed { request: id, plan: plan.map(str::to_owned) });
             }
-            Message::PermissionRequest { id, tool_name, input, options } => {
+            Message::ControlRequest {
+                request_id: id,
+                request: Control::CanUseTool { tool_name, input, mut options },
+            } => {
                 let key = self.keys.next();
-                let mut options = options.unwrap_or_default();
                 let removal = options.removal(&tool_name);
                 let (scope, for_session) = options.session_changes().unzip();
                 let detail = input.detail(scope);
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
                 let call = call_id.as_ref().map(|call| self.tools[call]);
-                self.requests.insert(id, (key, call_id));
+                self.requests.insert(id.clone(), (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
                 let text = title.unwrap_or_else(|| input.summary(tool_name));
                 let input = input.into_value();
                 steps.push(Step::Ask { key, request: id, text, detail, input, call, removal, for_session });
             }
-            Message::PermissionWithdrawn { id } => {
+            Message::ControlCancelRequest { request_id: id } => {
                 if let Some((key, call)) = self.requests.remove(&id) {
                     steps.push(Step::Item(item::Step::Fail { key }));
                     // Claude withdraws a request when the tool is not to run after all.
@@ -976,8 +983,11 @@ impl Translator {
                     }
                 }
             }
-            Message::AdapterError { message } => {
-                steps.push(Step::AdapterFailed(format!("Claude's adapter failed: {message}")));
+            Message::ControlRequest { request_id, request: Control::Elicitation } => {
+                steps.push(Step::Decline(request_id))
+            }
+            Message::ControlRequest { request_id, request: Control::Other } => {
+                steps.push(Step::Unsupported(request_id))
             }
             Message::RateLimitEvent { rate_limit_info: Some(info) } => {
                 if let Some(limit) = info.limit() {
@@ -1289,22 +1299,42 @@ enum Message {
         #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
         model_usage: Option<HashMap<String, ModelUsage>>,
     },
-    /// The adapter's own lines, not the SDK's.
-    AdapterError {
-        message: String,
+    ControlRequest {
+        request_id: String,
+        request: Control,
     },
-    PermissionRequest {
-        id: u64,
-        tool_name: String,
-        input: Input,
-        #[serde(default, deserialize_with = "lenient")]
-        options: Option<RequestOptions>,
-    },
-    PermissionWithdrawn {
-        id: u64,
+    ControlCancelRequest {
+        request_id: String,
     },
     #[serde(other)]
     Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum Control {
+    Elicitation,
+    CanUseTool {
+        tool_name: String,
+        input: Input,
+        #[serde(flatten)]
+        options: Box<RequestOptions>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// A policy refusal can arrive in place of the initialization response.
+pub fn startup_failure(line: &str) -> Option<String> {
+    if !line.contains("\"startup_failure_reason\"") {
+        return None;
+    }
+    let Message::Result { subtype, is_error, result, errors, startup_failure_reason: Some(_), .. } =
+        serde_json::from_str(line).ok()?
+    else {
+        return None;
+    };
+    outcome(&subtype, is_error, result, errors).err()
 }
 
 fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<String>) -> Result<(), String> {
@@ -1357,9 +1387,18 @@ fn asked_questions(input: &serde_json::Value) -> Vec<Question> {
 
 /// Refused so that what made the request is answered rather than left waiting for ever.
 fn unreadable_request(line: &str) -> Option<Step> {
-    let Kind { kind, id, tool_name, .. } = serde_json::from_str(line).ok()?;
-    let why = if tool_name.as_deref() == Some(QUESTION_TOOL) { UNREADABLE_QUESTIONS } else { UNREADABLE_REQUEST };
-    (kind == "permission_request").then_some(Step::Refuse { request: id?, why })
+    #[derive(Deserialize)]
+    struct Request {
+        tool_name: String,
+    }
+    #[derive(Deserialize)]
+    struct Asked {
+        request: Request,
+    }
+    let Kind { kind, request_id, .. } = serde_json::from_str(line).ok()?;
+    let questions = serde_json::from_str::<Asked>(line).is_ok_and(|asked| asked.request.tool_name == QUESTION_TOOL);
+    let why = if questions { UNREADABLE_QUESTIONS } else { UNREADABLE_REQUEST };
+    (kind == "control_request").then_some(Step::Refuse { request: request_id?, why })
 }
 
 /// The replies go in `answers`, as the tool reads them: by each question's text, the labels of the choices chosen,
@@ -1413,9 +1452,8 @@ struct AskedOption {
 
 /// Each is read as absent if it is not of the shape expected.
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RequestOptions {
-    #[serde(rename = "toolUseID", default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient")]
     tool_use_id: Option<String>,
     /// The whole sentence Claude Code would ask the user, when it has one.
     #[serde(default, deserialize_with = "lenient")]
@@ -1427,7 +1465,7 @@ struct RequestOptions {
     matched_ask_rule: Option<serde_json::Value>,
     /// The permission updates Claude Code suggests would allow it again.
     #[serde(default, deserialize_with = "lenient")]
-    suggestions: Option<Vec<serde_json::Value>>,
+    permission_suggestions: Option<Vec<serde_json::Value>>,
     /// Set for a check that asks every time.
     #[serde(default, deserialize_with = "lenient")]
     suppress_always_allow_rule: Option<bool>,
@@ -1439,7 +1477,7 @@ impl RequestOptions {
         if self.suppress_always_allow_rule == Some(true) || self.matched_ask_rule.is_some() {
             return None;
         }
-        let mut updates = self.suggestions.take().filter(|updates| !updates.is_empty())?;
+        let mut updates = self.permission_suggestions.take().filter(|updates| !updates.is_empty())?;
         let mut lines = vec!["If allowed for this session".to_owned()];
         for update in &mut updates {
             lines.push(session_change(update)?);
@@ -2246,9 +2284,9 @@ mod tests {
         let mut translator = Translator::default();
 
         let asked = translator.read(&request).unwrap();
-        let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
+        let withdrawn = translator.read(r#"{"type":"control_cancel_request","request_id":"7"}"#).unwrap();
 
-        let [Step::Ask { key, request: 7, text, detail, input: given, call: None, removal: None, .. }] = &asked[..]
+        let [Step::Ask { key, request: _, text, detail, input: given, call: None, removal: None, .. }] = &asked[..]
         else {
             panic!("not asked: {asked:?}");
         };
@@ -2259,7 +2297,11 @@ mod tests {
     }
 
     fn request(id: u64, input: &str, options: &str) -> String {
-        format!(r#"{{"type":"permission_request","id":{id},"tool_name":"Write","input":{input},"options":{options}}}"#)
+        let options = options.trim_matches(['{', '}']);
+        let comma = if options.is_empty() { "" } else { "," };
+        format!(
+            r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"can_use_tool","tool_name":"Write","input":{input}{comma}{options}}}}}"#
+        )
     }
 
     #[test]
@@ -2270,9 +2312,9 @@ mod tests {
             panic!("no call: {called:?}")
         };
 
-        let options = r#"{"toolUseID":"toolu_1","title":"Claude wants to remove build"}"#;
+        let options = r#"{"tool_use_id":"toolu_1","title":"Claude wants to remove build"}"#;
         let known = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, options)).unwrap();
-        let unknown = translator.read(&request(2, "{}", r#"{"toolUseID":"toolu_2"}"#)).unwrap();
+        let unknown = translator.read(&request(2, "{}", r#"{"tool_use_id":"toolu_2"}"#)).unwrap();
 
         let asked = |steps: &[Step]| match steps {
             [Step::Ask { text, call, .. }] => (text.clone(), *call),
@@ -2284,7 +2326,7 @@ mod tests {
 
     #[test]
     fn a_request_whose_options_are_of_unexpected_shapes_is_still_asked() {
-        for options in [r#"{"title":7,"toolUseID":null}"#, "null", "[]"] {
+        for options in [r#"{"title":7,"tool_use_id":null}"#, r#"{"permission_suggestions":"bad"}"#] {
             let asked = Translator::default().read(&request(1, r#"{"file_path":"/notes.txt"}"#, options)).unwrap();
 
             let [Step::Ask { text, call: None, .. }] = &asked[..] else {
@@ -2308,15 +2350,15 @@ mod tests {
     }
 
     fn asks_questions(id: u64, input: &serde_json::Value) -> serde_json::Value {
-        json!({"type": "permission_request", "id": id, "tool_name": "AskUserQuestion", "input": input,
-            "options": {"toolUseID": "toolu_q"}})
+        json!({"type": "control_request", "request_id": id.to_string(), "request": {
+            "subtype":"can_use_tool", "tool_name": "AskUserQuestion", "input": input, "tool_use_id": "toolu_q"}})
     }
 
     #[test]
     fn a_question_claude_asks_is_asked_as_questions_with_their_choices_not_as_a_permission_request() {
         let steps = read_all(&[asks_questions(7, &questions_input())]);
 
-        let [Step::Questions { key, request: 7, questions, input }] = &steps[..] else {
+        let [Step::Questions { key, request: _, questions, input }] = &steps[..] else {
             panic!("not asked as questions: {steps:?}");
         };
         let choice =
@@ -2345,7 +2387,7 @@ mod tests {
         assert_eq!(*input, questions_input());
         let mut translator = Translator::default();
         translator.read(&asks_questions(7, &questions_input()).to_string()).unwrap();
-        let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
+        let withdrawn = translator.read(r#"{"type":"control_cancel_request","request_id":"7"}"#).unwrap();
         assert_eq!(withdrawn, [Step::Item(item::Step::Fail { key: *key })], "a question withdrawn stays open");
     }
 
@@ -2366,24 +2408,23 @@ mod tests {
         for input in [json!({}), json!({"questions": []}), json!({"questions": "Which?"}), json!({"questions": [{}]})] {
             let steps = read_all(&[asks_questions(3, &input)]);
 
-            assert_eq!(steps, [Step::Refuse { request: 3, why: UNREADABLE_QUESTIONS }], "{input}");
+            assert_eq!(steps, [Step::Refuse { request: "3".into(), why: UNREADABLE_QUESTIONS }], "{input}");
         }
     }
 
     #[test]
     fn a_permission_request_named_by_its_id_but_otherwise_unreadable_is_to_be_refused() {
         let cases = [
-            (json!({"type": "permission_request", "id": 3, "tool_name": "Bash", "input": null}), UNREADABLE_REQUEST),
-            (json!({"type": "permission_request", "id": 3, "tool_name": 7, "input": {}}), UNREADABLE_REQUEST),
-            (json!({"type": "permission_request", "id": 3, "tool_name": QUESTION_TOOL}), UNREADABLE_QUESTIONS),
+            (json!({"subtype":"can_use_tool","tool_name": "Bash", "input": null}), UNREADABLE_REQUEST),
+            (json!({"subtype":"can_use_tool","tool_name": 7, "input": {}}), UNREADABLE_REQUEST),
+            (json!({"subtype":"can_use_tool","tool_name": QUESTION_TOOL}), UNREADABLE_QUESTIONS),
         ];
-
-        for (line, why) in cases {
+        for (request, why) in cases {
+            let line = super::super::control("3", request);
             let steps = Translator::default().read(&line.to_string());
-
-            assert_eq!(steps, Ok(vec![Step::Refuse { request: 3, why }]), "{line}");
+            assert_eq!(steps, Ok(vec![Step::Refuse { request: "3".into(), why }]), "{line}");
         }
-        let unnamed = json!({"type": "permission_request", "id": "3", "tool_name": "Bash", "input": null});
+        let unnamed = json!({"type":"control_request","request_id":3,"request":{}});
         assert!(Translator::default().read(&unnamed.to_string()).is_err());
     }
 
@@ -2448,10 +2489,10 @@ mod tests {
         let [Step::Item(item::Step::Start { key: call, .. }), Step::Item(item::Step::Input { .. })] = called[..] else {
             panic!("no call: {called:?}")
         };
-        let asked = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, r#"{"toolUseID":"toolu_1"}"#));
+        let asked = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, r#"{"tool_use_id":"toolu_1"}"#));
         let [Step::Ask { key: request, .. }] = asked.unwrap()[..] else { panic!("not asked") };
 
-        let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":1}"#).unwrap();
+        let withdrawn = translator.read(r#"{"type":"control_cancel_request","request_id":"1"}"#).unwrap();
         let result = translator.read(&tool_result("toolu_1", true, json!("Interrupted")).to_string()).unwrap();
 
         assert_eq!(

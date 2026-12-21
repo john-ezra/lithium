@@ -6,7 +6,7 @@ Lithium is two programs. A daemon on each machine, `lithiumd`, owns that machine
 
 The daemon supports these agents. [Choose which providers to enable](#choosing-providers) on each machine.
 
-- `claude` is Claude Code, reached through Anthropic's Agent SDK.
+- `claude` is Claude Code, reached through `claude -p` with streaming JSON.
 - `codex` is OpenAI's Codex, reached through `codex app-server`.
 - `antigravity` is Antigravity, reached through `agy acp`.
 - `test` is a built-in agent that answers every message with the same text. It exists to check Lithium and uses no account.
@@ -19,7 +19,7 @@ The [privacy policy](../PRIVACY.md) explains what Lithium saves, what deletion r
 
 The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon). No release carries one for [Windows](#windows) (x86-64) yet.
 
-Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
+Both routes install `lithium`, `lithiumd` and OpenTUI's native library by default. You can install and run a release without a compiler, Node.js or npm. See [Building](#building) for the tools used to build from source.
 
 On Linux, either route can also add [the desktop app](#the-desktop-app), `lithium-gui`, as the README shows. It is a package of its own, of the same version as the Lithium it is added to, and its archive is laid over that version's folder, so the app sits in the `bin` that holds `lithium` and `lithiumd`. Each later upgrade by either route brings the app of the new version with it, and a machine without the app gets none. No release carries the app's archive yet.
 
@@ -29,7 +29,7 @@ Open the desktop app or run `lithium` in a terminal. Both apps connect to the sa
 
 A controller needs the local daemon and terminal interface. It can use the agents, repositories and pull requests on other machines without installing their tools locally.
 
-You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Codex (`codex`) and Antigravity (`agy`) directly. For Claude Code it needs both `claude` and `node`. Node runs Lithium's adapter even when `claude` is a native executable.
+You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Claude Code (`claude`), Codex (`codex`) and Antigravity (`agy`) directly. Choose [Claude Code’s native installer](https://code.claude.com/docs/en/setup) to run it without Node.js.
 
 Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
 
@@ -129,7 +129,7 @@ Known gaps:
 - Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
 - Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
 - Windows checkouts cannot share private project files or save project secrets.
-- The Windows CI job runs Clippy, the tests and the adapter's Node tests, and installs an unoptimized archive with `install.ps1` to start and uninstall the service. It skips the reach check.
+- The Windows CI job runs Clippy and the tests, then installs an unoptimized archive with `install.ps1` to start and uninstall the service. It skips the reach check.
 - A task installed from an elevated shell outlives `lithiumd service uninstall`: its daemon stops, but the task, run with least privilege, is refused deleting itself. Delete it with `schtasks /Delete /TN lithiumd`.
 - Signed-in providers and pairing a Windows machine are untried.
 - The service sees no tool that only a PowerShell profile puts on `PATH`.
@@ -142,7 +142,7 @@ Each line of the mise settings in the README's steps answers to something:
 
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
-- No `postinstall`. The archive carries Anthropic's Agent SDK, so a config written while releases left it out can drop that line.
+- No `postinstall`. Before upgrading, remove any old Lithium `postinstall` that runs `npm ci` in `lib/claude`. That folder is gone, so the command would fail.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
 - `platforms.linux-x64.additional_asset_patterns` and its `linux-arm64` twin, for the desktop app on Linux. mise downloads the app's archive from the same release, checks its SHA-256, and lays it over the Lithium it installs, in every version it installs from then on, those `lithium update` asks for included. Kept under `platforms`, the option applies on Linux alone, so a config a Mac also reads still installs Lithium there, where no app's archive exists. mise records the patterns it installed a version with, and adds the app to an installed version only when that version is installed again. A plain `mise install` would resolve `latest` without Dev builds and, on a Dev build, add the app to an older Stable version instead. So the README's step names the exact version `lithiumd --version` prints, as `lithium update` names the version it asks for, which adds the app to the version in use and moves nothing. mise adds no entry to the app launcher: run `lithium-gui launcher install` once, from a terminal where mise puts Lithium on `PATH`, so the entry starts the app through mise's `latest` folder and follows each upgrade. The app's files are named `lithium-gui-<version>-<platform>.tar.gz`, which mise never takes for Lithium's own archive on a line without this option.
 
@@ -701,7 +701,7 @@ lithiumd service uninstall
 
 `install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, or a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`. It has the service start at every login and starts it at once. The service manager starts the daemon again five seconds after it ends by itself.
 
-- **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `node`, `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
+- **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
 - **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. Without `LITHIUM_LISTEN`, a new installation starts locally. If Tailscale is installed, the service records `tailscale-after-kind` so pairing can turn on Tailscale listening. An explicit address enables listening immediately unless a previous installation explicitly disabled it. Local network access always requires an explicit choice.
 - **Kind.** `--kind` saves the kind before starting the service. Omit it to keep the current choice. A service installed with `LITHIUM_LISTEN=tailscale` keeps listening across upgrades.
 - **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through the install script that is a link through `current`, and through mise the `latest` link. An upgrade moves either, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
@@ -852,7 +852,7 @@ Daemons also share reports of live connections over encrypted links, identifying
 
 ### Layout
 
-The repository is one Cargo workspace with eight crates, the desktop app in a workspace of its own, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
+The main Cargo workspace has eight crates. The desktop app has its own workspace. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
 
 - `apps/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
 - `apps/gui`, the program `lithium-gui`, is the desktop app, built on GPUI, Zed's interface toolkit. It is a Cargo workspace of its own, with its own lockfile, because GPUI needs a newer Rust than the rest; the main workspace leaves it out, and `bin/check` never builds it. It reaches the daemons through the client crate. [The desktop app](#the-desktop-app) says how to build and check it.
@@ -863,7 +863,6 @@ The repository is one Cargo workspace with eight crates, the desktop app in a wo
 - `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with, and `bin/check-gui` the desktop app. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
-- `adapters/claude` is a small Node program that hosts Anthropic's Agent SDK and holds no logic. The daemon starts one for each Claude thread. Codex and Antigravity need no adapter, since the daemon speaks to their own programs.
 
 ### Building
 
@@ -875,27 +874,20 @@ bin/fetch-opentui
 
 The script downloads the archive for this machine, checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`. The terminal interface draws with it, and the desktop app uses its terminal emulator. Both link the library's shared form and never its static archive, because the library carries FFmpeg under the LGPL, which asks that whoever receives Lithium can replace it. Nothing is installed outside the repository.
 
-To run Claude from a source checkout, use npm to install the locked Agent SDK once in that checkout.
+To check or package either app, put Node.js on `PATH`. The main CI job uses Node.js 26. Two development scripts use it, `bin/check` to run checks and `bin/crate-notices` to collect licence notices. Neither script needs npm.
 
-```sh
-(cd adapters/claude && npm ci)
-```
-
-The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
-
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. On Linux and macOS it also makes `lithiumd-<version>-<platform>.tar.gz` and its checksum. This smaller archive keeps the same daemon, adapter, install script and notices. It omits the terminal app and its OpenTUI directory. Each archive holds one folder of the same name. The full archive contains the following files.
+`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. On Linux and macOS it also makes `lithiumd-<version>-<platform>.tar.gz` and its checksum. This smaller archive keeps the same daemon, install script and notices. It omits the terminal app and its OpenTUI directory. Each archive holds one folder of the same name. The full archive contains the following files.
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `LICENSE.md`, Lithium's license, and `licenses/`, the notices for Rust dependencies, T3 Code text and LiteLLM prices.
 - `lib/opentui/`, OpenTUI's licence notices and, on Linux and macOS, its shared library.
-- `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
 - On Windows, `bin/lithiumdw.exe`, the service supervisor, and `bin/opentui.dll`, the shared library beside the executables.
 - `install.sh` (`install.ps1` on Windows), the copy of the install script that `lithium update` runs.
 
 `bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Where the repository holds no licence text, or not that commit, say so under the URL and give what the package declares. Under a crate licensed under the MPL, it also says where the crate's source is. `bin/check`, `bin/check-gui`, `bin/package` and `bin/package-gui` check for missing notices offline.
 
-Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
+The archive runs wherever you unpack it. The terminal interface finds OpenTUI's library relative to its executable, resolving links so it also runs through a tool manager's shim. A source build uses the absolute path from `.cargo/config.toml`.
 
 On macOS the daemon runs inside an app because macOS keeps a folder permission, such as reaching `~/Documents`, against a bare program's path, and each version unpacks into a folder of its own. A bare daemon would be asked again after every upgrade. An app keeps the permission against its identifier and signing team, wherever it is. `bin/package` signs what goes into the archive:
 
@@ -908,15 +900,13 @@ On macOS the daemon runs inside an app because macOS keeps a folder permission, 
 bin/check
 ```
 
-It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, runs every test and checks that the Rust dependency notices can be collected. It also runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK nor a login.
+It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, runs every test and checks that the Rust dependency notices can be collected.
 
-On Linux it checks that disabled providers stay idle and holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
-
-Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, which reads mise's own files in the home directory, so the check fails once the Agent SDK is installed. Run it as `mise exec node -- bin/check`, which puts node's own folder first on `PATH`.
+On Linux it checks that disabled providers stay idle, then runs conversations with the test agent and a stand-in for `claude`. No provider installation or login is needed. The check watches every file the programs open, every program they start and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A repository ruleset requires `bin/check` on `dev` and `main`. A separate [Windows check](../.github/workflows/windows.yml) runs Clippy and the tests on the same events. Windows is experimental. Its result is advisory, pull requests and watches do not wait on it, and the release trigger follows only the Linux check.
+The same check runs on Linux in GitHub Actions for every pull request and every push to `dev` or `main`. The workflow pins the Rust compiler to match the Linux development machine so formatting and lints agree with a local run. Move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A repository ruleset requires `bin/check` on `dev` and `main`. A separate [Windows check](../.github/workflows/windows.yml) runs Clippy and the tests on the same events. Windows is experimental. Its result is advisory, pull requests and watches do not wait on it, and the release trigger follows only the Linux check.
 
 ### The desktop app
 

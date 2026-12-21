@@ -1,6 +1,5 @@
 //! `lithium-reach <lithiumd> <lithium> <reach-claude> <reach-shell>` ends with 0 when everything was observed and
-//! allowed, 1 when something was not allowed or a conversation failed, 2 when nothing was observed, and 3 when
-//! everything was observed and allowed but Claude's adapter, since the Agent SDK is not installed.
+//! allowed, 1 when something was not allowed or a conversation failed, and 2 when nothing was observed.
 //!
 //! `lithium-reach --desktop <lithiumd> <lithium-gui> <reach-shell>` watches the desktop app the same way, on a desktop
 //! of its own, and ends with 0, 1 or 2 as the other does; 2 also where this system cannot make that desktop.
