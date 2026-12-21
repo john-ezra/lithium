@@ -18,6 +18,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 toml.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
+unicode-normalization.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify.workspace = true

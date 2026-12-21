@@ -3,12 +3,15 @@
 //! search. The rules are the library's; this only hands them what the snapshot holds.
 
 use crate::daemons::Daemons;
+use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::App;
 use lithium_client::client::Snapshot;
 use lithium_client::data::{Project, ThreadSummary};
 use lithium_client::family::Family;
 use lithium_client::group::{self, Group, GroupKey, PickableProject};
+use lithium_client::listing;
+use lithium_client::local::{folder_as_shown, home};
 use lithium_client::machine::{Machine, ProjectAt, Roster, ThreadAt};
 use lithium_client::search::Listing;
 use lithium_client::thread_list::ThreadList;
@@ -64,6 +67,34 @@ impl Listed {
     pub fn group(&self, key: GroupKey) -> Option<Group<'_>> {
         group::group(&self.list.projects, self.key_of(), key)
     }
+
+    /// The projects a new thread on the machine seen from could start in, the group of `current` first.
+    pub fn pickable_from(&self, current: Option<ProjectAt>) -> Vec<PickableProject> {
+        let current = current.map(|at| self.group_of(at));
+        group::pickable(self.groups(), &self.roster, self.machine, current)
+    }
+
+    /// What removing the project at `at` asks, as the terminal asks it: of the project or checkout by name and machine,
+    /// with its folder and what goes with it; and what it is called once removed.
+    pub fn removal(&self, at: ProjectAt) -> Option<RemovalAsked> {
+        let project = self.list.projects.get(&at)?;
+        let name = |machine| one_line(&self.roster.name(machine));
+        let (title, on) = listing::project_named(&self.list, self.key_of(), at, name)?;
+        let title = one_line(&title);
+        let asked = listing::removal_asked(&self.list, at, &on)?;
+        let home = home().map(|home| home.to_string_lossy().into_owned());
+        let path = format!("Path: {}", one_line(&folder_as_shown(&project.folder, home.as_deref())));
+        let says = [path.as_str()].into_iter().chain(asked.says).collect::<Vec<_>>().join("\n\n");
+        let named = listing::removed_named(&self.list, at, &title, &on);
+        Some(RemovalAsked { question: format!("{}{title}{}", asked.before, asked.after), says, named })
+    }
+}
+
+/// What [`Listed::removal`] asks.
+pub struct RemovalAsked {
+    pub question: String,
+    pub says: String,
+    pub named: String,
 }
 
 impl Listing for Listed {
@@ -86,8 +117,7 @@ impl Listing for Listed {
     }
 
     fn pickable(&self) -> Vec<PickableProject> {
-        let groups = group::groups(&self.list.projects, self.key_of());
-        group::pickable(groups, &self.roster, self.machine, None)
+        self.pickable_from(None)
     }
 
     fn name(&self, machine: Machine) -> String {

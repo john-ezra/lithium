@@ -2,7 +2,6 @@
 //! than left to the layout, so that what shows is the same on every terminal and the keys that answer a request can know
 //! that they are on screen.
 
-use crate::chooser;
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
 use crate::feature::{self, Ask, Context, Lent, Model, Tone};
@@ -22,7 +21,7 @@ use crate::worktree::WorktreeChoice;
 use lithium_client::conversation::words::outcome;
 use lithium_client::daemons::Daemons;
 use lithium_client::data::{
-    Action, GitStanding, GoalStatus, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState,
+    Action, GoalStatus, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState,
 };
 use lithium_client::down::{CATCHING_UP, Down, choose_provider};
 use lithium_client::group::NO_PROJECT;
@@ -36,6 +35,7 @@ use lithium_client::message_box::recall::Direction;
 use lithium_client::message_box::{Primary, RunSettings, Stands};
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
+use lithium_client::placement;
 use lithium_client::settings::{found, keeps_lane};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
@@ -914,28 +914,15 @@ impl Page {
         let text = format!(" {} ", primary.word());
         let button = Label { text, style, lead: "", click: pressed, gives_way: 0 };
         self.footer.show(app, left, vec![button], room);
-        let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
-        let host = key(Command::Host);
-        let shows_machine = model.on() != Machine::HERE || model.can_change_host();
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        if shows_machine {
-            left.extend(label(&model.machine_name(model.on()), theme.muted, "", host.clone(), 0));
-        }
-        let offers_worktree = model.offers_worktree();
-        if offers_worktree {
-            let worktree = self.wants_worktree(model.unsent());
-            let workspace = if worktree { chooser::NEW_WORKTREE } else { chooser::CURRENT_CHECKOUT };
-            let chooses = host.or_else(|| key(Command::Worktree));
-            left.extend(label(workspace, theme.muted, STRIP_LEAD, chooses, 2));
-        }
-        if (offers_worktree || new.handoff.is_some())
-            && let Some(branch) = strip_branch(app, model, &new)
-        {
-            right.extend(label(&branch, theme.muted, STRIP_LEAD, key(Command::Branch), 3));
-        }
-        if let Some(RunSettings { mode, .. }) = &runs_on {
-            right.extend(label(mode, theme.muted, STRIP_LEAD, key(Command::Mode), 1));
-        }
+        let mode = runs_on.as_ref().map(|runs| runs.mode.as_str());
+        let Some(row) = placement::row(model, mode) else { return };
+        let labels = |parts: Vec<placement::Part>| -> Vec<Label> {
+            parts
+                .iter()
+                .filter_map(|part| label(&part.said, theme.muted, STRIP_LEAD, key(part.opens), part.gives_way))
+                .collect()
+        };
+        let (left, right) = (labels(row.left), labels(row.right));
         self.strip.show(app, left, right, room);
     }
 
@@ -1328,15 +1315,6 @@ impl Page {
 
 fn box_edge(theme: &Theme, lit: bool) -> Color {
     if lit { theme.accent } else { theme.border }
-}
-
-fn strip_branch(app: &App, model: &Model, new: &NewThread) -> Option<String> {
-    let Some(GitStanding::At(head)) = model.head(new.working_folder()) else { return None };
-    if new.worktree {
-        let from = model.new_base().unwrap_or_else(|| branch_shown(app, Some(&head), false));
-        return Some(format!("From {from}"));
-    }
-    Some(model.switching(new.working_folder()).unwrap_or_else(|| branch_shown(app, Some(&head), false)))
 }
 
 fn fill(body: &View, hero: &View, shown: &PageContents) {

@@ -5,12 +5,13 @@
 use super::chooser::Page;
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
+use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{HAIRLINE, Look, UNIT};
+use crate::look::TEXT;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
-    Render, ScrollHandle, Styled, Subscription, Window, div,
+    Render, ScrollHandle, Styled, Subscription, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use lithium_client::branches::{self, ASKS, Branches, Chosen, Said};
@@ -174,8 +175,8 @@ impl Render for BranchPicker {
         };
         lines.extend(rows.iter().enumerate().map(|(number, row)| {
             let (name, badge) = self.picking.named(row, listed);
-            let description = badge.unwrap_or_default().to_owned();
-            Line::Choice { name, description, chosen: false, on_cursor: Some(number) == at }
+            let beside = badge.map(str::to_owned);
+            Line::Choice { name, description: String::new(), beside, chosen: false, on_cursor: Some(number) == at }
         }));
         let follow = std::mem::take(&mut self.follow);
         let clicked = move |picker: &mut Self, number: usize, _: &mut Window, cx: &mut Context<Self>| {
@@ -184,13 +185,8 @@ impl Render for BranchPicker {
             picker.picking.point(row);
             picker.choose(cx);
         };
-        let colors = Look::global(cx).colors;
-        let field = div()
-            .border_b(HAIRLINE)
-            .border_color(colors.border)
-            .pb(UNIT)
-            .child(Input::new(&self.input).appearance(false));
+        let field = dialog::field(Input::new(&self.input).appearance(false), cx);
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
-        choices::panel(self.picking.title(), cx).child(field).child(rows)
+        dialog::frame(self.picking.title(), None::<&str>, cx).text_size(TEXT).child(field).child(rows)
     }
 }
