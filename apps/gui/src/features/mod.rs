@@ -37,4 +37,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<palette::Palette, S>(window, cx);
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
+    features.add::<welcome::Welcome, S>(window, cx);
 }

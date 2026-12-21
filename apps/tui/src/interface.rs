@@ -1,22 +1,22 @@
-//! `interface.json` in the state directory holds `threads_column` and `details_column`, in `panes` the panes of each
-//! thread that has companions, as [`lithium_client::panes::kept`] keeps them for every app, and in `last_project` the
-//! project the user last sent a message in. `last_threads` stores one start ID per project visited, like the keys in
-//! `panes`. It also holds the preferences every app on the machine keeps, which [`Kept`] reads and writes.
+//! `interface.json` in the state directory holds `threads_column` and `details_column`, and in `panes` the panes of
+//! each thread that has companions, as [`lithium_client::panes::kept`] keeps them for every app. `last_threads` stores
+//! one start ID per project visited, like the keys in `panes`. It also holds the preferences every app on the machine
+//! keeps, and the project the user last sent a message in, which [`Kept`] reads and writes.
 //! A missing column key means its column shows. A file that is missing, cannot be read, or is not that shape means all
-//! of those, and that no project was used. A last project that cannot be read is taken as none. The interface reads it
-//! on launch and rechecks permission when Settings opens and before a startup lookup. A write changes one key, or one
-//! thread's panes, and keeps every other as it was, including keys the interface does not know, so that of two
-//! interfaces each writes what it last changed.
+//! of those. The interface reads it on launch and rechecks permission when Settings opens and before a startup lookup.
+//! A write changes one key, or one thread's panes, and keeps every other as it was, including keys the interface does
+//! not know, so that of two interfaces each writes what it last changed.
 
 use lithium_client::data::Channel;
 use lithium_client::data::SendId;
+use lithium_client::home::LastProject;
 use lithium_client::keys::Column;
 use lithium_client::listing;
 use lithium_client::local::edit_interface;
 use lithium_client::panes::kept::Layouts;
 use lithium_client::panes::{Panes, StoredChild};
 use lithium_client::settings::Kept;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -29,8 +29,6 @@ struct InterfaceFile {
     threads_column: bool,
     #[serde(default = "on")]
     details_column: bool,
-    #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
-    last_project: Option<LastProject>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     last_threads: Vec<SendId>,
     #[serde(flatten)]
@@ -41,28 +39,9 @@ fn on() -> bool {
     true
 }
 
-/// `machine` is this machine's daemon's name for a member of its group, and `None` is this machine.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LastProject {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-    pub folder: String,
-}
-
-/// So that one it cannot read costs none of the rest.
-fn last_project<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<LastProject>, D::Error> {
-    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
-}
-
 impl Default for InterfaceFile {
     fn default() -> Self {
-        Self {
-            threads_column: true,
-            details_column: true,
-            last_project: None,
-            last_threads: Vec::new(),
-            rest: Map::new(),
-        }
+        Self { threads_column: true, details_column: true, last_threads: Vec::new(), rest: Map::new() }
     }
 }
 
@@ -116,12 +95,7 @@ impl Interface {
 
     /// Initialize the ordinary preferences once, even when the user skips setup without changing a setting.
     pub fn initialize(&self) -> std::io::Result<bool> {
-        let Some(state) = &self.state else { return Ok(false) };
-        if state.join(FILE).try_exists()? {
-            return Ok(false);
-        }
-        edit_interface(state, |_: &mut InterfaceFile| {})?;
-        Ok(true)
+        self.preferences.initialize()
     }
 
     pub fn state(&self) -> Option<&Path> {
@@ -207,14 +181,11 @@ impl Interface {
     }
 
     pub fn last_project(&self) -> Option<&LastProject> {
-        self.kept.last_project.as_ref()
+        self.preferences.last_project()
     }
 
     pub fn use_project(&mut self, project: LastProject) {
-        if self.kept.last_project.as_ref() != Some(&project) {
-            self.kept.last_project = Some(project.clone());
-            self.write(|kept| kept.last_project = Some(project));
-        }
+        self.preferences.use_project(project);
     }
 
     fn write(&self, change: impl FnOnce(&mut InterfaceFile)) -> bool {

@@ -212,7 +212,7 @@ impl View for Chooser {
         let page = Page::of(None, cx);
         match command {
             Command::Model if chooser::needs_provider(&page) => {
-                cx.emit(Ask::PutUp(Opening::Providers(page.on())));
+                cx.emit(Ask::PutUp(Opening::Welcome { on: page.on(), first: false }));
             }
             Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
             Command::CycleHost => {

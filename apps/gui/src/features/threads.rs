@@ -354,7 +354,7 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Word(Word::Organize(at, change)) => self.organize_one(*at, change.clone(), cx),
-            Heard::Confirmed(_) => self.confirmed(cx),
+            Heard::Confirmed(choice) => self.confirmed(choice, cx),
             _ => {}
         }
     }
@@ -369,7 +369,10 @@ impl Feature for Threads {
         // GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.
         let taken = cx.on_focus_in(&focus, window, |threads, window, cx| {
             threads.keyed = true;
-            threads.choose_on_showing(cx);
+            // A menu opened as the list took the keys stays on the row it is for.
+            if threads.asking.is_none() {
+                threads.choose_on_showing(cx);
+            }
             threads.follow_cursor();
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
@@ -414,10 +417,12 @@ impl Render for Threads {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyed = self.keyed;
         let daemons = Daemons::global(cx);
+        // The library keeps its copy through a drop, as the terminal interface lists it; before the daemon first
+        // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
-            Link::Starting => look::note("Linking to the daemon", cx).into_any_element(),
-            Link::Down(reason) => look::note(reason, cx).into_any_element(),
-            Link::Linked => self.rows(keyed, cx).into_any_element(),
+            _ if daemons.client().is_some() => self.rows(keyed, cx).into_any_element(),
+            Link::Starting => look::note("Linking to the daemon", cx).px(MARGIN).into_any_element(),
+            Link::Down(_) | Link::Linked => div().into_any_element(),
         };
         let measured = cx.entity().downgrade();
         let measure = canvas(

@@ -3204,6 +3204,7 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "lithium-client",
+ "opentui",
  "serde_json",
 ]
 
@@ -4124,6 +4125,23 @@ dependencies = [
  "is-wsl",
  "libc",
 ]
+
+[[package]]
+name = "opentui"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44a0fb0f8c8246ad017da6db97faf849bef85bf1b281bec08fa697d90674e0c4"
+dependencies = [
+ "libc",
+ "opentui-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "opentui-sys"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ae1820d84f1cca457f0fad84053dfa763f7416a1893e2ffd22691c816043a48"
 
 [[package]]
 name = "option-ext"

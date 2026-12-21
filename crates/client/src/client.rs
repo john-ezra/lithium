@@ -34,7 +34,7 @@ mod thread;
 mod usage;
 
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
-use crate::link::Disconnected;
+use crate::link::{Disconnected, Outage};
 use crate::machine::{Machine, ThreadAt};
 use crate::response::Response;
 use crate::unsent::Draft;
@@ -174,6 +174,9 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartFailed {
     pub reason: String,
+    /// Whether trying again can bring the link, as a drop says it: a daemon that is not running yet can be started,
+    /// and one whose Lithium is older can be updated, while one whose Lithium is newer waits for a newer app.
+    pub outage: Outage,
 }
 
 impl std::fmt::Display for StartFailed {
@@ -215,8 +218,9 @@ impl Client {
                 Err(failed) => _ = started.send(Err(failed)),
             }
         });
-        let owner = owner.map_err(|error| StartFailed { reason: error.to_string() })?;
-        let ended = || StartFailed { reason: "the client's thread ended as it started".to_owned() };
+        let owner = owner.map_err(|error| StartFailed { reason: error.to_string(), outage: Outage::Retrying })?;
+        let ended =
+            || StartFailed { reason: "the client's thread ended as it started".to_owned(), outage: Outage::Retrying };
         starting.recv().map_err(|_| ended())??;
         Ok(Self { posts, published, tickets: AtomicU64::new(0), owner: Some(owner) })
     }

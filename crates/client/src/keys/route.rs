@@ -77,11 +77,15 @@ pub fn works<P: Copy + PartialEq>(command: Command, shown: &impl Shown<P>) -> bo
     shown.available(command)
 }
 
-/// Whether a request waiting can be reviewed from where the keys are: the message box or a conversation's pane.
+/// Whether a request waiting can be reviewed from where the keys are: the message box, or a conversation's pane. Never
+/// while the conversation is choosing, as among its steps, or finding: on the page those hold the keys over the message
+/// box, and a pane says so by the command that ends them.
 pub fn can_review<P: Copy + PartialEq>(shown: &impl Shown<P>) -> bool {
     match shown.stack().keys() {
         Layer::Page(PageLayer::MessageBox) => true,
-        Layer::Pane(pane) => shown.pane(pane).is_some_and(|pane| pane.kind.meets(Reach::CONVERSATIONS)),
+        Layer::Pane(pane) => {
+            shown.pane(pane).is_some_and(|pane| pane.kind.meets(Reach::CONVERSATIONS) && pane.ending.is_none())
+        }
         _ => false,
     }
 }

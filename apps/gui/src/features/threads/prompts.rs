@@ -13,8 +13,8 @@ use crate::listing::Listed;
 use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT, one_line};
 use crate::shown::Showing;
 use gpui::{
-    AnyElement, App, Context, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement, Styled, Window,
-    anchored, deferred, div, prelude::*, px,
+    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, ParentElement, Styled, Window, anchored, deferred, div, point, prelude::*, px, size,
 };
 use gpui_component::input::Input;
 use lithium_client::asking::{self, ADD_FROM, THREAD_ACTIONS};
@@ -371,7 +371,8 @@ impl Threads {
         )
     }
 
-    /// The actions menu, held under the row it was opened on, over the rows below.
+    /// The actions menu, held under the row it was opened on, over the rows below, or over the rows above where the
+    /// window has no room for it below, as the terminal's menu opens at the foot of its list.
     pub(super) fn menu(&self, spot: Spot, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(Asking::Actions(row, on)) = self.asking else { return None };
         if row != spot {
@@ -409,7 +410,9 @@ impl Threads {
             .border(HAIRLINE)
             .border_color(colors.border)
             .children(entries.collect::<Vec<_>>());
-        let held = div().absolute().top(LINE + UNIT).left(MARGIN).child(anchored().child(menu));
+        let row = Bounds::new(point(px(0.), px(0.)), size(px(0.), LINE + UNIT));
+        let beside = anchored().position_mode(AnchoredPositionMode::Local).attach(row, Anchor::BottomLeft).child(menu);
+        let held = div().absolute().top_0().left(MARGIN).child(beside);
         Some(deferred(held).with_priority(1).into_any_element())
     }
 }

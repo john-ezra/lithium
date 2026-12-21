@@ -180,11 +180,12 @@ impl Shell {
     fn start(&mut self, alone: bool, then_new: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Page::New(machine) = Showing::global(cx).page() else { return };
         if chooser::needs_provider(&ChooserPage::of(None, cx)) {
-            return self.put_up(Opening::Providers(machine), window, cx);
+            return self.put_up(Opening::Welcome { on: machine, first: false }, window, cx);
         }
         match Daemons::global(cx).client() {
             Some(client) => {
                 client.start_new(machine, alone);
+                crate::preferences::use_page_project(cx);
                 self.then_new = Some(then_new);
             }
             None => self.showing(|showing| showing.note("The daemon is not linked yet".to_owned()), window, cx),

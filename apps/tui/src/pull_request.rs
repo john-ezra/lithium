@@ -23,6 +23,7 @@ use lithium_client::data::{
     PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
     PullRequestStanding, PullRequestState, Remark, Reviewer, Verdict, checks_standing,
 };
+use lithium_client::diff::DiffState;
 use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::limits::duration;
 use lithium_client::link::{DROPPED, UNREACHED};
@@ -70,6 +71,7 @@ pub struct PullRequestPane {
     scroll: ScrollBox,
     column: View,
     changes: DiffView,
+    diff: DiffState,
     /// What the user is asked to confirm, or writes, above the keys.
     ask: View,
     writing_box: View,
@@ -240,6 +242,7 @@ impl PullRequestPane {
             scroll,
             column,
             changes,
+            diff: DiffState::default(),
             ask,
             writing_box,
             writing,
@@ -314,13 +317,13 @@ impl PullRequestPane {
     /// sent.
     pub fn ask_changes(&mut self, ticket: Option<Ticket>) {
         (self.reads_changes, self.changes_asked, self.more) = (true, ticket, None);
-        self.changes.read(true);
+        self.changes.read(&mut self.diff, true);
     }
 
     /// The page to ask for now, as T3 Code reads the files that follow once those read are scrolled near their end.
     pub fn wants_more(&self) -> Option<u32> {
         match self.more {
-            Some((page, None)) if self.face == Face::Changes && self.changes.nears_last() => Some(page),
+            Some((page, None)) if self.face == Face::Changes && self.diff.nears_last() => Some(page),
             _ => None,
         }
     }
@@ -337,7 +340,7 @@ impl PullRequestPane {
     pub fn changes_answered(&mut self, app: &App, ticket: Ticket, said: Result<(&Diff, Option<u32>), &str>) -> bool {
         let after = said.ok().and_then(|(_, more)| more).map(|page| (page, None));
         let said = said.map(|(diff, _)| diff);
-        if self.changes_asked == Some(ticket) && self.changes.answered(app, said) {
+        if self.changes_asked == Some(ticket) && self.changes.answered(app, &mut self.diff, said) {
             self.more = after;
             return true;
         }
@@ -345,7 +348,7 @@ impl PullRequestPane {
             return false;
         }
         self.more = after;
-        self.changes.more(app, said);
+        DiffView::more(app, &mut self.diff, said);
         true
     }
 
@@ -354,13 +357,13 @@ impl PullRequestPane {
         if matches!(self.more, Some((_, Some(_)))) {
             self.more_unanswered(app, why);
         } else if self.reads_changes() {
-            self.changes.unanswered(app, why);
+            DiffView::unanswered(app, &mut self.diff, why);
         }
     }
 
     fn more_unanswered(&mut self, app: &App, why: &str) {
         self.more = None;
-        self.changes.more(app, Err(why));
+        DiffView::more(app, &mut self.diff, Err(why));
     }
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
@@ -427,7 +430,7 @@ impl PullRequestPane {
             );
         }
         if self.face == Face::Changes {
-            return (self.changes.key(app, key), None);
+            return (self.changes.key(app, &mut self.diff, key), None);
         }
         let offered = self.offered(watch);
         let read = self.read.as_ref();
@@ -669,7 +672,7 @@ impl PullRequestPane {
                 self.marked = Some(self.discussions.pointed(row)?);
                 Some(PointerAction::Marked)
             }
-            Face::Changes => self.changes.point(row),
+            Face::Changes => self.changes.point(&mut self.diff, row),
         }
     }
 
@@ -695,8 +698,8 @@ impl PullRequestPane {
     /// What its bar says on the changes face, which shows them, rather than how the pull request stands.
     pub fn changes_status(&self) -> Option<String> {
         (self.face == Face::Changes).then(|| match (&self.more, &self.read) {
-            (Some(_), Some(read)) => format!("{} of {} files", self.changes.files_read(), read.changed_files),
-            _ => self.changes.status(),
+            (Some(_), Some(read)) => format!("{} of {} files", self.diff.files_read(), read.changed_files),
+            _ => self.diff.status(),
         })
     }
 
@@ -770,7 +773,8 @@ impl PullRequestPane {
                 ];
                 self.named.row(app, hints.into_iter().flatten().collect(), usize::from(width))
             }
-            (Face::Changes, None) => self.changes.keys_line(app, |own| {
+            (Face::Changes, None) => self.changes.keys_line(app, &self.diff, |wide, scrolls| {
+                let own = self.diff.hints(wide, scrolls);
                 let hints = [
                     Some(Hint::own("esc", "close")),
                     Some(Hint::own("c", "summary")),
@@ -787,7 +791,7 @@ impl PullRequestPane {
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
         if self.face == Face::Changes {
-            self.changes.draw(app);
+            self.changes.draw(app, &self.diff);
         }
     }
 
@@ -1444,7 +1448,7 @@ impl PullRequestPane {
             (None, ticket) => {
                 self.ask_changes(ticket);
                 if ticket.is_none() {
-                    self.changes.unanswered(app, why);
+                    DiffView::unanswered(app, &mut self.diff, why);
                 }
             }
         }

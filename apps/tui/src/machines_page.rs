@@ -21,6 +21,7 @@ use lithium_client::data::{
     Availability, HubAction, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus,
     TailnetDevice, UnusedCode,
 };
+use lithium_client::home::{joining, pairing_title};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::Machine;
@@ -1540,14 +1541,6 @@ fn can_transfer(group: &MachinesListed, member: &Member) -> bool {
 
 fn initial_row(group: &MachinesListed) -> Row {
     Row::Open(if group.members.is_empty() { Destination::Add } else { Destination::Here })
-}
-
-fn joining(group: &MachinesListed) -> bool {
-    group.members.is_empty() && !group.is_hub
-}
-
-pub fn pairing_title(group: &MachinesListed) -> &'static str {
-    if joining(group) { "Join a group" } else { "Add machine" }
 }
 
 const LOCAL_SUFFIX: &str = " (this machine)";
