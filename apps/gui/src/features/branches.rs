@@ -5,7 +5,7 @@
 use super::chooser::Page;
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{HAIRLINE, Look, UNIT};
 use gpui::{
@@ -88,6 +88,11 @@ impl View for BranchPicker {
 
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         self.picking.hints()
+    }
+
+    /// Its key puts it away again.
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { opened_by: Some(Command::Branch), ..KeyState::default() }
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {

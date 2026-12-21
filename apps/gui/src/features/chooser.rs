@@ -5,7 +5,7 @@
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, Opening, Place, SaidIn, View, Word};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::shown::Showing;
 use gpui::{
@@ -251,6 +251,11 @@ impl View for Chooser {
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
         self.choosing.hints(Self::models(cx))
+    }
+
+    /// The command of the kind it shows as, whose key puts it away again.
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { opened_by: Some(self.choosing.opened_by()), ..KeyState::default() }
     }
 
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
