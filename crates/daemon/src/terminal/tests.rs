@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(unix)]
-use crate::child::group::ASKED_TO_END;
 use crate::store::tests::TestDirectory;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -133,10 +131,14 @@ async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
-    following.type_in(b"echo first.; sleep 1; printf '\\033[?1049h\\033[Hdrawn on the alternate screen.'\r", false);
+    following.type_in(
+        b"echo first.; while [ ! -e go ]; do sleep 0.01; done; printf '\\033[?1049h\\033[Hdrawn on the alternate screen.'\r",
+        false,
+    );
     watching.until(|shown| shown.lines().any(|line| line == "first.")).await;
 
     drop(following);
+    std::fs::write(scratch.folder.join("go"), "").unwrap();
     let waited = Instant::now();
     while !shows(&terminal, |shown| shown.starts_with("drawn on the alternate screen.")) {
         assert!(waited.elapsed() < HUNG, "the terminal never drew what it was to draw while no one followed it");
@@ -231,10 +233,14 @@ async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() {
     let scratch = Scratch::new();
+    let grace = Duration::from_millis(250);
     let script = format!("{}trap '' HUP; echo \"ids $(pid $$).\"; while :; do sleep 1; done", lithium_testing::NAMING);
     let (tell, told) = told();
-    let terminal =
-        scratch.terminals(&["-c", &script]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
+    let terminal = scratch
+        .terminals(&["-c", &script])
+        .asked_to_end_within(grace)
+        .start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell)
+        .unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let shell = ids(&mut watching, "ids").await[0];
@@ -245,7 +251,7 @@ async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() 
     watching.ended().await;
 
     let ended = dropped.elapsed();
-    assert!(ended >= ASKED_TO_END, "the shell that ignores the hangup ended after {ended:?}, before its time was up");
+    assert!(ended >= grace, "the shell that ignores the hangup ended after {ended:?}, before its time was up");
     assert!(gone(shell), "the shell is left");
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
 }
@@ -333,13 +339,36 @@ async fn a_history_taken_up_shows_a_sequence_split_across_a_write_afresh_as_it_w
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
-    following.type_in(b"printf '\\033[3'; sleep 1; printf '1mred\\033[m done.\\n'\r", false);
+    following.type_in(
+        b"printf '\\033[3'; : > half; while [ ! -e go ]; do sleep 0.01; done; printf '1mred\\033[m done.\\n'\r",
+        false,
+    );
+    let half = scratch.folder.join("half");
+    let waited = Instant::now();
+    while !half.exists() {
+        assert!(waited.elapsed() < HUNG, "the shell never printed the first half of the sequence");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Wait past a full history flush interval after `half` so the rewrite occurs while `\033[3` is pending.
+    tokio::time::sleep(kept::EVERY + Duration::from_millis(100)).await;
+    let waited = Instant::now();
+    while scratch.kept().read().is_none() {
+        assert!(waited.elapsed() < HUNG, "the first history write never happened");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(scratch.folder.join("go"), "").unwrap();
     watching.until(|shown| shown.lines().any(|line| line == "red done.")).await;
-    tokio::time::sleep(kept::EVERY * 3).await;
-
-    let (at, written) = scratch.kept().read().expect("the history was written");
-    let taken_up = Screen::taken_up(&written, at.unwrap_or(SIZE), SIZE);
-    let shown = taken_up.contents();
+    let waited = Instant::now();
+    let shown = loop {
+        if let Some((at, written)) = scratch.kept().read() {
+            let shown = Screen::taken_up(&written, at.unwrap_or(SIZE), SIZE).contents();
+            if shown.lines().any(|line| line == "red done.") {
+                break shown;
+            }
+        }
+        assert!(waited.elapsed() < HUNG, "the rest of the history was never written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert!(shown.lines().any(|line| line == "red done."), "{shown}");
     drop((following, terminal));
 }

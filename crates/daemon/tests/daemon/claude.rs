@@ -2611,7 +2611,7 @@ async fn a_claude_that_never_starts_fails_the_turn_in_the_same_session_and_the_n
         }
     };
     let path = SocketPath::new();
-    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())).starts_within(Duration::from_secs(2)));
+    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())).starts_within(Duration::from_millis(500)));
 
     let prompts = ["First", "Second", "Third"].map(str::to_owned);
     let conversing = converse(&path.0, &prompts);

@@ -22,6 +22,8 @@ jobs:
       # theirs: a newer compiler brings lints the code has not met.
       RUST_VERSION: 1.99.1
       NODE_VERSION: 26
+      # One-shot CI builds compile faster and keep the rust-cache smaller without incremental dep graphs.
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Reserve main for promotions and emergency fixes
         if: github.event_name == 'pull_request' && github.base_ref == 'main'
@@ -68,4 +70,7 @@ jobs:
         run: npm ci
         working-directory: adapters/claude
 
+      # Put temporary test stores in RAM so fsync calls in tests do not flush to virtual disk.
       - run: bin/check
+        env:
+          TMPDIR: /dev/shm

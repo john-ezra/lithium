@@ -1060,7 +1060,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     // The daemon's log is read as it is written, so that a full terminal never holds the daemon up.
     std::thread::spawn(move || std::io::copy(&mut std::fs::File::from(ours), &mut std::io::sink()));
 
-    let answer = tokio::runtime::Runtime::new().unwrap().block_on(async {
+    let answer = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         while lithium_local::connect(&path.0).await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1202,7 +1202,7 @@ async fn a_start_takes_away_the_branch_it_made_whatever_a_hook_says() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_ended() {
     let path = SocketPath::new();
-    start_daemon_with(&path, agents(), limited_git());
+    start_daemon_with(&path, agents(), limited_git().with_limit(Duration::from_millis(300)));
     let stuck = repository(&path, "stuck");
     let head = std::ffi::CString::new(text(&stuck.join(".git/HEAD"))).unwrap();
     std::fs::remove_file(stuck.join(".git/HEAD")).unwrap();

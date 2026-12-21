@@ -44,6 +44,17 @@ const UNSEEN_OPENS: &str = "opens files or connections in a way the observer can
 
 macro_rules! calls {
     ($($(#[$only:meta])* $($call:ident)|+ => $treatment:expr;)*) => {
+        pub(crate) fn traced() -> Vec<u32> {
+            let mut calls = Vec::new();
+            $(
+                $(#[$only])*
+                {
+                    $(calls.push(libc::$call as u32);)+
+                }
+            )*
+            calls
+        }
+
         pub(crate) fn treatment(nr: c_long) -> Option<(&'static str, Treatment)> {
             use Treatment::*;
             $(

@@ -15,17 +15,34 @@ pub struct Terminal {
 impl Terminal {
     pub fn open(columns: u16, rows: u16) -> io::Result<Self> {
         let size = libc::winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
-        let (mut ours, mut theirs) = (0, 0);
-        // SAFETY: both descriptors and the size are valid for the call, and no name is asked for.
-        if unsafe { libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), &size) } == -1 {
+        // Open both ends with O_CLOEXEC atomically so parallel spawns in this process never inherit either descriptor.
+        // SAFETY: posix_openpt takes flags and returns a new master descriptor or -1.
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master == -1 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: openpty made both, and nothing else owns them.
-        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-        for fd in [&ours, &theirs] {
-            // Neither end is any other program's to inherit.
-            // SAFETY: fcntl on a descriptor this owns.
-            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        // SAFETY: master was just opened and nothing else owns it.
+        let ours = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: grantpt and unlockpt operate on our owned master descriptor.
+        if unsafe { libc::grantpt(ours.as_raw_fd()) == -1 || libc::unlockpt(ours.as_raw_fd()) == -1 } {
+            return Err(io::Error::last_os_error());
+        }
+        let mut name = [0 as libc::c_char; 256];
+        // SAFETY: name is a valid writable buffer of length name.len().
+        let rc = unsafe { libc::ptsname_r(ours.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        // SAFETY: name is NUL-terminated by ptsname_r.
+        let slave = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if slave == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: slave was just opened and nothing else owns it.
+        let theirs = unsafe { OwnedFd::from_raw_fd(slave) };
+        // SAFETY: TIOCSWINSZ reads size on our owned master descriptor.
+        if unsafe { libc::ioctl(ours.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
+            return Err(io::Error::last_os_error());
         }
         let keyboard = File::from(ours.try_clone()?);
         let shown = vt100::Parser::new(

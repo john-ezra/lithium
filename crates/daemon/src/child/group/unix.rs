@@ -328,6 +328,23 @@ fn members(leader: Pid, ends: Ends) -> Option<Scan> {
 
 #[cfg(target_os = "linux")]
 fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> GroupMembership {
+    // Check group/session membership by pid syscall first so unrelated processes never open `/proc/<pid>/stat`.
+    // SAFETY: getpgid and getsid take an integer pid and touch no memory.
+    let current = unsafe {
+        match ends {
+            Ends::Group => libc::getpgid(pid),
+            Ends::Session => libc::getsid(pid),
+        }
+    };
+    if current == -1 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => GroupMembership::Out,
+            _ => GroupMembership::Unread,
+        };
+    }
+    if current != leader.0 {
+        return GroupMembership::Out;
+    }
     let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
