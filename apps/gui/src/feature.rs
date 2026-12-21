@@ -282,6 +282,8 @@ pub enum Opening {
     Settings(Section),
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
+    /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
+    Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
 }
@@ -293,6 +295,7 @@ impl Opening {
             Self::Chooser(..) => DialogKind::Chooser,
             Self::Settings(_) => DialogKind::Settings,
             Self::Welcome { .. } => DialogKind::Welcome,
+            Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
         }
     }

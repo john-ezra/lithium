@@ -95,7 +95,7 @@ impl Input {
                         count => format!(" and {count} other checkouts"),
                     };
                     format!("Shared file · {}{others}", names.join(", "))
-                } else if machine == crate::machines::THIS_MACHINE {
+                } else if machine == lithium_client::pairing::THIS_MACHINE {
                     "Only on this machine, including new worktrees.".to_owned()
                 } else {
                     format!("Only on {machine}, including new worktrees.")

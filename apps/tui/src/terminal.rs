@@ -25,7 +25,8 @@ use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub(crate) use lithium_client::terminal_pane::{label, status};
+use lithium_client::page_bar;
+pub(crate) use lithium_client::terminal_pane::status;
 
 /// Program-controlled text belongs in a labelled detail, away from any keys or approval prompts.
 pub(crate) fn detail(app: &App, thread: &Thread, hint: TerminalHint) -> Option<String> {
@@ -464,7 +465,7 @@ impl CompanionPane for TerminalPage {
             close: bindings.key_of(Command::TerminalClose, works),
             several: drawing.terminals > 1,
         };
-        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some("refreshing"));
+        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some(page_bar::REFRESHING));
         TerminalPage::draw(self, app, &folder, &thread, down, &keys, model.has_keys());
     }
 
