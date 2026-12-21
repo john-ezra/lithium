@@ -49,7 +49,7 @@ mod workspace;
 pub use lithium_protocol::MachinesListed;
 pub(crate) use shown::delegated;
 pub use shown::{Page, Shown};
-pub use untaken::Untaken;
+pub(crate) use untaken::Untaken;
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.

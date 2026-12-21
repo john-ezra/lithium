@@ -322,8 +322,9 @@ impl<T: Copy + Eq> Updates<T> {
         }
     }
 
-    pub fn question(&self, action: Manage, fit: &dyn Fit) -> Option<Vec<String>> {
-        let Manage::Install(only) = action else { return None };
+    /// What installing the selected updates asks before it goes on: the question, and what going on costs. `only` is
+    /// the row asked of, where one is.
+    pub fn install_asked(&self, only: Option<usize>) -> Option<(String, String)> {
         let mut names = Vec::new();
         let mut skipped = Vec::new();
         let mut threads = Vec::new();
@@ -346,21 +347,25 @@ impl<T: Copy + Eq> Updates<T> {
         }
         let turn = if turns == 1 { "turn" } else { "turns" };
         let terminal = if terminals == 1 { "terminal" } else { "terminals" };
-        let mut text = format!(
-            "Update {}? Restarting ends {turns} active {turn} and all processes in {terminals} {terminal}.",
-            names.join(", ")
-        );
+        let question = format!("Update {}?", names.join(", "));
+        let mut costs = format!("Restarting ends {turns} active {turn} and all processes in {terminals} {terminal}.");
         if only.is_none() && !skipped.is_empty() {
-            text.push_str(&format!(" Skipping {}.", skipped.join(", ")));
+            costs.push_str(&format!(" Skipping {}.", skipped.join(", ")));
         }
         if !threads.is_empty() {
             threads.truncate(4);
-            text.push_str(&format!(" Affected threads include {}.", threads.join(", ")));
+            costs.push_str(&format!(" Affected threads include {}.", threads.join(", ")));
         }
         if self.rows.iter().any(|row| row.selected && row.machine.is_none()) {
-            text.push_str(" Lithium then reopens where you are, and keeps what you typed.");
+            costs.push_str(" Lithium then reopens where you are, and keeps what you typed.");
         }
-        Some(fit.wrapped(&fit.one_line(&text)))
+        Some((question, costs))
+    }
+
+    pub fn question(&self, action: Manage, fit: &dyn Fit) -> Option<Vec<String>> {
+        let Manage::Install(only) = action else { return None };
+        let (question, costs) = self.install_asked(only)?;
+        Some(fit.wrapped(&fit.one_line(&format!("{question} {costs}"))))
     }
 
     pub fn run(&mut self, action: Manage, cx: &mut dyn Releases<Ticket = T>) {
@@ -478,15 +483,9 @@ impl<T: Copy + Eq> Updates<T> {
         true
     }
 
-    /// The page's rows. `installs` says whether the app updates machines, which offers to install a newer release;
-    /// `startup` marks the row that switches checking the group on startup, which is `startup_checks`.
-    pub fn lines<A: From<Manage>>(
-        &self,
-        fit: &dyn Fit,
-        installs: bool,
-        confirming_all: bool,
-        startup: (A, bool),
-    ) -> Vec<Line<A>> {
+    /// The page's rows. `startup` marks the row that switches checking the group on startup, which is
+    /// `startup_checks`.
+    pub fn lines<A: From<Manage>>(&self, fit: &dyn Fit, confirming_all: bool, startup: (A, bool)) -> Vec<Line<A>> {
         let mut lines = Vec::new();
         let (startup, startup_checks) = startup;
         let choice = |action: Manage, name: &str, said: String| Line::Choice {
@@ -511,7 +510,7 @@ impl<T: Copy + Eq> Updates<T> {
             lines.push(choice(Manage::Check(None), "Check for updates", scope.into()));
         }
         let ready = self.rows.iter().filter(|r| r.ready() && (!confirming_all || r.selected)).count();
-        if installs && group && !installing && ready > 0 {
+        if group && !installing && ready > 0 {
             let state = if confirming_all { "selected" } else { "ready" };
             lines.push(choice(
                 Manage::Install(None),
@@ -567,15 +566,11 @@ impl<T: Copy + Eq> Updates<T> {
                     }
                     if !installing && row.pending.is_none() {
                         if let Some(update) = &status.update {
-                            if installs {
-                                lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&update.target)));
-                            } else {
-                                lines.push(Line::Said(format!("{} is ready to install", fit.one_line(&update.target))));
-                            }
+                            lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&update.target)));
                         } else if group {
                             lines.push(choice(Manage::Check(Some(i)), "Check", "Check this machine only".into()));
                         }
-                        if installs && row.machine.is_none() && status.running != crate::VERSION {
+                        if row.machine.is_none() && status.running != crate::VERSION {
                             lines.push(choice(Manage::Reopen, "Reopen Lithium", "Use the installed interface".into()));
                         }
                     }

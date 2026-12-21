@@ -330,17 +330,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     });
     app.run()?;
     if let Some(Replace { program, left }) = replaced.take() {
-        let mut command = std::process::Command::new(&program);
-        command.arg("--resume").arg(&left);
-        #[cfg(unix)]
-        let failed = std::os::unix::process::CommandExt::exec(&mut command);
-        // Windows replaces no running program, so this one waits for the new one and ends as it does.
-        #[cfg(windows)]
-        let failed = match command.status() {
-            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(error) => error,
-        };
-        return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in("lithium", &left)).into());
+        return Err(reopen::take_place(&program, &left, "lithium").into());
     }
     Ok(())
 }
@@ -372,7 +362,7 @@ fn page_left(
             Ok((machine, opened)) => return Ok((machine, StartPage::Thread(Box::new(opened)))),
             Err(why) => left.notes.push(reopen::not_opened(why)),
         }
-    } else if let (Some(machine), Some(folder)) = (machine, left.untaken.new_folder()) {
+    } else if let (Some(machine), Some(folder)) = (machine, left.typed.new_folder()) {
         return Ok((machine, new_in(None, Some(folder.to_owned()).filter(|folder| !folder.is_empty()))));
     }
     let avoided = machines.avoided().contains(&Machine::HERE);

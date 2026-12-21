@@ -419,10 +419,15 @@ impl Feature for Threads {
             threads.done_acting(cx);
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
-        // A question it asked takes the keys from it, and it takes them back once it is answered.
+        // A question it asked takes the keys from it, and it takes them back once it is answered. A menu or prompt of
+        // its own goes as anything else takes them, as a click elsewhere or the column hidden, as the terminal
+        // interface's list lets its prompt go as it hides.
         let given = cx.on_focus_out(&focus, window, |threads, _, window, cx| {
             threads.keyed = false;
             threads.acting &= threads.questioned;
+            if !threads.questioned {
+                (threads.asking, threads.browser) = (None, None);
+            }
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
         let input = cx.new(|cx| InputState::new(window, cx));

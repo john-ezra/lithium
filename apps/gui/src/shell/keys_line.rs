@@ -6,7 +6,6 @@
 //! fitted to one is the client library's, [`line`]; a click on the hint of a command runs it, as its key would.
 
 use super::{Shell, confirming};
-use crate::feature::Place;
 use crate::keys::{self, Column, DialogKind, Hint, Layer};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
 use crate::preferences;
@@ -136,8 +135,7 @@ impl Shell {
     /// Whether the keys are those of a question the user answers, or of the keys view itself, which the key to the
     /// keys view does not follow, as in the terminal interface.
     fn asks(&self, cx: &App) -> bool {
-        let list_asks = || self.features.at(Place::Threads).is_some_and(|list| list.key_state(cx).asking);
-        self.confirming.is_some() || self.dialog == Some(DialogKind::Keys) || list_asks()
+        self.confirming.is_some() || self.dialog == Some(DialogKind::Keys) || self.list_asks(cx)
     }
 
     /// Broken over as few lines as hold them in `room`, with the key to the keys view after them where it follows.

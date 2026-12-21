@@ -660,7 +660,7 @@ impl Settings {
             Section::Updates => {
                 let confirming_all =
                     matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
-                lines = self.updates.lines(&fit, true, confirming_all, (Act::StartupChecks, held.startup_checks));
+                lines = self.updates.lines(&fit, confirming_all, (Act::StartupChecks, held.startup_checks));
             }
             Section::Providers => {
                 let pending = |choice| self.provider_pending(Act::Chose(choice));

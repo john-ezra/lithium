@@ -229,7 +229,6 @@ pub enum Word {
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum SaidIn {
     /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
     /// the list has the keys, until the list's next key.
@@ -418,6 +417,9 @@ pub enum Ask {
     OpenPane(PaneOf),
     /// Told to every view, as [`Heard::Word`].
     Say(Word),
+    /// This machine is updated, or the user asked in Settings: the app replaces itself with the one installed, once
+    /// nothing the user has begun would be cut short.
+    Reopen,
 }
 
 /// What the shell asks of anything it shows. Every method has a default, so a view says only what it has.
@@ -492,6 +494,18 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         false
     }
 
+    /// Of a dialog: whether the app may be replaced after an update while it is up, as it may while Settings shows its
+    /// updates, as the terminal interface's may. Any other dialog keeps it waiting until it goes.
+    fn lets_reopen(&self, _cx: &App) -> bool {
+        false
+    }
+
+    /// What the app that takes this one's place after an update is to say, read as this one leaves: Settings' which
+    /// other machines were not updated, as the terminal interface's are.
+    fn left_notes(&self, _cx: &App) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, as the message box
     /// that would send it says. Search shows it where the command does not work. `None`, the default, leaves search
     /// to say why.
@@ -562,6 +576,8 @@ trait Held {
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn has_input(&self, cx: &App) -> bool;
+    fn lets_reopen(&self, cx: &App) -> bool;
+    fn left_notes(&self, cx: &App) -> Vec<String>;
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str>;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn files_named(&self, cx: &App) -> Vec<String>;
@@ -613,6 +629,14 @@ impl<V: View> Held for Entity<V> {
 
     fn has_input(&self, cx: &App) -> bool {
         self.read(cx).has_input(cx)
+    }
+
+    fn lets_reopen(&self, cx: &App) -> bool {
+        self.read(cx).lets_reopen(cx)
+    }
+
+    fn left_notes(&self, cx: &App) -> Vec<String> {
+        self.read(cx).left_notes(cx)
     }
 
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
@@ -697,6 +721,14 @@ impl Registered {
 
     pub fn has_input(&self, cx: &App) -> bool {
         self.held.has_input(cx)
+    }
+
+    pub fn lets_reopen(&self, cx: &App) -> bool {
+        self.held.lets_reopen(cx)
+    }
+
+    pub fn left_notes(&self, cx: &App) -> Vec<String> {
+        self.held.left_notes(cx)
     }
 
     pub fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {

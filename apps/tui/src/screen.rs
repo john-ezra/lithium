@@ -69,7 +69,7 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::settings::{STARTUP_CHECK_AFTER, StoredToolCalls};
 use lithium_client::standing::SPIN_EVERY;
-use lithium_client::unsent::{DraftOf, EditTakenUp};
+use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;

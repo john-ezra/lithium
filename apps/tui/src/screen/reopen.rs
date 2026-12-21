@@ -1,7 +1,7 @@
 //! Replacing this interface with the one an update installed, and taking up what the one before this left.
 use super::*;
 use crate::feature::Tone;
-use crate::reopen::{self, Found, Left, Replace, Wanted};
+use crate::reopen::{Found, Left, NotReplaced, Replace, Typed, Wanted};
 
 /// How far this interface is from being replaced.
 #[derive(Default)]
@@ -48,20 +48,18 @@ impl Screen {
                 let _ = app.proxy().send(replace);
             }
             Err(why) => {
-                let why = one_line(app, &why);
                 self.reopening = Reopening::No;
-                let lost = self.daemons.down(Machine::HERE).is_some_and(|down| down.outage == Outage::Newer);
-                if lost {
-                    let reason = reopen::not_taken_over("lithium", &why);
+                let here = self.daemons.down(Machine::HERE);
+                let not = NotReplaced::new("lithium", &one_line(app, &why), here.as_ref());
+                if let Some(reason) = not.give_up.clone() {
                     self.daemons.give_up(Machine::HERE, reason);
                     self.hear(app);
                 }
-                let said = reopen::not_reopened(&why);
                 if self.stack().dialog() == Some(DialogKind::Settings) {
-                    self.dialogs.borrow_mut().settings.tell(&said);
+                    self.dialogs.borrow_mut().settings.tell(&not.said);
                     self.marks.over(app);
-                } else if !lost || self.on != Machine::HERE {
-                    self.note(said);
+                } else if not.page_says(self.on) {
+                    self.note(not.said);
                 }
                 self.marks.page(app);
             }
@@ -74,29 +72,17 @@ impl Screen {
             machine: self.machines.paired_name(self.on),
             thread: self.shown_id().map(|id| id.id),
             explicit_draft: self.staging.explicit_draft,
-            parked: self
-                .daemons
-                .unsent()
-                .aside()
-                .parked
-                .iter()
-                .map(|(_, parked)| reopen::left_draft(parked, &self.machines))
-                .collect(),
             notes: self.dialogs.borrow().settings.updates.not_updated(),
-            untaken: self.daemons.untaken(),
+            typed: Typed::of(&self.daemons),
             file: None,
         }
     }
 
     /// As the screen is built, before anything is typed in it.
     pub(super) fn take_up(&mut self, app: &App, left: Left) {
-        let mut left = left;
-        self.daemons.take_up(left.take_untaken());
         let updated = left.updated();
-        let Left { explicit_draft, parked, notes, .. } = left;
-        for parked in parked.into_iter().filter_map(|draft| reopen::parked(draft, &self.machines)) {
-            self.daemons.park(parked);
-        }
+        let Left { explicit_draft, notes, typed, .. } = left;
+        typed.take_up(&mut self.daemons);
         match self.shown_id() {
             Some(id) => self.take_up_edit(app, id),
             None => self.staging.explicit_draft = explicit_draft,
