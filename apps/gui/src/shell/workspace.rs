@@ -7,6 +7,7 @@
 
 use super::Shell;
 use super::controls::Controls;
+use super::dividers::Grip;
 use crate::daemons::Daemons;
 use crate::feature::{Place, Registered};
 use crate::keys::{Column, Command, PaneDirection};
@@ -22,7 +23,7 @@ use lithium_client::data::TerminalNumber;
 use lithium_client::machine::Machine;
 use lithium_client::panes::kept::{self, Layouts};
 use lithium_client::panes::layout::{self, PaneLayout};
-use lithium_client::panes::{Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing};
+use lithium_client::panes::{Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing, menu};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -47,6 +48,8 @@ pub(super) struct Workspace {
     refused: Option<&'static str>,
     /// The pane menu, or resizing by key, over the pane with the keys.
     pub(super) controls: Controls,
+    /// The line between two panes the pointer holds.
+    pub(super) grip: Option<Grip>,
 }
 
 /// A pane's view, and what gives the pane the keys as GPUI's focus moves into the view.
@@ -59,7 +62,7 @@ impl Workspace {
     pub(super) fn new(state: Option<&Path>) -> Self {
         let layouts = state.map_or_else(Layouts::kept_nowhere, Layouts::in_state);
         let (views, controls) = (HashMap::new(), Controls::Off);
-        Self { page: Page::New(Machine::HERE), views, layouts, refused: None, controls }
+        Self { page: Page::New(Machine::HERE), views, layouts, refused: None, controls, grip: None }
     }
 
     pub(super) fn view(&self, pane: PaneOf) -> Option<&Registered> {
@@ -264,6 +267,7 @@ impl Shell {
                 | Command::SplitUp
                 | Command::SplitRight
                 | Command::SplitDown
+                | Command::ResizePane(_)
                 | Command::ClosePane
                 | Command::PaneMenu
                 | Command::ChoosePane
@@ -288,6 +292,9 @@ impl Shell {
             Command::SplitUp => self.split(PaneDirection::Up, window, cx),
             Command::SplitRight => self.split(PaneDirection::Right, window, cx),
             Command::SplitDown => self.split(PaneDirection::Down, window, cx),
+            Command::ResizePane(toward) => {
+                self.arrange(|panes, space| panes.resize(toward, menu::RESIZE_STEP, space), window, cx);
+            }
             Command::ClosePane => {
                 if let Some(pane) = keyed {
                     self.close_pane(pane, window, cx);
@@ -460,6 +467,7 @@ impl Shell {
                 }
             }))
             .children(placed)
+            .children(self.dividers(&laid, cx))
             .children(refused)
             .children(self.controls(&laid, cx))
     }

@@ -7,6 +7,7 @@
 
 mod asks;
 mod controls;
+mod dividers;
 mod navigation;
 mod routing;
 mod workspace;
@@ -25,9 +26,9 @@ use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
-    InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, ParentElement,
-    Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    deferred, div, prelude::*, px, size,
+    InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
 use lithium_client::keys::Press;
@@ -239,6 +240,9 @@ impl Shell {
         self.down = Some(keystroke.clone());
         if self.workspace.touched() {
             cx.notify();
+        }
+        if keystroke.key == "escape" && self.let_go(window, cx) {
+            return true;
         }
         if self.confirming.is_none() && self.controls_key(keystroke, window, cx) {
             return true;
@@ -701,12 +705,15 @@ impl Render for Shell {
             .font_family(sans)
             .text_size(TEXT)
             .when(self.frame.dragging.is_some(), |shell| shell.cursor(CursorStyle::ResizeLeftRight))
+            .when_some(self.workspace.grip.as_ref().map(|grip| grip.cursor()), |shell, held| shell.cursor(held))
             .capture_key_up(cx.listener(|shell, event: &KeyUpEvent, _, _| {
                 if shell.down.as_ref().is_some_and(|down| down.key == event.keystroke.key) {
                     shell.down = None;
                 }
             }))
             .on_mouse_move(cx.listener(move |shell, event: &MouseMoveEvent, window, cx| {
+                let held = event.pressed_button == Some(MouseButton::Left);
+                shell.drag_divider(event.position, !held, window, cx);
                 if shell.frame.dragging.is_none() {
                     return;
                 }
@@ -719,7 +726,8 @@ impl Render for Shell {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|shell, _, _, cx| {
+                cx.listener(|shell, event: &MouseUpEvent, window, cx| {
+                    shell.drag_divider(event.position, true, window, cx);
                     if shell.frame.dragging.take().is_some() {
                         cx.notify();
                     }
