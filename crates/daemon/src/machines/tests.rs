@@ -419,7 +419,6 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
 fn a_machine_listens_at_every_address_unless_listen_names_places_of_its_own() {
     let lan = vec![ListenAddress::Lan { port: SHARED_PORT }];
     assert_eq!(reachable::places(&[]), lan);
-    assert_eq!(reachable::places(&[ListenAddress::TailscaleAfterKind]), lan);
     let named = [ListenAddress::Tailscale { port: 7301 }, ListenAddress::At("192.0.2.7:7300".parse().unwrap())];
     assert_eq!(reachable::places(&named), named);
 }

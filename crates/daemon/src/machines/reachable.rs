@@ -92,7 +92,7 @@ impl Own {
 /// Where `LITHIUM_LISTEN` names, or else every address of this machine.
 pub(super) fn places(named: &[ListenAddress]) -> Vec<ListenAddress> {
     match named {
-        [] | [ListenAddress::TailscaleAfterKind] => vec![ListenAddress::Lan { port: SHARED_PORT }],
+        [] => vec![ListenAddress::Lan { port: SHARED_PORT }],
         named => named.to_vec(),
     }
 }
@@ -136,7 +136,7 @@ impl Machines {
         // Older services and explicit addresses already opted into listening.
         let needs_kind = match kept {
             Some(own) => own.closed,
-            None => named.is_empty() || named == [ListenAddress::TailscaleAfterKind],
+            None => named.is_empty(),
         };
         let kept = kept.unwrap_or_default();
         let mut listeners = Listeners { named, kept, serve, running: JoinSet::new() };

@@ -136,12 +136,7 @@ impl Service {
     fn configure(&self, program: &Path, kind: Option<MachineKind>) -> Result<String, String> {
         // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
         crate::machines::listen_addresses()?;
-        let mut settings = settings()?;
-        // Set and empty, it says to listen nowhere.
-        let on_tailnet = std::env::var_os("LITHIUM_LISTEN").is_none() && crate::tailscale::installed();
-        if on_tailnet {
-            settings.insert(0, ("LITHIUM_LISTEN", crate::machines::AFTER_KIND.to_owned()));
-        }
+        let settings = settings()?;
         let written = self.manager.written(&self.home, &self.name, program, &settings)?;
         self.manager.linger()?;
         if let Some(kind) = kind {
@@ -149,7 +144,7 @@ impl Service {
         }
         write(&self.file, &self.manager.encoded(&written))
             .map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
-        Ok(given(&settings, on_tailnet, crate::machines::stored_reachability()))
+        Ok(given(&settings, crate::machines::stored_reachability()))
     }
 
     fn install(&self, kind: Option<MachineKind>) -> Result<String, String> {
@@ -211,7 +206,7 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
 }
 
 /// Tells the user what the service runs with, so that a setting dropped by leaving it out is seen.
-fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
+fn given(settings: &[(&str, String)], stored: Result<Option<Own>, String>) -> String {
     let given = if settings.is_empty() {
         "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned()
     } else {
@@ -222,41 +217,40 @@ fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Ow
     format!(
         "It runs with {given}. Each install sets these anew, from its own environment only: to change one, run it \
          again with every one the service should have. {}",
-        reached(named, on_tailnet, stored)
+        reached(named, stored)
     )
 }
 
-fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
+fn reached(named: bool, stored: Result<Option<Own>, String>) -> String {
     let everywhere = format!("port {SHARED_PORT} of each of this machine's addresses, answering only its own networks");
-    let defaulted = on_tailnet || !named;
     let own = match stored {
         Err(why) => {
             return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
         }
-        Ok(None) if defaulted => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
+        Ok(None) if !named => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
         Ok(own) => own.unwrap_or_default(),
     };
     if own.closed {
         return "Listening is disabled. Use lithium pair --reachable-by to enable it.".to_owned();
     }
     let Some(by) = own.by else {
-        return if defaulted {
+        return if named {
+            "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by sets how a machine \
+             pairs with it, and holds over LITHIUM_LISTEN once set."
+                .to_owned()
+        } else {
             format!(
                 "LITHIUM_LISTEN names no place: it listens for other machines at {everywhere}. To have it listen \
                  elsewhere, install it with LITHIUM_LISTEN set; lithium pair --reachable-by sets how a machine pairs \
                  with it, and holds over LITHIUM_LISTEN once set."
             )
-        } else {
-            "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by sets how a machine \
-             pairs with it, and holds over LITHIUM_LISTEN once set."
-                .to_owned()
         };
     };
     let set = match by {
         ReachableBy::Code => "set to be reached by code only",
         ReachableBy::Tailscale => "set to be reached by your devices on Tailscale and by code",
     };
-    let at = if defaulted { format!("at {everywhere}") } else { "where LITHIUM_LISTEN names".to_owned() };
+    let at = if named { "where LITHIUM_LISTEN names".to_owned() } else { format!("at {everywhere}") };
     format!(
         "This machine is {set}, so it listens for other machines {at}. lithium pair --reachable-by changes how a \
              machine pairs with it."

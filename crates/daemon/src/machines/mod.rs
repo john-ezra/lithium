@@ -724,7 +724,6 @@ pub enum ListenAddress {
     Tailscale {
         port: u16,
     },
-    TailscaleAfterKind,
     /// Every address of this machine, answering only nearby machines.
     Lan {
         port: u16,
@@ -749,7 +748,7 @@ impl ListenAddress {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")
             }
-            Self::Tailscale { .. } | Self::TailscaleAfterKind => format!(
+            Self::Tailscale { .. } => format!(
                 "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
             ),
             Self::Lan { port } => {
@@ -761,11 +760,7 @@ impl ListenAddress {
         let address = match self {
             Self::At(address) => address,
             Self::Lan { port } => SocketAddr::from(([0, 0, 0, 0], port)),
-            Self::Tailscale { .. } | Self::TailscaleAfterKind => {
-                let port = match self {
-                    Self::Tailscale { port } => port,
-                    _ => SHARED_PORT,
-                };
+            Self::Tailscale { port } => {
                 let status = tailscale::status().await.map_err(|why| cannot(&why))?;
                 let address = status.addresses.into_iter().find(IpAddr::is_ipv4);
                 SocketAddr::new(address.ok_or_else(|| cannot(&tailscale::Unavailable::NoAddress))?, port)
@@ -779,8 +774,9 @@ impl ListenAddress {
 
 pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
     let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
+    // A service installed before the local network was the default names the default so.
     if listen == AFTER_KIND {
-        return Ok(vec![ListenAddress::TailscaleAfterKind]);
+        return Ok(Vec::new());
     }
     let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
     listen.split([' ', ',']).filter(|place| !place.is_empty()).map(listen_place).collect()

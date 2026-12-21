@@ -80,7 +80,7 @@ impl Asked {
     /// What is said once the daemon answers that it is done.
     fn done(&self) -> Option<String> {
         match self {
-            Asked::Pair { name, addresses, .. } => Some(machines::paired(name, addresses)),
+            Asked::Pair { name, .. } => Some(machines::paired(name)),
             Asked::Forget(name) => Some(machines::forgot(name)),
             Asked::Revoke(code) => Some(machines::revoked(*code)),
             _ => None,
@@ -507,9 +507,9 @@ impl MachinesPage {
                 self.settling = changed && !self.listed_since_asked;
                 asked.done().map(|said| (said, false))
             }
-            (Asked::PairTailnet(_), Ok(MachinesResponse::Paired { name, address })) => {
+            (Asked::PairTailnet(_), Ok(MachinesResponse::Paired { name, .. })) => {
                 self.settling = !self.listed_since_asked;
-                Some((machines::paired(&name, &[address]), false))
+                Some((machines::paired(&name), false))
             }
             _ => Some(failed(doing, NOT_ASKED)),
         };

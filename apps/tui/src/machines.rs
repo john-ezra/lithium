@@ -71,9 +71,8 @@ pub fn read_pairing_link(typed: &str) -> Result<(Vec<SocketAddr>, PairingCode), 
     Ok((addresses.map_err(|_| ADDRESS_FAULT.to_owned())?, PairingCode::read(code)?))
 }
 
-pub fn paired(name: &str, addresses: &[SocketAddr]) -> String {
-    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
-    format!("Paired: {} is in this machine's group, dialed at {}.", printable_line(name), addresses.join(", "))
+pub fn paired(name: &str) -> String {
+    format!("Paired: {} is in this machine's group.", printable_line(name))
 }
 
 pub fn forgot(name: &str) -> String {
@@ -154,7 +153,7 @@ impl PairCommand {
 
     fn done(&self) -> Option<String> {
         match self {
-            Self::Pair { name, addresses, .. } => Some(paired(name, addresses)),
+            Self::Pair { name, .. } => Some(paired(name)),
             Self::Forget(name) => Some(forgot(name)),
             Self::Revoke(code) => Some(revoked(*code)),
             _ => None,
@@ -423,7 +422,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::Switch { name, on }, MachinesResponse::Switched { told, not_told }) => {
             Ok(switched(&name, on, told, not_told))
         }
-        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, &[address])),
+        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, .. }) => Ok(paired(&name)),
         (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
             Ok(reachability(kind, by, &listening))
         }
