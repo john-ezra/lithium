@@ -14,8 +14,8 @@ pub use focus::{Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, 
 pub use key::{Key, KeyCode, Modifiers, Press};
 pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_shown, route, works};
 pub use table::{
-    COMMANDS, Command, CommandEntry, CommandPlace, DialogKind, Owner, PageOrder, PaneDirection, Placed, Reach, Scroll,
-    entry_of,
+    COMMANDS, Command, CommandEntry, CommandPlace, DialogKind, Host, Owner, PageOrder, PaneDirection, Placed, Reach,
+    Scroll, entry_of,
 };
 pub use when::KeyContext;
 
@@ -35,6 +35,7 @@ struct Binding {
 /// The keys that run each command: the table's own, with the rules of the user's keybindings file over them.
 #[derive(Clone, Debug)]
 pub struct Keys {
+    host: Host,
     bindings: Vec<Binding>,
     /// With the file's modification time when it was last read.
     file: Option<(PathBuf, Option<SystemTime>)>,
@@ -54,21 +55,28 @@ struct Rule {
 }
 
 impl Keys {
+    /// A terminal's.
     pub fn defaults() -> Self {
-        Self { bindings: defaults(), file: None }
+        Self::of(Host::Terminal, None)
     }
 
-    /// With the rules of `keybindings.json` in the state directory, which [`Keys::read_again`] reads again once it
-    /// changes.
+    /// A terminal's, with the rules of `keybindings.json` in the state directory.
     pub fn in_state(state: &Path) -> Self {
-        let mut keys = Self { bindings: defaults(), file: Some((state.join("keybindings.json"), None)) };
+        Self::of(Host::Terminal, Some(state))
+    }
+
+    /// An app of the kind's, with the rules of `keybindings.json` in the state directory where there is one, which
+    /// [`Keys::read_again`] reads again once it changes. A rule rebinds a command in every kind of app.
+    pub fn of(host: Host, state: Option<&Path>) -> Self {
+        let file = state.map(|state| (state.join("keybindings.json"), None));
+        let mut keys = Self { host, bindings: defaults(host), file };
         keys.read_again();
         keys
     }
 
-    /// As a keybindings file holding `text` would set them, read from no file.
+    /// A terminal's, as a keybindings file holding `text` would set them, read from no file.
     pub fn with_rules(text: &str) -> Self {
-        Self { bindings: merged(rules(text)), file: None }
+        Self { host: Host::Terminal, bindings: merged(Host::Terminal, rules(text)), file: None }
     }
 
     /// Whether the file had changed and was read.
@@ -80,7 +88,7 @@ impl Keys {
         }
         *read = changed;
         let text = std::fs::read_to_string(&*file).unwrap_or_default();
-        self.bindings = merged(rules(&text));
+        self.bindings = merged(self.host, rules(&text));
         true
     }
 
@@ -202,9 +210,9 @@ pub enum KeyResolution {
     Unbound,
 }
 
-fn defaults() -> Vec<Binding> {
+fn defaults(host: Host) -> Vec<Binding> {
     let bindings = COMMANDS.iter().flat_map(|entry| {
-        entry.keys.iter().map(|key| Binding {
+        entry.keys_in(host).iter().map(|key| Binding {
             key: Key::parse(key).expect("the table's keys are keys"),
             command: entry.command,
             when: None,
@@ -213,9 +221,9 @@ fn defaults() -> Vec<Binding> {
     bindings.collect()
 }
 
-fn merged(rules: Vec<Binding>) -> Vec<Binding> {
+fn merged(host: Host, rules: Vec<Binding>) -> Vec<Binding> {
     let ruled = |command: Command| rules.iter().any(|rule| rule.command == command);
-    let mut bindings: Vec<Binding> = defaults().into_iter().filter(|binding| !ruled(binding.command)).collect();
+    let mut bindings: Vec<Binding> = defaults(host).into_iter().filter(|binding| !ruled(binding.command)).collect();
     bindings.extend(rules);
     let extra = bindings.len().saturating_sub(MOST_RULES);
     bindings.drain(..extra);
