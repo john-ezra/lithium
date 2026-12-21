@@ -238,9 +238,9 @@ impl Section {
         for (at, entry) in self.entries[..shown].iter().enumerate() {
             lines.extend(entry.iter().cloned().map(|line| (line, self.presses.get(at).cloned().flatten())));
         }
-        let rest = self.entries.len() - shown;
-        if rest > 0 && fits(&shown) {
-            let more = format!("{:indent$}{rest} more", "", indent = self.indent);
+        let rest = details::more(self.entries.len() - shown);
+        if let Some(rest) = rest.filter(|_| fits(&shown)) {
+            let more = format!("{:indent$}{rest}", "", indent = self.indent);
             lines.push((pen.muted(&more), self.more_press.clone()));
         }
         Some(lines)

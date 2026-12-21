@@ -4,7 +4,9 @@
 //! these from here.
 
 use crate::data::{ItemKind, Thread, ThreadId, ThreadState};
+use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ThreadAt};
+use crate::message_box::Stands;
 use crate::page_bar;
 use crate::standing::ThreadStanding;
 use crate::thread_list::ThreadList;
@@ -104,4 +106,77 @@ pub fn unused(thread: &Thread, unsettled: bool, typed: &str, draft: &Draft) -> b
 pub fn added(at: ThreadAt, thread: &Thread, shown: Option<ThreadAt>) -> Option<String> {
     let parent = thread.side_chat_of().map(|parent| ThreadAt::new(at.machine, parent));
     (parent.is_some() && said(thread) && parent == shown).then(|| thread.title().into_owned())
+}
+
+/// What a plain key that nothing on a conversation's pane took does there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressed {
+    /// Its thread opens as the page's, where it takes messages.
+    Open,
+    Close,
+}
+
+/// Of a key named as the table names keys: Escape closes the pane, and in a subagent's, which takes no message, Enter
+/// opens its thread as the page's once the library holds it.
+pub fn pressed(key: &str, side_chat: bool, held: bool) -> Option<Pressed> {
+    match key {
+        "enter" if !side_chat && held => Some(Pressed::Open),
+        "escape" => Some(Pressed::Close),
+        _ => None,
+    }
+}
+
+/// Whether the bar of a pane beside the page's warns that its thread asks the user: while it does, and its daemon is
+/// reached.
+pub fn asking(thread: &Thread, down: bool) -> bool {
+    !down && thread.state() == ThreadState::Asking
+}
+
+/// What a conversation's pane is doing, as its keys line names its keys.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Doing {
+    /// A side chat's box, as it stands; `None` in a subagent's pane, which takes no message.
+    pub writing: Option<Stands>,
+    /// Whether the library holds its thread, which Enter opens as the page's in a subagent's pane.
+    pub held: bool,
+    /// Whether a review holds the keys, naming its own.
+    pub reviewing: bool,
+    /// Whether Backspace takes off what goes with the message.
+    pub unattaches: bool,
+    /// What Stop does, where it can.
+    pub stops: Option<&'static str>,
+    /// Whether the side chat can go on the thread's message.
+    pub adds: bool,
+    /// Whether the conversation is away from its end, and whether it scrolls.
+    pub away: bool,
+    pub scrolls: bool,
+    /// Whether it has steps to choose among.
+    pub steps: bool,
+}
+
+/// The pane's keys, in the order its keys line names them, where nothing is open on it that names its own. `named`
+/// names a command's key as doing what it says, where the key works.
+pub fn hints(doing: Doing, named: impl Fn(Command, &'static str) -> Option<Hint>) -> Vec<Hint> {
+    let key = |command| named(command, entry_of(command).hint);
+    let writing = doing.writing.filter(|_| !doing.reviewing);
+    let side_chat = doing.writing.is_some();
+    let editing = doing.writing.is_some_and(|stands| stands.editing);
+    let enter = writing.and_then(|stands| if stands.saves() { Some("save") } else { stands.enter() });
+    let hints = [
+        (!side_chat && doing.held).then(|| Hint::own("enter", "open thread")),
+        enter.map(|enter| Hint::own("enter", enter)),
+        writing.filter(Stands::steers).and_then(|_| key(Command::Queue)),
+        writing.filter(|stands| stands.reachable && editing).map(|_| Hint::own("ctrl+x", "remove")),
+        (!doing.reviewing && !editing && doing.unattaches).then(|| Hint::own("backspace", "unattach")),
+        (!doing.reviewing).then(|| Hint::own("esc", if editing { "cancel" } else { "close" })),
+        doing.stops.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
+        (side_chat && doing.adds).then(|| key(Command::AddToChat)).flatten(),
+        side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
+        doing.away.then(|| Hint::own("ctrl+end", "latest")),
+        doing.scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
+        doing.steps.then(|| key(Command::Steps)).flatten(),
+        key(Command::Threads),
+        key(Command::NextPane),
+    ];
+    hints.into_iter().flatten().collect()
 }

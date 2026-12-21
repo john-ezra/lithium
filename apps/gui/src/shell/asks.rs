@@ -1,13 +1,14 @@
 //! What the shell does for each [`Ask`], and how what the page shows follows the library: a thread opened shows once
-//! the library holds it, and a new thread started shows once made. These are the plain forms of the terminal
-//! interface's own: the rules its screen adds, such as a side chat opening beside its parent, are to move into the
-//! client library and come here from there, as a project resuming its last thread has, in [`super::navigation`].
+//! the library holds it, a side chat opened shows beside its thread, and a new thread started shows once made. These
+//! are the plain forms of the terminal interface's own: the rules its screen adds are to move into the client library
+//! and come here from there, as a project resuming its last thread has, in [`super::navigation`], and which thread a
+//! side chat lives in has, in [`kept::side_chat_parent`].
 
 use super::Shell;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Asked, Heard, Place};
 use crate::keys::Owner;
-use crate::shown::Showing;
+use crate::shown::{PaneOf, Showing};
 use gpui::{App, Context, EntityId, Window};
 use lithium_client::client::{Notice, Ticket};
 use lithium_client::daemons::Page;
@@ -15,6 +16,7 @@ use lithium_client::data::ItemId;
 use lithium_client::launch::Request;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::panes::kept;
 use lithium_client::unsent::DraftOf;
 
 /// A thread the page is to show once the library holds it, as it opens it.
@@ -136,9 +138,15 @@ impl Shell {
         }
         self.arranged(window, cx);
         cx.global_mut::<Showing>().found();
+        if let Some(chat) = self.side_chat_wanted.take()
+            && side_chat_parent(chat, cx).map(Page::Thread) == Some(page)
+        {
+            self.open_pane(PaneOf::Child(chat), window, cx);
+        }
     }
 
-    /// The page shows the thread at once where the library holds it, and else once it does.
+    /// The page shows the thread at once where the library holds it, and else once it does. A side chat lives inside
+    /// its thread, as T3 Code opens one: its thread shows, with it beside.
     pub(super) fn open(
         &mut self,
         at: ThreadAt,
@@ -146,6 +154,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(parent) = side_chat_parent(at, cx) {
+            if Showing::global(cx).page() == Page::Thread(parent) {
+                return self.open_pane(PaneOf::Child(at), window, cx);
+            }
+            self.side_chat_wanted = Some(at);
+            return self.open(parent, None, window, cx);
+        }
         let daemons = Daemons::global(cx);
         if daemons.snapshot().thread(at).is_some() {
             self.let_wanted_go(cx);
@@ -248,6 +263,13 @@ impl Shell {
             _ => {}
         }
     }
+}
+
+/// The thread `at` is a side chat beside, as its summary or its copy says.
+fn side_chat_parent(at: ThreadAt, cx: &App) -> Option<ThreadAt> {
+    let snapshot = Daemons::global(cx).snapshot();
+    let held = snapshot.thread(at).map(|of| of.thread());
+    kept::side_chat_parent(at, &snapshot.list(), held.as_deref())
 }
 
 fn project_folder(project: ProjectAt, cx: &App) -> Option<String> {

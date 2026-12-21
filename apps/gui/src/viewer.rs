@@ -274,7 +274,7 @@ impl View for Viewer {
     }
 
     fn key_state(&self, _cx: &App) -> KeyState {
-        let pane = PaneKeys { kind: Reach::FILE, ending: None, holds_keys: self.find.is_some(), running: false };
+        let pane = PaneKeys { kind: Reach::FILE, over: None, holds_keys: self.find.is_some(), running: false };
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 

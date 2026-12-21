@@ -76,8 +76,7 @@ impl Agents {
         self.list.follow(agents);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        let heading = self.list.agents().heading();
-        self.title.set_text(cut_end(app, &format!("{heading} · {}", one_line(app, title)), inside));
+        self.title.set_text(cut_end(app, &self.list.title(&one_line(app, title)), inside));
         self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
         let note = self.list.note();
         self.note.visible(note.is_some());
@@ -108,7 +107,7 @@ impl Agents {
                 }
                 AgentRow::Previous => self.previous_row(app, &view, room),
                 AgentRow::More(group) => {
-                    let more = cut_end(app, &format!("+ Show {} more", self.list.more(group)), room);
+                    let more = cut_end(app, &self.list.more_said(group), room);
                     view.add(&Text::new(app, more).fg(theme.muted).wrap(WrapMode::None));
                 }
             }
@@ -146,22 +145,14 @@ impl Agents {
 
     fn previous_row(&self, app: &App, view: &View, room: usize) {
         let theme = app.theme();
-        let agents = self.list.agents();
-        let failed = match agents.failed() {
-            0 => String::new(),
-            failed => format!("{failed} failed"),
-        };
         let open = self.list.previous_open();
-        let count = if open { String::new() } else { agents.previous.len().to_string() };
-        let right = [failed.as_str(), count.as_str()].iter().map(|part| columns(app, part)).sum::<usize>();
+        let said = self.list.agents().previous_said(open);
+        let right = said.iter().map(|(part, _)| columns(app, part)).sum::<usize>();
         let mark = if open { "▾" } else { "▸" };
         let line = cut_end(app, &format!("{mark} {PREVIOUS}"), room.saturating_sub(right + 4));
         view.add(&Text::new(app, line).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
-        if !failed.is_empty() {
-            view.add(&Text::new(app, format!("  {failed}")).fg(theme.error).wrap(WrapMode::None));
-        }
-        if !count.is_empty() {
-            view.add(&Text::new(app, format!("  {count}")).fg(theme.muted).wrap(WrapMode::None));
+        for (part, tone) in said {
+            view.add(&Text::new(app, format!("  {part}")).fg(crate::theme::toned(&theme, tone)).wrap(WrapMode::None));
         }
     }
 }

@@ -28,7 +28,7 @@ mod writer;
 
 pub use chooser::chooses;
 pub use message_box::MessageBox;
-pub use request::Request;
+pub use request::{Request, answering};
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};

@@ -82,12 +82,12 @@ impl Showing {
         self.find.as_ref()
     }
 
-    /// What the client library is to follow: the page's thread, the threads of the panes beside it, and those whose
-    /// questions are being answered, which no pane shows yet.
-    pub(crate) fn shown(&self) -> Shown {
+    /// What the client library is to follow: the page's thread, the threads of the panes beside it, and `answering`,
+    /// those with an answer begun that no view may show.
+    pub(crate) fn shown(&self, answering: Vec<ThreadAt>) -> Shown {
         let children = |pane| if let PaneOf::Child(at) = pane { Some(at) } else { None };
         let panes = self.panes.companions().into_iter().filter_map(children);
-        Shown { page: self.page, panes: panes.collect(), answering: Vec::new() }
+        Shown { page: self.page, panes: panes.collect(), answering }
     }
 
     /// The page shows something else, with its thread's panes as `panes` arranges them, and what was said on it goes,

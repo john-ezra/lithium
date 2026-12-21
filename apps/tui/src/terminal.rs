@@ -10,9 +10,10 @@ use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::key_named;
 use crate::keys_line::{self, Line, NamedKeys};
+use lithium_client::beside;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
-use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadState};
+use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId};
 use lithium_client::keys::{Command, Hint, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -288,7 +289,7 @@ impl TerminalPage {
         let theme = app.theme();
         // `None` while its pane waits for room or for the daemon to open it.
         let session = self.shown.as_ref().map(|shown| &shown.session);
-        let asking = thread.state() == ThreadState::Asking && down.is_none();
+        let asking = beside::asking(thread, down.is_some());
         let word = terminal_pane::bar_word(session, down, asking, thread.terminal_hint(self.number));
         let name = self.name();
         let named = |plain| {
