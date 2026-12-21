@@ -323,7 +323,7 @@ pub enum Opening {
     Settings(Section),
     /// Issues, at the personal API key that connects Linear, as Settings > Source control & issues opens it.
     LinearKey,
-    /// Choosing the machine's providers: on a first launch, then what to do first.
+    /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
     Pairing,

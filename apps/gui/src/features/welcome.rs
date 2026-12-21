@@ -1,7 +1,4 @@
-//! Choosing providers: on an app's first launch on this machine, the providers its daemon detects, each off until
-//! chosen, with joining a group offered in their place and then what to do first; and on any machine whose new thread
-//! has no provider to start with, its providers alone. What it lists, says and does with a key is the client library's,
-//! in [`lithium_client::welcome`]; this decides on the first launch, draws the rows, and sends what is chosen.
+//! First launch and the agent picker. The client library decides what to offer and how each choice works.
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
@@ -88,15 +85,13 @@ impl View for Welcome {
             "up" => Key::Up,
             "down" => Key::Down,
             "enter" => Key::Enter,
-            "space" => Key::Space,
-            "j" => Key::Join,
             _ => return self.state.waiting(),
         };
         self.step(key, cx)
     }
 
-    fn hints(&self, _cx: &App) -> Vec<Hint> {
-        self.state.hints()
+    fn hints(&self, cx: &App) -> Vec<Hint> {
+        self.state.hints(&self.accounts(Daemons::global(cx).snapshot()))
     }
 
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
@@ -156,14 +151,14 @@ impl Render for Welcome {
         let cursor = self.state.cursor();
         let lines = self.state.rows(&accounts).into_iter().enumerate().map(|(at, row)| Line::Choice {
             name: row.name,
-            description: row.detail,
-            chosen: row.checked == Some(true),
+            description: String::new(),
+            chosen: false,
             on_cursor: at == cursor,
-            beside: None,
+            beside: (!row.detail.is_empty()).then_some(row.detail),
         });
         let clicked = |welcome: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| {
-            let key = welcome.state.point(at);
-            welcome.step(key, cx);
+            welcome.state.point(at);
+            welcome.step(Key::Enter, cx);
         };
         let rows = choices::rows(lines.collect(), &self.scroll, true, clicked, cx);
         let (said, tone) = self.state.said(&accounts, Daemons::global(cx).reaches(on), &host);

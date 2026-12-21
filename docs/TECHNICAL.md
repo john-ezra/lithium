@@ -37,13 +37,17 @@ The daemon looks for these programs on its `PATH`. You can add a program to a di
 
 ### Choosing providers
 
-On a new machine, all providers start off, and the first app opened there, the terminal interface or the desktop app, offers to choose them. A controller skips provider setup and offers [Join a group](#pairing-machines) on its empty home screen. On other machines, press `J` in the first provider picker to join without enabling a local provider. To run agents here, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then connect another machine or, on a machine that can start conversations, open a project or start without one. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
+All providers start off on a new machine. The first time you open either app, choose **Start working on this machine** or [**Connect to another machine**](#pairing-machines). You can connect without installing an agent. A controller goes straight to its home screen, where Enter starts pairing.
+
+To work here, click an installed agent or highlight it and press Enter. This enables just that provider on this machine and opens an empty conversation. Start typing or press `Ctrl+Alt+K` to open a project folder. A worker can only take tasks from another machine, so after you enable an agent it offers to connect.
+
+Choose **Skip for now** in the agent picker or press Esc on the welcome screen to leave setup. Lithium keeps your local preferences in `interface.json` so setup stays dismissed even if you disable every provider.
 
 In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 
 ![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.svg)
 
-**Detected** means the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
+**Installed** in the picker and **Detected** in Settings mean the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
 
 After changing accounts or subscriptions in a provider’s CLI, open **Settings > Providers** and choose **Refresh providers** under the machine that runs it. Lithium checks the programs on that machine’s current daemon `PATH` and asks enabled, detected providers for models and usage limits. Connected interfaces receive the results as they arrive. A missing reading is marked unavailable. Refresh leaves provider switches and running conversations alone.
 

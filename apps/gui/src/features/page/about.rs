@@ -51,7 +51,7 @@ pub fn about(updates_found: usize, cx: &App) -> Vec<(String, Tone)> {
             Some((CATCHING_UP.to_owned(), Tone::Error))
         }
         None if daemons.client().is_some() && chooser::needs_provider(&ChooserPage::of(None, cx)) => {
-            Some((down::choose_provider(key(Command::Model).as_deref()), Tone::Error))
+            Some((down::choose_provider(key(Command::Model).as_deref()), Tone::Muted))
         }
         None => None,
     };
