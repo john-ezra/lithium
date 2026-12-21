@@ -1,7 +1,10 @@
 //! How a thread stands, apart from what any app draws for it: which of a few standings it is in, by its state, its
-//! terminal and the commands its agent left running, and the mark each standing shows, which turns for work under way.
+//! terminal and the commands its agent left running, as its page tells it or as a list of threads does, and the mark,
+//! the word and the color each standing shows, the mark turning for work under way.
 
-use crate::data::{Thread, ThreadState};
+use crate::data::{Thread, ThreadState, ThreadSummary};
+use crate::family::{Activity, ActivityKind};
+use crate::palette::{Palette, Rgb};
 use std::time::Duration;
 
 /// How a thread stands, by its own state, its terminal and the commands left running.
@@ -37,6 +40,38 @@ impl ThreadStanding {
         }
     }
 
+    /// The word a list of threads or a page says it in.
+    pub fn word(self) -> &'static str {
+        match self {
+            ThreadStanding::Deleting => "deleting",
+            ThreadStanding::Unconfirmed => "unknown",
+            ThreadStanding::TerminalBlocked => "terminal",
+            ThreadStanding::TerminalOpen => "open",
+            ThreadStanding::Done => "done",
+            ThreadStanding::Running => "running",
+            ThreadStanding::In(ThreadState::Idle) => "idle",
+            ThreadStanding::In(ThreadState::Working) => "working",
+            ThreadStanding::In(ThreadState::Asking) => "asking",
+            ThreadStanding::In(ThreadState::Failed) => "failed",
+            ThreadStanding::In(ThreadState::Waiting) => "waiting",
+        }
+    }
+
+    /// The color its word and mark are drawn in.
+    pub fn tone(self) -> Tone {
+        match self {
+            ThreadStanding::Unconfirmed | ThreadStanding::TerminalBlocked => Tone::Warning,
+            ThreadStanding::In(ThreadState::Asking) => Tone::Warning,
+            ThreadStanding::Done => Tone::Success,
+            ThreadStanding::In(ThreadState::Failed) => Tone::Error,
+            ThreadStanding::In(ThreadState::Working) => Tone::Foreground,
+            ThreadStanding::Deleting
+            | ThreadStanding::TerminalOpen
+            | ThreadStanding::Running
+            | ThreadStanding::In(ThreadState::Idle | ThreadState::Waiting) => Tone::Muted,
+        }
+    }
+
     /// Whether its mark changes with the spinner's steps.
     pub fn turns(self) -> bool {
         matches!(self, ThreadStanding::Running | ThreadStanding::In(ThreadState::Working | ThreadState::Waiting))
@@ -56,7 +91,78 @@ impl ThreadStanding {
             _ => Self::In(state),
         }
     }
+
+    /// How a thread stands in a list of threads, by its summary and what its family is doing. `current` is whether the
+    /// list's activity for the thread's machine is up to date, without which a thread's standing is not known, and
+    /// `deleting` whether the user has asked for the thread to be deleted.
+    pub fn listed(thread: &ThreadSummary, activity: &Activity, current: bool, deleting: bool) -> Self {
+        match activity.kind() {
+            _ if deleting => Self::Deleting,
+            Some(ActivityKind::Asking) => Self::In(ThreadState::Asking),
+            Some(ActivityKind::TerminalBlocked) => Self::TerminalBlocked,
+            _ if !current && thread.unseen => Self::Done,
+            _ if !current => Self::Unconfirmed,
+            _ if thread.state == ThreadState::Failed && thread.unseen => Self::In(ThreadState::Failed),
+            _ if thread.state == ThreadState::Working => Self::In(ThreadState::Working),
+            Some(ActivityKind::Unconfirmed) => Self::Unconfirmed,
+            Some(ActivityKind::Waiting) => Self::In(ThreadState::Waiting),
+            Some(ActivityKind::Working) => Self::In(ThreadState::Working),
+            Some(ActivityKind::Running | ActivityKind::TerminalWorking) => Self::Running,
+            Some(ActivityKind::TerminalOpen) => Self::TerminalOpen,
+            None if thread.unseen => Self::Done,
+            None => Self::In(ThreadState::Idle),
+        }
+    }
 }
+
+/// Which of the palette's colors a standing is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Foreground,
+    Muted,
+    Success,
+    Warning,
+    Error,
+}
+
+impl Tone {
+    pub fn of(self, palette: &Palette) -> Rgb {
+        match self {
+            Tone::Foreground => palette.foreground,
+            Tone::Muted => palette.muted,
+            Tone::Success => palette.success,
+            Tone::Warning => palette.warning,
+            Tone::Error => palette.error,
+        }
+    }
+}
+
+/// What a thread has running beside its own turn: its subagents and the commands left running, as `2 subagents, 1
+/// command running`, or, `narrow`, as `↳2 $1`. Empty where nothing runs.
+pub fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
+    let counted = |count: u32, mark: &str, one: &str, many: &str| match (count, narrow) {
+        (0, _) => None,
+        (count, true) => Some(format!("{mark}{count}")),
+        (1, false) => Some(format!("1 {one}")),
+        (count, false) => Some(format!("{count} {many}")),
+    };
+    let parts: Vec<String> = [
+        counted(tasks, RUNNING_MARK, "subagent", "subagents"),
+        counted(commands, COMMANDS_MARK, "command", "commands"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match (parts.is_empty(), narrow) {
+        (true, _) => String::new(),
+        (false, true) => parts.join(" "),
+        (false, false) => format!("{} running", parts.join(", ")),
+    }
+}
+
+const RUNNING_MARK: &str = "↳";
+
+const COMMANDS_MARK: &str = "$";
 
 /// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

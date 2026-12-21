@@ -266,7 +266,7 @@ fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -
                 parts.push(one_line(app, &reason));
             }
         }
-        own => parts.push(own.word(&app.theme()).0.to_owned()),
+        own => parts.push(own.drawn(&app.theme()).0.to_owned()),
     }
     parts.extend(watch_holds_for(thread));
     if let Some((machine, label)) = &facts.child {
@@ -719,7 +719,7 @@ impl Page {
         let status_color = match (&*self.shown, facts.down.is_some() || catching_up) {
             (_, true) => theme.warning,
             (PageContents::Thread(conversation), false) if !rewinding => {
-                ThreadStanding::of(&conversation.borrow().thread()).word(&theme).1
+                ThreadStanding::of(&conversation.borrow().thread()).drawn(&theme).1
             }
             _ => theme.muted,
         };

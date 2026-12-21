@@ -84,7 +84,7 @@ impl OnMachine<'_> {
 
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
         let activity = self.list.family().activity(&self.copy, self.at(thread.id));
-        self.list.row_stands(&self.copy, activity, self.machine, thread).word(theme)
+        self.list.row_stands(&self.copy, activity, self.machine, thread).drawn(theme)
     }
 }
 

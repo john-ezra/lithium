@@ -512,7 +512,7 @@ impl Pen<'_> {
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |(agent, related): (&Agent, bool)| {
             let stands = stands(agent);
-            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.word(theme).1);
+            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.drawn(theme).1);
             let end = match agent.ran_for() {
                 Some(ran) => ran.fg(theme.muted),
                 None if agent.state == "failed" => agent.state.fg(theme.error),

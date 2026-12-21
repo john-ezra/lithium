@@ -322,7 +322,7 @@ impl CompanionPane for ChildPane {
             (None, Some(thread)) if thread.state() == ThreadState::Waiting => {
                 thread.wait_reason().map(|reason| one_line(app, &reason)).unwrap_or_else(|| "waiting".to_owned())
             }
-            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0.to_owned(),
+            (None, Some(thread)) => ThreadStanding::of(thread).drawn(&theme).0.to_owned(),
             (None, None) => String::new(),
         };
         let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());

@@ -3,10 +3,10 @@ use super::{GUTTER, List, Presentation, TITLE_LEAST};
 use crate::feature::Model;
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::limits::duration;
-use lithium_client::data::{Head, PullRequestBadge, PullRequestStanding, ThreadState, ThreadSummary};
-use lithium_client::family::{Activity, ActivityKind};
+use lithium_client::data::{Head, PullRequestBadge, PullRequestStanding, ThreadSummary};
+use lithium_client::family::Activity;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::standing::ThreadStanding;
+use lithium_client::standing::{ThreadStanding, Tone, running_badge};
 use lithium_client::thread_list::{ThreadList, branch_named};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -14,20 +14,19 @@ use opentui::style::Span;
 
 /// How a thread's standing reads in a word, and the color that word is drawn in.
 pub trait StandingWord {
-    fn word(self, theme: &Theme) -> (&'static str, Color);
+    fn drawn(self, theme: &Theme) -> (&'static str, Color);
 }
 
 impl StandingWord for ThreadStanding {
-    fn word(self, theme: &Theme) -> (&'static str, Color) {
-        match self {
-            ThreadStanding::Deleting => ("deleting", theme.muted),
-            ThreadStanding::Unconfirmed => ("unknown", theme.warning),
-            ThreadStanding::TerminalBlocked => ("terminal", theme.warning),
-            ThreadStanding::TerminalOpen => ("open", theme.muted),
-            ThreadStanding::Done => ("done", theme.success),
-            ThreadStanding::Running => ("running", theme.muted),
-            ThreadStanding::In(state) => state_word(state, theme),
-        }
+    fn drawn(self, theme: &Theme) -> (&'static str, Color) {
+        let color = match self.tone() {
+            Tone::Foreground => theme.foreground,
+            Tone::Muted => theme.muted,
+            Tone::Success => theme.success,
+            Tone::Warning => theme.warning,
+            Tone::Error => theme.error,
+        };
+        (self.word(), color)
     }
 }
 
@@ -37,47 +36,12 @@ const STATE_COLUMNS: usize = 9;
 /// A mark and a gap.
 const MARK_COLUMNS: usize = 2;
 
-const RUNNING_MARK: &str = "↳";
-
-const COMMANDS_MARK: &str = "$";
-
-pub(crate) fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
-    let counted = |count: u32, mark: &str, one: &str, many: &str| match (count, narrow) {
-        (0, _) => None,
-        (count, true) => Some(format!("{mark}{count}")),
-        (1, false) => Some(format!("1 {one}")),
-        (count, false) => Some(format!("{count} {many}")),
-    };
-    let parts: Vec<String> = [
-        counted(tasks, RUNNING_MARK, "subagent", "subagents"),
-        counted(commands, COMMANDS_MARK, "command", "commands"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    match (parts.is_empty(), narrow) {
-        (true, _) => String::new(),
-        (false, true) => parts.join(" "),
-        (false, false) => format!("{} running", parts.join(", ")),
-    }
-}
-
 const WORD_LEAST: usize = 48;
 
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 
 const NO_THREADS: &[&str] = &["No threads yet"];
 const NO_PROJECTS: &[&str] = &["No projects yet"];
-
-fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
-    match state {
-        ThreadState::Idle => ("idle", theme.muted),
-        ThreadState::Working => ("working", theme.foreground),
-        ThreadState::Asking => ("asking", theme.warning),
-        ThreadState::Failed => ("failed", theme.error),
-        ThreadState::Waiting => ("waiting", theme.muted),
-    }
-}
 
 pub fn standing_word(standing: PullRequestStanding, theme: &Theme) -> (&'static str, Color) {
     match standing {
@@ -111,23 +75,8 @@ impl List {
         machine: Machine,
         thread: &ThreadSummary,
     ) -> ThreadStanding {
-        let at = ThreadAt::new(machine, thread.id);
-        match activity.kind() {
-            _ if self.removal.is_deleting(at) => ThreadStanding::Deleting,
-            Some(ActivityKind::Asking) => ThreadStanding::In(ThreadState::Asking),
-            Some(ActivityKind::TerminalBlocked) => ThreadStanding::TerminalBlocked,
-            _ if !list.activity_current(machine) && thread.unseen => ThreadStanding::Done,
-            _ if !list.activity_current(machine) => ThreadStanding::Unconfirmed,
-            _ if thread.state == ThreadState::Failed && thread.unseen => ThreadStanding::In(ThreadState::Failed),
-            _ if thread.state == ThreadState::Working => ThreadStanding::In(ThreadState::Working),
-            Some(ActivityKind::Unconfirmed) => ThreadStanding::Unconfirmed,
-            Some(ActivityKind::Waiting) => ThreadStanding::In(ThreadState::Waiting),
-            Some(ActivityKind::Working) => ThreadStanding::In(ThreadState::Working),
-            Some(ActivityKind::Running | ActivityKind::TerminalWorking) => ThreadStanding::Running,
-            Some(ActivityKind::TerminalOpen) => ThreadStanding::TerminalOpen,
-            None if thread.unseen => ThreadStanding::Done,
-            None => ThreadStanding::In(ThreadState::Idle),
-        }
+        let deleting = self.removal.is_deleting(ThreadAt::new(machine, thread.id));
+        ThreadStanding::listed(thread, &activity, list.activity_current(machine), deleting)
     }
 
     fn across(&self) -> usize {
@@ -266,7 +215,7 @@ impl List {
                     } else {
                         self.row_stands(&list, activity, *machine, thread)
                     };
-                    let (word, color) = stands.word(&theme);
+                    let (word, color) = stands.drawn(&theme);
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(self.turn), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
