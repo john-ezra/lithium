@@ -10,7 +10,7 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
     Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use lithium_client::keys::{PaneKeys, Reach};
+use lithium_client::keys::{Command, PaneKeys, Reach};
 use lithium_client::panes::Companion;
 use lithium_client::panes::offers::{self, Aside, LauncherChoice, Offer, Offering};
 
@@ -82,8 +82,9 @@ impl View for Launcher {
         Some(self.focus.clone())
     }
 
-    fn bar(&self, _cx: &App) -> Option<String> {
-        Some("New pane".to_owned())
+    fn bar(&self, cx: &App) -> Option<String> {
+        let search = keys::bindings(cx).key_of(Command::ChoosePane, |_| true);
+        Some(offers::launcher_bar(search.as_deref()))
     }
 
     /// What it offers comes of the thread's terminals, pull requests and tasks, the list's side chats and the panes
