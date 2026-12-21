@@ -4,12 +4,15 @@
 //! same name: the daemon lists no key to its clients, and its name for a member never changes, while where the group
 //! dials it can.
 
+use crate::link::Link;
 use crate::models::Catalog;
 use crate::revision::Revision;
 use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{MemberId, ProjectId, Task, ThreadId};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -161,6 +164,15 @@ impl Machines {
         Self::new(Vec::new())
     }
 
+    /// The machines this one links to, in the order an app lists them, and this machine's kind, as this machine's
+    /// daemon says on a connection of its own.
+    pub async fn of_group(path: &Path) -> io::Result<Self> {
+        let mut link = Link::connect_for_machines(path).await?;
+        let machines = Self::new(link.linked_machines().await?);
+        machines.here_is(link.own_kind().await?);
+        Ok(machines)
+    }
+
     /// A machine that went stays named until it is forgotten, so that whoever cleans up after it can still say which
     /// machine it was.
     pub(crate) fn pair_with(&self, mut linked: Vec<Linked>) -> MachinesChange {
@@ -206,6 +218,11 @@ impl Machines {
         self.0.borrow().named.iter().map(|held| held.machine).collect()
     }
 
+    /// Each machine with its name and kind, this machine first, as the registry stood when asked.
+    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineKind)> {
+        self.0.borrow().named.iter().map(|held| (held.machine, held.name.clone(), held.kind)).collect()
+    }
+
     pub fn has(&self, machine: Machine) -> bool {
         self.0.borrow().named.iter().any(|held| held.machine == machine)
     }
@@ -225,6 +242,11 @@ impl Machines {
             None if name.is_empty() => Some(Machine::HERE),
             None => self.named(name),
         }
+    }
+
+    /// The member of the group this machine links to by `name`, which a user named it by, or why there is none.
+    pub fn member(&self, name: &str) -> Result<Machine, String> {
+        self.named(name).ok_or_else(|| format!("{name} is not a member of this machine's group that it links to"))
     }
 
     pub fn named(&self, name: &str) -> Option<Machine> {

@@ -15,3 +15,15 @@ impl Revision {
         Self(self.0 + 1)
     }
 }
+
+impl Revision {
+    /// `by` past this one.
+    pub(crate) fn past(self, by: Self) -> Self {
+        Self(self.0 + by.0)
+    }
+
+    /// How far past `base` this one is, or `None` where it is before it.
+    pub(crate) fn beyond(self, base: Self) -> Option<Self> {
+        self.0.checked_sub(base.0).map(Self)
+    }
+}
