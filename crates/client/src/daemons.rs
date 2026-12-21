@@ -1991,24 +1991,21 @@ impl Daemons {
 
     /// Of every machine's folders asked about, as [`Self::head`] says.
     pub(crate) fn every_head(&self) -> HashMap<FolderAt, GitStanding> {
-        let heads = self.each.iter().flat_map(|(machine, daemon)| {
-            daemon
-                .heads
-                .iter()
-                .map(|(folder, head)| (FolderAt { machine: *machine, folder: folder.clone() }, head.clone()))
-        });
-        heads.collect()
+        self.every_folder(|daemon| &daemon.heads)
     }
 
     /// As [`Self::every_head`], of [`Self::branches`].
     pub(crate) fn every_branches(&self) -> HashMap<FolderAt, BranchList> {
-        let branches = self.each.iter().flat_map(|(machine, daemon)| {
-            let of = |(folder, listed): (&String, &BranchList)| {
-                (FolderAt { machine: *machine, folder: folder.clone() }, listed.clone())
-            };
-            daemon.branches.iter().map(of)
+        self.every_folder(|daemon| &daemon.branches)
+    }
+
+    /// What `of` holds of each machine's folders.
+    fn every_folder<T: Clone>(&self, of: impl Fn(&Daemon) -> &HashMap<String, T>) -> HashMap<FolderAt, T> {
+        let held = self.each.iter().flat_map(|(machine, daemon)| {
+            let at = |folder: &String| FolderAt { machine: *machine, folder: folder.clone() };
+            of(daemon).iter().map(move |(folder, held)| (at(folder), held.clone()))
         });
-        branches.collect()
+        held.collect()
     }
 
     /// Of every machine's heads and branches.
