@@ -63,6 +63,12 @@ impl Conversation {
                 }
             }
         }
+        // The messages waiting their turn are the row at the foot.
+        for waiting in self.waiting(thread, cx) {
+            let hangs = Hangs::Waiting(waiting.message.id);
+            let hung = gallery::of(hangs, thread, &self.folding).map_or(0, |hanging| hanging.pictures.len());
+            marks.extend((0..hung).map(|at| (Mark::Picture(hangs, at), thread.items.len())));
+        }
         marks
     }
 

@@ -24,12 +24,13 @@ use lithium_client::data::{Attachment, Item, ItemId, ItemKind, Thread};
 use lithium_client::message_box::attach;
 use lithium_client::pictures::{self as shared, Hung, Source, pictured};
 
-/// Where a set of pictures hangs: under the item, or of a run, under the step that leads it; or in a reply, counted
-/// among its sets as [`shared::said`] reads them.
+/// Where a set of pictures hangs: under the item, or of a run, under the step that leads it; in a reply, counted
+/// among its sets as [`shared::said`] reads them; or on a message that waits to be sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Hangs {
     Under(ItemId),
     Said(ItemId, usize),
+    Waiting(ItemId),
 }
 
 pub(super) struct Hanging {
@@ -54,6 +55,10 @@ pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding) -> Option<Han
             let pictures = said.pictures.iter().map(|named| (named.source(id), one_line(named.label())));
             return Some(Hanging { hangs, hung: Hung::Said, pictures: pictures.collect() });
         }
+        Hangs::Waiting(id) => {
+            let message = thread.waiting.iter().find(|message| message.id == id)?;
+            return hanging(hangs, Hung::Waiting, &message.attachments);
+        }
     };
     let row = thread.items.iter().rposition(|item| item.id == id)?;
     let item = &thread.items[row];
@@ -66,8 +71,13 @@ pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding) -> Option<Han
         (true, None) if folding.head(id).is_some() => return None,
         (true, None) => (Hung::Returned, vec![item]),
     };
+    hanging(hangs, hung, items.into_iter().flat_map(|item| &item.attachments))
+}
+
+/// The pictures of the attachments, each once.
+fn hanging<'a>(hangs: Hangs, hung: Hung, attachments: impl IntoIterator<Item = &'a Attachment>) -> Option<Hanging> {
     let mut pictures: Vec<(Source, String)> = Vec::new();
-    for attachment in items.into_iter().flat_map(|item| &item.attachments) {
+    for attachment in attachments {
         if let Some(source) = pictured(attachment)
             && !pictures.iter().any(|(held, _)| *held == source)
         {

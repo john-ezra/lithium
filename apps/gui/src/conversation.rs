@@ -21,7 +21,7 @@ pub(crate) use rows::held;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View, Word};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane, entry_of};
-use crate::look::{LANE, LINE, MARGIN, UNIT};
+use crate::look::{LANE, LINE, MARGIN, UNIT, one_line};
 use crate::pictures::Pictures;
 use crate::shown::Showing;
 use choosing::Mark;
@@ -35,11 +35,13 @@ use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, Part};
 use lithium_client::conversation::Visibility;
 use lithium_client::conversation::commands::{title, toggles_read};
+use lithium_client::conversation::waiting::{self, Waiting};
 use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::listing::settling;
 use lithium_client::machine::ThreadAt;
 use lithium_client::revision::Revision;
+use lithium_client::unsent::DraftOf;
 use rows::{Drawing, Rows};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -130,15 +132,17 @@ impl Conversation {
                 self.rows.open_thought(&thread, item.id, cx);
             }
             self.folding.lay_out(&thread);
-            self.list.reset(self.rows.len());
+            self.list.reset(self.rows.len() + 1);
             self.tick(cx);
             self.find_again(cx);
             cx.notify();
             return;
         };
+        // New rows go in before the foot, which stays last.
         let before = self.rows.len();
         self.rows.add_new(&thread, cx);
         self.list.splice(before..before, self.rows.len() - before);
+        self.remeasure_foot();
         let mut touched = BTreeSet::new();
         for hint in &hints {
             match hint {
@@ -169,6 +173,20 @@ impl Conversation {
             self.find_again(cx);
         }
         cx.notify();
+    }
+
+    /// The list's last entry, after a row for each item: the messages waiting their turn, which change with the thread
+    /// and with the message box's edit of one.
+    fn remeasure_foot(&self) {
+        let foot = self.rows.len();
+        self.list.remeasure_items(foot..foot + 1);
+    }
+
+    /// Those of the thread's waiting messages the foot shows, with the one the message box edits.
+    fn waiting<'a>(&self, thread: &'a Thread, cx: &App) -> Vec<Waiting<'a>> {
+        let editing =
+            Daemons::global(cx).snapshot().draft(DraftOf::Thread(self.at)).edit.as_ref().map(|edit| edit.message);
+        waiting::shown(thread, self.reachable(cx), editing, one_line)
     }
 
     fn remeasure(&self, rows: impl IntoIterator<Item = usize>) {
@@ -367,6 +385,10 @@ impl View for Conversation {
         match heard {
             Heard::Shown => self.follow_found(window, cx),
             Heard::Notice(Notice::Thread(at)) if *at == self.at => self.draw_since(cx),
+            Heard::Notice(Notice::Changed(Part::Drafts)) => {
+                self.remeasure_foot();
+                cx.notify();
+            }
             Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) | Heard::Word(Word::Preferences) => {
                 self.follow_tool_calls(cx)
             }
@@ -404,7 +426,10 @@ impl Render for Conversation {
                 copied: conversation.copied,
                 find: &conversation.find,
             };
-            let drawn = conversation.rows.draw(at, &drawing, cx);
+            let drawn = match at == conversation.rows.len() {
+                true => rows::foot(&conversation.waiting(&thread, cx), &drawing, cx),
+                false => conversation.rows.draw(at, &drawing, cx),
+            };
             if conversation.pictures.wants() {
                 cx.defer_in(window, |conversation, _, cx| conversation.pictures.ask(conversation.at, cx));
             }

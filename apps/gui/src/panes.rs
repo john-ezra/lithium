@@ -12,7 +12,7 @@
 //!
 //! 1. Write its view in a module of its own, as any view that can show more than once is written ([`crate::feature`]):
 //!    a GPUI entity that implements [`View`], made by a constructor of its own that takes what it shows, as
-//!    `Terminal::new(number, window, cx)` would take its number. A kind that shows something of the page's thread, as
+//!    `Terminal::new(number, window, cx)` takes its number. A kind that shows something of the page's thread, as
 //!    `Changes` does, reads the thread from [`Showing::global`]. Hear what moved in [`View::heard`].
 //! 2. Answer the shell's questions as a pane's view, which [`NotYet`] below does in the fewest lines:
 //!    - [`View::key_state`] sets `pane`, which says what the keys need of it: its `kind` (`Reach::CHANGES`,
@@ -31,6 +31,9 @@
 //!      commands that come to it, below.
 //!    - A terminal sets `context.terminal_focus` in [`View::context`] while `keyed` is true, so that a rule with
 //!      `"when": "terminalFocus"` in `keybindings.json` holds while it has the keys.
+//!    - [`View::bar`] says what the pane's bar says beyond its name, where the terminal interface's bar for that kind
+//!      says more: a title, a detail such as a folder or a path, and its parts on the right, words and keys, as a
+//!      terminal's says its folder, its program's status and its keys. It is the one way a pane says more there.
 //! 3. Add one arm to the `match` in [`view_of`], above the stand-in, that makes it:
 //!    `PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),`
 //!    or, for a kind that carries nothing, `PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),`
@@ -67,8 +70,9 @@
 //!   the thread shows again, and drops it when the pane closes or the page shows another thread. So a view keeps nothing
 //!   that must outlive its pane; the client library keeps what must.
 //! - It lays the pane out where the library's arrangement places it, with a hairline between panes, and draws a bar along
-//!   its top that names it and fills while the pane has the keys, as the terminal interface marks the pane with the keys.
-//!   The view draws everything under the bar, in whatever room it is given.
+//!   its top that names it and fills while the pane has the keys, as the terminal interface marks the pane with the keys,
+//!   and says there what the view gives in [`View::bar`]. The view draws everything under the bar, in whatever room it
+//!   is given.
 //! - It gives the pane the keys, as above, and takes them from a column for any change to the panes.
 //! - The view closes its pane with [`crate::feature::Ask::Close`], and opens another with
 //!   [`crate::feature::Ask::OpenPane`]. Opened while a launcher shows, the pane takes the launcher's place, the
@@ -78,11 +82,13 @@
 //!   [`crate::feature::Heard::Confirmed`], with the choice made, once the user goes on with what it asked with
 //!   [`crate::feature::Ask::Confirm`].
 
+use crate::changes::Changes;
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
 use crate::shown::PaneOf;
 #[cfg(doc)]
 use crate::shown::Showing;
+use crate::terminal::Terminal;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, Window, div,
@@ -90,9 +96,10 @@ use gpui::{
 use lithium_client::keys::{PaneKeys, Reach};
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.
-#[expect(clippy::match_single_binding, reason = "each kind's view adds its arm above the stand-in")]
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
     match of {
+        PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
+        PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),
     }
 }
