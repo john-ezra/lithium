@@ -473,7 +473,7 @@ impl Shell {
     }
 
     /// The pane's name along its top, or what its view says there, filled while the pane has the keys, as the terminal
-    /// marks the pane with them. A click on it gives the pane the keys.
+    /// marks the pane with them. A click on it gives the pane the keys, and a right click opens its pane menu.
     fn bar(&self, pane: PaneOf, lit: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
         let (fill, words) = if lit { (colors.highlight, colors.foreground) } else { (colors.surface, colors.muted) };
@@ -490,6 +490,13 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, _, window, cx| {
+                    shell.keys_to(Pane::Companion(pane), window, cx);
+                    shell.pane_menu(window, cx);
+                }),
             )
     }
 }
