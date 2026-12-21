@@ -8,7 +8,7 @@ mod reaching;
 
 use super::{Act, DesktopFit, Line, Settings};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Confirmation};
+use crate::feature::{Ask, Confirmation, Word};
 use crate::keys::Hint;
 use crate::look::LINE;
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Focusable, Keystroke, Window, point, px};
@@ -17,6 +17,7 @@ use lithium_client::client::{Outcome, Ticket};
 use lithium_client::settings::Host;
 use lithium_client::settings::configuration::{Action, AgentSettings, Back};
 use reaching::Reaching;
+use std::path::PathBuf;
 
 pub struct Configuration {
     model: AgentSettings<Ticket>,
@@ -34,18 +35,27 @@ impl Configuration {
         Self { model: AgentSettings::default(), field, confirming: None }
     }
 
-    /// Runs the action with what it asks through, once the client has started, and opens the draft it asked for.
-    fn with(&mut self, cx: &App, ask: impl FnOnce(&mut AgentSettings<Ticket>, &mut Reaching)) -> Vec<Ask> {
+    /// Runs the action with what it asks through, once the client has started, opens the file it asked to edit, and
+    /// opens the draft it asked for.
+    fn with(
+        &mut self,
+        cx: &mut Context<Settings>,
+        ask: impl FnOnce(&mut AgentSettings<Ticket>, &mut Reaching),
+    ) -> Vec<Ask> {
         let daemons = Daemons::global(cx);
         let Some(client) = daemons.client() else {
             self.model.error = Some(UNREACHED.to_owned());
             return Vec::new();
         };
-        let mut reaching = Reaching { client, snapshot: daemons.snapshot(), drafted: None };
+        let mut reaching = Reaching { client, snapshot: daemons.snapshot(), drafted: None, edited: None };
         ask(&mut self.model, &mut reaching);
         let machine = self.model.machine();
         client.connect(machine);
-        match reaching.drafted {
+        let Reaching { drafted, edited, .. } = reaching;
+        if let Some(file) = edited {
+            edit(file, cx);
+        }
+        match drafted {
             Some(draft) => {
                 let new = Ask::New { machine: draft.machine, folder: draft.folder, text: Some(draft.text) };
                 vec![Ask::Close, new]
@@ -55,7 +65,7 @@ impl Configuration {
     }
 
     /// The page opens, reading this machine's library, or the group's machines where there is a group.
-    pub fn open(&mut self, cx: &App) {
+    pub fn open(&mut self, cx: &mut Context<Settings>) {
         self.confirming = None;
         self.with(cx, |model, reaching| model.run(Action::Open, reaching));
     }
@@ -76,7 +86,7 @@ impl Configuration {
     }
 
     /// Chosen on a row: run, or asked first where it is one to confirm, and what the shell is asked to do for it.
-    pub fn chose(&mut self, action: Action, window: &mut Window, cx: &mut App) -> Vec<Ask> {
+    pub fn chose(&mut self, action: Action, window: &mut Window, cx: &mut Context<Settings>) -> Vec<Ask> {
         if let Some(label) = action.confirmation() {
             self.model.asking(action);
             let Some(asked) = self.model.question(action, &DesktopFit) else { return Vec::new() };
@@ -89,7 +99,7 @@ impl Configuration {
     }
 
     /// The user went on with what was asked, which runs where it can still be asked.
-    pub fn confirmed(&mut self, cx: &App) -> Vec<Ask> {
+    pub fn confirmed(&mut self, cx: &mut Context<Settings>) -> Vec<Ask> {
         let Some(action) = self.confirming.take() else { return Vec::new() };
         if self.model.question(action, &DesktopFit).is_none() {
             return Vec::new();
@@ -98,7 +108,7 @@ impl Configuration {
     }
 
     /// Escape on the page: back a step within it, with the row to mark there; `None` where it leaves the page.
-    pub fn back(&mut self, cx: &App) -> Option<Action> {
+    pub fn back(&mut self, cx: &mut Context<Settings>) -> Option<Action> {
         let Back { mark, reopen } = self.model.back()?;
         if reopen {
             self.with(cx, |model, reaching| model.run(Action::Open, reaching));
@@ -116,7 +126,7 @@ impl Configuration {
         self.model.reading_only()
     }
 
-    pub fn answered(&mut self, ticket: Ticket, outcome: &Outcome, cx: &App) {
+    pub fn answered(&mut self, ticket: Ticket, outcome: &Outcome, cx: &mut Context<Settings>) {
         let response = match outcome {
             Outcome::Response(response) => Some(response),
             Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => None,
@@ -126,7 +136,7 @@ impl Configuration {
     }
 
     /// The group moved, which the page follows while it shows.
-    pub fn followed(&mut self, cx: &App) {
+    pub fn followed(&mut self, cx: &mut Context<Settings>) {
         self.with(cx, |model, reaching| model.follow_group(reaching));
     }
 
@@ -153,7 +163,7 @@ impl Configuration {
     }
 
     /// Enter while a folder is asked for: the folder typed goes on, where something is typed.
-    pub fn submit(&mut self, cx: &App) -> Vec<Ask> {
+    pub fn submit(&mut self, cx: &mut Context<Settings>) -> Vec<Ask> {
         let typed = self.field.read(cx).value().to_string();
         let Some(input) = &mut self.model.input else { return Vec::new() };
         if typed.is_empty() {
@@ -219,4 +229,21 @@ impl Settings {
         }
         self.configuration.reading_only().then_some(true)
     }
+}
+
+/// The file in an editor, as the page asked. Once what opened it ends, every pane showing the file reads it again, and
+/// where it did not open as asked, the page says why under its rows, where the user is looking.
+fn edit(file: PathBuf, cx: &mut Context<Settings>) {
+    let ended = crate::opener::edit_here(file.clone(), None);
+    cx.spawn(async move |settings, cx| {
+        let failed = ended.await;
+        let _ = settings.update(cx, |settings, cx| {
+            cx.emit(Ask::Say(Word::Edited(file)));
+            if let Some(failed) = failed {
+                settings.configuration.model.error = Some(failed);
+                cx.notify();
+            }
+        });
+    })
+    .detach();
 }

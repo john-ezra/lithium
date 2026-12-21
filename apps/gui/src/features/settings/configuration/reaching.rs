@@ -21,6 +21,8 @@ pub struct Reaching<'a> {
     pub client: &'a Client,
     pub snapshot: &'a Snapshot,
     pub drafted: Option<Draft>,
+    /// The file of this machine the page asked to open in an editor, which the page opens once asked.
+    pub edited: Option<PathBuf>,
 }
 
 impl Configures for Reaching<'_> {
@@ -62,12 +64,9 @@ impl Configures for Reaching<'_> {
         self.snapshot.configuration_revision()
     }
 
-    fn cannot_edit(&mut self) -> Option<String> {
-        Some("Opening a file in your editor is not in the desktop app yet.".to_owned())
+    fn edit(&mut self, file: PathBuf) {
+        self.edited = Some(file);
     }
-
-    /// Never asked, as [`Reaching::cannot_edit`] says why.
-    fn edit(&mut self, _file: PathBuf) {}
 
     fn draft(&mut self, machine: Machine, folder: String, text: String) {
         self.drafted = Some(Draft { machine, folder, text });
