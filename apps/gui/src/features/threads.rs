@@ -29,7 +29,7 @@ use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
-use lithium_client::unsent::DraftOf;
+use lithium_client::unsent::{DraftOf, has_draft};
 use prompts::Asking;
 pub use rename::Rename;
 use std::collections::{HashMap, HashSet};
@@ -63,6 +63,9 @@ pub struct Threads {
     confirming: Option<actions::Removal>,
     /// Whether it put a question to the user that has the keys, which it takes back keeping the row it asked of.
     questioned: bool,
+    /// Whether it took the keys from the page for one menu or question, as the terminal's screen covers the page with
+    /// it, and so gives them back once that is answered.
+    acting: bool,
     /// What it asks the user in place, and the field a name or a folder is typed into.
     asking: Option<Asking>,
     input: Entity<InputState>,
@@ -99,8 +102,8 @@ impl Threads {
     /// The project of the page's new thread's own row, which shows as the user asked for it or something is typed in
     /// it.
     fn drafted(&self, read: &Listed, cx: &App) -> Option<ProjectAt> {
-        let typed = !read.snapshot().draft(DraftOf::New).is_empty();
-        self.drafting(read, cx).filter(|_| Showing::global(cx).asked() || typed)
+        let drafted = has_draft(Showing::global(cx).asked(), &read.snapshot().draft(DraftOf::New));
+        self.drafting(read, cx).filter(|_| drafted)
     }
 
     fn listing(&self, read: &Listed, cx: &App) -> Listing {
@@ -226,6 +229,15 @@ impl Threads {
         }
     }
 
+    /// What it took the keys from the page for is answered, so the page has them again, as the terminal's screen
+    /// shows the page again once the list no longer asks anything.
+    fn done_acting(&mut self, cx: &mut Context<Self>) {
+        if self.acting && self.asking.is_none() && !self.questioned {
+            self.acting = false;
+            cx.emit(Ask::Close);
+        }
+    }
+
     fn open(&mut self, ask: Ask, cx: &mut Context<Self>) {
         cx.emit(ask);
         cx.emit(Ask::Close);
@@ -267,7 +279,9 @@ impl View for Threads {
     /// The keys that move the row chosen and open it, and escape, which leaves the archive or gives the keys back.
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.asking.is_some() {
-            return self.prompt_key(keystroke, window, cx);
+            let took = self.prompt_key(keystroke, window, cx);
+            self.done_acting(cx);
+            return took;
         }
         // What it said stays until the next key, whatever that key does, as in the terminal interface.
         if self.said.take().is_some() {
@@ -374,6 +388,7 @@ impl View for Threads {
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
+            Heard::Word(Word::DiscardDraft) => self.ask_discard_current(cx),
             Heard::Word(Word::Say(crate::feature::SaidIn::List, said)) => {
                 self.say(said.clone(), true);
                 cx.notify();
@@ -401,10 +416,13 @@ impl Feature for Threads {
                 threads.choose_on_showing(cx);
             }
             threads.follow_cursor();
+            threads.done_acting(cx);
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
+        // A question it asked takes the keys from it, and it takes them back once it is answered.
         let given = cx.on_focus_out(&focus, window, |threads, _, window, cx| {
             threads.keyed = false;
+            threads.acting &= threads.questioned;
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
         let input = cx.new(|cx| InputState::new(window, cx));
@@ -432,6 +450,7 @@ impl Feature for Threads {
             keyed: false,
             confirming: None,
             questioned: false,
+            acting: false,
             asking: None,
             browser: None,
             input,

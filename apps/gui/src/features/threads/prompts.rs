@@ -92,6 +92,23 @@ impl Threads {
         }
     }
 
+    /// As the terminal's: a right click on a thread's row, or a new thread's, chooses it and opens its actions menu,
+    /// with the keys, unless the list asks something already or the page's new thread is starting.
+    pub(super) fn right_clicked(&mut self, spot: Spot, window: &mut Window, cx: &mut Context<Self>) {
+        let starting = Daemons::global(cx).snapshot().new_thread().starting;
+        if !spot.has_actions() || self.asking.is_some() || starting {
+            return;
+        }
+        let read = Listed::of(cx);
+        self.keyed = true;
+        self.acting = false;
+        self.cursor = Some(spot);
+        self.said = None;
+        self.remember(&read, self.order(&read, cx));
+        self.open_menu(window, cx);
+        cx.notify();
+    }
+
     /// The menu's entries: of the actions, those that work on the row chosen.
     fn actions(&self, cx: &App) -> Vec<Command> {
         THREAD_ACTIONS.iter().copied().filter(|command| self.works(*command, cx)).collect()

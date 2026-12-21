@@ -58,6 +58,11 @@ impl Spot {
     pub fn jump(rows: &[Self], number: u8) -> Option<Self> {
         rows.get(usize::from(number).checked_sub(1)?).copied()
     }
+
+    /// Whether the row has an actions menu, which a right click on it opens: a thread's or a new thread's.
+    pub fn has_actions(self) -> bool {
+        matches!(self, Self::Thread(_) | Self::Draft(_))
+    }
 }
 
 pub enum Row<'a> {

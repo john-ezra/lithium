@@ -2,6 +2,7 @@
 //! its conversation. With no thread there is a new one, which has said nothing yet.
 
 use crate::conversation::Conversation;
+use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
@@ -13,6 +14,7 @@ use gpui::{
     MouseButton, ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, Window, canvas, div, px,
 };
 use lithium_client::client::{Notice, Part};
+use lithium_client::daemons::Page as Shown;
 
 mod about;
 mod bar;
@@ -67,9 +69,20 @@ impl View for Page {
         }
     }
 
+    /// Of a new thread's page, escape, which reaches it once what is up over the page has closed, asks before its
+    /// draft goes, as the terminal's does; not while it starts, as nothing moves the page then.
     fn key_at(&mut self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((conversation, _)) = &self.conversation else { return false };
-        conversation.update(cx, |conversation, cx| conversation.key_at(layer, keystroke, window, cx))
+        if let Some((conversation, _)) = &self.conversation {
+            return conversation.update(cx, |conversation, cx| conversation.key_at(layer, keystroke, window, cx));
+        }
+        let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
+        let new = matches!(Showing::global(cx).page(), Shown::New(_))
+            && !Daemons::global(cx).snapshot().new_thread().starting;
+        if layer != PageLayer::Shown || !escape || !new {
+            return false;
+        }
+        cx.emit(Ask::ConfirmDiscardDraft);
+        true
     }
 
     fn key_state(&self, cx: &App) -> KeyState {
