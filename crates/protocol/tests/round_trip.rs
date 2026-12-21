@@ -1149,8 +1149,14 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.
 #[test]
 fn the_hello_is_the_same_line_in_every_version() {
-    assert_eq!(String::from_utf8(encode(&Hello { protocol: 1 })).unwrap(), "{\"protocol\":1}\n");
-    assert_eq!(decode::<Hello>("{\"protocol\":9,\"added_later\":true}").unwrap(), Hello { protocol: 9 });
+    assert_eq!(
+        String::from_utf8(encode(&Hello { protocol: 1, capabilities: Vec::new() })).unwrap(),
+        "{\"protocol\":1}\n"
+    );
+    assert_eq!(
+        decode::<Hello>("{\"protocol\":9,\"added_later\":true}").unwrap(),
+        Hello { protocol: 9, capabilities: Vec::new() }
+    );
 }
 
 #[test]

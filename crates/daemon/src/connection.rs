@@ -242,11 +242,14 @@ async fn machines(
     daemon: &Daemon,
 ) -> io::Result<()> {
     writer.send(&MachinesHello::current()).await?;
-    if !hello.is_compatible() {
+    if !hello.is_compatible() && !hello.can_recover() {
         return Ok(());
     }
     while let Some(line) = lines.next_line().await? {
         let request = decode(&line).map_err(|error| unreadable(lines.number, error))?;
+        if !hello.accepts(&request) {
+            return Ok(());
+        }
         let telling = async |machine: &str| remote::tell_to_stop(daemon, machine).await;
         match daemon.machines.answer(request, telling).await {
             MachinesReply::Said(answer) => writer.send(&answer).await?,
