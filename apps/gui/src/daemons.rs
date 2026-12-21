@@ -132,12 +132,12 @@ impl Observer for Forward {
 
 /// Starts the client, trying again quietly until this machine's daemon answers, and from then on has each notice
 /// bring the snapshot up to date and go to whatever hears it. Nothing is drawn again here: each view redraws itself
-/// from what it hears.
-pub fn start(cx: &mut App) {
+/// from what it hears. With `on`, a linked machine's name, it opens on that machine.
+pub fn start(on: Option<String>, cx: &mut App) {
     let daemons = cx.new(|_| Daemons { client: None, failed: None, absent: false, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
     cx.spawn(async move |cx| {
-        let Some((client, mut notices)) = started(&daemons, cx).await else { return };
+        let Some((client, mut notices)) = started(&daemons, on, cx).await else { return };
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {
                 daemons.snapshot = client.snapshot();
@@ -156,13 +156,19 @@ pub fn start(cx: &mut App) {
 /// cannot bring it, as where the daemon's Lithium is newer than the app's. A daemon whose Lithium is older is tried
 /// again, as restarting it on its update brings the two level, and the app sends it nothing but its first hello until
 /// then.
-async fn started(daemons: &Entity<Daemons>, cx: &mut AsyncApp) -> Option<(Arc<Client>, UnboundedReceiver<Notice>)> {
+async fn started(
+    daemons: &Entity<Daemons>,
+    on: Option<String>,
+    cx: &mut AsyncApp,
+) -> Option<(Arc<Client>, UnboundedReceiver<Notice>)> {
     let socket = local_socket_path().to_string_lossy().into_owned();
+    // As the terminal interface's, a launch on a linked machine offers no login service here.
+    let here = on.is_none();
     loop {
         let (told, notices) = mpsc::unbounded();
-        let socket = socket.clone();
+        let (socket, on) = (socket.clone(), on.clone());
         // Away from the app's thread, as it waits for the daemon's first answer.
-        let starting = cx.background_spawn(async move { Client::start(socket, None, Box::new(Forward(told))) });
+        let starting = cx.background_spawn(async move { Client::start(socket, on, Box::new(Forward(told))) });
         match starting.await {
             Ok(client) => {
                 let client = Arc::new(client);
@@ -179,7 +185,7 @@ async fn started(daemons: &Entity<Daemons>, cx: &mut AsyncApp) -> Option<(Arc<Cl
                 daemons.update(cx, |daemons, cx| {
                     if daemons.failed.as_ref() != Some(&failed) {
                         daemons.failed = Some(failed);
-                        daemons.absent = absent;
+                        daemons.absent = absent && here;
                         cx.emit(Told::Link);
                     }
                 });

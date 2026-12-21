@@ -735,6 +735,7 @@ dependencies = [
  "toml",
  "tree-sitter",
  "tree-sitter-bash",
+ "unicode-normalization",
 ]
 
 [[package]]

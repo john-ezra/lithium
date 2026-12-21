@@ -1,10 +1,11 @@
 //! What the list asks the user in place, as the terminal's does: a new name for a thread or a project; for a project
-//! added, its machine and then its folder, typed, as no folder browser is built yet and the app reads no disk; and
-//! the actions menu of the row chosen. While it asks, its field types every key but those that run over the list.
+//! added, its machine and then its folder, typed with the folder browser under it, which lists what the machine's
+//! daemon reads, as the app reads no disk; and the actions menu of the row chosen. While it asks, its field types every key but those that run over the list.
 //! What it may ask and what it takes are the client library's ([`lithium_client::asking`]).
 
 use super::Threads;
 use super::actions::Awaiting;
+use super::browse::Browser;
 use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::keys::{self, Command, CommandPlace, Hint, KeyContext, KeyResolution};
@@ -47,7 +48,6 @@ impl Asking {
 
 pub(super) const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
 const CHOOSE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
-const ADD_KEYS: &[Hint] = &[Hint::own("enter", "add"), Hint::own("esc", "cancel")];
 
 impl Threads {
     pub(super) fn ask_rename(&mut self, read: &Listed, window: &mut Window, cx: &mut Context<Self>) {
@@ -110,17 +110,23 @@ impl Threads {
 
     fn ask(&mut self, asking: Asking, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.asking = Some(asking);
+        self.browser = match asking {
+            Asking::Folder(machine) => Some(Browser::new(machine, self.start_from(&Listed::of(cx), machine, cx))),
+            _ => None,
+        };
         let value = value.to_owned();
         self.input.update(cx, |input, cx| {
             input.set_value(value, window, cx);
             input.focus(window, cx);
         });
+        self.browse(cx);
         cx.notify();
     }
 
     /// The question goes, and the list keeps the keys.
     pub(super) fn hide_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.asking = None;
+        self.browser = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -129,6 +135,12 @@ impl Threads {
     pub(super) fn prompt_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(asking) = self.asking else { return false };
         let key = keystroke.key.as_str();
+        if let Asking::Folder(machine) = asking
+            && key != "escape"
+        {
+            self.said = None;
+            return self.folder_key(keystroke, machine, window, cx);
+        }
         if keystroke.modifiers.modified() {
             return false;
         }
@@ -208,17 +220,23 @@ impl Threads {
                 self.awaiting.insert(client.rename_project(at, value.trim().to_owned()), Awaiting::RenameProject);
                 self.hide_question(window, cx);
             }
-            Asking::Folder(machine) => {
-                match asking::folder_from(&value, self.start_from(&read, machine, cx).as_deref()) {
-                    Ok(folder) => {
-                        let ticket = client.add_project(machine, folder.clone());
-                        self.awaiting.insert(ticket, Awaiting::AddProject(machine, folder));
-                        self.hide_question(window, cx);
-                    }
-                    Err(why) => self.say(why.to_owned(), true),
-                }
-            }
+            Asking::Folder(machine) => self.add_folder(machine, &value, window, cx),
             Asking::Machine(_) | Asking::Actions(..) => {}
+        }
+    }
+
+    /// The folder the path names is added as a project on the machine, as the daemon makes it.
+    pub(super) fn add_folder(&mut self, machine: Machine, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = Daemons::global(cx).client() else {
+            return self.say("Not sent, as the daemon could not be reached.".to_owned(), true);
+        };
+        match asking::folder_from(path, self.start_from(&Listed::of(cx), machine, cx).as_deref()) {
+            Ok(folder) => {
+                let ticket = client.add_project(machine, folder.clone());
+                self.awaiting.insert(ticket, Awaiting::AddProject(machine, folder));
+                self.hide_question(window, cx);
+            }
+            Err(why) => self.say(why.to_owned(), true),
         }
     }
 
@@ -253,11 +271,11 @@ impl Threads {
         self.say(format!("Cannot add it: {reason}"), true);
     }
 
-    pub(super) fn asking_hints(&self) -> Option<Vec<Hint>> {
+    pub(super) fn asking_hints(&self, cx: &App) -> Option<Vec<Hint>> {
         let keys = match self.asking? {
             Asking::Thread(_) | Asking::Project(_) => RENAME_KEYS,
             Asking::Machine(_) | Asking::Actions(..) => CHOOSE_KEYS,
-            Asking::Folder(_) => ADD_KEYS,
+            Asking::Folder(_) => return self.folder_hints(cx),
         };
         Some(keys.to_vec())
     }
@@ -335,8 +353,21 @@ impl Threads {
         let said = self.said.as_ref().map(|said| {
             div().text_color(if said.refusing { colors.error } else { colors.muted }).child(said.text.clone())
         });
+        let folders = match asking {
+            Asking::Folder(machine) => self.folders(machine, cx),
+            _ => None,
+        };
         Some(
-            div().px(MARGIN).flex().flex_col().gap(UNIT * 2.).child(head).child(body).children(said).into_any_element(),
+            div()
+                .px(MARGIN)
+                .flex()
+                .flex_col()
+                .gap(UNIT * 2.)
+                .child(head)
+                .child(body)
+                .children(said)
+                .children(folders)
+                .into_any_element(),
         )
     }
 

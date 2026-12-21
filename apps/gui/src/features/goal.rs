@@ -3,11 +3,11 @@
 //! message starts with. What each choice sends is the client library's, in [`lithium_client::goal`]; the message box
 //! sends it, as a [`Word::Goal`], as it sends a `/goal` typed in full.
 
-use crate::choices;
 use crate::daemons::Daemons;
+use crate::dialog;
 use crate::feature::{Ask, Feature, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{HAIRLINE, LINE, Look, UNIT};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
@@ -205,7 +205,8 @@ impl Render for Goal {
         let rows = status.is_some().then(|| [row(Row::Toggle, cx), row(Row::Clear, cx)]);
         let stops = self.row.stops(status, self.turn.is_some()).then_some(goal::STOPS);
         let said = self.refused.into_iter().chain(stops).collect::<Vec<_>>().join("\n");
-        choices::panel(goal::title(status), cx)
+        let body = div().px(MARGIN).pb(MARGIN).flex().flex_col().gap(UNIT * 2.);
+        let body = body
             .child(field.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -215,6 +216,9 @@ impl Render for Goal {
                 }),
             ))
             .children(rows.into_iter().flatten())
-            .when(!said.is_empty(), |panel| panel.child(div().text_color(colors.warning).line_height(LINE).child(said)))
+            .when(!said.is_empty(), |panel| {
+                panel.child(div().text_color(colors.warning).line_height(LINE).child(said))
+            });
+        dialog::frame(goal::title(status), None::<&str>, cx).text_size(TEXT).child(body)
     }
 }

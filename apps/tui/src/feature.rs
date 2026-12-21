@@ -317,11 +317,6 @@ impl<'a> Model<'a> {
         self.shown.is_none() && self.daemons.offers_worktree(self.on)
     }
 
-    /// Where the folder on the page's machine stands in Git, as its daemon last said.
-    pub fn head(&self, folder: &str) -> Option<GitStanding> {
-        self.daemons.head(self.on, folder)
-    }
-
     pub fn checkout_head(&self, at: &FolderAt) -> Option<GitStanding> {
         self.daemons.head(at.machine, &at.folder)
     }

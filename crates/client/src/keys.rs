@@ -6,6 +6,7 @@
 
 mod focus;
 mod key;
+pub mod line;
 mod route;
 mod table;
 mod when;

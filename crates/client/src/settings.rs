@@ -7,15 +7,17 @@
 //! `A`, since each app has rows of its own beside the shared ones; a row the library makes is marked by a [`Choice`],
 //! which the app's type is made from.
 
+pub mod environment;
 mod index;
 mod kept;
 mod pages;
+pub mod projects;
 mod updates;
 
 pub use index::NONE_FOUND;
-pub use kept::{Kept, StoredToolCalls, in_force};
+pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
-pub use updates::{Manage, Releases, Updates, availability};
+pub use updates::{Manage, Releases, STARTUP_CHECK_AFTER, Updates, availability, found};
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
 use crate::machine::Machine;

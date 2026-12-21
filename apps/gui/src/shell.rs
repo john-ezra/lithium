@@ -3,12 +3,13 @@
 //! the keys line in the middle; the details column on the right; and a layer over everything for a dialog or a
 //! confirmation), holds what the window shows, says what is up for the client library to route each key down it, in
 //! [`routing`], runs its own commands, and carries out what views ask, in [`asks`]. The page's thread's panes fill the
-//! middle, in [`workspace`].
+//! middle, in [`workspace`]. The keys of what has the keys are named where it is, in [`keys_line`].
 
 mod asks;
 mod confirming;
 mod controls;
 mod dividers;
+mod keys_line;
 mod navigation;
 mod routing;
 mod workspace;
@@ -22,7 +23,7 @@ use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
     PageLayer, Routed, Shown, Stack, ThreadPane, entry_of,
 };
-use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
+use crate::look::{self, HAIRLINE, Look, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use confirming::Confirming;
@@ -34,16 +35,18 @@ use gpui::{
 };
 use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press};
+use lithium_client::launch::Request;
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 use navigation::Navigation;
 use routing::{Hearing, Seen};
 use std::path::Path;
 
-pub fn open(places: Places, cx: &mut App) {
+/// Opens the window, on the machine named `on` where one is, and once the library has started, what `request` asks.
+pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
-    daemons::start(cx);
+    daemons::start(on, cx);
     let state = places.state.clone();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
@@ -54,7 +57,7 @@ pub fn open(places: Places, cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
-        let shell = cx.new(|cx| Shell::new(state.as_deref(), window, cx));
+        let shell = cx.new(|cx| Shell::new(state.as_deref(), request, window, cx));
         cx.new(|cx| gpui_component::Root::new(shell, window, cx))
     })
     .detach_and_log_err(cx);
@@ -75,6 +78,8 @@ pub struct Shell {
     down: Option<Keystroke>,
     /// Asked by a view, over everything while the user decides.
     confirming: Option<Confirming>,
+    /// How wide the dialog or the confirmation was last drawn, which its keys are broken to.
+    dialog_wide: Pixels,
     /// The thread the page is to show once the library holds it.
     wanted: Option<Wanted>,
     /// While the page's new thread starts: whether a new thread's page follows, rather than the thread it makes.
@@ -83,11 +88,13 @@ pub struct Shell {
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
     workspace: workspace::Workspace,
+    /// What the app was started to open, until the library has started.
+    launch: Option<Request>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Shell {
-    fn new(state: Option<&Path>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(state: Option<&Path>, request: Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut features = Features::default();
         features::register(&mut features, window, cx);
         let shell = cx.weak_entity();
@@ -124,11 +131,13 @@ impl Shell {
             column: None,
             down: None,
             confirming: None,
+            dialog_wide: crate::dialog::WIDE,
             wanted: None,
             then_new: None,
             navigation: Navigation::default(),
             own: cx.focus_handle(),
             workspace: workspace::Workspace::new(state),
+            launch: Some(request),
             _subscriptions: subscriptions,
         };
         shell.give_keys(window, cx);
@@ -145,6 +154,11 @@ impl Shell {
     fn told(&mut self, told: &Told, window: &mut Window, cx: &mut Context<Self>) {
         match told {
             Told::Link => {
+                if Daemons::global(cx).client().is_some()
+                    && let Some(request) = self.launch.take()
+                {
+                    self.launched(request, window, cx);
+                }
                 self.follow(cx);
                 self.tell_all(Heard::Link, window, cx);
             }
@@ -409,7 +423,11 @@ impl Shell {
         }
         match entry_of(command).owner {
             Owner::Shell => self.run_own(command, window, cx),
-            _ => {
+            owner => {
+                // A command of the list's that runs from the page shows the list, with the keys, first.
+                if owner == Owner::List && entry_of(command).from_page && self.column != Some(Column::Threads) {
+                    self.show_threads(window, cx);
+                }
                 if let Some(view) = answers.and_then(|answers| self.answered(answers, command, cx)) {
                     view.run(command, window, cx);
                 }
@@ -466,10 +484,23 @@ impl Shell {
             opening => opening,
         };
         let kind = opening.kind();
+        if self.dialog_view(kind).is_none() {
+            return;
+        }
+        if self.dialog != Some(kind) {
+            self.put_away_dialog(window, cx);
+        }
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
         self.give_keys(window, cx);
+    }
+
+    /// The dialog shown goes, hearing that it does.
+    fn put_away_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.take().and_then(|kind| self.dialog_view(kind)) {
+            dialog.put_away(window, cx);
+        }
     }
 
     /// Each command the palette lists, as it stands under the palette: those no part of the app does yet are left out.
@@ -563,15 +594,25 @@ impl Shell {
         cx.notify();
     }
 
-    /// A column, drawn as a cached view, so that it is drawn again only as it says it moved.
-    fn column(&self, column: Column, wide: Pixels, cx: &App) -> impl IntoElement {
+    /// A column, drawn as a cached view, so that it is drawn again only as it says it moved, and under it the projects
+    /// column's keys while it has them.
+    fn column(&self, column: Column, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let place = match column {
             Column::Threads => Place::Threads,
             Column::Details => Place::Details,
         };
         let view =
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
-        div().w(wide).h_full().flex_none().bg(Look::global(cx).colors.surface).children(view)
+        let keys = (column == Column::Threads).then(|| self.column_keys(wide, window, cx)).flatten();
+        div()
+            .w(wide)
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(Look::global(cx).colors.surface)
+            .child(div().flex_1().min_h_0().children(view))
+            .children(keys)
     }
 
     /// The hairline between a column and the page, which drags the column wider or narrower. Its handle is wider than
@@ -606,46 +647,14 @@ impl Shell {
         self.features.at(place).map(|feature| feature.view.clone().into_any_element())
     }
 
-    /// The keys of what has the keys, at the foot of the page, each as the view names it: the key, in the monospace
-    /// face, and what it does. A click on the hint of a command runs it, as its key would.
-    fn keys_line(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = Look::global(cx);
-        let (colors, mono) = (look.colors, look.mono.clone());
-        let hints = match &self.confirming {
-            Some(_) => confirming::hints(),
-            None => self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default(),
-        };
-        let named = hints.into_iter().enumerate().map(|(at, hint)| {
-            let key = div().font_family(mono.clone()).text_color(colors.foreground).child(hint.key.to_string());
-            let part = div().id(("hint", at)).flex().gap(UNIT).child(key).child(hint.does);
-            match hint.command {
-                Some(command) => part.cursor_pointer().on_click(cx.listener(move |shell, _, window, cx| {
-                    if shell.works(command, window, cx) {
-                        shell.run(command, window, cx);
-                    }
-                })),
-                None => part,
-            }
-        });
-        let line = div()
-            .w_full()
-            .max_w(LANE)
-            .h(LINE)
-            .flex()
-            .gap(UNIT * 4.)
-            .text_size(SMALL)
-            .text_color(colors.muted)
-            .children(named);
-        div().w_full().flex_none().flex().justify_center().px(MARGIN * 2.).pb(MARGIN).child(line)
-    }
-
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
     /// covers and keeps the pointer from it.
-    fn layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn layer(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown: AnyElement = match self.confirmation(cx) {
             Some(confirmation) => confirmation.into_any_element(),
             None => self.dialog_view(self.dialog?)?.view.clone().into_any_element(),
         };
+        let shown = self.with_keys(shown, window, cx);
         let colors = Look::global(cx).colors;
         let layer = div()
             .id("layer")
@@ -674,11 +683,18 @@ impl Render for Shell {
         let middle = div().flex_1().min_w_0().h_full().flex().flex_col().child(self.workspace(window, cx));
         let mut row = div().size_full().flex().flex_row();
         if shared.threads > px(0.) {
-            row = row.child(self.column(Column::Threads, shared.threads, cx)).child(self.divider(Column::Threads, cx));
+            row = row
+                .child(self.column(Column::Threads, shared.threads, window, cx))
+                .child(self.divider(Column::Threads, cx));
         }
         row = row.child(middle);
         if shared.details > px(0.) {
-            row = row.child(self.divider(Column::Details, cx)).child(self.column(Column::Details, shared.details, cx));
+            row = row.child(self.divider(Column::Details, cx)).child(self.column(
+                Column::Details,
+                shared.details,
+                window,
+                cx,
+            ));
         }
         div()
             .id("shell")
@@ -719,6 +735,6 @@ impl Render for Shell {
                 }),
             )
             .child(row)
-            .children(self.layer(cx))
+            .children(self.layer(window, cx))
     }
 }
