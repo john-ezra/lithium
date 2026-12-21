@@ -12,8 +12,10 @@
 //! and commands in.
 
 pub mod amounts;
+pub mod branches;
 mod catch_up;
 pub mod change;
+pub mod chooser;
 pub mod client;
 pub mod columns;
 mod command_lists;
@@ -23,6 +25,7 @@ pub mod daemons;
 pub mod data;
 pub mod family;
 pub mod files;
+pub mod find;
 pub mod group;
 pub mod inbox;
 pub mod keys;
@@ -36,7 +39,9 @@ pub mod palette;
 pub mod response;
 pub mod revision;
 pub mod schedules;
+pub mod search;
 pub mod skills;
+pub mod slash;
 pub mod theme;
 pub mod thread_list;
 pub mod unsent;

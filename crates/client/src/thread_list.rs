@@ -2,7 +2,7 @@
 
 use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
-use lithium_protocol::{CachedListing, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
+use lithium_protocol::{CachedListing, Head, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -192,5 +192,19 @@ impl ListCopy {
     pub(crate) fn relist(&self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
         self.change(|list| list.replace(machine, projects, threads));
         self.0.borrow_mut().relisted.entry(machine).or_default().bump();
+    }
+}
+
+/// What a thread's row says of where it works: its branch, or the commit it is detached at, and whether that is in a
+/// worktree of its own.
+pub fn branch_named(head: Option<&Head>, worktree: bool) -> String {
+    let at = match head {
+        Some(Head::Branch(at) | Head::Detached(at)) => at.as_str(),
+        None => "",
+    };
+    match (worktree, at.is_empty()) {
+        (true, true) => "worktree".to_owned(),
+        (true, false) => format!("worktree {at}"),
+        (false, _) => at.to_owned(),
     }
 }

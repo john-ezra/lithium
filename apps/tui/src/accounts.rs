@@ -11,6 +11,7 @@ use crate::window::Window;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::keys::Hint;
+pub use lithium_client::limits::by_provider;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 pub use lithium_client::models::provider_name;
@@ -57,8 +58,6 @@ enum AccountPrompt {
         choice: Confirm,
     },
 }
-
-pub use lithium_client::limits::by_provider;
 
 pub struct Accounts {
     pub view: View,
