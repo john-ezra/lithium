@@ -10,6 +10,7 @@ mod commands;
 mod focus;
 pub mod kept;
 pub mod layout;
+pub mod menu;
 mod named;
 pub mod offers;
 
@@ -538,8 +539,9 @@ impl Panes {
     }
 
     /// A pane zoomed gives way to every pane first, as tmux's resize-pane does, which changes what shows even where no
-    /// edge moves.
-    pub fn resize(&mut self, toward: PaneDirection, by: u16, space: Space) -> bool {
+    /// edge moves. The edge moves `steps` of the app's step ([`Measures::step`]).
+    pub fn resize(&mut self, toward: PaneDirection, steps: u16, space: Space) -> bool {
+        let by = steps.saturating_mul(space.measures.step_along(Axis::of(toward)));
         let unzoomed = std::mem::take(&mut self.zoomed);
         self.tree.resize(self.keys, toward, by, space) == Some(true) || unzoomed
     }

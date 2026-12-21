@@ -27,32 +27,6 @@ impl Launcher {
         Self { focus: cx.focus_handle(), choosing: offers::Launcher::default() }
     }
 
-    /// What the page's thread has to show here, as the library lists it.
-    fn offers(cx: &App) -> Vec<Offer> {
-        let showing = Showing::global(cx);
-        let Some(at) = showing.page().thread() else { return Vec::new() };
-        let snapshot = Daemons::global(cx).snapshot();
-        let Some(of) = snapshot.thread(at) else { return Vec::new() };
-        let thread = of.thread();
-        let beside = Showing::beside(cx);
-        let terminal = |companion| if let Companion::Terminal(number) = companion { Some(number) } else { None };
-        let open = showing.panes().companions().into_iter().filter_map(terminal);
-        let list = snapshot.list();
-        let side_chats = list.side_chats(at);
-        let machine = snapshot.roster().name(at.machine);
-        offers::offers(&Offering {
-            thread: &thread,
-            panes: showing.panes(),
-            changes: beside.changes,
-            terminals: beside.views,
-            next_terminal: offers::next_terminal(&thread.terminals, open),
-            machine: &machine,
-            child_of: &|task| snapshot.child(at.machine, task.clone()),
-            side_chats: side_chats.iter().map(|(id, summary)| (*id, summary.title.as_str())).collect(),
-            line: &look::one_line,
-        })
-    }
-
     fn chose(&mut self, choice: Option<LauncherChoice>, cx: &mut Context<Self>) {
         match choice {
             Some(LauncherChoice::Chose(companion)) => cx.emit(Ask::OpenPane(companion)),
@@ -63,12 +37,38 @@ impl Launcher {
     }
 }
 
+/// What the page's thread has to show in a new pane, or in place of what a pane shows, as the library lists it.
+pub fn offered(cx: &App) -> Vec<Offer> {
+    let showing = Showing::global(cx);
+    let Some(at) = showing.page().thread() else { return Vec::new() };
+    let snapshot = Daemons::global(cx).snapshot();
+    let Some(of) = snapshot.thread(at) else { return Vec::new() };
+    let thread = of.thread();
+    let beside = Showing::beside(cx);
+    let terminal = |companion| if let Companion::Terminal(number) = companion { Some(number) } else { None };
+    let open = showing.panes().companions().into_iter().filter_map(terminal);
+    let list = snapshot.list();
+    let side_chats = list.side_chats(at);
+    let machine = snapshot.roster().name(at.machine);
+    offers::offers(&Offering {
+        thread: &thread,
+        panes: showing.panes(),
+        changes: beside.changes,
+        terminals: beside.views,
+        next_terminal: offers::next_terminal(&thread.terminals, open),
+        machine: &machine,
+        child_of: &|task| snapshot.child(at.machine, task.clone()),
+        side_chats: side_chats.iter().map(|(id, summary)| (*id, summary.title.as_str())).collect(),
+        line: &look::one_line,
+    })
+}
+
 impl EventEmitter<Ask> for Launcher {}
 
 impl View for Launcher {
     fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(press) = keys::press(keystroke, false) else { return false };
-        let (took, choice) = self.choosing.pressed(&press, &Self::offers(cx));
+        let (took, choice) = self.choosing.pressed(&press, &offered(cx));
         self.chose(choice, cx);
         took
     }
@@ -96,7 +96,7 @@ impl View for Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
-        let offers = Self::offers(cx);
+        let offers = offered(cx);
         let lit = self.focus.is_focused(window);
         let marked = self.choosing.marked(offers.len());
         let rows = offers.into_iter().enumerate().map(|(at, offer)| {

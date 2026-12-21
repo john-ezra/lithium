@@ -6,7 +6,7 @@ use crate::companions::{self, PaneDrawFacts};
 use crate::launcher::{Aside, Offer};
 use lithium_client::data::TerminalNumber;
 use lithium_client::keys::Hint;
-use lithium_client::panes::{Adjustment, Arrangement, Axis, NoRoom, Panes, kept, offers};
+use lithium_client::panes::{Adjustment, Arrangement, Axis, NoRoom, Panes, kept, menu, offers};
 
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
 pub(super) const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
@@ -179,7 +179,7 @@ impl Screen {
 
     fn resize_pane(&mut self, app: &App, toward: PaneDirection) {
         let (width, height) = self.panes_room(app);
-        if self.panes.current.resize(toward, RESIZE_STEP, frame::space(width, height)) {
+        if self.panes.current.resize(toward, menu::RESIZE_STEP, frame::space(width, height)) {
             self.reveal(app);
         }
     }

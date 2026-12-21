@@ -6,6 +6,7 @@
 //! middle, in [`workspace`].
 
 mod asks;
+mod controls;
 mod navigation;
 mod routing;
 mod workspace;
@@ -69,8 +70,8 @@ pub struct Shell {
     /// The key last pressed, until it is let go: GPUI tells the shell no key held down, so a press of it again is the
     /// key repeating.
     down: Option<Keystroke>,
-    /// Asked by the view of this id, over everything while the user decides.
-    confirming: Option<(EntityId, Confirmation)>,
+    /// Asked by the view of this id, or by the shell, over everything while the user decides.
+    confirming: Option<(Asker, Confirmation)>,
     /// The thread the page is to show once the library holds it.
     wanted: Option<Wanted>,
     /// While the page's new thread starts: whether a new thread's page follows, rather than the thread it makes.
@@ -80,6 +81,15 @@ pub struct Shell {
     own: FocusHandle,
     workspace: workspace::Workspace,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Who asked the confirmation shown, and so hears that the user went on.
+#[derive(Clone, Copy)]
+enum Asker {
+    /// A view, a feature's or a pane's.
+    View(EntityId),
+    /// The pane menu, replacing a running terminal: the first, ended, by the second.
+    EndTerminal(PaneOf, PaneOf),
 }
 
 impl Shell {
@@ -109,7 +119,8 @@ impl Shell {
         for feature in features.all() {
             if let Some(focus) = feature.focus(cx) {
                 let id = feature.id;
-                subscriptions.push(cx.on_focus_in(&focus, window, move |shell, _, cx| shell.focused(id, cx)));
+                subscriptions
+                    .push(cx.on_focus_in(&focus, window, move |shell, window, cx| shell.focused(id, window, cx)));
             }
         }
         let mut shell = Self {
@@ -201,24 +212,21 @@ impl Shell {
     }
 
     /// GPUI focused something in the view, as a click on it does: it has the keys, and of the page's, its pane does.
-    fn focused(&mut self, id: EntityId, cx: &mut Context<Self>) {
-        let column = match self.features.get(id).and_then(|feature| feature.place) {
-            Some(Place::Threads) => Some(Column::Threads),
-            Some(Place::Details) => Some(Column::Details),
+    /// GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.
+    fn focused(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let (column, moved) = match self.features.get(id).and_then(|feature| feature.place) {
+            Some(Place::Threads) => (Some(Column::Threads), false),
+            Some(Place::Details) => (Some(Column::Details), false),
             Some(Place::Dialog) => return,
-            Some(_) => {
-                self.pane_focused(Pane::Thread, cx);
-                None
-            }
+            Some(_) => (None, self.pane_focused(Pane::Thread, cx)),
             None => {
                 let Some(pane) = self.workspace.pane_of(id) else { return };
-                self.pane_focused(Pane::Companion(pane), cx);
-                None
+                (None, self.pane_focused(Pane::Companion(pane), cx))
             }
         };
-        if self.column != column {
+        if moved || self.column != column {
             self.column = column;
-            cx.notify();
+            cx.defer_in(window, |_, _, cx| cx.notify());
         }
     }
 
@@ -231,6 +239,9 @@ impl Shell {
         self.down = Some(keystroke.clone());
         if self.workspace.touched() {
             cx.notify();
+        }
+        if self.confirming.is_none() && self.controls_key(keystroke, window, cx) {
+            return true;
         }
         if self.confirming.is_some() {
             match keystroke.key.as_str() {
@@ -511,9 +522,15 @@ impl Shell {
 
     /// The user went on with the confirmation, or backed out.
     fn decided(&mut self, go_on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((by, _)) = self.confirming.take() else { return };
-        if go_on && let Some(asker) = self.features.get(by) {
-            asker.heard(Heard::Confirmed, window, cx);
+        let Some((asker, _)) = self.confirming.take() else { return };
+        match asker {
+            _ if !go_on => {}
+            Asker::View(by) => {
+                if let Some(asker) = self.features.get(by).or_else(|| self.workspace.view_by(by)) {
+                    asker.heard(Heard::Confirmed, window, cx);
+                }
+            }
+            Asker::EndTerminal(old, new) => self.replace_view(old, new, true, window, cx),
         }
         cx.notify();
     }

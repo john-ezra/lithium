@@ -28,7 +28,6 @@ use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
 use crate::interface::{Interface, LastProject};
 use crate::keys_line::KeysLine;
-use crate::launcher::Aside;
 use crate::links::{self, Target};
 use crate::list::{DraftId, List, ListChoice, PageContext, Parked, Spot, choice};
 use crate::marks::{self, Marked, Marks};
@@ -589,9 +588,6 @@ fn column_said(column: Column, shows: bool) -> String {
         false => format!("The {name} column is hidden."),
     }
 }
-
-/// As tmux's resize-pane keys with alt move an edge.
-const RESIZE_STEP: u16 = 5;
 
 const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 const AGES_EVERY: Duration = Duration::from_secs(30);

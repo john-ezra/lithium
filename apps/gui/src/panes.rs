@@ -49,6 +49,7 @@ use gpui::{
     ParentElement, Render, Styled, Window, div,
 };
 use launcher::Launcher;
+pub use launcher::offered;
 use lithium_client::keys::{PaneKeys, Reach};
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.

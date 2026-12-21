@@ -6,6 +6,7 @@
 //! and carries out the commands that open and close panes and move the keys among them.
 
 use super::Shell;
+use super::controls::Controls;
 use crate::daemons::Daemons;
 use crate::feature::{Place, Registered};
 use crate::keys::{Column, Command, PaneDirection};
@@ -26,8 +27,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The terminal interface's least of 45 columns by 11 rows for a pane, at the width of a character and the height of
-/// a line at the reading size. A pixel looks as tall as it is wide.
-const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220), rule: 1, aspect: 1 };
+/// a line at the reading size, and a step of one of each. A pixel looks as tall as it is wide.
+const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220), rule: 1, aspect: 1, step: (8, 20) };
 
 /// The height of a pane's bar.
 const BAR: Pixels = px(28.);
@@ -44,6 +45,8 @@ pub(super) struct Workspace {
     layouts: Layouts,
     /// Why the panes were left as they were, said over the pane with the keys until the next key or click.
     refused: Option<&'static str>,
+    /// The pane menu, or resizing by key, over the pane with the keys.
+    pub(super) controls: Controls,
 }
 
 /// A pane's view, and what gives the pane the keys as GPUI's focus moves into the view.
@@ -55,11 +58,17 @@ struct Held {
 impl Workspace {
     pub(super) fn new(state: Option<&Path>) -> Self {
         let layouts = state.map_or_else(Layouts::kept_nowhere, Layouts::in_state);
-        Self { page: Page::New(Machine::HERE), views: HashMap::new(), layouts, refused: None }
+        let (views, controls) = (HashMap::new(), Controls::Off);
+        Self { page: Page::New(Machine::HERE), views, layouts, refused: None, controls }
     }
 
     pub(super) fn view(&self, pane: PaneOf) -> Option<&Registered> {
         self.views.get(&pane).map(|held| &held.view)
+    }
+
+    /// The view of this id, of whichever pane.
+    pub(super) fn view_by(&self, id: EntityId) -> Option<&Registered> {
+        self.views().find(|view| view.id == id)
     }
 
     /// The pane whose view this is.
@@ -102,12 +111,12 @@ impl Shell {
     }
 
     /// The room the panes have: the middle of the window, between the columns and above the keys line.
-    fn space(&self, window: &Window, cx: &App) -> Space {
+    pub(super) fn space(&self, window: &Window, cx: &App) -> Space {
         self.space_for(Showing::global(cx).panes(), window)
     }
 
     /// As [`Shell::space`], were the panes arranged so: the columns give way to them as they need.
-    fn space_for(&self, panes: &Panes, window: &Window) -> Space {
+    pub(super) fn space_for(&self, panes: &Panes, window: &Window) -> Space {
         let viewport = window.viewport_size();
         let shared = self.frame.share(viewport.width, Self::wanted_by(panes, window));
         let dividers = [shared.threads, shared.details].into_iter().filter(|wide| *wide > px(0.)).count();
@@ -121,7 +130,7 @@ impl Shell {
 
     /// The page's panes as `change` rearranges them in the room they have; then each pane has its view, the keys go
     /// where the arrangement gives them, the thread's arrangement is kept, and every view hears what shows.
-    fn arrange<R>(
+    pub(super) fn arrange<R>(
         &mut self,
         change: impl FnOnce(&mut Arrangement, Space) -> R,
         window: &mut Window,
@@ -149,6 +158,7 @@ impl Shell {
         if self.workspace.page != page {
             self.workspace.page = page;
             self.workspace.views.clear();
+            self.reset_controls();
         }
         self.workspace.views.retain(|pane, _| shown.contains(pane));
         for pane in shown {
@@ -157,19 +167,20 @@ impl Shell {
             }
             let view = panes::view_of(pane, window, cx);
             let id = view.id;
-            let focus = view
-                .focus(cx)
-                .map(|focus| cx.on_focus_in(&focus, window, move |shell: &mut Self, _, cx| shell.focused(id, cx)));
+            let focus = view.focus(cx).map(|focus| {
+                cx.on_focus_in(&focus, window, move |shell: &mut Self, window, cx| shell.focused(id, window, cx))
+            });
             self.workspace.views.insert(pane, Held { view, _focus: focus });
         }
     }
 
-    /// The pane has the keys, GPUI's focus having moved into it, as a click does.
-    pub(super) fn pane_focused(&mut self, pane: Pane, cx: &mut Context<Self>) {
-        if cx.global_mut::<Showing>().arrange(|panes| panes.give(pane)) {
+    /// The pane has the keys, GPUI's focus having moved into it, as a click does. Whether they moved.
+    pub(super) fn pane_focused(&mut self, pane: Pane, cx: &mut Context<Self>) -> bool {
+        let moved = cx.global_mut::<Showing>().arrange(|panes| panes.give(pane));
+        if moved {
             self.keep_panes(cx);
-            cx.notify();
         }
+        moved
     }
 
     /// The pane takes the keys, and what has them over the panes gives them up.
@@ -216,11 +227,13 @@ impl Shell {
     /// As the view asked, or as its command opens it. A pane showing it already takes the keys.
     pub(super) fn open_pane(&mut self, pane: PaneOf, window: &mut Window, cx: &mut Context<Self>) {
         self.column = None;
+        self.reset_controls();
         self.arrange(|panes, space| panes.open(pane, space), window, cx);
     }
 
     /// The keys it had go to the pane beside it.
     pub(super) fn close_pane(&mut self, pane: PaneOf, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_controls();
         self.arrange(|panes, space| panes.close(pane, space), window, cx);
     }
 
@@ -252,6 +265,8 @@ impl Shell {
                 | Command::SplitRight
                 | Command::SplitDown
                 | Command::ClosePane
+                | Command::PaneMenu
+                | Command::ChoosePane
                 | Command::Changes
                 | Command::Terminal
                 | Command::PullRequest
@@ -267,6 +282,8 @@ impl Shell {
                 self.arrange(|panes, _| panes.step(back), window, cx);
             }
             Command::ZoomPane => self.arrange(|panes, _| panes.zoom(), window, cx),
+            Command::PaneMenu => self.pane_menu(window, cx),
+            Command::ChoosePane => self.choose_contents(window, cx),
             Command::SplitLeft => self.split(PaneDirection::Left, window, cx),
             Command::SplitUp => self.split(PaneDirection::Up, window, cx),
             Command::SplitRight => self.split(PaneDirection::Right, window, cx),
@@ -313,7 +330,7 @@ impl Shell {
     }
 
     /// Said over the pane with the keys, until the next key or click.
-    fn refuse(&mut self, said: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn refuse(&mut self, said: &'static str, cx: &mut Context<Self>) {
         self.workspace.refused = Some(said);
         cx.notify();
     }
@@ -444,6 +461,7 @@ impl Shell {
             }))
             .children(placed)
             .children(refused)
+            .children(self.controls(&laid, cx))
     }
 
     /// The pane's name along its top, or what its view says there, filled while the pane has the keys, as the terminal

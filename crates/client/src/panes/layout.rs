@@ -16,6 +16,18 @@ pub struct Measures {
     /// How many times taller than wide one unit looks: about two for a terminal's cell, one for a pixel. A pane opened
     /// beside another is split across the longer side as it looks.
     pub aspect: u16,
+    /// How far a key moves an edge at a time, across and down: a column or a row of a terminal, and in a window as far
+    /// as one of those comes to.
+    pub step: (u16, u16),
+}
+
+impl Measures {
+    pub fn step_along(self, axis: Axis) -> u16 {
+        match axis {
+            Axis::Across => self.step.0,
+            Axis::Down => self.step.1,
+        }
+    }
 }
 
 /// The space the panes are laid out in, and what they need in it.
