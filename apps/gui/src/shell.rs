@@ -32,6 +32,7 @@ use routing::{Hearing, Seen};
 
 pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
+    crate::conversation::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
     daemons::start(cx);
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);

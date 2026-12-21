@@ -22,6 +22,29 @@ resolver = "3"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 gpui = "=0.3.0"
 # The text input, Markdown and diff views GPUI lacks, drawn in Lithium's palette. Nothing in it opens a connection.
-gpui-component = "=1.1.0"
+# Its tree-sitter grammars color code in a reply, one for each language the terminal interface colors.
+gpui-component = { version = "=1.1.0", features = [
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-lua",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+    "tree-sitter-zig",
+] }
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 lithium-client = { path = "../../crates/client" }
+# Writes Lithium's code colors in the form the kit reads its highlight theme from.
+serde_json = "1"
