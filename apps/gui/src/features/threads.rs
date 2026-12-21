@@ -6,6 +6,7 @@
 
 mod actions;
 mod prompts;
+mod rename;
 mod rows;
 
 use crate::daemons::{Daemons, Link};
@@ -28,6 +29,7 @@ use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::DraftOf;
 use prompts::Asking;
+pub use rename::Rename;
 use std::collections::{HashMap, HashSet};
 
 /// The new thread the page shows, the one draft the app keeps.

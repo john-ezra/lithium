@@ -1,5 +1,6 @@
 //! What the projects list asks the user, apart from drawing it: what a thread's actions menu lists, a new name for a
-//! thread or a project, and the machine and the folder of a project added.
+//! thread or a project, and the machine and the folder of a project added; and what the dialog that renames the page's
+//! thread, as a bare `/rename` puts it up, takes.
 
 use crate::keys::Command;
 use crate::machine::{Machine, Roster};
@@ -28,6 +29,18 @@ pub fn name_refused(project: bool, typed: &str) -> Option<&'static str> {
         (false, _) => None,
         (true, true) => Some("A project's name cannot be empty."),
         (true, false) => Some("A thread's title cannot be empty."),
+    }
+}
+
+/// What the rename dialog says where the thread it opened on has since been renamed or left.
+pub const THREAD_CHANGED: &str = "The thread changed. Reopen this action to review it.";
+
+/// The title the rename dialog renames its thread to from what was typed over the title it opened with: none where
+/// they are the same.
+pub fn retitled(before: &str, typed: &str) -> Result<Option<String>, &'static str> {
+    match typed.trim() {
+        "" => Err("Enter a thread title."),
+        title => Ok((title != before).then(|| title.to_owned())),
     }
 }
 

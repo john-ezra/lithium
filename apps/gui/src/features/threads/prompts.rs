@@ -45,7 +45,7 @@ impl Asking {
     }
 }
 
-const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
+pub(super) const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
 const CHOOSE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
 const ADD_KEYS: &[Hint] = &[Hint::own("enter", "add"), Hint::own("esc", "cancel")];
 
