@@ -18,24 +18,23 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
-use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     Action, CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
+    PullRequestStanding, PullRequestState, Remark, Reviewer, Verdict, checks_standing,
 };
 use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::panes::PullRequestId;
 use lithium_client::response::Response;
 use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// As T3 Code reads an open pull request's checks again: sooner while any runs, or before any has shown.
@@ -51,21 +50,7 @@ const AGAIN_AFTER: u64 = 10;
 
 const NO_DESCRIPTION: &str = "_No description provided._";
 
-/// A pull request by what names it: its host, repository, and number, since two repositories may each have one of the
-/// same number. It is passed as cheaply as the other panes' names, by a handle to the name, and saved as the name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PullRequestId(usize);
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Name {
-    host: String,
-    repository: String,
-    number: u64,
-}
-
 thread_local! {
-    /// Each name met, once, at its handle's place.
-    static NAMES: RefCell<Vec<Name>> = const { RefCell::new(Vec::new()) };
     /// As T3 Code, the way of merging last chosen is chosen first again, wherever the repository allows it.
     static LAST_METHOD: Cell<Option<MergeMethod>> = const { Cell::new(None) };
 }
@@ -75,65 +60,6 @@ const WRITING_ROWS: u16 = 5;
 
 /// Left of each discussion, where the marked review thread's bar goes.
 const MARGIN: u16 = 2;
-
-impl PullRequestId {
-    pub fn of(link: &PullRequestLink) -> Self {
-        Self::named(&link.host, &link.repository, link.number)
-    }
-
-    pub fn named(host: &str, repository: &str, number: u64) -> Self {
-        Self::of_name(Name { host: host.to_owned(), repository: repository.to_owned(), number })
-    }
-
-    fn of_name(name: Name) -> Self {
-        NAMES.with_borrow_mut(|names| match names.iter().position(|met| *met == name) {
-            Some(at) => Self(at),
-            None => {
-                names.push(name);
-                Self(names.len() - 1)
-            }
-        })
-    }
-
-    fn name<T>(self, read: impl FnOnce(&Name) -> T) -> T {
-        NAMES.with_borrow(|names| read(&names[self.0]))
-    }
-
-    pub fn number(self) -> u64 {
-        self.name(|name| name.number)
-    }
-
-    /// As the thread reaches it.
-    fn at(self, thread: ThreadAt) -> PullRequestAt {
-        self.name(|name| PullRequestAt {
-            thread,
-            host: name.host.clone(),
-            repository: name.repository.clone(),
-            number: name.number,
-        })
-    }
-
-    pub fn names(self, link: &PullRequestLink) -> bool {
-        self.name(|name| link.names(&name.host, &name.repository, name.number))
-    }
-
-    /// Of those the thread shows.
-    pub fn in_thread(self, thread: &Thread) -> Option<&PullRequestLink> {
-        thread.shown_pull_requests().iter().find(|link| self.names(link))
-    }
-}
-
-impl Serialize for PullRequestId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.name(|name| name.serialize(serializer))
-    }
-}
-
-impl<'de> Deserialize<'de> for PullRequestId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Name::deserialize(deserializer).map(Self::of_name)
-    }
-}
 
 pub struct PullRequestPane {
     pub view: View,

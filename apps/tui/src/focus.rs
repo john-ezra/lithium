@@ -3,8 +3,8 @@
 //! here by [`Companion`].
 
 use crate::companions::CompanionPane;
-use crate::panes::{Companion, Pane};
 use lithium_client::keys::{self, Column, DialogKind, PaneKeys, ThreadPane};
+use lithium_client::panes::{Companion, Pane};
 use opentui::prelude::AnyWidget;
 
 pub type Stack = keys::Stack<Companion>;

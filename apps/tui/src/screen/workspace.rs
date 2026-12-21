@@ -4,9 +4,9 @@
 use super::*;
 use crate::companions::{self, PaneDrawFacts};
 use crate::launcher::Offer;
-use crate::panes::{Axis, Panes, StoredChild};
 use lithium_client::data::TerminalNumber;
 use lithium_client::keys::Hint;
+use lithium_client::panes::{Axis, Panes, kept};
 use std::collections::BTreeSet;
 
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
@@ -58,7 +58,8 @@ impl Layout {
     }
 
     pub(super) fn resize(&mut self, dir: PaneDirection, step: u16, width: u16, height: u16) -> bool {
-        frame::fits(self.tree(), width, height) && self.current.resize(dir, step, width, height)
+        layout::fits(self.tree(), frame::space(width, height))
+            && self.current.resize(dir, step, frame::space(width, height))
     }
 
     pub(super) fn cancel_drag(&mut self, original: Panes) {
@@ -141,36 +142,17 @@ impl Screen {
     }
 
     pub(super) fn pane_works(&self, app: &App, command: Command) -> bool {
-        let stack = self.stack();
-        match command {
-            Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
-                stack.panes_have_the_screen() && self.panes.has_companions()
-            }
-            Command::ChoosePane => self.has_views() && matches!(stack.companion(), Some(Companion::Launcher(_))),
-            Command::PaneMenu => stack.panes_have_the_screen() && (self.has_views() || self.panes.has_companions()),
-            Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown => {
-                stack.panes_have_the_screen() && self.has_views()
-            }
-            // In the terminal its key closes the shell, and the thread's pane is never closed.
-            Command::ClosePane => {
-                stack.companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_)))
-            }
-            // Only where the panes show side by side, zoomed or not.
-            Command::ResizePane(_) => {
-                let (middle, height) = self.panes_room(app);
-                let fits = frame::fits(self.panes.tree(), middle, height);
-                stack.panes_have_the_screen() && self.panes.has_companions() && fits
-            }
-            // A pane's own key closes it whether the daemon can be reached or not.
-            Command::Changes => stack.companion() == Some(Companion::Changes) || self.has_changes(),
-            Command::PullRequest => {
-                let in_one = matches!(stack.companion(), Some(Companion::PullRequest(_)));
-                in_one || (self.has_views() && self.current_pull_request().is_some())
-            }
-            Command::Terminal => stack.in_terminal() || self.has_views(),
-            Command::TerminalNew => stack.in_terminal() && self.reachable(),
-            _ => false,
-        }
+        let (middle, height) = self.panes_room(app);
+        let standing = panes::Standing {
+            stack: self.stack(),
+            panes: &self.panes,
+            views: self.has_views(),
+            changes: self.has_changes(),
+            pull_request: self.current_pull_request().is_some(),
+            fits: layout::fits(self.panes.tree(), frame::space(middle, height)),
+            reachable: self.reachable(),
+        };
+        panes::works(command, &standing)
     }
 
     pub(super) fn run_pane(&mut self, app: &App, command: Command, had_keys: Option<Companion>) {
@@ -234,7 +216,7 @@ impl Screen {
     fn resize_pane(&mut self, app: &App, toward: PaneDirection) {
         let (width, height) = self.panes_room(app);
         let before = self.panes.current.clone();
-        if self.panes.current.resize(toward, RESIZE_STEP, width, height) {
+        if self.panes.current.resize(toward, RESIZE_STEP, frame::space(width, height)) {
             self.panes.undo = Some(before);
             self.reveal(app);
         }
@@ -244,12 +226,14 @@ impl Screen {
         let (w, h) = self.panes_room(app);
         let before = self.panes.current.clone();
         match change {
-            Adjustment::Edge(dir) => self.panes.current.move_to(dir, w, h),
+            Adjustment::Edge(dir) => self.panes.current.move_to(dir, frame::space(w, h)),
             Adjustment::Exchange(target) => self.panes.current.swap(target),
             Adjustment::Rotate => self.panes.current.rotate(),
             Adjustment::Equalize => self.panes.current.equalize(),
         }
-        if !frame::fits(self.panes.tree(), self.panes_room(app).0, h) && !matches!(change, Adjustment::Exchange(_)) {
+        if !layout::fits(self.panes.tree(), frame::space(self.panes_room(app).0, h))
+            && !matches!(change, Adjustment::Exchange(_))
+        {
             self.panes.current = before;
             return self.refuse_layout(app, "Not enough room for this arrangement.");
         }
@@ -305,9 +289,9 @@ impl Screen {
         let (middle, height) = self.panes_room(app);
         let before = self.panes.current.clone();
         let spare = self.share(app, false).details;
-        let split = self.panes.current.split(toward, middle, height).or_else(|axis| {
+        let split = self.panes.current.split(toward, frame::space(middle, height)).or_else(|axis| {
             if spare > 0 && axis == Axis::Across {
-                self.panes.current.split(toward, middle + spare, height)
+                self.panes.current.split(toward, frame::space(middle + spare, height))
             } else {
                 Err(axis)
             }
@@ -480,7 +464,7 @@ impl Screen {
         let (middle, height) = self.panes_room(app);
         self.reset_arrangement();
         for companion in companions {
-            if let Some(replaced) = self.panes.current.open(companion, middle, height) {
+            if let Some(replaced) = self.panes.current.open(companion, frame::space(middle, height)) {
                 self.release_companion(app, replaced);
             }
         }
@@ -532,7 +516,7 @@ impl Screen {
     /// Gone as closing it takes it, the keys it had going to the pane beside it, and nothing over the page touched.
     pub(super) fn take_away(&mut self, app: &App, companion: Companion) {
         let (middle, height) = self.panes_room(app);
-        if !self.panes.current.close(companion, middle, height) {
+        if !self.panes.current.close(companion, frame::space(middle, height)) {
             return;
         }
         self.reset_arrangement();
@@ -607,21 +591,13 @@ impl Screen {
         let Some(kept) = thread.started_by.and_then(|started_by| self.interface.panes(started_by)) else {
             return Panes::default();
         };
-        let (children, reachable) = (self.children(), self.reachable());
-        let here = ThreadAt::new(self.on, thread.id);
-        kept.map(|companion| match companion {
-            Companion::Terminal(number) if reachable && !thread.terminals.contains(&number) => None,
-            companion => companion.map_child(|beside| {
-                let id = match beside {
-                    StoredChild::Task(task) => children.of(thread.tasks.iter().find(|named| named.id == task)?)?,
-                    StoredChild::SideChat { side_chat } => ThreadAt::new(here.machine, ThreadId(side_chat)),
-                };
-                let list = self.list.read();
-                let listed = !list.listed.contains(&id.machine) || list.threads.contains_key(&id);
-                let beside = matches!(beside, StoredChild::Task(_)) || self.may_be_side_chat_of(id, here);
-                (listed && beside).then_some(id)
-            }),
-        })
+        let (children, here) = (self.children(), ThreadAt::new(self.on, thread.id));
+        let listed = |id: ThreadAt| {
+            let list = self.list.read();
+            !list.listed.contains(&id.machine) || list.threads.contains_key(&id)
+        };
+        let side_chat = |id| self.may_be_side_chat_of(id, here);
+        kept::remembered(&kept, &thread, here, self.reachable(), |task| children.of(task), listed, side_chat)
     }
 
     pub(super) fn restore_panes(&mut self, app: &App) {
@@ -639,13 +615,8 @@ impl Screen {
         let thread = conversation.thread();
         let Some(started_by) = thread.started_by else { return };
         let (children, here) = (self.children(), ThreadAt::new(self.on, thread.id));
-        let kept = self.panes.map(|companion| {
-            companion.map_child(|id| match thread.tasks.iter().find(|task| children.of(task) == Some(id)) {
-                Some(task) => Some(StoredChild::Task(task.id)),
-                None => self.may_be_side_chat_of(id, here).then_some(StoredChild::SideChat { side_chat: id.id.0 }),
-            })
-        });
-        let kept = kept.has_companions().then_some(kept);
+        let kept =
+            kept::to_keep(&self.panes, &thread, |task| children.of(task), |id| self.may_be_side_chat_of(id, here));
         drop(thread);
         drop(conversation);
         if self.controls.drag.is_none() {
@@ -682,7 +653,7 @@ impl Screen {
             let gone: Vec<TerminalNumber> = unopened.filter(|number| !running.contains(number)).collect();
             let (middle, height) = self.panes_room(app);
             for number in gone {
-                if self.panes.current.close(Companion::Terminal(number), middle, height) {
+                if self.panes.current.close(Companion::Terminal(number), frame::space(middle, height)) {
                     self.reset_arrangement();
                     self.release_companion(app, Companion::Terminal(number));
                 }
