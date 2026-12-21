@@ -112,29 +112,13 @@ impl Shell {
         let machine = daemons.snapshot().new_thread().machine;
         match request {
             Request::Home { agent } => {
-                if let (Some(agent), Some(client)) = (&agent, daemons.client()) {
-                    client.open_new_thread(NewThread::named(Some(agent.clone()), String::new()));
+                if let (Some(agent), Some(client)) = (agent, daemons.client()) {
+                    client.open_new_thread(NewThread::named(Some(agent), String::new()));
                 }
-                self.launch_agent = agent;
                 self.turn_to(Page::New(machine), None, window, cx);
             }
             Request::Open(thread) => self.open(ThreadAt::new(machine, thread), None, window, cx),
             Request::Resume(_) => {}
-        }
-    }
-
-    /// Home places the new thread after the app starts, and a move leaves out an agent its daemon does not list, as
-    /// the built-in test agent: so the agent the app was started with is named again once the new thread has a folder.
-    pub(super) fn keep_launch_agent(&mut self, cx: &App) {
-        let daemons = Daemons::global(cx);
-        let new = daemons.snapshot().new_thread().choices;
-        if new.folder.is_empty() {
-            return;
-        }
-        if let (Some(agent), Some(client)) = (self.launch_agent.take(), daemons.client())
-            && new.named.as_ref() != Some(&agent)
-        {
-            client.open_new_thread(NewThread::named(Some(agent), new.folder));
         }
     }
 

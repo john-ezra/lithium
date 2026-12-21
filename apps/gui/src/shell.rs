@@ -32,7 +32,6 @@ use gpui::{
     ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions, deferred, div, prelude::*, px, size,
 };
-use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press};
 use lithium_client::launch::Request;
@@ -88,8 +87,6 @@ pub struct Shell {
     workspace: workspace::Workspace,
     /// What the app was started to open, until the library has started.
     launch: Option<Request>,
-    /// The agent the app was started with, until the new thread has been placed in a folder with it.
-    launch_agent: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -137,7 +134,6 @@ impl Shell {
             own: cx.focus_handle(),
             workspace: workspace::Workspace::new(state),
             launch: Some(request),
-            launch_agent: None,
             _subscriptions: subscriptions,
         };
         shell.give_keys(window, cx);
@@ -163,9 +159,6 @@ impl Shell {
                 self.tell_all(Heard::Link, window, cx);
             }
             Told::Notice(notice) => {
-                if self.launch_agent.is_some() && matches!(notice, Notice::Changed(Part::NewThread)) {
-                    self.keep_launch_agent(cx);
-                }
                 self.page_hears(notice, window, cx);
                 self.navigation.visit(window, cx);
                 self.tell_all(Heard::Notice(notice), window, cx);
