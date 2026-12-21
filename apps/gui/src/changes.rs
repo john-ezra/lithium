@@ -8,14 +8,13 @@
 
 use crate::daemons::{Daemons, Link};
 use crate::diff_view::{self, DiffView, ShowsDiff};
-use crate::feature::{Ask, Heard, KeyState, View};
+use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, MARGIN, SMALL, TEXT, UNIT, note};
 use crate::shown::Showing;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, Keystroke, MouseButton, ParentElement, Render, SharedString, Styled, Subscription, Window, div,
-    prelude::FluentBuilder,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, ParentElement, Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Mutations, Room};
@@ -247,6 +246,15 @@ impl View for Changes {
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 
+    /// As the terminal interface's changes pane says in its bar: which changes show in place of its name, and on the
+    /// right what is said of the machine where it cannot be reached, else how many files changed.
+    fn bar(&self, cx: &App) -> Option<PaneBar> {
+        let status = down(cx).unwrap_or_else(|| self.state.diff.status());
+        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
+        let parts = parts.into_iter().collect();
+        Some(PaneBar { title: Some(self.state.title()), detail: None, parts, asking: false })
+    }
+
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let reachable = down(cx).is_none();
         let own = self.state.hints(self.view.wide(), self.view.scrolls(), reachable);
@@ -283,20 +291,7 @@ impl Render for Changes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_comments(cx);
         let look = Look::global(cx);
-        let (colors, sans) = (look.colors, look.sans.clone());
-        let status = down(cx).unwrap_or_else(|| self.state.diff.status());
-        // What is said is read as prose, in the face the rest of the app is read in; paths and code are monospace.
-        let bar = div()
-            .font_family(sans)
-            .h(LINE + UNIT * 2.)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(UNIT * 4.)
-            .px(UNIT * 2.)
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.state.title()))
-            .child(div().flex_none().text_color(colors.muted).child(status));
+        let colors = look.colors;
         let diff = self.view.draw(&self.state.diff, window, cx);
         div()
             .track_focus(&self.focus)
@@ -308,7 +303,6 @@ impl Render for Changes {
             .line_height(LINE)
             .text_color(colors.foreground)
             .on_mouse_down(MouseButton::Left, cx.listener(|changes, _, window, cx| window.focus(&changes.focus, cx)))
-            .child(bar)
             .child(div().flex_1().min_h_0().child(diff))
             .when(self.state.writes(), |pane| pane.child(self.writing(cx)))
     }

@@ -13,14 +13,14 @@ mod summary;
 
 use crate::daemons::Daemons;
 use crate::diff_view::{self, DiffView, ShowsDiff};
-use crate::feature::{Ask, Confirmation, Heard, KeyState, View};
+use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, MARGIN, SMALL, UNIT, note, one_line, tone};
 use crate::shown::Showing;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, Keystroke, MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, div, point, prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, div, point, prelude::FluentBuilder, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextViewState;
@@ -428,6 +428,24 @@ impl View for PullRequest {
 
     /// The pane's own keys, then those of the table the terminal names beside them while it asks nothing: the
     /// projects and the next pane.
+    /// As the terminal's bar: its number and title, by what the daemon last synced until it is read, in place of the
+    /// pane's name, and at its right how it stands, or that its daemon cannot be reached.
+    fn bar(&self, cx: &App) -> Option<PaneBar> {
+        let id = self.state.id();
+        let snapshot = Daemons::global(cx).snapshot();
+        let of = shown(cx).and_then(|at| snapshot.thread(at));
+        let thread = of.as_ref().map(|of| of.thread());
+        let linked = thread.as_deref().and_then(|thread| id.in_thread(thread));
+        let synced = linked.and_then(|link| link.snapshot.as_ref());
+        let title = self.state.title().or_else(|| synced.map(|snapshot| snapshot.title.as_str()));
+        let title = words::bar_title(id.number(), title, &line);
+        let standing = self.state.standing().or(linked.and_then(|link| link.standing()));
+        let down = Daemons::global(cx).down_word(Showing::global(cx).machine()).map(|(word, _)| word);
+        let status = words::bar_status(down, self.state.changes_status(), standing);
+        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
+        Some(PaneBar { title: Some(title), detail: None, parts: parts.into_iter().collect(), asking: false })
+    }
+
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let own = match self.state.face() {
             Face::Summary => self.state.hints(self.watch(cx), self.scrolls),
@@ -499,7 +517,6 @@ impl Render for PullRequest {
             .line_height(LINE)
             .text_color(colors.foreground)
             .on_mouse_down(MouseButton::Left, cx.listener(|pane, _, window, cx| window.focus(&pane.focus, cx)))
-            .child(self.bar(cx))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .children(said)
             .children(self.asking(cx))
@@ -508,33 +525,6 @@ impl Render for PullRequest {
 }
 
 impl PullRequest {
-    /// As the terminal's bar: its number and title, by what the daemon last synced until it is read, and at its right
-    /// how it stands, or that its daemon cannot be reached.
-    fn bar(&self, cx: &App) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        let id = self.state.id();
-        let snapshot = Daemons::global(cx).snapshot();
-        let of = shown(cx).and_then(|at| snapshot.thread(at));
-        let thread = of.as_ref().map(|of| of.thread());
-        let linked = thread.as_deref().and_then(|thread| id.in_thread(thread));
-        let synced = linked.and_then(|link| link.snapshot.as_ref());
-        let title = self.state.title().or_else(|| synced.map(|snapshot| snapshot.title.as_str()));
-        let title = words::bar_title(id.number(), title, &line);
-        let standing = self.state.standing().or(linked.and_then(|link| link.standing()));
-        let down = Daemons::global(cx).down_word(Showing::global(cx).machine()).map(|(word, _)| word);
-        let status = words::bar_status(down, self.state.changes_status(), standing);
-        div()
-            .h(LINE + UNIT * 2.)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(UNIT * 4.)
-            .px(UNIT * 2.)
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(div().flex_none().text_color(colors.muted).child(status))
-    }
-
     /// A merge's question and its ways, the one Enter takes lit; a close's question shows in the shell's dialog.
     fn asking(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let Some(Prompt::Merge { methods, at, .. }) = self.state.prompt() else { return None };

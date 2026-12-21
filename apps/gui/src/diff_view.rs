@@ -197,7 +197,7 @@ impl DiffView {
             div()
                 .flex_none()
                 .px(UNIT * 2.)
-                .pb(UNIT)
+                .py(UNIT)
                 .font_family(sans.clone())
                 .text_color(colors.warning)
                 .children(notes)
@@ -209,7 +209,7 @@ impl DiffView {
                     Tone::Quiet => colors.muted,
                     Tone::Fault => colors.error,
                 };
-                div().px(UNIT * 2.).font_family(sans).text_color(color).child(said).into_any_element()
+                div().px(UNIT * 2.).pt(UNIT).font_family(sans).text_color(color).child(said).into_any_element()
             }
             None => self.files_and_change(diff, cx).into_any_element(),
         };
