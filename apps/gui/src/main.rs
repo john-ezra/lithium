@@ -16,10 +16,12 @@ mod keys;
 mod listing;
 mod look;
 mod panes;
+mod pictures;
 mod preferences;
 mod shell;
 mod shown;
 mod tabs;
+mod terminal;
 
 use gpui::App;
 use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};

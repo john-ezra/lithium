@@ -15,6 +15,7 @@ use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::keys::{self, Command, Hint};
 use crate::listing::Listed;
 use crate::look::{self, MARGIN, UNIT};
+use crate::preferences;
 use crate::shown::Showing;
 use actions::Awaiting;
 use gpui::{
@@ -112,7 +113,8 @@ impl Threads {
     fn ordered<'a>(&self, read: &'a Listed, listing: Listing, cx: &App) -> Vec<Row<'a>> {
         let drafting = self.drafting(read, cx);
         let drafts: Vec<_> = self.drafted(read, cx).map(|at| (at, DRAFT)).into_iter().collect();
-        let beside = Beside { drafts: &drafts, drafting, every_project: false };
+        let every_project = preferences::in_force(cx).every_project.unwrap_or(false);
+        let beside = Beside { drafts: &drafts, drafting, every_project };
         listing::ordered(read.list(), read.family(), read.groups(), listing, beside)
     }
 
@@ -327,6 +329,11 @@ impl View for Threads {
                 self.rows_moved(cx);
                 cx.notify();
             }
+            // Which projects it lists follows "Projects in the list".
+            heard if preferences::moved(heard) => {
+                self.rows_moved(cx);
+                cx.notify();
+            }
             Heard::Notice(Notice::Answered { ticket, outcome, last }) => {
                 if self.answered(*ticket, outcome, *last, window, cx) {
                     cx.notify();
@@ -415,12 +422,13 @@ impl Render for Threads {
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
         let measured = cx.entity().downgrade();
+        // GPUI does not hear a notice to draw again while it draws, so the rows are drawn again once it is done.
         let measure = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 _ = measured.update(cx, |threads, cx| {
                     if threads.wide != bounds.size.width {
                         threads.wide = bounds.size.width;
-                        cx.notify();
+                        cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 });
             },

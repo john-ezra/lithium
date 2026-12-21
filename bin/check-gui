@@ -5,6 +5,10 @@
 # rust-version, since GPUI follows the newest stable Rust.
 set -eu
 
+# The terminals' emulator is OpenTUI's native library, which the app loads beside it, fetched at its pinned checksum as the
+# terminal interface's is.
+"$(dirname "$0")/fetch-opentui"
+
 cd "$(dirname "$0")/../apps/gui"
 
 needed=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)

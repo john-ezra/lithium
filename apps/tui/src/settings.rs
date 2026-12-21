@@ -768,9 +768,9 @@ impl Settings {
 }
 
 /// A name on one line of the terminal, and a reason over as many as fit `inside` columns.
-struct TerminalFit<'a> {
-    app: &'a App,
-    inside: usize,
+pub(crate) struct TerminalFit<'a> {
+    pub(crate) app: &'a App,
+    pub(crate) inside: usize,
 }
 
 impl Fit for TerminalFit<'_> {

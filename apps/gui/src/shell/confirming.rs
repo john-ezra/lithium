@@ -8,19 +8,29 @@ use crate::dialog;
 use crate::feature::{Confirmation, Heard};
 use crate::keys;
 use crate::look::{self, HAIRLINE, Look, MARGIN, UNIT};
+use crate::shown::PaneOf;
 use gpui::{Context, EntityId, IntoElement, Keystroke, ParentElement, Styled, Window, div, px};
 use lithium_client::confirm::{Choosing, KEYS};
 use lithium_client::keys::Hint;
 
-/// A confirmation asked by the view `by`, and the choice the user is on.
+/// Who asked the confirmation shown, and so hears what the user chose.
+#[derive(Clone, Copy)]
+pub(super) enum Asker {
+    /// A view, a feature's or a pane's.
+    View(EntityId),
+    /// The pane menu, replacing a running terminal: the first, ended, by the second.
+    EndTerminal(PaneOf, PaneOf),
+}
+
+/// A confirmation asked by `by`, and the choice the user is on.
 pub(super) struct Confirming {
-    by: EntityId,
+    by: Asker,
     confirmation: Confirmation,
     choosing: Choosing,
 }
 
 impl Confirming {
-    pub(super) fn new(by: EntityId, confirmation: Confirmation) -> Self {
+    pub(super) fn new(by: Asker, confirmation: Confirmation) -> Self {
         let choosing = Choosing::new(confirmation.choices.len());
         Self { by, confirmation, choosing }
     }
@@ -32,6 +42,21 @@ pub(super) fn hints() -> Vec<Hint> {
 }
 
 impl Shell {
+    /// Asks the confirmation over everything. It takes every key, and a dialog that asked it is not drawn behind it,
+    /// so the shell holds the focus while it shows: else GPUI sends a key's release only to the window, and the shell
+    /// takes the key as still held.
+    pub(super) fn confirm(
+        &mut self,
+        by: Asker,
+        confirmation: Confirmation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming = Some(Confirming::new(by, confirmation));
+        window.focus(&self.own, cx);
+        cx.notify();
+    }
+
     /// A key while the confirmation shows, which takes every key.
     pub(super) fn confirming_key(
         &mut self,
@@ -49,14 +74,18 @@ impl Shell {
         }
     }
 
-    /// The user chose: the view that asked hears which, unless it was the first, which backs out, and what has the
-    /// keys has them again.
+    /// The user chose: what asked hears which, unless it was the first, which backs out, and what has the keys has
+    /// them again.
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
-        if choice > 0
-            && let Some(asker) = self.held(by)
-        {
-            asker.heard(Heard::Confirmed(choice), window, cx);
+        match by {
+            _ if choice == 0 => {}
+            Asker::View(by) => {
+                if let Some(asker) = self.held(by) {
+                    asker.heard(Heard::Confirmed(choice), window, cx);
+                }
+            }
+            Asker::EndTerminal(old, new) => self.replace_view(old, new, true, window, cx),
         }
         self.give_keys(window, cx);
     }
