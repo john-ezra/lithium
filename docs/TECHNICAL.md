@@ -13,6 +13,8 @@ The daemon supports these agents. [Choose which providers to enable](#choosing-p
 
 This page does not describe what each view does. The interface does that itself: Alt+K opens its commands, and Alt+/ lists every key.
 
+The [privacy policy](../PRIVACY.md) explains what Lithium saves, what deletion removes and who receives your data.
+
 ## Installing
 
 The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon). No release carries one for [Windows](#windows) (x86-64) yet.
@@ -44,6 +46,10 @@ In a new thread with no available provider, press `Alt+M` or try to send a messa
 After changing accounts or subscriptions in a provider’s CLI, open **Settings > Providers** and choose **Refresh providers** under the machine that runs it. Lithium checks the programs on that machine’s current daemon `PATH` and asks enabled, detected providers for models and usage limits. Connected interfaces receive the results as they arrive. A missing reading is marked unavailable. Refresh leaves provider switches and running conversations alone.
 
 Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
+
+Check **Settings > Providers > Text generation model** on the machine that runs the thread. This choice is independent of the thread's agent. It defaults to Codex and only works with an enabled provider. For example, if you enable both Codex and Claude Code, Codex can receive your first message and attached images to name a Claude Code thread or a new worktree branch. The title request also includes the project name. Regenerating a title can send later messages and images. For commit messages and pull request descriptions, the model can receive repository instructions, branch names, commits, patches and excerpts from the thread.
+
+Agents can use Lithium's tools to read threads in other projects and [on other machines](#where-agents-may-work). Their providers can receive the results. A folder alone doesn't limit what an agent can read.
 
 Fast mode uses up your limits sooner, so a thread an agent starts runs at its provider’s standard speed, even when the agent’s own thread is in fast mode or the provider’s saved settings ask for it. To let agents start others in fast mode, open **Settings > Threads** on the machine they run on and turn on **Fast mode for subagents**. Subagents that Claude and Codex start inside their own programs follow those programs’ rules.
 
@@ -291,7 +297,9 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
   scratch/               the folders of threads started without a project
 ```
 
-A terminal's history file holds its output, including any passwords or secrets printed on screen. Only you can read it in `userdata/terminals/<id>/<n>`. Lithium removes it when you close the terminal, its shell exits or you archive or delete the thread.
+Lithium relies on operating system permissions to protect these files. It adds no encryption on disk. Other programs running under your account can read them and connect to the daemon.
+
+A terminal's history file in `userdata/terminals/<id>/<n>` holds its output, including any passwords or secrets printed on screen. Lithium removes it when you end the terminal, its shell exits or you archive or delete the thread.
 
 Thread shells do not inherit the host terminal's program resume token (`OSC7577_TOKEN`). OSC 7577 reports can include private command arguments, so the daemon discards them before sending output to clients or saving it in history.
 
@@ -299,7 +307,11 @@ Shells with OSC 133 integration can tell Lithium when a foreground command start
 
 When the terminal running Lithium advertises OSC 7501 support, it receives Lithium's overall status and the kind of input needed. Commands, titles, machine names and message text stay out of that report.
 
-Deleting a thread removes its file. Its entry leaves the [group catalogue](#what-pairing-keeps) as machines reconnect. What it used stays in [hourly totals](#tokens-and-cost) that do not identify the thread. A worktree the daemon made for the thread stays unless you ask for it to go too.
+For diffs and rewinds, Lithium saves local Git checkpoints that include untracked files unless Git ignores them. Deleting a thread drops the references to its checkpoints. Git can keep the underlying objects until it cleans them up.
+
+Archiving a thread keeps its conversation. Editing or rewinding can leave the original text in the thread file. Deleting a thread removes its file, its local side chats and subagent threads, and stored content no other thread uses. Forks, subagent threads on other machines, results in other threads and provider sessions stay separate. A worktree the daemon made for the thread stays unless you ask for it to go too. Deletion leaves scratch folders in place.
+
+The thread leaves the [group catalogue](#what-pairing-keeps) as machines reconnect. Its title can include the first line of your message. What it used stays in [hourly totals](#tokens-and-cost) that do not identify the thread.
 
 Each program's log is its standard error. Neither writes conversation content there, nor anything typed into a thread's terminal.
 

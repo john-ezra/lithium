@@ -12,7 +12,7 @@ Switch computers in the middle of a task. Open the same conversation on another 
 
 A mobile app and native desktop apps are planned.
 
-[Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md)
+[Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Privacy policy](PRIVACY.md)
 
 ## Put your machines to work together
 
