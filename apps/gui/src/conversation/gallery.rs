@@ -188,9 +188,10 @@ impl Images {
             return Self::none();
         }
         let written = said.iter().enumerate().flat_map(|(set, said)| {
-            said.pictures.iter().enumerate().map(move |(at, named)| {
-                (named.written.start, named.source(reply.id), one_line(named.label()), set, at)
-            })
+            said.pictures
+                .iter()
+                .enumerate()
+                .map(move |(at, named)| (named.written.start, named.source(reply.id), one_line(named.label()), set, at))
         });
         let marked = match drawing.marked {
             Some(Mark::Picture(Hangs::Said(id, set), at)) if id == reply.id => Some((set, at)),

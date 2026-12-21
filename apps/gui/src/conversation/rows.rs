@@ -241,9 +241,9 @@ fn body(
         ItemKind::Thinking => {
             let line = step_line(item.id, ("∴", colors.muted), &steps::opening(&item.text), colors.muted, drawing, cx);
             let opened = drawing.folding.opened(item.id);
-            let whole = said
-                .filter(|_| opened)
-                .map(|said| div().pl(UNIT * 4.).text_color(colors.muted).child(markdown_view(said, gallery::Images::none())));
+            let whole = said.filter(|_| opened).map(|said| {
+                div().pl(UNIT * 4.).text_color(colors.muted).child(markdown_view(said, gallery::Images::none()))
+            });
             div().pl(UNIT * 3.).child(line).children(whole).into_any_element()
         }
         ItemKind::ToolCall => match open_request_about(thread, item.id) {

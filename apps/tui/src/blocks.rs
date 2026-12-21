@@ -1,8 +1,8 @@
 //! What Lithium needs alongside OpenTUI's rendered Markdown: source locations in a file, and code blocks and images
 //! in a reply.
 
-use opentui::prelude::{Markdown, Widget};
 use lithium_client::pictures::{self, Named};
+use opentui::prelude::{Markdown, Widget};
 use pulldown_cmark::{Event, Options, Parser};
 use std::borrow::Cow;
 use std::ops::Range;
