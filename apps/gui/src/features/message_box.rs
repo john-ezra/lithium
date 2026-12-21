@@ -8,6 +8,8 @@
 //! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
 //! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
 
+mod handoff;
+
 use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
@@ -64,6 +66,7 @@ pub struct MessageBox {
     recalled: Option<(ThreadAt, recall::Position)>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
+    handoffs: handoff::Handoffs,
     /// The draft's images as drawn, each by its name and size, made once.
     pictures: Vec<(String, usize, Arc<Image>)>,
     _typing: Subscription,
@@ -341,18 +344,31 @@ impl MessageBox {
                 self.hold(String::new(), 0, window, cx);
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
-            Typed::Carried(Command::Compact, rest) if !rest.is_empty() => {
-                cx.emit(Ask::Note("Use /compact on its own".to_owned()));
+            Typed::Carried(command @ (Command::Compact | Command::Handoff), rest) if !rest.is_empty() => {
+                cx.emit(Ask::Note(format!("Use /{} on its own", slash::name(command).unwrap_or(""))));
             }
-            Typed::Carried(Command::Compact, _) => {
-                let (Some(at), Some(client)) = (at, Daemons::global(cx).client()) else { return true };
-                client.send_command(at, "/compact".to_owned());
-                self.hold(String::new(), 0, window, cx);
+            Typed::Carried(command @ (Command::Compact | Command::Handoff), _) => {
+                if self.direct(command, cx) {
+                    self.hold(String::new(), 0, window, cx);
+                }
             }
             Typed::Carried(command, rest) => {
                 self.hold(rest.to_owned(), rest.len(), window, cx);
                 cx.emit(Ask::Run(command));
             }
+        }
+        true
+    }
+
+    /// A command sent to the page's thread as a message of its own, compacting it or asking for a handoff's
+    /// briefing. Whether it went.
+    fn direct(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        let (Some(at), Some(client)) = (Showing::global(cx).page().thread(), Daemons::global(cx).client()) else {
+            return false;
+        };
+        match command {
+            Command::Handoff => self.handoffs.ask(at, client),
+            _ => _ = client.send_command(at, "/compact".to_owned()),
         }
         true
     }
@@ -374,6 +390,9 @@ impl MessageBox {
 
     /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
     fn answered(&mut self, ticket: Ticket, outcome: &Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handoffs.answered(ticket, outcome) {
+            return;
+        }
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
             if let Outcome::Response(Response::Files(FilesResponse::Files { entries, .. })) = outcome {
                 self.menu.found(ticket, entries.clone());
@@ -686,10 +705,9 @@ fn chooser(
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(command))))
 }
 
-/// Whether the desktop app carries out the command typed as a slash line: the goal's dialog and the handoff's briefing
-/// are not in it yet.
+/// Whether the desktop app carries out the command typed as a slash line: the goal's dialog is not in it yet.
 fn carried(command: Command) -> bool {
-    !matches!(command, Command::Goal | Command::Handoff)
+    command != Command::Goal
 }
 
 /// Where the page's next message runs: the thread's folder, or where the new thread would start.
@@ -770,10 +788,7 @@ impl View for MessageBox {
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
             Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
             Command::SideChat => self.side_chat(None, cx),
-            Command::Compact => {
-                let (Some(at), Some(client)) = (at, Daemons::global(cx).client()) else { return };
-                client.send_command(at, "/compact".to_owned());
-            }
+            Command::Compact | Command::Handoff => _ = self.direct(command, cx),
             _ => {}
         }
     }
@@ -874,6 +889,7 @@ impl View for MessageBox {
         if follows {
             self.follow(window, cx);
         }
+        self.finish_handoffs(cx);
     }
 }
 
@@ -898,6 +914,7 @@ impl Feature for MessageBox {
             menu_at: Default::default(),
             recalled: None,
             side_chats: Vec::new(),
+            handoffs: handoff::Handoffs::default(),
             pictures: Vec::new(),
             _typing: typing,
             _moving: moving,

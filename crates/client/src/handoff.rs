@@ -58,5 +58,7 @@ pub fn draft(thread: &Thread, project: String, text: String) -> (NewThread, Draf
 pub const REVIEW: &str = "Review the briefing before sending it to the new thread.";
 /// Said of the thread asked where the briefing is ready but the page has moved on.
 pub const READY: &str = "The briefing is ready in a new draft in the thread list.";
+/// Said where one app has a single new thread, on the thread asked, of a briefing that would replace what is typed.
+pub const WAITS: &str = "The briefing is ready. It opens here once nothing is typed in this thread or the new one.";
 /// Said of the thread asked where its reply was no briefing.
 pub const FAILED: &str = "No briefing was completed. No new thread was started.";

@@ -275,6 +275,8 @@ pub enum Ask {
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
     New { machine: Machine, folder: String, text: Option<String> },
+    /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
+    ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.

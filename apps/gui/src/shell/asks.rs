@@ -49,6 +49,7 @@ impl Asked for Shell {
             Ask::Leave { .. } => {}
             Ask::NewHere => self.new_here(window, cx),
             Ask::New { machine, folder, text } => self.new_in(machine, folder, text, window, cx),
+            Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, window, cx),
             Ask::Enter(project) => self.enter(project, window, cx),
             Ask::MoveNew { machine, folder } => {
                 if matches!(Showing::global(cx).page(), Page::New(_)) {
