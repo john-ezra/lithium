@@ -29,7 +29,7 @@ use gpui::{
     deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
-use lithium_client::keys::Press;
+use lithium_client::keys::{Press, Reaches};
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 use navigation::Navigation;
@@ -314,15 +314,24 @@ impl Shell {
     fn does(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
         match entry_of(command).owner {
             Owner::Shell => self.shell_can(command, window, cx),
-            owner => self.owning(owner, cx).map(|view| view.available(command, cx)),
+            owner => self.owning(owner, command, cx).map(|view| view.available(command, cx)),
         }
     }
 
     /// The view the table names by this owner: of a pane's commands, the pane that has the keys, or has them again
-    /// once the projects list goes. A command of the shell's goes to the shell, so none is found here.
-    fn owning(&self, owner: Owner, cx: &App) -> Option<&Registered> {
+    /// once the projects list goes; and of the conversation's, that pane where the command's keys reach it and not the
+    /// thread, as the terminal's screen asks a pane. A command of the shell's goes to the shell, so none is found here.
+    fn owning(&self, owner: Owner, command: Command, cx: &App) -> Option<&Registered> {
+        let keyed = self.stack(cx).keyed_companion().and_then(|pane| self.workspace.view(pane));
         match owner {
-            Owner::Pane => self.workspace.view(self.stack(cx).keyed_companion()?),
+            Owner::Pane => keyed,
+            Owner::Conversation if let Some(pane) = keyed.and_then(|view| view.key_state(cx).pane) => {
+                let reaches = Reaches::of(pane);
+                match reaches.thread(command) {
+                    true => self.features.owning(owner),
+                    false => keyed.filter(|_| reaches.pane(command)),
+                }
+            }
             owner => self.features.owning(owner),
         }
     }
@@ -362,7 +371,7 @@ impl Shell {
         match entry_of(command).owner {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
-                if let Some(view) = self.owning(owner, cx) {
+                if let Some(view) = self.owning(owner, command, cx) {
                     view.run(command, window, cx);
                 }
             }
@@ -444,7 +453,7 @@ impl Shell {
                 let unavailable = search::unavailable(command, &standing(command));
                 Offered {
                     command,
-                    title: match self.owning(entry.owner, cx) {
+                    title: match self.owning(entry.owner, entry.command, cx) {
                         Some(owner) => owner.title(command, cx),
                         None => entry.title,
                     },

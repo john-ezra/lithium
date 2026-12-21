@@ -355,8 +355,10 @@ impl Shell {
                         }
                     }
                     Pane::Companion(companion) => {
-                        let view = self.workspace.view(*companion).map(|held| held.view.clone());
-                        at.child(self.bar(*companion, keyed == Some(*companion), cx))
+                        let held = self.workspace.view(*companion);
+                        let heading = held.and_then(|held| held.heading(cx));
+                        let view = held.map(|held| held.view.clone());
+                        at.child(self.bar(*companion, heading, keyed == Some(*companion), cx))
                             .child(div().flex_1().min_h_0().children(view))
                             .into_any_element()
                     }
@@ -366,11 +368,29 @@ impl Shell {
         div().relative().flex_1().min_h_0().w_full().when(!laid.alone, |room| room.bg(colors.border)).children(placed)
     }
 
-    /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them. A
-    /// click on it gives the pane the keys.
-    fn bar(&self, pane: PaneOf, lit: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The pane's name along its top, or what its view says of what it shows, filled while the pane has the keys, as the
+    /// terminal marks the pane with them. A click on it gives the pane the keys.
+    fn bar(
+        &self,
+        pane: PaneOf,
+        heading: Option<(String, String)>,
+        lit: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let colors = Look::global(cx).colors;
         let (fill, words) = if lit { (colors.highlight, colors.foreground) } else { (colors.surface, colors.muted) };
+        let name = match heading {
+            Some((title, said)) => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap(UNIT * 4.)
+                .child(
+                    div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis_start().child(title),
+                )
+                .child(div().flex_none().whitespace_nowrap().child(said)),
+            None => div().truncate().child(Pane::Companion(pane).name()),
+        };
         div()
             .h(LINE + UNIT * 2.)
             .flex_none()
@@ -379,7 +399,7 @@ impl Shell {
             .px(UNIT * 2.)
             .bg(fill)
             .text_color(words)
-            .child(div().truncate().child(Pane::Companion(pane).name()))
+            .child(name)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),

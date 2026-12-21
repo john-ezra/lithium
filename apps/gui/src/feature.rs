@@ -86,8 +86,10 @@ use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction};
 use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
+use std::path::PathBuf;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
 /// [`KeyState::default`] has it.
@@ -162,6 +164,11 @@ pub enum Word {
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
+    /// The pane showing the file marks the line, counted from one, and brings it into sight in Source, as a link that
+    /// names a line opens it. Said after [`Ask::OpenPane`] opens the file's pane.
+    ShowLine(FileId, u32),
+    /// The user's editor here had the file at this path, and may have changed it: a pane showing it reads it again.
+    Edited(PathBuf),
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
@@ -300,6 +307,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         Vec::new()
     }
 
+    /// What a pane's bar says of what the view shows, where it says more than the pane's name: a title, cut from its
+    /// start where it does not fit, as a path reads best, and what is said of it at the bar's right.
+    fn heading(&self, _cx: &App) -> Option<(String, String)> {
+        None
+    }
+
     /// What GPUI focuses while the view has the keys. Focusing it, as a click on the view does, gives it the keys.
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
         None
@@ -347,6 +360,7 @@ trait Held {
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_state(&self, cx: &App) -> KeyState;
     fn hints(&self, cx: &App) -> Vec<Hint>;
+    fn heading(&self, cx: &App) -> Option<(String, String)>;
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
@@ -380,6 +394,10 @@ impl<V: View> Held for Entity<V> {
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
         self.read(cx).hints(cx)
+    }
+
+    fn heading(&self, cx: &App) -> Option<(String, String)> {
+        self.read(cx).heading(cx)
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -440,6 +458,10 @@ impl Registered {
 
     pub fn hints(&self, cx: &App) -> Vec<Hint> {
         self.held.hints(cx)
+    }
+
+    pub fn heading(&self, cx: &App) -> Option<(String, String)> {
+        self.held.heading(cx)
     }
 
     pub fn focus(&self, cx: &App) -> Option<FocusHandle> {

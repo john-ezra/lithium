@@ -13,11 +13,13 @@ mod frame;
 mod keys;
 mod listing;
 mod look;
+mod opener;
 mod panes;
 mod preferences;
 mod shell;
 mod shown;
 mod tabs;
+mod viewer;
 
 use gpui::App;
 use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};
