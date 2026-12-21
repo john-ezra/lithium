@@ -50,6 +50,11 @@ pub trait CompanionPane: Feature {
         false
     }
 
+    /// A terminal whose program may be running, which then has the keys that quit.
+    fn running(&self) -> bool {
+        false
+    }
+
     /// Once it is among the panes, as it reads what it shows.
     fn engaged(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
 

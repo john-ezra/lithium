@@ -27,12 +27,6 @@ pub const COMPANION_ROWS: u16 = 11;
 
 pub const RULE: u16 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Column {
-    Threads,
-    Details,
-}
-
 /// A column the user has hidden is `false`, as if there were nothing to show in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WantedColumns {

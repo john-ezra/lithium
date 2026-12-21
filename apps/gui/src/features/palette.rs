@@ -274,7 +274,7 @@ impl View for Palette {
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         let Opening::Palette(kind, offered, here) = opening else { return };
         self.palette = match kind {
-            DialogKind::Keys => search::Palette::keys(here.clone(), keys::bindings(cx)),
+            DialogKind::Keys => search::Palette::keys(here.clone(), &keys::bindings(cx)),
             _ => search::Palette::search(offered.clone(), Vec::new(), Showing::global(cx).page().thread()),
         };
         self.asked = None;
@@ -313,7 +313,7 @@ impl Feature for Palette {
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The keys view lists anew, so that a key the keybindings file has just rebound is named as it is bound now.
-        self.palette.relist(keys::bindings(cx));
+        self.palette.relist(&keys::bindings(cx));
         let colors = Look::global(cx).colors;
         let listed = listed(cx);
         let sections = self.palette.sections(&listed);

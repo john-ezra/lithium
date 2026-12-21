@@ -1,35 +1,40 @@
 //! Where GPUI's keys meet the client library's. The commands, the keybindings file, and what a press runs are the
 //! library's, in [`lithium_client::keys`]: the app keeps no list of keys of its own. This turns a GPUI keystroke into
-//! the library's press, and holds the user's keybindings, read again as the window comes back to the front.
+//! the library's press, and holds the user's keybindings, read again as the window comes back to the front. The keys
+//! are a window's: where the table gives a window other keys than a terminal, as Ctrl+C copying rather than quitting,
+//! these are those.
 
 use gpui::{App, Global, Keystroke};
-use lithium_client::keys::{KeyCode, Keys, Modifiers, Press};
+use lithium_client::keys::{Host, KeyCode, Keys, Modifiers, Press};
 use std::path::Path;
+use std::rc::Rc;
 
 pub use lithium_client::keys::{
-    COMMANDS, Command, CommandPlace, DialogKind, Hint, KeyContext, KeyResolution, Owner, PaneDirection, entry_of,
+    COMMANDS, Column, Command, CommandPlace, DialogKind, Hears, Hint, KeyContext, KeyResolution, Layer, Owner,
+    PageLayer, PaneDirection, Routed, Shown, Stack, ThreadPane, can_review, entry_of, key_shown, route, works,
 };
 
-pub struct Bindings(pub Keys);
+/// Shared, so that a key can be routed through them while the views it reaches change the app.
+pub struct Bindings(Rc<Keys>);
 
 impl Global for Bindings {}
 
 pub fn start(state: Option<&Path>, cx: &mut App) {
-    cx.set_global(Bindings(state.map_or_else(Keys::defaults, Keys::in_state)));
+    cx.set_global(Bindings(Rc::new(Keys::of(Host::Window, state))));
 }
 
 /// The keybindings file may have changed while the app was in the back.
 pub fn read_again(cx: &mut App) {
-    cx.global_mut::<Bindings>().0.read_again();
+    Rc::make_mut(&mut cx.global_mut::<Bindings>().0).read_again();
 }
 
-pub fn bindings(cx: &App) -> &Keys {
-    &cx.global::<Bindings>().0
+pub fn bindings(cx: &App) -> Rc<Keys> {
+    cx.global::<Bindings>().0.clone()
 }
 
-/// The library's press of a GPUI keystroke. A key that types a character is that character, with Shift already part
-/// of it, as the library wants it; a modifier pressed alone is no press.
-pub fn press(keystroke: &Keystroke) -> Option<Press> {
+/// The library's press of a GPUI keystroke, `repeat` where the key is held down. A key that types a character is that
+/// character, with Shift already part of it, as the library wants it; a modifier pressed alone is no press.
+pub fn press(keystroke: &Keystroke, repeat: bool) -> Option<Press> {
     let held = &keystroke.modifiers;
     let mut modifiers = Modifiers::NONE;
     for (down, modifier) in [
@@ -72,5 +77,5 @@ pub fn press(keystroke: &Keystroke) -> Option<Press> {
     };
     // GPUI names a character key by the character it gives on a US layout, as the table writes its keys, so a layout
     // of another script needs no character of its own here.
-    Some(Press { code, modifiers, base_layout: None })
+    Some(Press { code, modifiers, base_layout: None, repeat })
 }
