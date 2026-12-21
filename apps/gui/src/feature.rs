@@ -447,6 +447,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         None
     }
 
+    /// Of the page: the paths of the files its replies shown name, in the order they read, which "Show in this pane"
+    /// offers as the terminal interface's does. Only the page is asked, as the pane menu opens.
+    fn files_named(&self, _cx: &App) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
 
@@ -495,6 +501,7 @@ trait Held {
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn bar(&self, cx: &App) -> Option<PaneBar>;
+    fn files_named(&self, cx: &App) -> Vec<String>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
     fn closed(&self, cx: &mut App);
     fn put_away(&self, window: &mut Window, cx: &mut App);
@@ -543,6 +550,10 @@ impl<V: View> Held for Entity<V> {
 
     fn bar(&self, cx: &App) -> Option<PaneBar> {
         self.read(cx).bar(cx)
+    }
+
+    fn files_named(&self, cx: &App) -> Vec<String> {
+        self.read(cx).files_named(cx)
     }
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
@@ -615,6 +626,10 @@ impl Registered {
 
     pub fn bar(&self, cx: &App) -> Option<PaneBar> {
         self.held.bar(cx)
+    }
+
+    pub fn files_named(&self, cx: &App) -> Vec<String> {
+        self.held.files_named(cx)
     }
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
