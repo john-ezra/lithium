@@ -1,9 +1,7 @@
-use super::{Action, AgentSettings, Configure, Line, choice};
-use crate::fit::{one_line, wrapped};
-use lithium_client::data::{
-    AgentFolder, LibraryItemState, PeerPlan, PeerUpdates, ResolutionChoice, Resolve, SkillSelection,
+use super::{Action, AgentSettings, Fit, Line, Question, choice};
+use crate::data::{
+    AgentFolder, Configure, LibraryItemState, PeerPlan, PeerUpdates, ResolutionChoice, Resolve, SkillSelection,
 };
-use opentui::prelude::App;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,11 +16,11 @@ pub enum Edit {
     Cancel,
 }
 
-fn row(edit: Edit, label: &str, detail: &str, selected: bool) -> Line {
+fn row<A: From<Action>>(edit: Edit, label: &str, detail: &str, selected: bool) -> Line<A> {
     choice(Action::Peers(edit), label, detail, selected)
 }
 
-pub(super) fn start(peers: &PeerUpdates) -> Line {
+pub(super) fn start<A: From<Action>>(peers: &PeerUpdates) -> Line<A> {
     let detail = match &peers.plan {
         None => "Off · Review sharing",
         Some(_) if !peers.issues.is_empty() => "Check updates",
@@ -43,8 +41,8 @@ fn names<'a>(folder: &'a AgentFolder, peers: &'a PeerUpdates, draft: &'a PeerPla
     names.into_iter().collect()
 }
 
-impl AgentSettings {
-    pub fn peer_back(&mut self) -> Option<Action> {
+impl<T: Copy + Eq> AgentSettings<T> {
+    pub(super) fn peer_back(&mut self) -> Option<Action> {
         if std::mem::take(&mut self.managing_items) {
             return Some(Action::Peers(Edit::Manage));
         }
@@ -92,16 +90,15 @@ impl AgentSettings {
     }
 }
 
-pub(super) fn lines(
-    app: &App,
-    lines: &mut Vec<Line>,
-    width: usize,
+pub(super) fn lines<A: From<Action>>(
+    fit: &dyn Fit,
+    lines: &mut Vec<Line<A>>,
     folder: &AgentFolder,
     peers: &PeerUpdates,
     draft: Option<&PeerPlan>,
 ) {
-    let say = |lines: &mut Vec<Line>, text: &str| {
-        lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
+    let say = |lines: &mut Vec<Line<A>>, text: &str| {
+        lines.extend(fit.wrapped(&fit.one_line(text)).into_iter().map(Line::Said));
     };
     lines.push(Line::Heading(format!("Peer updates · {}", peers.status)));
     say(lines, &folder.path);
@@ -109,12 +106,12 @@ pub(super) fn lines(
         lines.push(Line::Heading("Conflicts".into()));
         for (i, unit) in peers.conflicts.iter().enumerate() {
             let name = if unit == "instructions" { folder.instructions.as_deref().unwrap_or(unit) } else { unit };
-            lines.push(super::conflict::start(app, i, name));
+            lines.push(super::conflict::start(fit, i, name));
         }
     }
     let editable = !peers.worker && peers.plan.as_ref().is_some_and(|p| !p.receive_only);
     for (i, item) in peers.items.iter().enumerate() {
-        let name = one_line(app, &item.name);
+        let name = fit.one_line(&item.name);
         match item.state {
             LibraryItemState::Present => {}
             LibraryItemState::Missing => {
@@ -186,7 +183,7 @@ pub(super) fn lines(
                 let selected = draft.skills.includes(name);
                 lines.push(row(
                     Edit::Skill(i),
-                    &one_line(app, name),
+                    &fit.one_line(name),
                     if selected { "Included" } else { "Excluded" },
                     selected,
                 ));
@@ -239,23 +236,18 @@ pub(super) fn lines(
     lines.push(row(Edit::Cancel, "Back", "Skills & Instructions", false));
 }
 
-pub(super) fn present(app: &App, lines: &mut Vec<Line>, peers: &PeerUpdates) {
+pub(super) fn present<A: From<Action>>(fit: &dyn Fit, lines: &mut Vec<Line<A>>, peers: &PeerUpdates) {
     lines.push(Line::Heading("Delete from group".into()));
     lines.push(row(Edit::Manage, "Back", "Peer updates", false));
     for (i, item) in peers.items.iter().enumerate() {
         if item.state == LibraryItemState::Present {
-            lines.push(choice(Action::Delete(Some(i)), &one_line(app, &item.name), "Review deletion", false));
+            lines.push(choice(Action::Delete(Some(i)), &fit.one_line(&item.name), "Review deletion", false));
         }
     }
 }
 
-impl AgentSettings {
-    pub(in crate::settings) fn deletion_question(
-        &self,
-        app: &App,
-        index: Option<usize>,
-        width: usize,
-    ) -> Option<Vec<String>> {
+impl<T: Copy + Eq> AgentSettings<T> {
+    pub(super) fn deletion_question(&self, index: Option<usize>, fit: &dyn Fit) -> Option<Question> {
         let status = self.status.as_ref()?;
         let name = match index {
             Some(i) => &status.peers.as_ref()?.items.get(i)?.name,
@@ -266,9 +258,8 @@ impl AgentSettings {
         } else {
             "This document has no recovery period."
         };
-        let text =
-            format!("Delete {} from the library on all participating machines? {retention}", one_line(app, name));
-        Some(wrapped(app, &text, width))
+        let question = format!("Delete {} from the library on all participating machines?", fit.one_line(name));
+        Some(Question { question, says: retention.to_owned() })
     }
 
     pub(super) fn removal(&mut self, action: Action) -> Option<Configure> {

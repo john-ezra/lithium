@@ -21,7 +21,7 @@ use crate::not_loaded;
 use crate::window::Window;
 pub use display::{StandingWord, branch_shown, standing_word};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{OrganizeAction, Thread, ThreadId, ThreadState};
+use lithium_client::data::{OrganizeAction, Thread, ThreadId};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys};
@@ -30,7 +30,6 @@ pub use lithium_client::listing::REMOVE_DROPPED;
 use lithium_client::listing::{self, Chosen, Shelving};
 pub(crate) use lithium_client::listing::{DraftId, Spot};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
-use lithium_client::page_bar;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
@@ -350,9 +349,7 @@ impl List {
     }
 
     pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        let list = self.copy.read();
-        let parent = parent.and_then(|parent| list.threads.get(&ThreadAt::new(on, parent)));
-        page_bar::titled(title, parent.map(|parent| parent.title.as_str()))
+        self.copy.read().titled(on, title, parent)
     }
 
     pub fn show(&mut self, here: &PageContext) {
@@ -676,9 +673,7 @@ fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
 
 pub(crate) use lithium_client::listing::{settle_change, settling};
 
-pub(crate) fn runs(state: ThreadState) -> bool {
-    matches!(state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
-}
+pub(crate) use lithium_client::agents::runs;
 
 impl List {
     /// Whether the daemon was asked, which then answers to [`Feature::heard`].

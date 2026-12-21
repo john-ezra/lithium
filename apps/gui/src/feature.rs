@@ -84,14 +84,17 @@ use gpui::{
     AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Image, Keystroke, Render,
     Subscription, Window,
 };
+use lithium_client::agents::AgentGroup;
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
 use lithium_client::unsent::DraftOf;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
@@ -214,6 +217,11 @@ pub enum Word {
     Preferences,
     /// The check for updates as the app opened found one for so many machines, which the page tells of.
     UpdatesFound(usize),
+    /// The pane showing the file marks the line, counted from one, and brings it into sight in Source, as a link that
+    /// names a line opens it. Said after [`Ask::OpenPane`] opens the file's pane.
+    ShowLine(FileId, u32),
+    /// The user's editor here had the file at this path, and may have changed it: a pane showing it reads it again.
+    Edited(PathBuf),
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
@@ -291,6 +299,8 @@ pub enum Opening {
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
+    /// The agents' view, the group shown whole, as the details column's row that counts the rest opens it.
+    Agents(AgentGroup),
     /// The chooser, choosing the model and mode new threads of the project start on, from Settings' projects page,
     /// which it goes back to as [`Opening::Project`].
     Defaults(ProjectAt),
@@ -320,6 +330,7 @@ impl Opening {
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
+            Self::Agents(_) => DialogKind::Agents,
             Self::LinearKey => DialogKind::Issues,
             Self::Large(_) => DialogKind::Large,
         }
@@ -442,6 +453,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Of a view in a pane, its pane closed, as the user closed it or another took its place, and not as the page
+    /// turned to another thread, which drops the view too. A side chat never used is deleted here.
+    fn closed(&mut self, _cx: &mut Context<Self>) {}
+
     /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
     /// here of what it held only while it showed, as something typed.
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
@@ -484,6 +499,7 @@ trait Held {
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
+    fn closed(&self, cx: &mut App);
     fn put_away(&self, window: &mut Window, cx: &mut App);
 }
 
@@ -534,6 +550,10 @@ impl<V: View> Held for Entity<V> {
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.opened(opening, window, cx));
+    }
+
+    fn closed(&self, cx: &mut App) {
+        self.update(cx, |view, cx| view.closed(cx));
     }
 
     fn put_away(&self, window: &mut Window, cx: &mut App) {
@@ -602,6 +622,10 @@ impl Registered {
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.held.opened(opening, window, cx);
+    }
+
+    pub fn closed(&self, cx: &mut App) {
+        self.held.closed(cx);
     }
 
     pub fn put_away(&self, window: &mut Window, cx: &mut App) {

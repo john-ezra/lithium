@@ -1184,7 +1184,7 @@ impl Screen {
 
     fn shell_title(&self, command: Command) -> &'static str {
         match command {
-            Command::PreviousAgents if self.previous_open() => "Hide previous agents",
+            Command::PreviousAgents if self.previous_open() => lithium_client::agents::HIDE_PREVIOUS,
             Command::Threads if self.stack().place() == CommandPlace::List => "Hide projects",
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
@@ -2227,11 +2227,10 @@ impl Screen {
         }
     }
 
-    /// Only for a file on this machine, which the editor here can reach. T3 Code reaches another machine's through an
-    /// editor's own remote opening, which Lithium does not have.
+    /// Only for a file on this machine, which the editor here can reach.
     fn edit(&mut self, app: &App, file: FileId, line: u32) {
         if file.machine(self.on) != Machine::HERE {
-            self.note("This file is on another machine, so it opens in an editor only there.".to_owned());
+            self.note(lithium_client::opener::ELSEWHERE.to_owned());
             self.marks.page(app);
             return;
         }

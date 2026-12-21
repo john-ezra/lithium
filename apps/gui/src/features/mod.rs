@@ -2,6 +2,7 @@
 //! and may do is in [`crate::feature`].
 
 mod activity;
+mod agents;
 mod branches;
 mod chooser;
 mod details;
@@ -24,6 +25,10 @@ mod threads;
 mod usage;
 mod welcome;
 mod writer;
+
+pub use chooser::chooses;
+pub use message_box::MessageBox;
+pub use request::Request;
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
@@ -51,6 +56,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<threads::Rename, S>(window, cx);
     features.add::<large::Large, S>(window, cx);
     features.add::<welcome::Welcome, S>(window, cx);
+    features.add::<agents::Agents, S>(window, cx);
     features.add::<machines::Machines, S>(window, cx);
     features.add::<git_actions::Actions, S>(window, cx);
     features.add::<rewind::Rewind, S>(window, cx);

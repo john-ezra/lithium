@@ -13,6 +13,16 @@ use std::collections::HashMap;
 pub trait Fit {
     fn one_line(&self, text: &str) -> String;
     fn wrapped(&self, text: &str) -> Vec<String>;
+
+    /// As [`Fit::wrapped`], with every space kept, as a path or a file's line reads.
+    fn pre_wrapped(&self, text: &str) -> Vec<String> {
+        self.wrapped(text)
+    }
+
+    /// A row's name where what is said beside it must keep its room, cut where the app's rows do not cut it.
+    fn cut_name(&self, name: &str) -> String {
+        name.to_owned()
+    }
 }
 
 /// What the app calls the colors of where it runs, [`ThemeChoice::Terminal`]: a terminal's own, or the desktop's.

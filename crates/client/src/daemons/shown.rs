@@ -40,6 +40,14 @@ impl Page {
             Self::New(_) => None,
         }
     }
+
+    /// The thread's machine, or the one the new thread would start on.
+    pub fn machine(self) -> Machine {
+        match self {
+            Self::Thread(at) => at.machine,
+            Self::New(machine) => machine,
+        }
+    }
 }
 
 /// As [`Daemons::delegated`], of the copies `held` reads.
