@@ -1,8 +1,8 @@
 //! The message box, which takes what is typed to the agent. Its text input is `gpui-component`'s, drawn in Lithium's
 //! palette; the block around it, with the line down its left that shows it has the keys, is Lithium's own.
 
-use crate::feature::{Ask, Feature, Place, View};
-use crate::keys::KeyContext;
+use crate::feature::{Ask, Feature, Opening, Place, View};
+use crate::keys::{Command, DialogKind, KeyContext, Owner};
 use crate::look::{LANE, Look, MARGIN, UNIT};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Render, Styled,
@@ -20,6 +20,18 @@ pub struct MessageBox {
 impl EventEmitter<Ask> for MessageBox {}
 
 impl View for MessageBox {
+    const OWNERS: &[Owner] = &[Owner::MessageBox];
+
+    fn available(&self, command: Command, _cx: &App) -> bool {
+        command == Command::Usage
+    }
+
+    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+        if command == Command::Usage {
+            cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage)));
+        }
+    }
+
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.input.focus_handle(cx))
     }

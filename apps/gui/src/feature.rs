@@ -78,7 +78,6 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Place {
     /// The projects and their threads, in the column on the left.
     Threads,
