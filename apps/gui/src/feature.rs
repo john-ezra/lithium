@@ -89,9 +89,11 @@ use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
 use lithium_client::unsent::DraftOf;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
@@ -214,6 +216,11 @@ pub enum Word {
     Preferences,
     /// The check for updates as the app opened found one for so many machines, which the page tells of.
     UpdatesFound(usize),
+    /// The pane showing the file marks the line, counted from one, and brings it into sight in Source, as a link that
+    /// names a line opens it. Said after [`Ask::OpenPane`] opens the file's pane.
+    ShowLine(FileId, u32),
+    /// The user's editor here had the file at this path, and may have changed it: a pane showing it reads it again.
+    Edited(PathBuf),
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
