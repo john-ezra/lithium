@@ -13,44 +13,30 @@ mod folding;
 mod rows;
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Heard, KeyState, View};
+use crate::feature::{Ask, Heard, KeyState, View, Word};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane};
 use crate::look::{LANE, LINE, MARGIN};
 use choosing::Mark;
 use folding::Folding;
 use gpui::{
-    App, Context, EventEmitter, FollowMode, Global, IntoElement, Keystroke, ListAlignment, ListOffset, ListState,
+    App, Context, EventEmitter, FollowMode, IntoElement, Keystroke, ListAlignment, ListOffset, ListState,
     ParentElement, Render, Styled, Task, Window, div, list, px,
 };
 use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, Part};
-use lithium_client::conversation::{StoredVisibility, Visibility};
+use lithium_client::conversation::Visibility;
 use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::machine::ThreadAt;
 use lithium_client::revision::Revision;
 use rows::{Drawing, Rows};
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The "Tool calls in chat" choice kept on this machine, which holds until this machine's daemon lists its group's.
-struct KeptToolCalls(StoredVisibility);
-
-impl Global for KeptToolCalls {}
-
-pub fn start(state: Option<&Path>, cx: &mut App) {
-    let kept = state.map_or_else(StoredVisibility::kept_nowhere, StoredVisibility::in_state);
-    cx.set_global(KeptToolCalls(kept));
-}
-
-/// Which of the agent's work the conversation shows: the group's choice, once its daemon lists it, and else this
-/// machine's.
+/// Which of the agent's work the conversation shows: the "Tool calls in chat" preference in force.
 pub fn tool_calls(cx: &App) -> Visibility {
-    let listed = Daemons::global(cx).snapshot().machines_listed();
-    let group = listed.and_then(|group| group.preferences.and_then(|profile| profile.effective().tool_calls));
-    group.unwrap_or_else(|| cx.try_global::<KeptToolCalls>().map_or_else(Visibility::default, |kept| kept.0.chosen()))
+    crate::preferences::in_force(cx).tool_calls.unwrap_or_default()
 }
 
 pub struct Conversation {
@@ -300,7 +286,9 @@ impl View for Conversation {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Thread(at)) if *at == self.at => self.draw_since(cx),
-            Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) => self.follow_tool_calls(cx),
+            Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) | Heard::Word(Word::Preferences) => {
+                self.follow_tool_calls(cx)
+            }
             Heard::Link => cx.notify(),
             _ => {}
         }

@@ -41,6 +41,28 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
     div().px(MARGIN).pt(UNIT * 3.).pb(UNIT).font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
 }
 
+/// A row's name where the row is one of a setting's values: marked where it is the value in force, then its name,
+/// and muted beside it what is said of it.
+pub fn valued(in_force: bool, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
+    let colors = Look::global(cx).colors;
+    div()
+        .flex()
+        .gap(UNIT * 2.)
+        .child(div().w(UNIT * 3.).flex_none().text_color(colors.accent).when(in_force, |mark| mark.child("●")))
+        .child(div().flex_none().child(name.into()))
+        .child(div().min_w_0().truncate().text_color(colors.muted).child(said.into()))
+}
+
+/// Said among the rows, muted, set in to where the names of [`valued`] rows begin.
+pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .pl(MARGIN + UNIT * 5.)
+        .pr(MARGIN)
+        .text_color(Look::global(cx).colors.muted)
+        .line_height(LINE)
+        .child(text.into())
+}
+
 /// A row of a list: what it is named, and muted at its right what is said beside it. The chosen row is marked by the
 /// look's highlight. Lines under it, such as why a command cannot run, are added to it.
 pub fn row(

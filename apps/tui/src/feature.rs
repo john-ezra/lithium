@@ -15,8 +15,8 @@ use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
 use lithium_client::data::{
-    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId,
-    Thread, ThreadId,
+    BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
+    ThreadId,
 };
 use lithium_client::group::GroupKey;
 use lithium_client::keys::{Command, DialogKind, entry_of};
@@ -255,11 +255,6 @@ impl<'a> Model<'a> {
     /// Read from the copy the daemons are followed by.
     pub fn thread_shown(&self) -> Option<Arc<Thread>> {
         self.thread(self.shown?)
-    }
-
-    /// As the copy of the thread shown says; nothing where no thread shows.
-    pub fn allows(&self, action: Action) -> bool {
-        self.thread_shown().is_some_and(|thread| thread.allows(action))
     }
 
     /// What is typed and kept that no daemon has taken.

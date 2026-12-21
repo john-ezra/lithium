@@ -9,8 +9,6 @@ pub mod input;
 pub mod skills;
 pub mod steps;
 pub mod todos;
-mod visibility;
 pub mod words;
 
 pub use crate::data::ToolCalls as Visibility;
-pub use visibility::StoredVisibility;

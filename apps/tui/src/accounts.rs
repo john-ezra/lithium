@@ -59,6 +59,8 @@ enum AccountPrompt {
     },
 }
 
+use lithium_client::settings::{LaunchAsk, removal_question};
+
 pub struct Accounts {
     pub view: View,
     title: Text,
@@ -285,13 +287,11 @@ impl Accounts {
         let accounts = self.accounts();
         let name = |id: &str| accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
         let question = match asking {
-            AccountPrompt::NewName(provider) => format!("Name of the new {} preset: ", provider_name(provider)),
-            AccountPrompt::Rename(id) => format!("New name for {}: ", name(id)),
-            AccountPrompt::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
+            AccountPrompt::NewName(provider) => LaunchAsk::NewName.question(provider_name(provider)),
+            AccountPrompt::Rename(id) => LaunchAsk::Rename.question(name(id)),
+            AccountPrompt::Arguments(id) => LaunchAsk::Arguments.question(name(id)),
             AccountPrompt::Remove { name: account, provider, .. } => {
-                return Some(format!(
-                    "Remove the {provider} preset {account}? Its threads will be unavailable after restart."
-                ));
+                return Some(removal_question(provider, account));
             }
         };
         let typed = one_line(app, typed);
