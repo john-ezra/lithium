@@ -15,6 +15,7 @@
 //! and commands in.
 
 pub mod addresses;
+pub mod agents;
 pub mod amounts;
 pub mod asking;
 pub mod branches;

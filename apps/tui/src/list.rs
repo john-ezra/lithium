@@ -21,7 +21,7 @@ use crate::not_loaded;
 use crate::window::Window;
 pub use display::{StandingWord, branch_shown, standing_word};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{OrganizeAction, Thread, ThreadId, ThreadState};
+use lithium_client::data::{OrganizeAction, Thread, ThreadId};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys};
@@ -685,9 +685,7 @@ pub(crate) fn capitalized(word: &str) -> String {
 
 pub(crate) use lithium_client::listing::{settle_change, settling};
 
-pub(crate) fn runs(state: ThreadState) -> bool {
-    matches!(state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
-}
+pub(crate) use lithium_client::agents::runs;
 
 impl List {
     /// Whether the daemon was asked, which then answers to [`Feature::heard`].

@@ -2,6 +2,7 @@
 //! and may do is in [`crate::feature`].
 
 mod activity;
+mod agents;
 mod branches;
 mod chooser;
 mod details;
@@ -33,4 +34,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
     features.add::<welcome::Welcome, S>(window, cx);
+    features.add::<agents::Agents, S>(window, cx);
 }

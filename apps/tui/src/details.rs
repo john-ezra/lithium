@@ -15,7 +15,7 @@ use crate::list::{StandingWord, ThreadStanding, standing_word};
 use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
-use lithium_client::data::{Thread, ThreadState, Todo};
+use lithium_client::data::{Thread, Todo};
 use lithium_client::details::{self, AccountLimits, Choice, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn};
 use lithium_client::details::{PaneRow, Section as Said, Skill};
 use lithium_client::keys::{Command, Hint, Keys};
@@ -163,7 +163,7 @@ impl Details {
         let pen = Pen { app, theme: &theme, inside: usize::from(width.saturating_sub(2 * MARGIN)) };
         let rows = usize::from(height.saturating_sub(2));
         let agents = said.agents.related.iter().chain(&said.agents.active);
-        self.spins.set(agents.map(stands).any(ThreadStanding::turns));
+        self.spins.set(agents.map(Agent::stands).any(ThreadStanding::turns));
         let mut sections = pen.sections(said);
         let (mut lines, drawn) = pen.fitted(&sections, rows);
         let in_session = sections[drawn..].iter().all(|section| !section.in_session);
@@ -187,20 +187,6 @@ impl Details {
         let parted: Span<'static> = "\n".into();
         self.text.set_text(lines.join(&parted));
         in_session
-    }
-}
-
-fn stands(agent: &Agent) -> ThreadStanding {
-    match agent.state {
-        "unknown" => ThreadStanding::Unconfirmed,
-        "waiting" => ThreadStanding::In(ThreadState::Waiting),
-        "terminal blocked" => ThreadStanding::TerminalBlocked,
-        "background" | "terminal running" => ThreadStanding::Running,
-        "asking" => ThreadStanding::In(ThreadState::Asking),
-        "running" | "starting" => ThreadStanding::In(ThreadState::Working),
-        "failed" => ThreadStanding::In(ThreadState::Failed),
-        "finished" => ThreadStanding::Done,
-        _ => ThreadStanding::In(ThreadState::Idle),
     }
 }
 
@@ -465,7 +451,7 @@ impl Pen<'_> {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |(agent, related): (&Agent, bool)| {
-            let stands = stands(agent);
+            let stands = agent.stands();
             let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.drawn(theme).1);
             let end = match agent.ran_for() {
                 Some(ran) => ran.fg(theme.muted),
@@ -477,12 +463,7 @@ impl Pen<'_> {
             let gap = room.saturating_sub(columns(self.app, &title) + beside);
             let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
             // The thread delegated or forked from is told from the tasks by the word the agents' view gives it.
-            let word = (related
-                || matches!(
-                    agent.state,
-                    "unknown" | "waiting" | "background" | "asking" | "terminal blocked" | "terminal running"
-                ))
-            .then_some(agent.state);
+            let word = agent.says_state(related).then_some(agent.state);
             let runs_on = one_line(self.app, &agent.runs_on);
             let under = word.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
             let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
