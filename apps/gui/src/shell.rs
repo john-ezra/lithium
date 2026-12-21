@@ -1,29 +1,33 @@
 //! The shell: what remains of the window when its views are taken out. It lays the frame out as the terminal
 //! interface lays out its screen (the projects column on the left; the page, its activity line, its message box and
 //! the keys line in the middle; the details column on the right; and a layer over everything for a dialog or a
-//! confirmation), holds what the window shows, offers each key down the stack of what has the keys, runs its own
-//! commands, and carries out what views ask, in [`asks`].
+//! confirmation), holds what the window shows, says what is up for the client library to route each key down it, in
+//! [`routing`], runs its own commands, and carries out what views ask, in [`asks`].
 
 mod asks;
+mod routing;
 
 use crate::Places;
 use crate::daemons::{self, Daemons, Told};
 use crate::feature::{Confirmation, Features, Heard, Offered, Opening, Place, Registered};
 use crate::features;
-use crate::focus::{Layer, Stack};
-use crate::frame::{Column, Frame};
+use crate::frame::Frame;
 use crate::keys::{
-    self, COMMANDS, Command, DialogKind, Hint, KeyContext, KeyResolution, Owner, PaneDirection, entry_of,
+    self, COMMANDS, Column, Command, CommandPlace, DialogKind, Hint, KeyContext, KeyResolution, Layer, Owner,
+    PageLayer, PaneDirection, Routed, Stack, ThreadPane, entry_of,
 };
 use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
-use crate::shown::Showing;
+use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InteractiveElement, IntoElement,
-    Keystroke, MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
+    AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
+    InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, ParentElement,
+    Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
+use lithium_client::keys::Press;
+use routing::{Hearing, Seen};
 
 pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
@@ -51,7 +55,13 @@ pub fn open(places: Places, cx: &mut App) {
 pub struct Shell {
     features: Features,
     frame: Frame,
-    stack: Stack,
+    /// The dialog shown over everything.
+    dialog: Option<DialogKind>,
+    /// The column with the keys, as Alt and an arrow or a click gives them.
+    column: Option<Column>,
+    /// The key last pressed, until it is let go: GPUI tells the shell no key held down, so a press of it again is the
+    /// key repeating.
+    down: Option<Keystroke>,
     /// Asked by the view of this id, over everything while the user decides.
     confirming: Option<(EntityId, Confirmation)>,
     /// The thread the page is to show once the library holds it.
@@ -70,7 +80,7 @@ impl Shell {
         let shell = cx.weak_entity();
         // Ahead of everything else that hears a key, so that the table's commands run before a field types the key.
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
-            let taken = shell.update(cx, |shell, cx| shell.pressed(&event.keystroke, window, cx)).unwrap_or(false);
+            let taken = shell.update(cx, |shell, cx| shell.pressed(event, window, cx)).unwrap_or(false);
             if taken {
                 cx.stop_propagation();
             }
@@ -95,7 +105,9 @@ impl Shell {
         let mut shell = Self {
             features,
             frame: Frame::default(),
-            stack: Stack::default(),
+            dialog: None,
+            column: None,
+            down: None,
             confirming: None,
             wanted: None,
             then_new: None,
@@ -133,12 +145,42 @@ impl Shell {
         }
     }
 
-    /// The view that has the keys.
-    fn keyed(&self) -> Option<&Registered> {
-        match self.stack.keys() {
-            Layer::Dialog(kind) => self.features.owning(Owner::Dialog(kind)),
-            layer => layer.place().and_then(|place| self.features.at(place)),
+    /// What can have the keys, as it stands: the dialog, the column, and what the page's views have open.
+    fn stack(&self, cx: &App) -> Stack<PaneOf> {
+        let mut thread = ThreadPane::default();
+        for place in [Place::Page, Place::MessageBox] {
+            let Some(view) = self.features.at(place) else { continue };
+            let open = view.key_state(cx).page;
+            thread.finding |= open.finding;
+            thread.menu |= open.menu;
+            thread.choosing = thread.choosing.or(open.choosing);
+            thread.reviewing |= open.reviewing;
         }
+        Stack { dialog: self.dialog, column: self.column, pane: None, thread }
+    }
+
+    /// The view that hears the layer's keys. Of the page's, the message box hears its menu, its own keys and recalling
+    /// what was sent, and the page the rest.
+    fn view_of(&self, layer: Layer<PaneOf>) -> Option<&Registered> {
+        match layer {
+            Layer::Dialog(kind) => self.dialog_view(kind),
+            Layer::Column(Column::Threads) => self.features.at(Place::Threads),
+            Layer::Column(Column::Details) => self.features.at(Place::Details),
+            Layer::Pane(_) => None,
+            Layer::Page(PageLayer::Menu | PageLayer::MessageBox | PageLayer::Typing) => {
+                self.features.at(Place::MessageBox)
+            }
+            Layer::Page(_) => self.features.at(Place::Page),
+        }
+    }
+
+    fn dialog_view(&self, kind: DialogKind) -> Option<&Registered> {
+        self.features.owning(Owner::Dialog(kind))
+    }
+
+    /// The view that has the keys.
+    fn keyed(&self, cx: &App) -> Option<&Registered> {
+        self.view_of(self.stack(cx).keys())
     }
 
     /// GPUI focused something in the view, as a click on it does: it has the keys.
@@ -149,15 +191,19 @@ impl Shell {
             Some(Place::Dialog) | None => return,
             Some(_) => None,
         };
-        if self.stack.column != column {
-            self.stack.column = column;
+        if self.column != column {
+            self.column = column;
             cx.notify();
         }
     }
 
-    /// A key goes to the table's commands where the keys are, and to the view that has the keys, in the order the
-    /// stack says. One neither takes goes on to what GPUI has focused, which types it. A confirmation takes every key.
-    fn pressed(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// The client library routes the key down what is up, as it does for the terminal interface. A command it runs
+    /// runs here; a key no layer takes goes on to what GPUI has focused, which types it. A confirmation takes every key,
+    /// and a key the platform says types a character, as AltGr does on many layouts, is typed.
+    fn pressed(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let keystroke = &event.keystroke;
+        let repeat = self.down.as_ref() == Some(keystroke);
+        self.down = Some(keystroke.clone());
         if self.confirming.is_some() {
             match keystroke.key.as_str() {
                 "enter" => self.decided(true, window, cx),
@@ -166,70 +212,99 @@ impl Shell {
             }
             return true;
         }
-        let first = self.stack.hears_first();
-        if first && self.keyed().is_some_and(|feature| feature.key(keystroke, window, cx)) {
-            return true;
+        if event.input_preference == InputPreference::CharacterInput {
+            return false;
         }
-        let resolved = match keys::press(keystroke) {
-            Some(press) => {
-                let context = self.key_context(cx);
-                let stack = self.stack;
-                keys::bindings(cx).pressed(
-                    &press,
-                    stack.place(),
-                    |command| self.works(stack, command, window, cx),
-                    &context,
-                )
-            }
-            None => KeyResolution::Unbound,
-        };
-        match resolved {
-            KeyResolution::Runs(command) => {
+        let Some(press) = keys::press(keystroke, repeat) else { return false };
+        let bindings = keys::bindings(cx);
+        let mut hearing = Hearing { shell: self, keystroke, press: &press, window, cx, revealed: false };
+        let routed = keys::route(&bindings, &press, &mut hearing);
+        let revealed = hearing.revealed;
+        match routed {
+            Routed::Run(command) => {
                 self.run(command, window, cx);
                 true
             }
-            // Bound to a command that does nothing now, the key does nothing rather than what an unbound key would.
-            KeyResolution::Idle => true,
-            KeyResolution::Unbound => !first && self.keyed().is_some_and(|feature| feature.key(keystroke, window, cx)),
+            Routed::Taken => true,
+            // GPUI chose where the key goes before the column gave the keys back, so it is pressed again where they
+            // are now, once the window has drawn them there.
+            Routed::Passed if revealed => {
+                self.down = None;
+                let keystroke = keystroke.clone();
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_keystroke(keystroke, cx);
+                });
+                true
+            }
+            Routed::Passed => false,
         }
+    }
+
+    /// The projects column hears a key: its own use of it first; then, unless it asks the user something, which its
+    /// field types, the command of another view's the key runs, which it runs from the list, or one of its own.
+    fn list_key(
+        &mut self,
+        keystroke: &Keystroke,
+        press: &Press,
+        runs: Option<Command>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(list) = self.features.at(Place::Threads) else { return false };
+        if list.key(keystroke, window, cx) {
+            return true;
+        }
+        if list.key_state(cx).asking {
+            return false;
+        }
+        let own = |command| (entry_of(command).owner == Owner::List).then(|| list.available(command, cx));
+        let command =
+            runs.or_else(|| match keys::bindings(cx).pressed(press, CommandPlace::List, own, &self.key_context(cx)) {
+                KeyResolution::Runs(command) => Some(command),
+                KeyResolution::Idle | KeyResolution::Unbound => None,
+            });
+        if let Some(command) = command {
+            self.run(command, window, cx);
+        }
+        true
     }
 
     /// What a rule's `when` in the keybindings file can name, as each view says it of itself.
     fn key_context(&self, cx: &App) -> KeyContext {
         let mut context =
             KeyContext { draft: matches!(Showing::global(cx).page(), Page::New(_)), ..KeyContext::default() };
-        let keyed = self.keyed().map(|feature| feature.id);
+        let keyed = self.keyed(cx).map(|feature| feature.id);
         for feature in self.features.all() {
             feature.context(&mut context, keyed == Some(feature.id), cx);
         }
         context
     }
 
-    /// `None` where the command's key does not reach it from `stack`, or no part of the app owns it yet; else whether
-    /// it can run.
-    fn works(&self, stack: Stack, command: Command, window: &Window, cx: &App) -> Option<bool> {
-        if !stack.reaches(command) {
-            return None;
-        }
+    /// Whether the view the table says owns the command can run it now, or the shell, of its own.
+    fn can(&self, command: Command, window: &Window, cx: &App) -> bool {
         match entry_of(command).owner {
-            Owner::Shell => self.shell_can(stack, command, window),
-            owner => self.features.owning(owner).map(|feature| feature.available(command, cx)),
+            Owner::Shell => self.shell_can(command, window),
+            owner => self.features.owning(owner).is_some_and(|feature| feature.available(command, cx)),
         }
     }
 
     /// Whether each of the shell's own commands that is built can run.
-    fn shell_can(&self, stack: Stack, command: Command, window: &Window) -> Option<bool> {
+    fn shell_can(&self, command: Command, window: &Window) -> bool {
         match command {
-            Command::ThreadsColumn | Command::DetailsColumn => Some(true),
+            Command::Quit | Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Palette | Command::Keys => {
-                let kind = Self::shows(command)?;
-                self.features.owning(Owner::Dialog(kind)).map(|_| stack.dialog != Some(kind))
+                Self::shows(command).is_some_and(|kind| self.dialog_view(kind).is_some() && self.dialog != Some(kind))
             }
             Command::Focus(toward @ (PaneDirection::Left | PaneDirection::Right)) => {
-                Some(self.beside(stack, toward, window).is_some())
+                self.beside(toward, window).is_some()
             }
-            _ => None,
+            _ => false,
         }
+    }
+
+    /// Whether the command runs now where the keys are, as a key would run it.
+    fn works(&self, command: Command, window: &Window, cx: &App) -> bool {
+        keys::works(command, &Seen { shell: self, window, cx, under_dialog: false })
     }
 
     /// In the view the table says owns the command, or the shell's own.
@@ -246,6 +321,7 @@ impl Shell {
 
     fn run_own(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
+            Command::Quit => cx.quit(),
             Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
             Command::DetailsColumn => self.toggle(Column::Details, window, cx),
             Command::Palette | Command::Keys => {
@@ -254,8 +330,8 @@ impl Shell {
                 }
             }
             Command::Focus(toward) => {
-                if let Some(column) = self.beside(self.stack, toward, window) {
-                    self.stack.column = column;
+                if let Some(column) = self.beside(toward, window) {
+                    self.column = column;
                     self.give_keys(window, cx);
                 }
             }
@@ -282,16 +358,17 @@ impl Shell {
             opening => opening,
         };
         let kind = opening.kind();
-        let Some(dialog) = self.features.owning(Owner::Dialog(kind)) else { return };
+        let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
-        self.stack.dialog = Some(kind);
+        self.dialog = Some(kind);
         self.give_keys(window, cx);
     }
 
     /// Each command the palette lists, as it stands under the palette.
     fn offered(&self, window: &Window, cx: &App) -> Vec<Offered> {
-        let under = Stack { dialog: None, ..self.stack };
-        let works = |command| self.works(under, command, window, cx) == Some(true);
+        let under = Seen { shell: self, window, cx, under_dialog: true };
+        let bindings = keys::bindings(cx);
+        let works = |command| keys::works(command, &under);
         let listed = COMMANDS.iter().filter(|entry| entry.listed);
         listed
             .map(|entry| Offered {
@@ -300,7 +377,7 @@ impl Shell {
                     Some(owner) => owner.title(entry.command, cx),
                     None => entry.title,
                 },
-                key: keys::bindings(cx).key_of(entry.command, works),
+                key: keys::key_shown(&bindings, entry.command, &under),
                 works: works(entry.command),
             })
             .collect()
@@ -308,13 +385,13 @@ impl Shell {
 
     /// What has the keys after Alt and that arrow: the column on that side of the page, or the page from a column.
     /// `None` where nothing shows on that side.
-    fn beside(&self, stack: Stack, toward: PaneDirection, window: &Window) -> Option<Option<Column>> {
+    fn beside(&self, toward: PaneDirection, window: &Window) -> Option<Option<Column>> {
         let shared = self.frame.share(window.viewport_size().width);
         let shows = |column| match column {
             Column::Threads => shared.threads > px(0.),
             Column::Details => shared.details > px(0.),
         };
-        match (stack.column, toward) {
+        match (self.column, toward) {
             (None, PaneDirection::Left) => shows(Column::Threads).then_some(Some(Column::Threads)),
             (None, PaneDirection::Right) => shows(Column::Details).then_some(Some(Column::Details)),
             (Some(Column::Threads), PaneDirection::Right) | (Some(Column::Details), PaneDirection::Left) => Some(None),
@@ -325,15 +402,15 @@ impl Shell {
     /// A column hidden while it has the keys gives them back to the page.
     fn toggle(&mut self, column: Column, window: &mut Window, cx: &mut Context<Self>) {
         self.frame.toggle(column);
-        if self.stack.column == Some(column) && !self.frame.shows(column) {
-            self.stack.column = None;
+        if self.column == Some(column) && !self.frame.shows(column) {
+            self.column = None;
         }
         self.give_keys(window, cx);
     }
 
     /// GPUI focuses what has the keys, so that what is typed goes there.
     fn give_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.keyed().and_then(|feature| feature.focus(cx)).unwrap_or_else(|| self.own.clone());
+        let focus = self.keyed(cx).and_then(|feature| feature.focus(cx)).unwrap_or_else(|| self.own.clone());
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -397,14 +474,14 @@ impl Shell {
         let (colors, mono) = (look.colors, look.mono.clone());
         let hints = match &self.confirming {
             Some(_) => vec![Hint::own("esc", "back"), Hint::own("enter", "go on")],
-            None => self.keyed().map(|feature| feature.hints(cx)).unwrap_or_default(),
+            None => self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default(),
         };
         let named = hints.into_iter().enumerate().map(|(at, hint)| {
             let key = div().font_family(mono.clone()).text_color(colors.foreground).child(hint.key.to_string());
             let part = div().id(("hint", at)).flex().gap(UNIT).child(key).child(hint.does);
             match hint.command {
                 Some(command) => part.cursor_pointer().on_click(cx.listener(move |shell, _, window, cx| {
-                    if shell.works(shell.stack, command, window, cx) == Some(true) {
+                    if shell.works(command, window, cx) {
                         shell.run(command, window, cx);
                     }
                 })),
@@ -428,7 +505,7 @@ impl Shell {
     fn layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown: AnyElement = match &self.confirming {
             Some((_, confirmation)) => self.confirmation(confirmation, cx).into_any_element(),
-            None => self.features.owning(Owner::Dialog(self.stack.dialog?))?.view.clone().into_any_element(),
+            None => self.dialog_view(self.dialog?)?.view.clone().into_any_element(),
         };
         let colors = Look::global(cx).colors;
         let layer = div()
@@ -516,6 +593,11 @@ impl Render for Shell {
             .font_family(sans)
             .text_size(TEXT)
             .when(self.frame.dragging.is_some(), |shell| shell.cursor(CursorStyle::ResizeLeftRight))
+            .capture_key_up(cx.listener(|shell, event: &KeyUpEvent, _, _| {
+                if shell.down.as_ref().is_some_and(|down| down.key == event.keystroke.key) {
+                    shell.down = None;
+                }
+            }))
             .on_mouse_move(cx.listener(move |shell, event: &MouseMoveEvent, window, cx| {
                 if shell.frame.dragging.is_none() {
                     return;

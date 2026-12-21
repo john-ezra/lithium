@@ -59,14 +59,22 @@
 //!
 //! # Keys
 //!
-//! A key reaches the table's commands first, as `keybindings.json` binds them, then the view that has the keys
-//! ([`View::key`]), then whatever GPUI has focused in it, which types it. A view says which of the commands it owns
-//! can run now ([`View::available`]), runs them ([`View::run`]), names its keys for the keys line ([`View::hints`]),
-//! and says what is true of it for a rule's `when` ([`View::context`]). The view that has the keys is the one whose
-//! [`View::focus`] holds GPUI's focus, or holds a widget that has it: a view takes the keys by focusing itself, and
-//! one that can be clicked focuses itself on the click, so the keys always go where the user last put them.
-
-use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, entry_of};
+//! Where a key goes is the client library's to say, as it says it for the terminal interface: it offers the key down
+//! what has the keys, top first (the dialog, a column, then the page's layers), each in turn after the table's
+//! commands it lets through, until a command runs, a view takes it, or it goes on to what GPUI has focused, which types
+//! it. A view says which of the commands it owns can run now ([`View::available`]), runs them ([`View::run`]), takes
+//! a key it is offered ([`View::key`]), names its keys for the keys line ([`View::hints`]), says what is true of it
+//! for a rule's `when` ([`View::context`]), and says what it has up that changes where a key goes
+//! ([`View::key_state`]): the conversation its find, choosing or review, the message box its menu, the projects column
+//! a question it asks, the details column a row marked, a dialog the command that put it up. The page's layers are
+//! offered to the conversation or the message box with [`View::key_at`], which a view with more than one of them uses
+//! to tell them apart. The view that has the keys is the one whose [`View::focus`] holds GPUI's focus, or holds a
+//! widget that has it: a view takes the keys by focusing itself, and one that can be clicked focuses itself on the
+//! click, so the keys always go where the user last put them.
+//!
+//! The keys are a window's: Ctrl+C copies and Ctrl+Q quits, and Ctrl+V pastes text into a field, or an image into
+//! the message box as an attachment. Cut, select all and undo are the text field's own, which no command takes.
+use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
     AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Keystroke, Render, Subscription,
@@ -75,6 +83,22 @@ use gpui::{
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+
+/// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
+/// [`KeyState::default`] has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyState {
+    /// Over the page's conversation and its message box, top down: find, the box's menu, a choosing among the
+    /// conversation's steps or links with the command that ends it, and a request the user reviews.
+    pub page: ThreadPane,
+    /// The projects column asks the user something, as a rename in place does, and keeps every key but those that
+    /// run over it, so that its field types them.
+    pub asking: bool,
+    /// The details column has a row marked, without which a key goes past it to the page.
+    pub marked: bool,
+    /// A dialog: the command whose key put it up, which puts it away pressed again.
+    pub opened_by: Option<Command>,
+}
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,10 +269,28 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     fn run(&mut self, _command: Command, _window: &mut Window, _cx: &mut Context<Self>) {}
 
-    /// A key the table's commands did not take, while the view has the keys. Says whether it took it; one it does not
-    /// take goes on to what is focused in it, so that it is typed.
+    /// A key offered to the view where the keys go down to it, the table's commands it lets through having passed it
+    /// by. Says whether it took it; one no view takes goes on to what GPUI has focused, which types it.
     fn key(&mut self, _keystroke: &Keystroke, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         false
+    }
+
+    /// A key offered at one of the page's layers that the view hears: the conversation's find, choosing, review and
+    /// its own keys, and the message box's menu, its own keys and, last of all, recalling what was sent. A view with
+    /// more than one layer tells them apart here; else it hears each in [`View::key`].
+    fn key_at(
+        &mut self,
+        _layer: PageLayer,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.key(keystroke, window, cx)
+    }
+
+    /// What it has up that changes where a key goes, which the shell reads as each key is pressed.
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState::default()
     }
 
     /// The keys it names while it has the keys, the most useful first, for the keys line at the foot of the page.
@@ -300,6 +342,8 @@ trait Held {
     fn title(&self, command: Command, cx: &App) -> &'static str;
     fn run(&self, command: Command, window: &mut Window, cx: &mut App);
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
+    fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
+    fn key_state(&self, cx: &App) -> KeyState;
     fn hints(&self, cx: &App) -> Vec<Hint>;
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
@@ -322,6 +366,14 @@ impl<V: View> Held for Entity<V> {
 
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
         self.update(cx, |view, cx| view.key(keystroke, window, cx))
+    }
+
+    fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |view, cx| view.key_at(layer, keystroke, window, cx))
+    }
+
+    fn key_state(&self, cx: &App) -> KeyState {
+        self.read(cx).key_state(cx)
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
@@ -374,6 +426,14 @@ impl Registered {
 
     pub fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
         self.held.key(keystroke, window, cx)
+    }
+
+    pub fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
+        self.held.key_at(layer, keystroke, window, cx)
+    }
+
+    pub fn key_state(&self, cx: &App) -> KeyState {
+        self.held.key_state(cx)
     }
 
     pub fn hints(&self, cx: &App) -> Vec<Hint> {
