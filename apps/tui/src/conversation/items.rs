@@ -105,8 +105,8 @@ impl Items {
         let ItemDisplay::Own { column, body: Body::Markdown(markdown, said), .. } = self.display(id)? else {
             return None;
         };
-        let (above, rows) = block_place(markdown, *said.codes.as_ref()?.get(at)?)?;
-        Some((column, markdown.rect().screen_y + above, rows))
+        let rows = blocks::rows(markdown).nth(*said.codes.as_ref()?.get(at)?)?;
+        Some((column, rows.start, rows.end - rows.start))
     }
 
     pub(super) fn gallery<'a>(&'a self, hangs: Hangs, waiting: &'a [WaitingRow]) -> Option<&'a Gallery> {
@@ -378,16 +378,6 @@ impl Conversation {
     }
 }
 
-/// Where a reply's top-level block is, from the reply's top, and how many rows it takes. OpenTUI gives each block's rows
-/// on the screen cut off at its top edge, but whole in number, so they are counted down from the first: blocks stand
-/// one row apart.
-fn block_place(markdown: &Markdown, block: usize) -> Option<(f64, f64)> {
-    let rows = markdown.block_rows();
-    let taken = |rows: &std::ops::Range<u32>| f64::from(rows.end - rows.start);
-    let above = rows.get(..block)?.iter().map(|rows| taken(rows) + 1.0).sum();
-    Some((above, taken(rows.get(block)?)))
-}
-
 /// Its view sits in its item's column while it shows alone, and in its run's list while its run shows as a line of its
 /// own.
 struct Step {
@@ -600,11 +590,9 @@ impl ItemDisplay {
                     let marks = iter::once(Mark::Message(id)).chain((0..blocks.len()).map(|at| Mark::Code(id, at)));
                     let (markdown, under) = (markdown.clone(), blocks.clone());
                     steps.text(column, marks, move |y| {
-                        let y = f64::from(y) - markdown.rect().screen_y;
-                        let holds = |block: &usize| {
-                            block_place(&markdown, *block).is_some_and(|(above, rows)| y >= above && y < above + rows)
-                        };
-                        under.iter().position(holds).map_or(0, |at| at + 1)
+                        let mut rows = blocks::rows(&markdown);
+                        let Some(block) = rows.position(|rows| rows.contains(&f64::from(y))) else { return 0 };
+                        under.iter().position(|at| *at == block).map_or(0, |at| at + 1)
                     });
                     reply.codes = Some(blocks);
                 }

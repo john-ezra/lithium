@@ -468,7 +468,9 @@ When you delete a thread, its counts stay in the totals of `/usage`, kept in `us
 
 ## Markdown files
 
-Markdown files open in Preview. A skill's YAML metadata stays visible above the rendered instructions. Press P or click the hint at the bottom of the pane to switch between Preview and the numbered Source view. Each view keeps its own scroll position.
+Markdown files open in Preview at your **Thread width** setting. Press W or click the width hint at the bottom to switch between full width and the same centered, 100-column reading area as a thread. This changes only the current preview. Closing the pane or switching threads resets it. Narrower panes use all available space.
+
+A skill's YAML metadata stays visible above the rendered instructions. Press P or click the hint at the bottom of the pane to switch between Preview and the numbered Source view. Each view keeps its own scroll position.
 
 Links to a specific line and Find (Ctrl+F) open Source so you can see the exact text. After searching, press Esc to end Find and P to return to Preview. Files over 4 MiB open in Source only.
 
