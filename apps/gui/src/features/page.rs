@@ -83,8 +83,10 @@ impl View for Page {
         }
     }
 
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
+    /// Its own, or what its conversation has up that takes the keys, as find's line.
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        let conversation = self.conversation.as_ref().and_then(|(conversation, _)| conversation.read(cx).focus(cx));
+        Some(conversation.unwrap_or_else(|| self.focus.clone()))
     }
 
     /// It draws what the page shows and what is said on it, and the machine it is on.
@@ -154,7 +156,14 @@ impl Render for Page {
             .size_full()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, cx.listener(|page, _, window, cx| window.focus(&page.focus, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|page, _, window, cx| {
+                    if let Some(focus) = page.focus(cx) {
+                        window.focus(&focus, cx);
+                    }
+                }),
+            )
             .child(head.child(div().w_full().max_w(LANE).flex().flex_col().gap(UNIT).child(bar).children(notes)))
             .child(div().flex_1().min_h_0().child(conversation))
     }
