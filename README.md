@@ -12,7 +12,7 @@ Switch computers in the middle of a task. Open the same conversation on another 
 
 A mobile app and native desktop apps are planned.
 
-[Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Privacy policy](PRIVACY.md)
+[Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy policy](PRIVACY.md)
 
 ## Put your machines to work together
 
