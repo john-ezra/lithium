@@ -85,7 +85,7 @@ pub const CATCHING_UP: &str = "Catching up with the daemon; nothing is sent unti
 /// Said on the page where no provider is enabled to start a conversation, with the key that chooses one.
 pub fn choose_provider(key: Option<&str>) -> String {
     let key = key.map(|key| format!(" ({key})")).unwrap_or_default();
-    format!("Choose a provider{key} to start a conversation.")
+    format!("Choose an agent{key} to start a conversation.")
 }
 
 /// What is said of the threads a daemon has on disk and does not list, so that none goes missing unsaid. `home` is the

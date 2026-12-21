@@ -1,7 +1,4 @@
-//! Choosing providers: on an app's first launch on this machine, the providers its daemon detects, each off until
-//! chosen, with joining a group offered in their place and then what to do first; and on any machine whose new thread
-//! has no provider to start with, its providers alone. What it lists, says and does with a key is the client library's,
-//! in [`lithium_client::welcome`]; this decides on the first launch, draws the rows, and sends what is chosen.
+//! First launch and the agent picker. The client library decides what to offer and how each choice works.
 //!
 //! Before that, a first launch that finds no daemon running offers how to start one, as the client library's
 //! [`lithium_client::startup`] says. Where the terminal interface ends after the offer, the app stays open, and links
@@ -185,18 +182,16 @@ impl View for Welcome {
             "up" => Key::Up,
             "down" => Key::Down,
             "enter" => Key::Enter,
-            "space" => Key::Space,
-            "j" => Key::Join,
             _ => return self.state.waiting(),
         };
         self.step(key, cx)
     }
 
-    fn hints(&self, _cx: &App) -> Vec<Hint> {
+    fn hints(&self, cx: &App) -> Vec<Hint> {
         match self.offer {
             // The app stays open, so Escape puts the offer away where the terminal interface's exits.
             Some(_) => Offer::hints("close").to_vec(),
-            None => self.state.hints(),
+            None => self.state.hints(&self.accounts(Daemons::global(cx).snapshot())),
         }
     }
 
@@ -276,14 +271,14 @@ impl Render for Welcome {
         let cursor = self.state.cursor();
         let lines = self.state.rows(&accounts).into_iter().enumerate().map(|(at, row)| Line::Choice {
             name: row.name,
-            description: row.detail,
-            chosen: row.checked == Some(true),
+            description: String::new(),
+            chosen: false,
             on_cursor: at == cursor,
-            beside: None,
+            beside: (!row.detail.is_empty()).then_some(row.detail),
         });
         let clicked = |welcome: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| {
-            let key = welcome.state.point(at);
-            welcome.step(key, cx);
+            welcome.state.point(at);
+            welcome.step(Key::Enter, cx);
         };
         let rows = choices::rows(lines.collect(), &self.scroll, true, clicked, cx);
         let (said, tone) = self.state.said(&accounts, Daemons::global(cx).reaches(on), &host);

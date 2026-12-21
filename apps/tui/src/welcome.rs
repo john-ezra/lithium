@@ -4,7 +4,6 @@ use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::key_named;
 use crate::keys_line::KeysLine;
 use crate::theme::toned;
 use crate::window::Window;
@@ -118,14 +117,7 @@ impl Dialog for Welcome {
         if key.kind == KeyEventKind::Release {
             return DialogOutcome::Passed;
         }
-        let named = [
-            ("escape", Key::Escape),
-            ("up", Key::Up),
-            ("down", Key::Down),
-            ("enter", Key::Enter),
-            ("j", Key::Join),
-            ("space", Key::Space),
-        ];
+        let named = [("escape", Key::Escape), ("up", Key::Up), ("down", Key::Down), ("enter", Key::Enter)];
         let named = named.iter().find(|&&(name, _)| key.matches(name)).map(|&(_, named)| named);
         // Held, a key moves the cursor and does nothing else.
         let held = key.kind == KeyEventKind::Repeat && !matches!(named, Some(Key::Up | Key::Down | Key::Escape));
@@ -138,8 +130,8 @@ impl Dialog for Welcome {
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        let clicked = self.state.point(self.window.pointed(row)?);
-        Some(if clicked == Key::Enter { PointerAction::enter() } else { PointerAction::Press(key_named("space")?) })
+        self.state.point(self.window.pointed(row)?);
+        Some(PointerAction::enter())
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
@@ -151,11 +143,7 @@ impl Dialog for Welcome {
         let accounts = self.accounts(around);
         let on = self.state.on();
         for (at, row) in self.state.rows(&accounts).into_iter().enumerate() {
-            let label = match row.checked {
-                Some(checked) => format!("{} {}", if checked { "[x]" } else { "[ ]" }, row.name),
-                None => row.name,
-            };
-            self.row(app, at, &label, &one_line(app, &row.detail));
+            self.row(app, at, &row.name, &one_line(app, &row.detail));
         }
         let name = around.machine_named(app, on);
         let host = name.clone().unwrap_or_else(|| "this machine".into());
@@ -163,7 +151,7 @@ impl Dialog for Welcome {
         let theme = app.theme();
         self.title.set_text(cut_end(app, &self.state.title(name.as_deref()), inner));
         self.note.set_text(wrapped(app, &help, inner).join("\n")).fg(toned(&theme, tone));
-        self.keys.set_text(self.named.asked(app, &self.state.hints(), width));
+        self.keys.set_text(self.named.asked(app, &self.state.hints(&accounts), width));
     }
 }
 
