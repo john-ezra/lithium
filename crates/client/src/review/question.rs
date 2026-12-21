@@ -1,10 +1,11 @@
-//! The answers to a call stay together until the user submits them. Moving to an answer never sends it.
+//! A call of questions as the user answers them: the answers stay together until the user submits them, and moving to
+//! an answer never sends it.
 
-use lithium_client::data::{Question, Reply};
-use opentui::input::{KeyCode, KeyEvent, Modifiers};
+use crate::data::{Question, Reply};
+use crate::keys::{Hint, Key, KeyCode, Modifiers, Press};
 
 /// Its questions are those of the call without a reply, in their order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     /// The question shown, counting from the first of them; one past the last is the review.
     tab: usize,
@@ -13,7 +14,7 @@ pub struct Call {
     writing: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Draft {
     mark: Option<usize>,
     /// In order.
@@ -135,7 +136,7 @@ impl Call {
     }
 
     /// `None` where the key is none of the call's.
-    pub fn act_of(&self, key: &KeyEvent, questions: &[Question]) -> Option<Act> {
+    pub fn act_of(&self, key: &Press, questions: &[Question]) -> Option<Act> {
         let tabbed = !single(questions);
         let back = tabbed && (key.matches("shift+tab") || key.matches("left") || key.matches("h"));
         let on = tabbed && !back && (key.matches("tab") || key.matches("right") || key.matches("l"));
@@ -281,9 +282,72 @@ impl Call {
     }
 }
 
-pub fn typed_char(key: &KeyEvent) -> Option<char> {
-    match key.code {
-        KeyCode::Char(typed) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => Some(typed),
+/// The character the press types, with Shift part of it, where no other modifier is held.
+pub fn typed_char(key: &Press) -> Option<char> {
+    let key = Key::new(key.code, key.modifiers);
+    match key.code() {
+        KeyCode::Char(typed) if key.modifiers() == Modifiers::NONE => Some(typed),
         _ => None,
+    }
+}
+
+/// For what is shown and marked, as opencode's form names them.
+pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
+    let single = single(questions);
+    let tab = (!single).then(|| Hint::own("⇆", "tab"));
+    let enter = |does| Some(Hint::own("enter", does));
+    let hints = match call.question(questions) {
+        None => [tab, enter("submit"), Some(BACK), None],
+        Some(question) if call.writing() => {
+            let does = match () {
+                () if single => "submit",
+                () if question.several => "done",
+                () => "confirm",
+            };
+            [tab, enter(does), Some(BACK), None]
+        }
+        Some(question) => {
+            let does = match call.mark().and_then(|at| rows(question).get(at).copied()) {
+                None => "choose",
+                Some(Row::Own) => "write",
+                Some(Row::Choice(_)) if question.several => "toggle",
+                Some(Row::Choice(_)) if single => "submit",
+                Some(Row::Choice(_)) => "confirm",
+            };
+            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
+        }
+    };
+    hints.into_iter().flatten().chain((!call.writing()).then_some(STOP_TURN)).collect()
+}
+
+const BACK: Hint = Hint::own("esc", "back");
+const STOP_TURN: Hint = Hint::own("ctrl+x", "stop turn");
+
+/// Every set [`hints`] can give for these questions, so that room can be kept for the widest.
+pub fn hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
+    let single = single(questions);
+    let tab = (!single).then(|| Hint::own("⇆", "tab"));
+    let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
+    let choosing =
+        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(BACK)]);
+    let mut sets: Vec<Vec<Hint>> = ["write", "toggle", "submit", "confirm"].into_iter().map(choosing).collect();
+    for does in ["submit", "done", "confirm"] {
+        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(BACK), None]));
+    }
+    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(BACK), None]));
+    for hints in &mut sets {
+        hints.push(STOP_TURN);
+    }
+    sets
+}
+
+/// The words of a reply: the labels of the choices picked, or what the user wrote, each made one line by `one_line`.
+pub fn reply_words(question: &Question, reply: &Reply, one_line: impl Fn(&str) -> String) -> String {
+    match reply {
+        Reply::Chose(chosen) => {
+            let labels = chosen.iter().filter_map(|&choice| question.choices.get(choice as usize));
+            labels.map(|choice| one_line(&choice.label)).collect::<Vec<_>>().join(", ")
+        }
+        Reply::Wrote(words) => one_line(words),
     }
 }

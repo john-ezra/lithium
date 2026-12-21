@@ -1,8 +1,9 @@
 //! The same wrapping and choices determine the room requested, the visible rows and their click targets.
 use super::*;
 use crate::keys_line::{self, Line, NamedKeys};
-use crate::question::{self, Row};
 use crate::theme::BLOCK_SIDES;
+use lithium_client::review::question;
+use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, PRIVATE_REQUEST, SUBMIT, WHY_DENY, unanswered};
 use opentui::widget::Input as Field;
 
 pub(super) struct Panel {
@@ -52,25 +53,15 @@ impl Review {
         usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
     }
 
-    fn summary_title(&self, app: &App, request: &OpenRequest) -> String {
-        let (kind, detail) = match &request.answering {
-            RequestKind::Request(_) => ("Approval", request.shown.text.as_str()),
-            RequestKind::Question(_) => (
-                "Question",
-                unanswered(&request.shown)
-                    .and_then(|(_, questions)| questions.first())
-                    .map_or("", |question| question.text.as_str()),
-            ),
-        };
-        let who = self.asker(request).map(|who| format!("{} · ", one_line(app, &who))).unwrap_or_default();
-        format!("{who}{kind} waiting · {}", one_line(app, detail))
+    fn summary_title(&self, app: &App, request: &Open) -> String {
+        self.core.summary(request, |text| one_line(app, text))
     }
 
     fn summary(&self, app: &App, reachable: bool, title: &str, room: usize) -> Vec<Span<'static>> {
         let theme = theme::in_room(app.theme(), &self.room);
         let action = if !reachable {
             "offline".to_owned()
-        } else if self.asking.as_ref().is_some_and(|request| request.too_small == Some(self.room.size())) {
+        } else if self.core.asking().is_some() && self.too_small == Some(self.room.size()) {
             "enlarge to review".to_owned()
         } else {
             self.review_hint.as_ref().map_or_else(|| "Review".to_owned(), ToString::to_string)
@@ -82,12 +73,9 @@ impl Review {
     }
 
     pub(super) fn answer_hints(&self, requests: &Requests) -> Vec<Hint> {
-        let Some((asking, item)) = self.current(requests) else { return Vec::new() };
-        match &asking.answering {
-            RequestKind::Request(approval) => approval.hints(),
-            RequestKind::Question(call) => {
-                unanswered(item).map(|(_, questions)| question_hints(call, questions)).unwrap_or_default()
-            }
+        match self.core.current(&requests.thread) {
+            Some((Open { answering: Answering::Approval(approval), .. }, _)) => self.glance.hints(approval),
+            _ => self.core.hints(&requests.thread),
         }
     }
 
@@ -99,24 +87,23 @@ impl Review {
         hint: Option<Hint>,
     ) -> Option<page::RequestRows> {
         self.review_hint = hint;
-        if !self.reviewing() {
-            let pending = self.asking.is_some() || self.private(&requests.thread).is_some();
+        if !self.core.reviewing() {
+            let pending = self.core.asking().is_some() || self.core.private(&requests.thread).is_some();
             return pending.then_some(page::RequestRows { line: 1, ..Default::default() });
         }
-        if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.asking
-            && approval.width != self.panel_room()
-        {
+        if self.approval().is_some() && self.glance.width != self.panel_room() {
             self.wrap_approval(app, contents);
         }
-        let (asking, item) = self.current(requests)?;
+        let (asking, item) = self.core.current(&requests.thread)?;
         let room = self.panel_room();
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         let request = match &asking.answering {
-            RequestKind::Request(approval) => {
-                let glanced = approval.lines.len().min(GLANCE_LINES) + usize::from(approval.more());
-                let line = approval.heading.len();
-                let buttons = approval.buttons(app, room);
-                let named = approval.hints();
+            Answering::Approval(approval) => {
+                let glance = &self.glance;
+                let glanced = glance.lines.len().min(GLANCE_LINES) + usize::from(glance.more());
+                let line = glance.heading.len();
+                let buttons = buttons(app, approval, room);
+                let named = glance.hints(approval);
                 let whole = buttons.iter().all(|row| row.fits(room))
                     && named.iter().all(|hint| hint.to_string().chars().count() <= room);
                 let keys = if requests.reachable && whole {
@@ -128,18 +115,18 @@ impl Review {
                     line: rows(line),
                     lead: rows(line),
                     glance: rows(glanced),
-                    minimum_glance: if approval.more() { rows(glanced.min(2)) } else { rows(glanced) },
+                    minimum_glance: if glance.more() { rows(glanced.min(2)) } else { rows(glanced) },
                     keys: rows(keys),
                 }
             }
-            RequestKind::Question(call) => {
+            Answering::Question(call) => {
                 let (_, questions) = unanswered(item)?;
                 let theme = theme::in_room(app.theme(), &self.room);
-                let heading = question_heading(app, call, questions, self.asker(asking).as_deref(), room, &theme);
+                let heading = question_heading(app, call, questions, self.core.asker(asking).as_deref(), room, &theme);
                 let question = call.question(questions);
                 let line = question_line_rows(app, room, heading.is_empty(), question);
                 let lead = if heading.is_empty() || question.is_none() { 1 } else { 2 };
-                let hints = question_hint_sets(questions);
+                let hints = question::hint_sets(questions);
                 let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
                 let keys = if requests.reachable && whole { answer_rows(call, questions, room) } else { 0 };
                 page::RequestRows { line: rows(line), lead, keys: rows(keys), ..Default::default() }
@@ -150,24 +137,12 @@ impl Review {
 
     pub(super) fn wrap_approval(&mut self, app: &App, contents: &HashMap<ContentHash, FetchState>) {
         let room = self.panel_room();
-        let Some(asking) = &self.asking else { return };
-        let asker = self.asker(asking);
-        let Some(OpenRequest { answering: RequestKind::Request(approval), shown, .. }) = &mut self.asking else {
-            return;
-        };
-        let title = match asker {
+        let Some(asking @ Open { answering: Answering::Approval(_), shown, .. }) = self.core.asking() else { return };
+        let title = match self.core.asker(asking) {
             Some(asker) => format!("{}: {}", one_line(app, &asker), shown.text),
             None => shown.text.clone(),
         };
-        let mut details = Approval::new(app, shown, &title, contents, room);
-        details.writing = approval.writing;
-        *approval = details;
-    }
-
-    /// The task's title where what asks is a task's.
-    fn asker(&self, asking: &OpenRequest) -> Option<String> {
-        let delegated = self.delegated.iter().find(|delegated| delegated.thread == asking.thread);
-        delegated.map(|delegated| delegated.title.clone())
+        self.glance = Glance::new(app, shown, &title, contents, room);
     }
 
     pub(super) fn draw_panel(&self, app: &App, requests: &Requests) {
@@ -181,14 +156,14 @@ impl Review {
         panel.choices.clear();
         panel.own_label.clear();
         panel.rows.afresh();
-        let current = self.current(requests);
+        let current = self.core.current(&requests.thread);
         let Some((asking, item)) = current.filter(|(asking, _)| asking.reviewing && rows.keys > 0) else {
             panel.named.show(Vec::new());
             panel.answers.visible(false);
             panel.lines.under.visible(false);
-            let title = match (current, self.private(&requests.thread)) {
+            let title = match (current, self.core.private(&requests.thread)) {
                 (Some((asking, _)), _) => self.summary_title(app, asking),
-                (_, Some((_, _, title))) => format!("Private request · {}", one_line(app, title)),
+                (_, Some((_, _, title))) => format!("{PRIVATE_REQUEST} · {}", one_line(app, title)),
                 _ => {
                     panel.view.visible(false);
                     return;
@@ -200,21 +175,21 @@ impl Review {
             return;
         };
         let (line, buttons, hints, padding) = match &asking.answering {
-            RequestKind::Request(approval) => {
-                let title = approval.heading.join("\n  ");
+            Answering::Approval(approval) => {
+                let title = self.glance.heading.join("\n  ");
                 let line = vec!["? ".fg(theme.warning).bold(), title.fg(theme.foreground)];
                 panel.own.visible(approval.writing);
-                panel.own_line.in_theme(theme).placeholder("Why deny this request?").visible(approval.writing);
-                let detail = approval.shown(rows.glance);
+                panel.own_line.in_theme(theme).placeholder(WHY_DENY).visible(approval.writing);
+                let detail = self.glance.shown(rows.glance);
                 panel.lines.under.set_text(detail.fg(theme.muted));
-                (line, approval.buttons(app, room), approval.hints(), 0)
+                (line, buttons(app, approval, room), self.glance.hints(approval), 0)
             }
-            RequestKind::Question(call) => {
+            Answering::Question(call) => {
                 let Some((_, questions)) = unanswered(item) else {
                     panel.view.visible(false);
                     return;
                 };
-                let heading = question_heading(app, call, questions, self.asker(asking).as_deref(), room, theme);
+                let heading = question_heading(app, call, questions, self.core.asker(asking).as_deref(), room, theme);
                 let question = call.question(questions);
                 let line = question_line(app, room, heading, question, usize::from(rows.line), theme);
                 let answers = rows.keys > 0;
@@ -235,7 +210,7 @@ impl Review {
                     None => _ = panel.own.visible(false),
                 }
                 let padding = if answers { QUESTION_PADDING } else { 0 };
-                (line, Vec::new(), question_hints(call, questions), padding)
+                (line, Vec::new(), question::hints(call, questions), padding)
             }
         };
         let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click(at)));
@@ -378,9 +353,6 @@ const TAB_MOST: usize = 24;
 
 const TAB_GAP: &str = "  ";
 
-/// Opencode's name for the review's tab.
-const SUBMIT: &str = "Submit";
-
 /// The mark and the heading over the question's text where there is a heading, or else its text beside the mark alone,
 /// in `rows`; on the review, the heading alone.
 fn question_line(
@@ -476,8 +448,6 @@ fn review_shown(
 /// Opencode's limit on a name in its review.
 const REVIEW_NAME_MOST: usize = 42;
 
-const NOT_ANSWERED: &str = "not answered";
-
 /// The rows of a question's answers, or of the review: a row kept clear above them, the choices' rows and that of the
 /// user's own answer, or a row for each question; a row kept clear; the keys; and the rows kept clear inside the panel
 /// above and below.
@@ -488,7 +458,7 @@ fn answer_rows(call: &Call, questions: &[Question], room: usize) -> usize {
         }
         None => questions.len(),
     };
-    let hints = question_hint_sets(questions).iter().map(|hints| hint_rows(hints, room).len()).max();
+    let hints = question::hint_sets(questions).iter().map(|hints| hint_rows(hints, room).len()).max();
     1 + answers + 1 + hints.unwrap_or_default() + usize::from(QUESTION_PADDING) * 2
 }
 
@@ -501,55 +471,3 @@ const UNTICKED: &str = "[ ] ";
 
 /// After the choice picked where only one may be.
 const PICKED: &str = " ✓";
-
-const OWN_ANSWER: &str = "Type your own answer";
-
-/// For what is shown and marked, as opencode's form names them.
-fn question_hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
-    let single = question::single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let enter = |does| Some(Hint::own("enter", does));
-    let hints = match call.question(questions) {
-        None => [tab, enter("submit"), Some(BACK), None],
-        Some(question) if call.writing() => {
-            let does = match () {
-                () if single => "submit",
-                () if question.several => "done",
-                () => "confirm",
-            };
-            [tab, enter(does), Some(BACK), None]
-        }
-        Some(question) => {
-            let does = match call.mark().and_then(|at| question::rows(question).get(at).copied()) {
-                None => "choose",
-                Some(Row::Own) => "write",
-                Some(Row::Choice(_)) if question.several => "toggle",
-                Some(Row::Choice(_)) if single => "submit",
-                Some(Row::Choice(_)) => "confirm",
-            };
-            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
-        }
-    };
-    hints.into_iter().flatten().chain((!call.writing()).then_some(STOP_TURN)).collect()
-}
-
-const BACK: Hint = Hint::own("esc", "back");
-const STOP_TURN: Hint = Hint::own("ctrl+x", "stop turn");
-
-/// Every set [`question_hints`] can give for these questions.
-fn question_hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
-    let single = question::single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
-    let choosing =
-        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(BACK)]);
-    let mut sets: Vec<Vec<Hint>> = ["write", "toggle", "submit", "confirm"].into_iter().map(choosing).collect();
-    for does in ["submit", "done", "confirm"] {
-        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(BACK), None]));
-    }
-    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(BACK), None]));
-    for hints in &mut sets {
-        hints.push(STOP_TURN);
-    }
-    sets
-}
