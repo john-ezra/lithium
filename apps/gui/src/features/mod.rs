@@ -10,6 +10,7 @@ mod page;
 mod palette;
 mod private;
 mod request;
+mod schedules;
 mod settings;
 mod threads;
 mod usage;
@@ -27,6 +28,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<details::Details, S>(window, cx);
     features.add::<settings::Settings, S>(window, cx);
     features.add::<usage::Usage, S>(window, cx);
+    features.add::<schedules::Schedules, S>(window, cx);
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
     features.add::<palette::Palette, S>(window, cx);

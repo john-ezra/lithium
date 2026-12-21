@@ -9,7 +9,6 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::Listing;
 use lithium_client::thread_list::ThreadList;
 use opentui::prelude::{App, Color, Theme};
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 pub use lithium_client::listing::NO_START_ON_MACHINE;
@@ -73,14 +72,10 @@ impl OnMachine<'_> {
 
     /// Each eligible checkout on the chosen machine, including alternatives.
     pub fn projects(&self) -> Vec<Project> {
-        let machine = self.machine;
-        let own = self
-            .copy
-            .projects
-            .iter()
-            .filter(move |(at, _)| at.machine == machine && self.list.machines.hosts_projects(machine));
-        let own = own.map(|(_, project)| project);
-        projects_in_order(own).into_iter().cloned().collect()
+        match self.list.machines.hosts_projects(self.machine) {
+            true => self.copy.projects_on(self.machine),
+            false => Vec::new(),
+        }
     }
 
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
@@ -345,15 +340,4 @@ impl List {
 /// A machine's name where it begins a row or a sentence: only this machine's is in words of Lithium's own.
 fn beginning(name: &str) -> String {
     if name == "this machine" { capitalized(name) } else { name.to_owned() }
-}
-
-pub fn projects_in_order<'a>(projects: impl IntoIterator<Item = &'a Project>) -> Vec<&'a Project> {
-    let mut projects: Vec<&Project> = projects.into_iter().collect();
-    projects.sort_by(|one, other| comes_before(one, other));
-    projects
-}
-
-fn comes_before(one: &Project, other: &Project) -> Ordering {
-    let by_activity = other.activity().cmp(&one.activity());
-    by_activity.then_with(|| one.title.cmp(&other.title)).then_with(|| one.id.cmp(&other.id))
 }

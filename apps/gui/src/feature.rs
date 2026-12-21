@@ -235,6 +235,9 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// Settings as it was left, on its first page with the section marked: where a view Settings put up in its place
+    /// goes back to, as the terminal goes back.
+    BackToSettings(Section),
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
@@ -246,7 +249,7 @@ impl Opening {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) => DialogKind::Chooser,
-            Self::Settings(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::BackToSettings(_) => DialogKind::Settings,
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Private(..) => DialogKind::Private,
         }

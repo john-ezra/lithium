@@ -156,8 +156,7 @@ impl Settings {
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => not_yet("Projects, with each project's defaults, setup and environment,"),
             // Put up in Settings' place as the page opens.
-            Section::Keybindings | Section::Archive => Vec::new(),
-            Section::ScheduledTasks => not_yet("Scheduled tasks"),
+            Section::Keybindings | Section::Archive | Section::ScheduledTasks => Vec::new(),
             Section::SourceControl => not_yet("Linear"),
             Section::Environments => not_yet("The machines page"),
         }
@@ -390,6 +389,9 @@ impl View for Settings {
         self.refreshed.clear();
         self.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.at = None;
+        if let Opening::BackToSettings(section) = opening {
+            self.at = Some(Mark::Section(*section));
+        }
         if let Opening::Settings(section) = opening {
             self.at = Some(Mark::Section(*section));
             if *section != Section::General {
