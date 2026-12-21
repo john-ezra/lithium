@@ -9,7 +9,8 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Action, ItemId, Thread, ThreadId};
+use lithium_client::data::{ItemId, Thread, ThreadId};
+use lithium_client::fork::{self, SAID, TITLE};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
@@ -19,10 +20,6 @@ use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-
-const TITLE: &str = "Fork from a reply";
-const SAID: &str = "Start a new thread that carries on the conversation through this reply's turn. This thread stays \
-                    as it is.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ForkChoice {
@@ -71,16 +68,9 @@ impl Fork {
         }
     }
 
-    pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
-        if !thread.allows(Action::Fork) {
-            return Vec::new();
-        }
-        thread.fork_replies().map(|item| (item.id, crate::blocks::preview(&item.text))).collect()
-    }
-
     pub fn show(&mut self, app: &App, thread: &Thread) {
         self.thread = Some(thread.id);
-        self.replies = Self::replies(thread);
+        self.replies = fork::replies(thread);
         self.cursor = self.replies.len().saturating_sub(1);
         self.view.visible(true);
         self.draw(app);
@@ -134,7 +124,7 @@ impl Fork {
     }
 
     fn keys_named() -> Vec<Hint> {
-        [Hint::own("↑↓", "reply"), Hint::own("enter", "fork"), Hint::own("esc", "cancel")].into()
+        fork::KEYS.into()
     }
 
     fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
@@ -148,7 +138,7 @@ impl Dialog for Fork {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in Fork from a reply", self.named.all())
+        (fork::HERE, self.named.all())
     }
 
     fn opened_by(&self) -> Option<Command> {
@@ -196,7 +186,7 @@ impl Dialog for Fork {
 impl Feature for Fork {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
         let thread = model.shown().and_then(|shown| model.thread(shown));
-        model.reachable() && thread.is_some_and(|thread| thread.allows(Action::Fork))
+        thread.is_some_and(|thread| fork::available(&thread, model.reachable()))
     }
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
@@ -218,7 +208,7 @@ impl Feature for Fork {
             Answer::Response(_) => return,
             Answer::Dropped => DROPPED.to_owned(),
         };
-        cx.note(format!("Cannot fork: {}", shown_reason(app, &refused)));
+        cx.note(fork::refused(&shown_reason(app, &refused)));
     }
 }
 

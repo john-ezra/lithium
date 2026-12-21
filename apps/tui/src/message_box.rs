@@ -23,6 +23,7 @@ use lithium_client::message_box::recall::{self, Direction};
 pub use lithium_client::message_box::{PLACEHOLDER, SendMode};
 use lithium_client::message_box::{Sending, Stands};
 use lithium_client::panes::Companion;
+use lithium_client::pictures;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
@@ -455,7 +456,7 @@ impl Feature for MessageBox {
                 false
             }
             Command::Image => self.attaching(editing()),
-            Command::OpenImage => !editing() && Tray::has_images(&model.draft()),
+            Command::OpenImage => pictures::opens(&model.draft()),
             command if slash::name(command).is_some() => slash::reason(command, model).is_none(),
             command => stands(model, &self.text()).available(command),
         }
