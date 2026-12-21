@@ -227,12 +227,7 @@ pub fn lasting(seconds: u64) -> String {
     }
 }
 
-/// `at` is seconds since the Unix epoch.
-pub fn clock(at: u64) -> String {
-    let at = i64::try_from(at).ok().and_then(|at| jiff::Timestamp::from_second(at).ok());
-    let at = at.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_zoned_datetime(jiff::tz::TimeZone::system());
-    at.strftime("%Y-%m-%d %H:%M").to_string()
-}
+pub use lithium_client::amounts::clock;
 
 pub fn command(args: &[&str]) -> Result<(PairCommand, Option<MachineKind>), String> {
     let (args, kind) = match args {

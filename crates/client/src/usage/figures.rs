@@ -1,7 +1,7 @@
 //! What every machine that answered said its threads used, added up for one stretch of time.
 
+use crate::data::{Cost, PeriodUsage, Tokens, UsageReport};
 use jiff::{Timestamp, ToSpan, ZonedDateTime};
-use lithium_client::data::{Cost, PeriodUsage, Tokens, UsageReport};
 use std::collections::{BTreeMap, BTreeSet};
 
 const DAYS: usize = 90;
@@ -70,7 +70,7 @@ impl Calendar {
         }
     }
 
-    /// As [`lithium_client::daemons::Daemons::usage`] takes them.
+    /// As [`crate::daemons::Daemons::usage`] takes them.
     pub fn starts(&self) -> Vec<u64> {
         self.days.iter().chain(&self.hours).map(milliseconds).collect::<BTreeSet<u64>>().into_iter().collect()
     }
