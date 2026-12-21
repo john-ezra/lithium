@@ -27,6 +27,7 @@ pub mod keys;
 pub mod link;
 pub mod local;
 pub mod machine;
+pub mod message_box;
 pub mod models;
 pub mod new_thread;
 pub mod palette;

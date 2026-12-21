@@ -29,6 +29,7 @@ use lithium_client::data::{
 };
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
+use lithium_client::message_box;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
@@ -1103,16 +1104,14 @@ impl Conversation {
     /// edited.
     fn stopping(&self, model: &Model) -> Option<Stopping> {
         let thread = self.thread.read();
-        let interrupt = || {
-            let turn = thread.interrupting().filter(|_| thread.allows(Action::Interrupt))?;
-            Some(Stopping::Interrupt(thread.id, turn))
+        let stopping = match self.on_page(model) {
+            true => message_box::stopping(&thread, self.reachable, self.editing.is_some()),
+            false => message_box::interrupting(&thread),
         };
-        match thread.id {
-            _ if !self.on_page(model) => interrupt(),
-            _ if !self.reachable || self.editing.is_some() => None,
-            id if thread.allows(Action::Stop) => Some(Stopping::Stop(id)),
-            _ => interrupt(),
-        }
+        stopping.map(|stopping| match stopping {
+            message_box::Stopping::Stop => Stopping::Stop(thread.id),
+            message_box::Stopping::Interrupt(turn) => Stopping::Interrupt(thread.id, turn),
+        })
     }
 
     /// Or else in a side chat's pane.

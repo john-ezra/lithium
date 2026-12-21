@@ -14,6 +14,7 @@ use lithium_client::data::{
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
+pub use lithium_client::message_box::{PLAN, mode_name};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
@@ -77,15 +78,6 @@ pub enum ChooserSubject {
     },
 }
 
-pub fn mode_name(mode: RuntimeMode) -> &'static str {
-    match mode {
-        RuntimeMode::ApprovalRequired => "Supervised",
-        RuntimeMode::AutoAcceptEdits => "Auto-accept edits",
-        RuntimeMode::Auto => "Auto",
-        RuntimeMode::FullAccess => "Full access",
-    }
-}
-
 pub fn mode_description(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
@@ -95,7 +87,6 @@ pub fn mode_description(mode: RuntimeMode) -> &'static str {
     }
 }
 
-pub const PLAN: &str = "Plan";
 const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything.";
 
 const UNSET: &str = "Not set";
