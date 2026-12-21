@@ -12,6 +12,7 @@ mod choosing;
 mod commands;
 mod finding;
 mod folding;
+mod linking;
 mod rows;
 
 use crate::daemons::Daemons;
@@ -61,6 +62,8 @@ pub struct Conversation {
     /// The message last copied, while it is still the one marked.
     copied: Option<Mark>,
     find: Find,
+    /// While choosing among the links the replies name, those found and which is marked.
+    links: Option<linking::Links>,
     /// What find was last shown at from elsewhere, as search's "find in this thread" names it, so that it is shown
     /// there once.
     found_at: Option<(String, ItemId)>,
@@ -85,6 +88,7 @@ impl Conversation {
             marked: None,
             copied: None,
             find: Find::new(window, cx),
+            links: None,
             found_at: None,
         };
         conversation.draw_since(cx);
@@ -111,6 +115,7 @@ impl Conversation {
         self.thread = Some(thread.clone());
         let Some(hints) = hints else {
             self.rows = Rows::default();
+            self.links = None;
             self.rows.add_new(&thread, cx);
             // The thoughts the user opened stay open, whole.
             for item in thread.items.iter().filter(|item| self.folding.opened(item.id)) {
@@ -282,7 +287,7 @@ impl View for Conversation {
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
             Command::Steps => self.has_steps(cx),
-            Command::Find | Command::CopyReference => self.thread.is_some(),
+            Command::Find | Command::Links | Command::CopyReference => self.thread.is_some(),
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             Command::Stop => self.stopping(cx).is_some(),
             Command::ToggleRead => self.thread.as_ref().is_some_and(|thread| toggles_read(thread, self.reachable(cx))),
@@ -299,6 +304,12 @@ impl View for Conversation {
         match command {
             Command::Steps => self.choose_steps(cx),
             Command::Find => self.open_find(None, None, window, cx),
+            Command::Links => {
+                let (was, began) = (self.chooses_links(), self.choose_links(cx));
+                if !was && !began {
+                    cx.emit(Ask::Note("No reply here names a file or a web address.".to_owned()));
+                }
+            }
             Command::PreviousTurn | Command::NextTurn => self.go_to_turn(command, cx),
             Command::Stop => self.stop(cx),
             Command::CopyReference => self.copy_reference(cx),
@@ -317,13 +328,15 @@ impl View for Conversation {
                 cx.notify();
                 true
             }
+            PageLayer::Choosing(Command::Links) => self.links_key(keystroke, cx).unwrap_or(false),
             PageLayer::Choosing(_) => self.steps_key(keystroke, cx).unwrap_or(false),
             _ => false,
         }
     }
 
     fn key_state(&self, _cx: &App) -> KeyState {
-        let choosing = self.marked.map(|_| Command::Steps);
+        let links = self.chooses_links().then_some(Command::Links);
+        let choosing = links.or(self.marked.map(|_| Command::Steps));
         KeyState {
             page: ThreadPane { finding: self.finding(), choosing, ..ThreadPane::default() },
             ..KeyState::default()
@@ -333,7 +346,7 @@ impl View for Conversation {
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         match self.finding() {
             true => lithium_client::find::hints(),
-            false => self.steps_hints().unwrap_or_default(),
+            false => self.links_hints().or_else(|| self.steps_hints()).unwrap_or_default(),
         }
     }
 

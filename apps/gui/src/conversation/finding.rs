@@ -298,7 +298,6 @@ impl Conversation {
 
     /// The matches in each reply that holds any, marked where they read.
     fn mark_replies(&mut self, cx: &mut Context<Self>) {
-        let (found, active) = (marked(false, cx), marked(true, cx));
         let mut replies: Vec<ItemId> = Vec::new();
         for found in &self.find.matches {
             if self.rows.said(found.item).is_some() && replies.last() != Some(&found.item) {
@@ -306,35 +305,36 @@ impl Conversation {
             }
         }
         for id in &replies {
-            let Some(said) = self.rows.said(*id) else { continue };
-            let highlights: Vec<RangeHighlight> = self
-                .find
-                .in_message(*id)
-                .into_iter()
-                .map(|(range, stepped)| {
-                    let style = if stepped { active } else { found };
-                    let highlight = RangeHighlight::new(range, style.background_color.unwrap_or_default());
-                    match style.color {
-                        Some(color) => highlight.with_foreground(color),
-                        None => highlight,
-                    }
-                })
-                .collect();
-            said.update(cx, |said, cx| {
-                let _ = said.set_range_highlights(highlights, cx);
-            });
+            self.mark_reply(*id, cx);
         }
         self.find.marked = replies;
     }
 
+    /// What is marked in the reply drawn again: find's matches in it, and the link chosen where it is in it.
+    pub(super) fn mark_reply(&self, id: ItemId, cx: &mut Context<Self>) {
+        let Some(said) = self.rows.said(id) else { return };
+        let (found, active) = (marked(false, cx), marked(true, cx));
+        let matches = self.find.in_message(id).into_iter().map(|(range, stepped)| {
+            let style = if stepped { active } else { found };
+            let highlight = RangeHighlight::new(range, style.background_color.unwrap_or_default());
+            match style.color {
+                Some(color) => highlight.with_foreground(color),
+                None => highlight,
+            }
+        });
+        let highlights: Vec<RangeHighlight> = matches.chain(self.link_mark(id, cx)).collect();
+        said.update(cx, |said, cx| {
+            let _ = said.set_range_highlights(highlights, cx);
+        });
+    }
+
     /// The matches go, and their marks.
     fn stop_find(&mut self, cx: &mut Context<Self>) {
-        for id in std::mem::take(&mut self.find.marked) {
-            if let Some(said) = self.rows.said(id) {
-                said.update(cx, |said, cx| said.clear_range_highlights(cx));
-            }
-        }
+        let marked = std::mem::take(&mut self.find.marked);
         self.find.matches.clear();
+        for id in marked {
+            self.mark_reply(id, cx);
+        }
         self.find.at = None;
         self.find.waiting = None;
     }

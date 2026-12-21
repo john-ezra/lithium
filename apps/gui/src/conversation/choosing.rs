@@ -70,6 +70,7 @@ impl Conversation {
 
     /// Marks the last line in sight, or the last of all; chosen again, it ends the choosing.
     pub(super) fn choose_steps(&mut self, cx: &mut Context<Self>) {
+        self.end_links(cx);
         if self.marked.take().is_some() {
             self.redraw_all();
             cx.notify();

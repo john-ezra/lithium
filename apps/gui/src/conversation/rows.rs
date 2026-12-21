@@ -12,9 +12,9 @@ use crate::look::{LINE, Look, SMALL, UNIT};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, div, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledText, div, px,
 };
-use gpui_component::text::{TextView, TextViewState};
+use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use lithium_client::comments;
 use lithium_client::conversation::steps::{self, Fold, Run};
 use lithium_client::conversation::words::{self, size_in_words};
@@ -229,7 +229,9 @@ fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut 
     }
     let (id, marked, copied, colors) = (item.id, drawing.marked, drawing.copied, Look::global(cx).colors);
     let conversation = cx.weak_entity();
-    view.code_block_actions(move |block, _, _| {
+    // The room above the code the kit keeps for the language it names there, so that the first line stays clear.
+    let corner = TextViewStyle::default().code_block(StyleRefinement::default().pt(px(28.)));
+    view.style(corner).code_block_actions(move |block, _, _| {
         let at = block.span.and_then(|span| starts.iter().position(|start| *start == span.start));
         let copy = at.map(|at| {
             let mark = Mark::Code(id, at);
