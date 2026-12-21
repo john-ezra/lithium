@@ -36,6 +36,8 @@ impl Act {
 #[derive(Default)]
 pub struct Updates {
     model: lithium_client::settings::Updates<Ticket>,
+    /// How many machines the page was last told the check as the app opened found an update for.
+    told: usize,
 }
 
 /// What the page asks, through the client, and what it reads of the snapshot.
@@ -104,6 +106,22 @@ impl Updates {
         if self.model.refresh_on_entry() {
             self.with(cx, |model, releasing| model.run(Manage::Refresh, releasing));
         }
+    }
+
+    /// As the app opened: every machine is checked for a newer release, where the user chose that it is.
+    pub fn check_on_startup(&mut self, cx: &mut App) {
+        if preferences::refresh_startup_checks(cx) {
+            self.with(cx, |model, releasing| model.check_on_startup(releasing));
+        }
+    }
+
+    /// How many machines the check as the app opened found an update for, where that moved since it was last told.
+    pub fn found_moved(&mut self) -> Option<usize> {
+        let found = self.model.unseen();
+        (found != self.told).then(|| {
+            self.told = found;
+            found
+        })
     }
 
     /// Opened by its own key: every machine is checked for a newer release.

@@ -212,6 +212,8 @@ pub enum Word {
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
+    /// The check for updates as the app opened found one for so many machines, which the page tells of.
+    UpdatesFound(usize),
     /// The pane showing the file marks the line, counted from one, and brings it into sight in Source, as a link that
     /// names a line opens it. Said after [`Ask::OpenPane`] opens the file's pane.
     ShowLine(FileId, u32),

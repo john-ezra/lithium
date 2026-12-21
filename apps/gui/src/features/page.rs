@@ -2,10 +2,11 @@
 //! its conversation. With no thread there is a new one, which has said nothing yet.
 
 use crate::conversation::Conversation;
-use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
+use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
-use crate::look::{self, LANE, MARGIN, UNIT};
+use crate::look::{self, MARGIN, UNIT};
+use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
@@ -22,6 +23,8 @@ pub struct Page {
     home: (Entity<Home>, Subscription),
     /// Of the page's thread, made as the page turns to it, with what it asks passed on as the page's own.
     conversation: Option<(Entity<Conversation>, Subscription)>,
+    /// How many machines the check for updates as the app opened found an update for, which it tells of under its bar.
+    updates_found: usize,
     /// How wide its bar is, as last laid out, for what the bar fits in.
     wide: Pixels,
 }
@@ -94,17 +97,25 @@ impl View for Page {
         if let Heard::Shown = heard {
             self.follow(window, cx);
         }
+        if let Heard::Word(Word::UpdatesFound(found)) = heard {
+            self.updates_found = *found;
+            cx.notify();
+        }
         if let Some((conversation, _)) = &self.conversation {
             conversation.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
         }
         self.home.0.update(cx, |home, cx| home.heard(heard, window, cx));
         let shown = Showing::global(cx).page().thread();
-        if let Heard::Link
-        | Heard::Shown
-        | Heard::Notice(Notice::Changed(
-            Part::Machines | Part::List | Part::Offers | Part::NewThread | Part::Group,
-        )) = heard
-        {
+        let moved = matches!(
+            heard,
+            Heard::Link
+                | Heard::Shown
+                | Heard::Notice(Notice::Changed(
+                    Part::Machines | Part::List | Part::Offers | Part::NewThread | Part::Group
+                ))
+        );
+        // Its head keeps to the lane the conversation keeps to.
+        if moved || preferences::moved(heard) {
             cx.notify();
         }
         if let Heard::Notice(Notice::Thread(at) | Notice::Reopened(at)) = heard
@@ -121,7 +132,8 @@ impl Feature for Page {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = cx.new(|_| Home::new());
         let asks = cx.subscribe(&home, |_, _, ask: &Ask, cx| cx.emit(ask.clone()));
-        let mut page = Self { focus: cx.focus_handle(), home: (home, asks), conversation: None, wide: px(0.) };
+        let mut page =
+            Self { focus: cx.focus_handle(), home: (home, asks), conversation: None, updates_found: 0, wide: px(0.) };
         page.follow(window, cx);
         page
     }
@@ -145,8 +157,9 @@ impl Render for Page {
         .absolute()
         .size_full();
         let bar = div().relative().w_full().child(measure).child(bar::bar(self.wide, window, cx));
-        let about =
-            about::about(cx).into_iter().map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
+        let about = about::about(self.updates_found, cx)
+            .into_iter()
+            .map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
         let notes = about.chain(showing.notes().iter().map(|note| look::note(note.clone(), cx)));
         let head = div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).pb(UNIT * 3.);
         let conversation = match &self.conversation {
@@ -168,7 +181,17 @@ impl Render for Page {
                 }),
             )
             .child(
-                head.child(div().w_full().min_w_0().max_w(LANE).flex().flex_col().gap(UNIT).child(bar).children(notes)),
+                head.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(preferences::lane(cx))
+                        .flex()
+                        .flex_col()
+                        .gap(UNIT)
+                        .child(bar)
+                        .children(notes),
+                ),
             )
             .child(div().flex_1().min_h_0().child(conversation))
     }

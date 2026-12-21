@@ -67,7 +67,7 @@ use lithium_client::panes::{self, Companion, FileId, Focus, Pane, Panes, PullReq
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
-use lithium_client::settings::StoredToolCalls;
+use lithium_client::settings::{STARTUP_CHECK_AFTER, StoredToolCalls};
 use lithium_client::standing::SPIN_EVERY;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -588,7 +588,6 @@ fn column_said(column: Column, shows: bool) -> String {
     }
 }
 
-const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 const AGES_EVERY: Duration = Duration::from_secs(30);
 
 const COUNTS_EVERY: Duration = Duration::from_secs(1);
