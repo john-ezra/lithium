@@ -5,19 +5,20 @@
 //! shows. What Enter and the box's commands do as the page stands is the library's, in
 //! [`lithium_client::message_box`], as are the menu that completes it, Lithium's slash commands, the prompts Up and Down
 //! recall, and the files it attaches. Its text input is `gpui-component`'s, drawn in Lithium's palette; the block around
-//! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own.
+//! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
+//! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, Opening, Place, View, Word};
-use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
+use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
 use crate::look::{LANE, LINE, Look, MARGIN, SMALL, UNIT};
 use crate::shown::PaneOf;
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat,
-    InteractiveElement, IntoElement, Keystroke, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, img, px, relative,
+    App, AppContext, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, Image,
+    ImageFormat, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
@@ -404,10 +405,49 @@ impl MessageBox {
     }
 
     /// Attaches an image, as a clipboard gives it, to the page's draft, or says on the page why it cannot.
-    #[expect(dead_code, reason = "for the shell's paste of an image, which a later slice adds")]
     pub fn attach_image(&mut self, media_type: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let image = attach::image(media_type, bytes, &self.draft.files);
         self.attach(image.map(|image| vec![image]), cx);
+    }
+
+    /// The box's own keys: Ctrl+V with an image on the clipboard attaches it, where the text field would paste text;
+    /// Backspace in an empty box takes off the last thing attached; and while a waiting message is edited, Enter saves
+    /// it, Escape cancels and Ctrl+X removes it, as in the terminal.
+    fn box_key(&mut self, keystroke: &Keystroke, plain: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let held = &keystroke.modifiers;
+        if keystroke.key == "v" && held.secondary(cx) && held.number_of_modifiers() == 1 {
+            return self.paste_image(cx);
+        }
+        let editing = self.draft.edit.is_some();
+        if plain && keystroke.key == "backspace" && !editing && self.draft.carries() {
+            if !self.input.read(cx).value().is_empty() {
+                return false;
+            }
+            self.unattach(None, cx);
+            return true;
+        }
+        if !editing || !self.stands(cx).reachable {
+            return false;
+        }
+        match keystroke.key.as_str() {
+            "enter" if plain => self.send(SendMode::Queued, window, cx),
+            "escape" if plain => self.end_edit(EditEnd::Cancelled, cx),
+            "x" if held.control && held.number_of_modifiers() == 1 => self.end_edit(EditEnd::Removed, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// An image on the clipboard attaches; anything else is left to the text field to paste.
+    fn paste_image(&mut self, cx: &mut Context<Self>) -> bool {
+        let entries = cx.read_from_clipboard().map(|clipboard| clipboard.into_entries());
+        let image = entries.into_iter().flatten().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        });
+        let Some(image) = image else { return false };
+        self.attach_image(image.format.mime_type().to_owned(), image.bytes, cx);
+        true
     }
 
     /// Attaches the files dropped on the box, or says on the page why it cannot.
@@ -709,39 +749,40 @@ impl View for MessageBox {
         }
     }
 
-    /// Enter sends, or saves the edit of a waiting message, which Escape cancels and Ctrl+X removes. Shift+Enter is left
-    /// to the box, which breaks the line.
-    fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Of the page's layers, the box hears three, as the terminal's does: its menu while it shows; its own keys, which
+    /// paste an image, take off the last thing attached, and save, cancel or remove the edit of a waiting message; and,
+    /// under the conversation's, sending and recalling what was sent. What none takes the text field types.
+    fn key_at(&mut self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let held = &keystroke.modifiers;
         let plain = !(held.shift || held.alt || held.control || held.platform);
-        let editing = self.draft.edit.is_some() && self.stands(cx).reachable;
-        if plain && self.menu.is_open() {
-            let key = match keystroke.key.as_str() {
-                "escape" => Some(MenuKey::Escape),
-                "up" => Some(MenuKey::Up),
-                "down" => Some(MenuKey::Down),
-                "enter" => Some(MenuKey::Enter),
-                "tab" => Some(MenuKey::Tab),
-                _ => None,
-            };
-            if key.is_some_and(|key| self.menu_key(key, window, cx)) {
-                return true;
+        match layer {
+            PageLayer::Menu if plain => {
+                let key = match keystroke.key.as_str() {
+                    "escape" => MenuKey::Escape,
+                    "up" => MenuKey::Up,
+                    "down" => MenuKey::Down,
+                    "enter" => MenuKey::Enter,
+                    "tab" => MenuKey::Tab,
+                    _ => return false,
+                };
+                self.menu_key(key, window, cx)
             }
+            PageLayer::MessageBox => self.box_key(keystroke, plain, window, cx),
+            PageLayer::Typing if plain => match keystroke.key.as_str() {
+                "enter" => {
+                    self.send(SendMode::Steering, window, cx);
+                    true
+                }
+                "up" => self.recall(Direction::Back, window, cx),
+                "down" => self.recall(Direction::Forward, window, cx),
+                _ => false,
+            },
+            _ => false,
         }
-        match keystroke.key.as_str() {
-            "enter" if plain => self.send(SendMode::Steering, window, cx),
-            "up" if plain => return self.recall(Direction::Back, window, cx),
-            "down" if plain => return self.recall(Direction::Forward, window, cx),
-            "backspace" if plain && !editing && self.draft.carries() && self.input.read(cx).value().is_empty() => {
-                self.unattach(None, cx);
-            }
-            "escape" if plain && editing => self.end_edit(EditEnd::Cancelled, cx),
-            "x" if editing && held.control && !(held.shift || held.alt || held.platform) => {
-                self.end_edit(EditEnd::Removed, cx);
-            }
-            _ => return false,
-        }
-        true
+    }
+
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { page: ThreadPane { menu: self.menu.is_open(), ..ThreadPane::default() }, ..KeyState::default() }
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {

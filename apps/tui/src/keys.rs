@@ -12,7 +12,8 @@ pub fn press(event: &KeyEvent) -> Press {
     if event.code == input::KeyCode::BackTab {
         modifiers |= Modifiers::SHIFT;
     }
-    Press { code: ours(event.code), modifiers, base_layout: event.base_layout }
+    let repeat = event.kind == input::KeyEventKind::Repeat;
+    Press { code: ours(event.code), modifiers, base_layout: event.base_layout, repeat }
 }
 
 /// The event of a press of the key.
