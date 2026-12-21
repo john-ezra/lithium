@@ -1,8 +1,9 @@
 //! The keys line: the keys of what has the keys, each as its view names it, laid where that view is, as the terminal
 //! interface lays them. The projects column names its keys inside itself, at its foot, over as many lines as they take;
 //! a dialog, or the confirmation, in a footer of its panel, the same; and the page, the details column and a pane on
-//! the line under the panes, under the pane they are for, on one line, the least useful giving way. How hints are broken over lines or fitted to one is the client library's, [`line`]; a click on the hint
-//! of a command runs it, as its key would.
+//! the line under the panes, under the pane they are for, on one line, the least useful giving way. How hints are
+//! broken over lines or fitted to one is the client library's, [`line`]; a click on the hint of a command runs it, as
+//! its key would.
 
 use super::{Shell, confirming};
 use crate::feature::Place;
@@ -86,8 +87,8 @@ impl Shell {
         Some(footer.border_l(HAIRLINE).border_r(HAIRLINE).border_b(HAIRLINE).child(lines))
     }
 
-    /// The panel shown over everything, with its keys under it. How wide it was drawn is kept, for the keys to be broken
-    /// to next time.
+    /// The panel shown over everything, with its keys under it. How wide it was drawn is kept, for the keys to be
+    /// broken to next time.
     pub(super) fn with_keys(&self, panel: AnyElement, window: &Window, cx: &mut Context<Self>) -> Div {
         let shell = cx.entity().downgrade();
         let measured = canvas(
