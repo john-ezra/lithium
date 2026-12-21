@@ -9,6 +9,7 @@ pub mod recall;
 pub mod slash;
 
 use crate::keys::{Command, entry_of};
+use crate::search::capitalized;
 use crate::unsent::Draft;
 use lithium_protocol::{Action, ItemId, ModelList, OptionValue, RuntimeMode, Selection, Thread};
 
@@ -309,8 +310,3 @@ pub fn mode_name(mode: RuntimeMode) -> &'static str {
 }
 
 pub const PLAN: &str = "Plan";
-
-fn capitalized(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-}

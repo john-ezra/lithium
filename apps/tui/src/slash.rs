@@ -4,7 +4,7 @@ use crate::feature::Model;
 use lithium_client::keys::Command;
 use lithium_client::machine::FolderAt;
 use lithium_client::message_box::slash::{self, Here};
-pub use lithium_client::message_box::slash::{CHECKING, OWN, Typed, name};
+pub use lithium_client::message_box::slash::{CHECKING, Typed, name};
 
 /// How the page stands for Lithium's commands, given to `with`.
 fn here<R>(model: &Model, with: impl FnOnce(&Here) -> R) -> R {

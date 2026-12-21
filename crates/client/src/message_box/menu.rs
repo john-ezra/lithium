@@ -275,7 +275,7 @@ impl<T: Copy + PartialEq> Menu<T> {
     fn commands_matching(&self, open: &Trigger, offered: Option<&CommandList>) -> Vec<Entry> {
         let query = open.query.trim().trim_start_matches('/').to_lowercase();
         let mut ranked: Vec<(u32, usize, Entry)> = Vec::new();
-        let offers = |own: &&slash::Own| own.offered(&self.context.commands, offered, &query);
+        let offers = |own: &&slash::Own| slash::offered(own, &self.context.commands, offered, &query);
         for (order, own) in slash::OWN.iter().filter(offers).enumerate() {
             // By name alone, since enter runs what matches: a provider's name such as `context` must not find
             // `compact` by its description.

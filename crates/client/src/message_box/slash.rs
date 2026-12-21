@@ -1,45 +1,19 @@
-//! Lithium's own slash commands, which mean the same in every thread whatever its agent. The `/` menu offers them alone,
-//! and the `$` menu the agent's skills; a command the agent lists that is neither is not sent, and neither is
-//! [`NEVER_SENT`].
+//! What Lithium's own slash commands, the shared table's in [`crate::slash`], come to as the page stands. The `/` menu
+//! offers them alone, and the `$` menu the agent's skills; a command the agent lists that is neither is not sent, and
+//! neither is [`NEVER_SENT`].
 
 use crate::keys::Command;
+pub use crate::slash::{OWN, Own, name};
 use lithium_protocol::{Action, CommandList, Thread, ThreadState};
 
-pub struct Own {
-    pub name: &'static str,
-    pub command: Command,
-    pub description: &'static str,
-    pub argument: bool,
-}
-
-impl Own {
-    /// Whether the `/` menu offers it, given those of Lithium's commands the page allows, the agent's commands as
-    /// listed, and what follows the slash.
-    pub fn offered(&self, allowed: &[Command], listed: Option<&CommandList>, query: &str) -> bool {
-        // An explicit prefix still completes old spellings, without advertising them on a bare slash.
-        let compatibility = matches!(self.name, "usage" | "rename" | "btw");
-        (!compatibility || (!query.is_empty() && self.name.starts_with(query)))
-            && allowed.contains(&self.command)
-            && (self.command != Command::Compact || compact_reason(listed).is_none())
-    }
-}
-
-#[rustfmt::skip]
-pub const OWN: &[Own] = &[
-    Own { name: "model", command: Command::Model, description: "Choose the response model", argument: false },
-    Own { name: "effort", command: Command::Effort, description: "Choose reasoning effort", argument: false },
-    Own { name: "permissions", command: Command::Mode, description: "Choose permissions", argument: false },
-    Own { name: "goal", command: Command::Goal, description: "Set, pause, resume or clear the agent's goal", argument: true },
-    Own { name: "compact", command: Command::Compact, description: "Ask the agent to summarize the conversation", argument: false },
-    Own { name: "handoff", command: Command::Handoff, description: "Ask the agent for an editable briefing", argument: false },
-    Own { name: "side", command: Command::SideChat, description: "Ask a question in a new side chat", argument: true },
-    Own { name: "btw", command: Command::SideChat, description: "Same as /side", argument: true },
-    Own { name: "rename", command: Command::RenameCurrent, description: "Rename this thread", argument: true },
-    Own { name: "usage", command: Command::Usage, description: "Show usage limits, tokens and cost", argument: false },
-];
-
-pub fn name(command: Command) -> Option<&'static str> {
-    OWN.iter().find(|own| own.command == command).map(|own| own.name)
+/// Whether the `/` menu offers it, given those of Lithium's commands the page allows, the agent's commands as listed,
+/// and what follows the slash.
+pub fn offered(own: &Own, allowed: &[Command], listed: Option<&CommandList>, query: &str) -> bool {
+    // An explicit prefix still completes old spellings, without advertising them on a bare slash.
+    let compatibility = matches!(own.name, "usage" | "rename" | "btw");
+    (!compatibility || (!query.is_empty() && own.name.starts_with(query)))
+        && allowed.contains(&own.command)
+        && (own.command != Command::Compact || compact_reason(listed).is_none())
 }
 
 pub const CHECKING: &str = "Checking agent commands";

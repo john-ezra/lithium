@@ -299,7 +299,7 @@ impl Conversation {
         let finding = self.replies.finding.as_ref()?;
         let total = finding.matches.len();
         let Some(at) = finding.at else { return Some((0, total)) };
-        let at = if forward { (at + 1) % total } else { (at + total - 1) % total };
+        let at = lithium_client::find::step(at, total, forward);
         self.step_to(app, at);
         Some((at, total))
     }
