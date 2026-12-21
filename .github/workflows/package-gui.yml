@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   package:
-    name: ${{ matrix.platform }}
+    name: lithium-gui ${{ matrix.platform }}
     strategy:
       matrix:
         include:
