@@ -44,6 +44,8 @@ pub(super) struct Drawing<'a> {
     /// Milliseconds since the Unix epoch.
     pub now: u64,
     pub marked: Option<Mark>,
+    /// The message or code block last copied, while it is still the one marked.
+    pub copied: Option<Mark>,
     pub find: &'a Find,
 }
 
@@ -186,7 +188,7 @@ fn body(
         ItemKind::AssistantText => div()
             .pl(UNIT * 3.)
             .when_some(drawing.chosen(Mark::Message(item.id), cx), |said, chosen| said.bg(chosen))
-            .children(said.map(TextView::new))
+            .children(said.map(|said| reply(item, said, drawing, cx)))
             .children(attachments(item, colors.muted))
             .into_any_element(),
         ItemKind::Thinking => {
@@ -212,6 +214,46 @@ fn body(
             note(said, colors.muted, colors.muted).children(attachments(item, colors.muted)).into_any_element()
         }
     }
+}
+
+/// A reply as Markdown. Once it has ended, each code block at its top carries, beside its language, a word that copies
+/// it, as choosing it and pressing enter does, which shows where the choosing rests on the block.
+fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut Context<Conversation>) -> TextView {
+    let view = TextView::new(said);
+    let starts: Vec<usize> = match item.state {
+        ItemState::Open => Vec::new(),
+        _ => words::code_blocks(&item.text).into_iter().map(|block| block.written.start).collect(),
+    };
+    if starts.is_empty() {
+        return view;
+    }
+    let (id, marked, copied, colors) = (item.id, drawing.marked, drawing.copied, Look::global(cx).colors);
+    let conversation = cx.weak_entity();
+    view.code_block_actions(move |block, _, _| {
+        let at = block.span.and_then(|span| starts.iter().position(|start| *start == span.start));
+        let copy = at.map(|at| {
+            let mark = Mark::Code(id, at);
+            let conversation = conversation.clone();
+            div()
+                .id(("copy", at))
+                .px(UNIT)
+                .cursor_pointer()
+                .when(marked == Some(mark), |word| word.bg(colors.highlight).text_color(colors.foreground))
+                .child(if copied == Some(mark) { "copied" } else { "copy" })
+                .on_click(move |_, _, cx| {
+                    _ = conversation.update(cx, |conversation, cx| conversation.copy_code(id, at, cx));
+                })
+        });
+        let language = block.lang().filter(|language| !language.is_empty());
+        div()
+            .flex()
+            .gap(UNIT * 2.)
+            .text_size(SMALL)
+            .text_color(colors.muted)
+            .children(language)
+            .children(copy)
+            .into_any_element()
+    })
 }
 
 /// A message's text, with what find found in it marked.

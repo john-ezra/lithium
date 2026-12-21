@@ -366,6 +366,7 @@ impl Render for Conversation {
                 folding: &conversation.folding,
                 now,
                 marked: conversation.marked,
+                copied: conversation.copied,
                 find: &conversation.find,
             };
             let drawn = conversation.rows.draw(at, &drawing, cx);
