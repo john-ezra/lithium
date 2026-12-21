@@ -8,10 +8,11 @@ pub mod menu;
 pub mod recall;
 pub mod slash;
 
+use crate::chooser::{PLAN, mode_name};
 use crate::keys::{Command, entry_of};
 use crate::search::capitalized;
 use crate::unsent::Draft;
-use lithium_protocol::{Action, ItemId, ModelList, OptionValue, RuntimeMode, Selection, Thread};
+use lithium_protocol::{Action, ItemId, ModelList, OptionValue, Selection, Thread};
 
 /// What an empty box says.
 pub const PLACEHOLDER: &str = "Message the agent";
@@ -299,14 +300,3 @@ fn chosen(selection: Selection, reported: Option<&str>, listed: Option<&ModelLis
     let options = values.into_iter().map(|value| value.label.clone()).filter(|label| !label.is_empty()).collect();
     RunSettings { model, options, mode }
 }
-
-pub fn mode_name(mode: RuntimeMode) -> &'static str {
-    match mode {
-        RuntimeMode::ApprovalRequired => "Supervised",
-        RuntimeMode::AutoAcceptEdits => "Auto-accept edits",
-        RuntimeMode::Auto => "Auto",
-        RuntimeMode::FullAccess => "Full access",
-    }
-}
-
-pub const PLAN: &str = "Plan";

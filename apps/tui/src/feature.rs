@@ -15,8 +15,8 @@ use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
 use lithium_client::data::{
-    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId,
-    Thread, ThreadId,
+    BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
+    ThreadId,
 };
 use lithium_client::group::GroupKey;
 use lithium_client::keys::{Command, DialogKind, entry_of};
@@ -257,11 +257,6 @@ impl<'a> Model<'a> {
         self.thread(self.shown?)
     }
 
-    /// As the copy of the thread shown says; nothing where no thread shows.
-    pub fn allows(&self, action: Action) -> bool {
-        self.thread_shown().is_some_and(|thread| thread.allows(action))
-    }
-
     /// What is typed and kept that no daemon has taken.
     pub fn unsent(&self) -> &'a Unsent {
         self.daemons.unsent()
@@ -283,14 +278,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn needs_provider(&self) -> bool {
-        if self.shown.is_some() || self.starting() || !self.reachable() || self.avoided().contains(&self.on) {
-            return false;
-        }
-        let Some(offer) = self.offered(self.on) else { return false };
-        // The built-in test agent has no provider. Leave an unknown explicit name to the daemon to explain.
-        offer.agent_names.is_empty()
-            && !offer.accounts.is_empty()
-            && self.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
+        lithium_client::chooser::needs_provider(self)
     }
 
     /// The agent the next message of the thread shown would run on, or the one the new thread would start on.
