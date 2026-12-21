@@ -29,10 +29,13 @@
 //! # Hearing and redrawing
 //!
 //! Each view hears everything in [`View::heard`]: each notice from the daemons, once the snapshot holds what it tells;
-//! the link coming up or failing; what the window shows moving; and what other views say. It calls `cx.notify()` only
-//! for what moved of what it draws from. Nothing else draws it again: the shell draws each column and the page as a
-//! cached view, so that one view redrawing leaves the others as they were. A conversation reads
-//! [`lithium_client::client::OfThread::since`] the revision it last drew, to draw only what changed of the thread.
+//! how the link stands moving, as it starts, fails, drops or comes back; what the window shows moving; and what other
+//! views say. It calls `cx.notify()` only for what moved of what it draws from. Nothing else draws it again: the shell
+//! draws each column and the page as a cached view, so that one view redrawing leaves the others as they were. The
+//! activity line and the message box take their height from what they hold, which a cached view cannot, so they are
+//! drawn whenever the window is, the text cursor's blink included: their render reads and lays out, and does no other
+//! work. A conversation reads [`lithium_client::client::OfThread::since`] the revision it last drew, to draw only
+//! what changed of the thread.
 //!
 //! # Sending
 //!
@@ -50,7 +53,9 @@
 //!
 //! A dialog is a feature at [`Place::Dialog`] whose [`View::OWNERS`] name each kind of dialog it is shown as. Anything
 //! puts one up with [`Ask::PutUp`] and an [`Opening`] that says what it is to show, and the dialog sets itself up from
-//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`].
+//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`]. The layer under it takes every
+//! click, so nothing behind a dialog can be reached while it is up. A confirmation, [`Ask::Confirm`], is drawn by the
+//! shell itself, and the view that asked hears [`Heard::Confirmed`] if the user goes on.
 //!
 //! # Keys
 //!
@@ -58,7 +63,8 @@
 //! ([`View::key`]), then whatever GPUI has focused in it, which types it. A view says which of the commands it owns
 //! can run now ([`View::available`]), runs them ([`View::run`]), names its keys for the keys line ([`View::hints`]),
 //! and says what is true of it for a rule's `when` ([`View::context`]). The view that has the keys is the one whose
-//! [`View::focus`] holds GPUI's focus: a view takes the keys by focusing itself, as a click on it does.
+//! [`View::focus`] holds GPUI's focus, or holds a widget that has it: a view takes the keys by focusing itself, and
+//! one that can be clicked focuses itself on the click, so the keys always go where the user last put them.
 
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, entry_of};
 use crate::shown::PaneOf;
@@ -93,7 +99,8 @@ pub enum Place {
 pub enum Heard<'a> {
     /// The daemons told something, which the snapshot now holds.
     Notice(&'a Notice),
-    /// How the link to this machine's daemon stands moved without a notice: the client started, or it could not.
+    /// How the link to this machine's daemon stands moved, as [`crate::daemons::Daemons::link`] reads it: the client started or could
+    /// not, or the link dropped or came back, heard after that notice.
     Link,
     /// What the window shows moved: the page, its panes, or what is said on it.
     Shown,

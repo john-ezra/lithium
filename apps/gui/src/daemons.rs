@@ -36,7 +36,8 @@ pub struct Daemons {
 /// What the daemons told the app, emitted by [`Daemons::entity`] once [`Daemons::snapshot`] holds it.
 pub enum Told {
     Notice(Notice),
-    /// The client started, or could not, which no notice tells.
+    /// How the link stands moved: the client started or could not, which no notice tells, or the link dropped or came
+    /// back, told after that notice.
     Link,
 }
 
@@ -97,7 +98,11 @@ pub fn start(cx: &mut App) {
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {
                 daemons.snapshot = client.snapshot();
+                let moved = matches!(notice, Notice::Dropped { .. } | Notice::Reconnected(_));
                 cx.emit(Told::Notice(notice));
+                if moved {
+                    cx.emit(Told::Link);
+                }
             });
         }
     })
