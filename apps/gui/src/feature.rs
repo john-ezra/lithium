@@ -167,9 +167,7 @@ pub enum Heard<'a> {
     /// The user went on with what this view asked to confirm, by the choice at this place among the confirmation's
     /// [`Confirmation::choices`], never the first, which backs out. Only the view that asked hears it; where the user
     /// backs out, nothing is heard.
-    Confirmed(
-        #[expect(dead_code, reason = "read by the threads column's deletion with a worktree, which comes next")] usize,
-    ),
+    Confirmed(usize),
 }
 
 /// What a view says for other views, carried by the shell to every one of them as [`Heard::Word`], as the terminal
@@ -232,6 +230,9 @@ pub struct Confirmation {
     pub says: String,
     /// The word of each button, left to right: first the safe one, as "Keep", then each way on, as "Delete".
     pub choices: Vec<String>,
+    /// What going on loses that no later step brings back, as a worktree's uncommitted changes, said in the warning
+    /// color under what it costs.
+    pub warns: Option<String>,
 }
 
 impl Confirmation {
@@ -241,7 +242,11 @@ impl Confirmation {
         choices: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         let choices = choices.into_iter().map(Into::into).collect();
-        Self { question: question.into(), says: says.into(), choices }
+        Self { question: question.into(), says: says.into(), choices, warns: None }
+    }
+
+    pub fn warning(self, warns: Option<String>) -> Self {
+        Self { warns, ..self }
     }
 }
 
