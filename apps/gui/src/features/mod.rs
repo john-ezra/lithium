@@ -16,6 +16,7 @@ mod rewind;
 mod settings;
 mod threads;
 mod usage;
+mod welcome;
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
@@ -34,6 +35,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<palette::Palette, S>(window, cx);
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
+    features.add::<welcome::Welcome, S>(window, cx);
     features.add::<git_actions::Actions, S>(window, cx);
     features.add::<rewind::Rewind, S>(window, cx);
     features.add::<fork::Fork, S>(window, cx);
