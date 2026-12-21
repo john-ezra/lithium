@@ -49,6 +49,11 @@ impl Family {
         self.parents.get(&at).copied()
     }
 
+    /// Whether the projects list gives the thread a row of its own: one not archived, and under no parent.
+    pub fn lists(&self, at: ThreadAt, thread: &ThreadSummary) -> bool {
+        thread.place.archived.is_none() && self.parent(at).is_none()
+    }
+
     pub fn children(&self, at: ThreadAt) -> &[ThreadAt] {
         self.children.get(&at).map_or(&[], Vec::as_slice)
     }

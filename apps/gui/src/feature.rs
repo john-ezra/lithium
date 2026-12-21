@@ -83,6 +83,7 @@ use gpui::{
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::search::{KeysOrigin, Offered};
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
 /// [`KeyState::default`] has it.
@@ -102,7 +103,6 @@ pub struct KeyState {
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Place {
     /// The projects and their threads, in the column on the left.
     Threads,
@@ -181,9 +181,10 @@ pub struct Confirmation {
 pub enum Opening {
     /// A dialog its kind says all of.
     Plain(DialogKind),
-    /// The palette, as search or open on its keys, with each command listed as it stands under the palette. The shell
-    /// makes this of [`Opening::Plain`] with [`DialogKind::Search`] or [`DialogKind::Keys`].
-    Palette(DialogKind, Vec<Offered>),
+    /// The palette, as search or open on its keys, with each command listed as it stands under the palette, and the
+    /// keys of what had them. The shell makes this of [`Opening::Plain`] with [`DialogKind::Search`] or
+    /// [`DialogKind::Keys`].
+    Palette(DialogKind, Vec<Offered>, KeysOrigin),
     /// The chooser, choosing what the command chooses, for the thread named or else the page's.
     Chooser(Command, Option<ThreadAt>),
 }
@@ -191,22 +192,10 @@ pub enum Opening {
 impl Opening {
     pub fn kind(&self) -> DialogKind {
         match self {
-            Self::Plain(kind) | Self::Palette(kind, _) => *kind,
+            Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) => DialogKind::Chooser,
         }
     }
-}
-
-/// A command as the palette lists it, as it stands under the palette, which runs it with [`Ask::Run`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Offered {
-    pub command: Command,
-    /// As the view that owns it calls it.
-    pub title: &'static str,
-    /// The key that runs it, as the keys line writes it.
-    pub key: Option<String>,
-    /// Whether it can run now.
-    pub works: bool,
 }
 
 /// What a view wants of the shell, carried out in the order asked once the view has returned, as the terminal
