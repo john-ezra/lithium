@@ -103,15 +103,17 @@ use std::ops::Deref;
 /// Raise on any change a peer of the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 119;
 
-/// Its shape never changes, so peers of any two versions can read each other's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The version field never changes shape. An older peer offers no optional features.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl Hello {
     pub fn current() -> Self {
-        Self { protocol: PROTOCOL_VERSION }
+        Self { protocol: PROTOCOL_VERSION, capabilities: Vec::new() }
     }
 
     pub fn is_compatible(&self) -> bool {

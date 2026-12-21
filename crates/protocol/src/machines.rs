@@ -88,15 +88,41 @@ pub struct ReleaseStatus {
 /// Raised by any change a peer of the previous version would misread.
 pub const MACHINES_VERSION: u32 = 16;
 
+/// Only the update exchange keeps the same meaning across incompatible versions.
+const RELEASE: &str = "release_v1";
+pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE];
+
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinesHello {
     pub machines: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl MachinesHello {
     pub fn current() -> Self {
-        Self { machines: MACHINES_VERSION }
+        Self { machines: MACHINES_VERSION, capabilities: MACHINE_CAPABILITIES.iter().map(|s| (*s).into()).collect() }
+    }
+
+    pub fn supports(&self, name: &str) -> bool {
+        self.capabilities.iter().any(|s| s == name)
+    }
+
+    pub fn can_recover(&self) -> bool {
+        self.supports(RELEASE)
+    }
+
+    pub fn accepts(&self, request: &MachinesRequest) -> bool {
+        self.is_compatible()
+            || (self.can_recover()
+                && matches!(
+                    request,
+                    MachinesRequest::Release {
+                        action: ReleaseAction::Status | ReleaseAction::Check | ReleaseAction::Install { .. },
+                        ..
+                    }
+                ))
     }
 
     pub fn is_compatible(&self) -> bool {
