@@ -15,13 +15,6 @@ use std::collections::HashMap;
 /// arrangement is kept for every app; [`crate::panes`] says which view draws each kind.
 pub type PaneOf = Companion;
 
-/// What can show beside the page's thread, as [`Showing::beside`] says.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Beside {
-    pub views: bool,
-    pub changes: bool,
-}
-
 #[derive(Debug)]
 pub struct Showing {
     page: Page,
@@ -73,14 +66,15 @@ impl Showing {
         &self.panes
     }
 
-    /// What can show beside the page's thread now: views, where it is a thread whose daemon can be reached, and its
-    /// changes, where it is in a project too.
-    pub fn beside(cx: &App) -> Beside {
-        let showing = Self::global(cx);
-        let daemons = Daemons::global(cx);
-        let Some(at) = showing.page.thread() else { return Beside::default() };
-        let views = daemons.reaches(at.machine);
-        Beside { views, changes: views && !daemons.snapshot().without_project(at) }
+    /// Whether the page shows a thread whose daemon can be reached, which can show views beside it.
+    pub fn views(&self, cx: &App) -> bool {
+        self.page.thread().is_some() && Daemons::global(cx).reaches(self.machine())
+    }
+
+    /// Whether the thread's changes can show beside it: it can show views, and it is in a project.
+    pub fn changes(&self, cx: &App) -> bool {
+        let in_project = |at| !Daemons::global(cx).snapshot().without_project(at);
+        self.views(cx) && self.page.thread().is_some_and(in_project)
     }
 
     pub fn notes(&self) -> &[String] {

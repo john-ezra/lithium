@@ -18,7 +18,7 @@ use crate::attach::{self, PasteOutcome};
 use crate::child::ChildPane;
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::companions::Companions;
-use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
+use crate::conversation::{self, Clipboard, Conversation, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog;
 use crate::dialogs::Dialogs;
@@ -26,7 +26,7 @@ use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, S
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
-use crate::interface::{Interface, LastProject};
+use crate::interface::Interface;
 use crate::keys_line::KeysLine;
 use crate::links::{self, Target};
 use crate::list::{DraftId, List, ListChoice, PageContext, Parked, Spot, choice};
@@ -52,6 +52,7 @@ use lithium_client::data::{
 };
 use lithium_client::group::GroupKey;
 use lithium_client::history::Visited;
+use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::{
     self, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection, Placed,
@@ -1562,7 +1563,7 @@ impl Screen {
         let page = self.shown_id().map_or(daemons::Page::New(self.on), daemons::Page::Thread);
         Shown {
             page,
-            answering: self.answers.owners(&self.daemons),
+            answering: conversation::answer_owners(&self.answers, &self.daemons),
             panes: self.companions.children().keys().chain(self.handoffs.keys()).copied().collect(),
         }
     }
@@ -1582,24 +1583,11 @@ impl Screen {
         let PageContents::Thread(conversation) = &*self.page.shown else { return };
         let conversation = conversation.clone();
         let Some(shown) = self.shown_id() else { return };
-        let mut delegated = Vec::new();
-        let mut private = None;
-        for id in self.daemons.delegated(shown) {
+        let children = self.daemons.delegated(shown).into_iter().filter_map(|id| {
             let at = ThreadAt::new(shown.machine, id);
-            if !self.daemons.follows(at) {
-                continue;
-            }
-            let Some(child) = self.daemons.thread(at) else { continue };
-            if let Some(item) = conversation::asking(&child) {
-                let title = child.title().into_owned();
-                delegated.push(DelegatedRequest { thread: id, title, item: item.clone(), turn: child.running_turn });
-            } else if private.is_none()
-                && let Some(request) = &child.private_request
-            {
-                let title = format!("{} · {}", child.title(), request.prompt.title);
-                private = Some(conversation::DelegatedPrivate { thread: id, id: request.id, title });
-            }
-        }
+            self.daemons.follows(at).then(|| self.daemons.thread(at)).flatten()
+        });
+        let (delegated, private) = lithium_client::review::delegated(children);
         conversation.borrow_mut().set_delegated(app, delegated, private);
     }
 
@@ -1808,21 +1796,32 @@ impl Screen {
         };
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
         let offered = self.offered(self.on);
-        let said = details::DetailsContent {
+        let runs_on = self.page.runs_on(app, &self.model());
+        let facts = lithium_client::details::Facts {
             thread: thread.as_deref(),
             current: self.model().reachable(),
-            runs_on: self.page.runs_on(app, &self.model()).map(|runs_on| (runs_on.model_and_options(), runs_on.mode)),
-            agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
+            runs_on: runs_on.map(|runs_on| lithium_client::details::RunsOn {
+                model: runs_on.model_and_options(),
+                mode: runs_on.mode,
+            }),
             accounts: self
                 .shown_agent()
                 .zip(offered.as_ref())
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
             now: (self.now)(),
+            skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
+            workspace: self
+                .has_views()
+                .then(|| lithium_client::details::Workspace { panes: &self.panes, changes: self.has_changes() }),
+        };
+        let keys = self.keys.borrow();
+        let said = details::DetailsContent {
+            facts,
+            agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
             turn: self.turn,
             previous_open: self.previous_open(),
-            skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
-            panes: self.panes_said(),
+            keys: &keys,
         };
         self.details.draw(app, &said)
     }

@@ -243,15 +243,14 @@ impl Shell {
     /// Whether the command of the panes can run where the keys are now, by the library's rule.
     pub(super) fn pane_works(&self, command: Command, window: &Window, cx: &App) -> bool {
         let showing = Showing::global(cx);
-        let beside = Showing::beside(cx);
         let standing = Standing {
             stack: self.stack(cx),
             panes: showing.panes(),
-            views: beside.views,
-            changes: beside.changes,
+            views: showing.views(cx),
+            changes: showing.changes(cx),
             pull_request: current_pull_request(cx).is_some(),
             fits: layout::fits(showing.panes().tree(), self.space(window, cx)),
-            reachable: Daemons::global(cx).reaches(showing.machine()),
+            reachable: reachable(cx),
         };
         lithium_client::panes::works(command, &standing)
     }
@@ -402,6 +401,8 @@ impl Shell {
         let keyed = self.stack(cx).companion();
         let colors = Look::global(cx).colors;
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
+        // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
+        let reviewing = self.stack(cx).thread.reviewing;
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -427,7 +428,8 @@ impl Shell {
                             true => at.into_any_element(),
                             false => at
                                 .children(self.at(Place::Activity))
-                                .children(self.at(Place::MessageBox))
+                                .children(self.at(Place::Request))
+                                .children(self.at(Place::MessageBox).filter(|_| !reviewing))
                                 .into_any_element(),
                         }
                     }
@@ -499,6 +501,11 @@ impl Shell {
                 }),
             )
     }
+}
+
+/// Whether the page's thread's daemon can be reached.
+fn reachable(cx: &App) -> bool {
+    Daemons::global(cx).reaches(Showing::global(cx).machine())
 }
 
 /// The pull request of the page's thread a pane would show, as T3 Code's panel opens it.

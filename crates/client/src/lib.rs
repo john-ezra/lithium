@@ -5,14 +5,16 @@
 //! key goes among what is shown, in [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and
 //! [`theme`]; which columns show beside the page, in [`columns`]; how a thread stands, on its page and in a list, with
 //! its word, color and mark, in [`standing`]; what a conversation shows of a thread and how it folds the agent's work,
-//! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; and each
-//! thread's workspace of panes, in [`panes`].
+//! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; each
+//! thread's workspace of panes, in [`panes`]; what the details column says beside the page, in [`details`]; and where
+//! a file or web address a thread names leads, in [`addresses`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
 //! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, change notices,
 //! and commands in.
 
+pub mod addresses;
 pub mod amounts;
 pub mod asking;
 pub mod branches;
@@ -24,14 +26,18 @@ pub mod columns;
 mod command_lists;
 pub mod commands;
 pub mod comments;
+pub mod confirm;
 pub mod conversation;
 pub mod daemons;
 pub mod data;
+pub mod details;
+pub mod down;
 pub mod family;
 pub mod files;
 pub mod find;
 pub mod group;
 pub mod history;
+pub mod home;
 pub mod inbox;
 pub mod keys;
 pub mod limits;
@@ -45,6 +51,7 @@ pub mod new_thread;
 pub mod palette;
 pub mod panes;
 pub mod response;
+pub mod review;
 pub mod revision;
 pub mod schedules;
 pub mod search;
@@ -56,6 +63,7 @@ pub mod theme;
 pub mod thread_list;
 pub mod unsent;
 pub mod usage;
+pub mod welcome;
 
 /// Lithium's version, which every app carries: the one the repository's manifest sets for all its parts.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

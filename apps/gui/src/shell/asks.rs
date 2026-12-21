@@ -3,7 +3,7 @@
 //! interface's own: the rules its screen adds, such as a side chat opening beside its parent, are to move into the
 //! client library and come here from there, as a project resuming its last thread has, in [`super::navigation`].
 
-use super::{Asker, Shell};
+use super::Shell;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Asked, Heard, Place};
 use crate::keys::Owner;
@@ -28,7 +28,7 @@ impl Asked for Shell {
             Ask::Close => self.close(by, window, cx),
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
             Ask::Confirm(confirmation) => {
-                self.confirming = Some((Asker::View(by), confirmation));
+                self.confirming = Some(super::Confirming::new(super::confirming::Asker::View(by), confirmation));
                 cx.notify();
             }
             Ask::Run(command) => {
@@ -180,6 +180,7 @@ impl Shell {
         match Daemons::global(cx).client() {
             Some(client) => {
                 client.start_new(machine, alone);
+                crate::preferences::use_page_project(cx);
                 self.then_new = Some(then_new);
             }
             None => self.showing(|showing| showing.note("The daemon is not linked yet".to_owned()), window, cx),

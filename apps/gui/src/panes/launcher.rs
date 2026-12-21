@@ -44,7 +44,6 @@ pub fn offered(cx: &App) -> Vec<Offer> {
     let snapshot = Daemons::global(cx).snapshot();
     let Some(of) = snapshot.thread(at) else { return Vec::new() };
     let thread = of.thread();
-    let beside = Showing::beside(cx);
     let terminal = |companion| if let Companion::Terminal(number) = companion { Some(number) } else { None };
     let open = showing.panes().companions().into_iter().filter_map(terminal);
     let list = snapshot.list();
@@ -53,8 +52,8 @@ pub fn offered(cx: &App) -> Vec<Offer> {
     offers::offers(&Offering {
         thread: &thread,
         panes: showing.panes(),
-        changes: beside.changes,
-        terminals: beside.views,
+        changes: showing.changes(cx),
+        terminals: showing.views(cx),
         next_terminal: offers::next_terminal(&thread.terminals, open),
         machine: &machine,
         child_of: &|task| snapshot.child(at.machine, task.clone()),

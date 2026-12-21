@@ -56,7 +56,8 @@
 //! puts one up with [`Ask::PutUp`] and an [`Opening`] that says what it is to show, and the dialog sets itself up from
 //! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`]. The layer under it takes every
 //! click, so nothing behind a dialog can be reached while it is up. A confirmation, [`Ask::Confirm`], is drawn by the
-//! shell itself, and the view that asked hears [`Heard::Confirmed`] if the user goes on.
+//! shell itself, with its named choices, and the view that asked hears [`Heard::Confirmed`] with the choice made if the
+//! user goes on.
 //!
 //! # Keys
 //!
@@ -83,7 +84,7 @@ use gpui::{
     Window,
 };
 use lithium_client::client::Notice;
-use lithium_client::data::{ItemId, OrganizeAction};
+use lithium_client::data::{ItemId, OrganizeAction, SendId};
 use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::{KeysOrigin, Offered};
@@ -117,6 +118,9 @@ pub enum Place {
     Page,
     /// The fixed line under the conversation that says what the agent is doing.
     Activity,
+    /// The request that asks of the page's thread, over the message box, which takes the message box's place while the
+    /// user reviews it.
+    Request,
     MessageBox,
     /// The column on the right.
     Details,
@@ -136,9 +140,12 @@ pub enum Heard<'a> {
     Shown,
     /// What another view said, for whichever view it concerns.
     Word(&'a Word),
-    /// The user went on with what this view asked to confirm. Only the view that asked hears it; where the user backs
-    /// out, nothing is heard.
-    Confirmed,
+    /// The user went on with what this view asked to confirm, by the choice at this place among the confirmation's
+    /// [`Confirmation::choices`], never the first, which backs out. Only the view that asked hears it; where the user
+    /// backs out, nothing is heard.
+    Confirmed(
+        #[expect(dead_code, reason = "read by the threads column's deletion with a worktree, which comes next")] usize,
+    ),
 }
 
 /// What a view says for other views, carried by the shell to every one of them as [`Heard::Word`], as the terminal
@@ -175,14 +182,38 @@ pub enum SaidIn {
 }
 
 /// What a view asks the user before it does what cannot be taken back, in a dialog over everything, as T3 Code asks in
-/// its confirm dialog.
+/// its confirm dialog and the terminal interface in its own: a button for each named choice, the first of them the safe
+/// one, which backs out and is chosen as the dialog opens. The arrow keys or a click move the choice, Enter or a click
+/// on the chosen button makes it, and Escape backs out, as [`lithium_client::confirm`] has every app choose.
+///
+/// A choice beside going on, as deleting a thread with its worktree beside deleting it alone, is one more name:
+///
+/// ```ignore
+/// let asked = Confirmation::new(question, says, ["Keep", "Delete thread", "Delete with worktree"]);
+/// cx.emit(Ask::Confirm(asked));
+/// // and in `heard`: `Heard::Confirmed(1)` deletes the thread alone, `Heard::Confirmed(2)` its worktree too.
+/// ```
+///
+/// Ask the thread's machine whether the thread has a worktree to delete before asking the user, so that the second
+/// choice is offered only where it does something, as the terminal's list does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirmation {
     pub question: String,
     /// What going on costs, under the question.
     pub says: String,
-    /// The word of the button that goes on, as "Delete".
-    pub go_on: String,
+    /// The word of each button, left to right: first the safe one, as "Keep", then each way on, as "Delete".
+    pub choices: Vec<String>,
+}
+
+impl Confirmation {
+    pub fn new(
+        question: impl Into<String>,
+        says: impl Into<String>,
+        choices: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let choices = choices.into_iter().map(Into::into).collect();
+        Self { question: question.into(), says: says.into(), choices }
+    }
 }
 
 /// How a dialog is put up: its kind, and what it is to show where the kind alone does not say. A dialog slice whose
@@ -199,6 +230,10 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// Choosing the machine's providers: on a first launch, then what to do first.
+    Welcome { on: Machine, first: bool },
+    /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
+    Private(ThreadAt, SendId),
 }
 
 impl Opening {
@@ -207,6 +242,8 @@ impl Opening {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) => DialogKind::Chooser,
             Self::Settings(_) => DialogKind::Settings,
+            Self::Welcome { .. } => DialogKind::Welcome,
+            Self::Private(..) => DialogKind::Private,
         }
     }
 }
@@ -220,7 +257,7 @@ pub enum Ask {
     Close,
     /// The dialog shows over everything, with the keys, set up from the opening.
     PutUp(Opening),
-    /// Asked in a dialog over everything. [`Heard::Confirmed`] comes back where the user goes on.
+    /// Asked in a dialog over everything. [`Heard::Confirmed`] comes back with the choice made where the user goes on.
     Confirm(Confirmation),
     /// The command runs where it works, as its key would: from the palette, once the palette has gone.
     Run(Command),
@@ -507,5 +544,14 @@ impl Features {
     /// A view the table names by this owner. A command of the shell's goes to the shell, so none is found here.
     pub fn owning(&self, owner: Owner) -> Option<&Registered> {
         self.all.iter().find(|view| view.owns(owner))
+    }
+
+    /// The view that does the command for its owner: of those the table names by it, the first that can run it now, and
+    /// else the first. Two views can answer for one owner, each for its own commands, as the page's conversation and the
+    /// request below it answer for the conversation's.
+    pub fn doing(&self, owner: Owner, command: Command, cx: &App) -> Option<&Registered> {
+        let mut owning = self.all.iter().filter(|view| view.owns(owner));
+        let first = owning.clone().next();
+        owning.find(|view| view.available(command, cx)).or(first)
     }
 }

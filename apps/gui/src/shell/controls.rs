@@ -2,7 +2,8 @@
 //! and keys are the client library's ([`menu`]). While it is up it takes every key but quitting, as the terminal's
 //! does, so nothing under it is typed into.
 
-use super::{Asker, Shell};
+use super::Shell;
+use super::confirming::{Asker, Confirming};
 use crate::daemons::Daemons;
 use crate::feature::Confirmation;
 use crate::keys::{self, Command, CommandPlace, KeyResolution, PaneDirection, entry_of};
@@ -58,7 +59,7 @@ impl Shell {
         let bindings = keys::bindings(cx);
         let command = |command| {
             let entry = entry_of(command);
-            let label = self.owning(entry.owner, cx).map_or(entry.title, |owner| owner.title(command, cx));
+            let label = self.owning(entry.owner, command, cx).map_or(entry.title, |owner| owner.title(command, cx));
             Row { label: label.to_owned(), key: bindings.key_of(command, |_| true), action: Action::Run(command) }
         };
         let showing = Showing::global(cx);
@@ -69,7 +70,7 @@ impl Shell {
         let runs = |number| running.as_ref().is_some_and(|running| running.contains(&number));
         made(&Facts {
             panes: showing.panes(),
-            views: Showing::beside(cx).views,
+            views: Showing::global(cx).views(cx),
             resize: self.works(Command::ResizePane(PaneDirection::Right), window, cx),
             command: &command,
             line: &look::one_line,
@@ -91,9 +92,8 @@ impl Shell {
             }
             Then::Do(Action::End(old, new)) => {
                 let question = format!("End {} and discard its history?", Pane::Companion(old).name());
-                let go_on = "End terminal".to_owned();
-                self.confirming =
-                    Some((Asker::EndTerminal(old, new), Confirmation { question, says: String::new(), go_on }));
+                let confirmation = Confirmation::new(question, "", ["Cancel", "End terminal"]);
+                self.confirming = Some(Confirming::new(Asker::EndTerminal(old, new), confirmation));
             }
             Then::Do(Action::Replace(old, new) | Action::Keep(old, new)) => {
                 self.replace_view(old, new, false, window, cx)
@@ -120,7 +120,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let panes = Showing::global(cx).panes();
-        if !Showing::beside(cx).views || !panes.shows(old) || panes.shows(new) {
+        if !Showing::global(cx).views(cx) || !panes.shows(old) || panes.shows(new) {
             return;
         }
         if end && let Companion::Terminal(number) = old {

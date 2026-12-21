@@ -51,7 +51,6 @@ mod private_prompt;
 mod program_status;
 mod projects;
 mod pull_request;
-mod question;
 #[cfg(test)]
 mod reconnecting;
 mod reopen;
@@ -62,7 +61,6 @@ mod search;
 mod settings;
 mod setup;
 mod shown;
-mod skills;
 mod slash;
 mod startup;
 mod terminal;
