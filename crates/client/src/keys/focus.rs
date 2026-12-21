@@ -1,0 +1,273 @@
+//! What has the keys: the layers over the page and on it, top down, and which of the table's commands reach each. A
+//! key is offered down them once each, the table's commands a layer lets through running before it hears the key. The
+//! order of the layers is known here and nowhere else. `P` is how an app names the panes beside the thread's.
+
+use super::table::{Command, CommandEntry, CommandPlace, DialogKind, PageOrder, Reach, entry_of};
+
+/// The columns either side of the panes, which take the keys over them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    /// The projects and their threads.
+    Threads,
+    Details,
+}
+
+/// One of the things that can have the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer<P> {
+    Dialog(DialogKind),
+    Column(Column),
+    /// A pane beside the thread's, which gets first use of the thread's shortcuts.
+    Pane(P),
+    /// One of the thread's pane's own, which the page hears.
+    Page(PageLayer),
+}
+
+/// The layers of the thread's pane, top down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageLayer {
+    /// Find, whose line takes what is typed.
+    Find,
+    /// The message box's menu, while it shows.
+    Menu,
+    /// Choosing among the conversation's steps or links, which a key it does not use ends, as the command does.
+    Choosing(Command),
+    /// An approval or question the user chose to review.
+    Review,
+    /// The box's own keys, while it edits a waiting message or has something attached to take off.
+    MessageBox,
+    /// The conversation or new thread on the page.
+    Shown,
+    /// Recalling what was sent, below the conversation's keys. What no layer takes is typed into the box.
+    Typing,
+}
+
+impl PageLayer {
+    /// Whether a key it does not take goes no further: find's line takes what is typed.
+    pub fn holds_keys(self) -> bool {
+        matches!(self, PageLayer::Find | PageLayer::Review)
+    }
+}
+
+impl<P> Layer<P> {
+    /// Which of the table's commands run before the layer hears the key. The details column lets none through: it
+    /// hears every key first, and goes on one it does not use.
+    fn lets_through(&self) -> Vec<Ahead> {
+        match self {
+            Layer::Column(Column::Details) => Vec::new(),
+            Layer::Page(PageLayer::Find | PageLayer::MessageBox) => vec![Ahead::Anywhere, Ahead::First],
+            Layer::Page(PageLayer::Choosing(ending)) => vec![Ahead::Anywhere, Ahead::First, Ahead::Ending(*ending)],
+            // The box it stands in for never hears the key, so the page's commands run before it, as stop does.
+            Layer::Page(PageLayer::Review) => vec![Ahead::Anywhere, Ahead::First, Ahead::AfterFind],
+            Layer::Page(PageLayer::Shown) => vec![Ahead::Anywhere, Ahead::AfterFind],
+            _ => vec![Ahead::Anywhere],
+        }
+    }
+}
+
+/// Commands of the table that run before a layer hears the key, wherever a layer lets them through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ahead {
+    /// Everywhere but the terminal.
+    Anywhere,
+    /// The page's, before find and the message box.
+    First,
+    /// The page's, once the box's own keys have had the key and before the conversation hears it.
+    AfterFind,
+    /// The command that ends the choosing, before the choosing hears the key.
+    Ending(Command),
+}
+
+impl Ahead {
+    pub(super) fn holds(self, entry: &CommandEntry) -> bool {
+        match self {
+            Ahead::Anywhere => entry.place == CommandPlace::Anywhere,
+            Ahead::First => entry.page_order == Some(PageOrder::First),
+            Ahead::AfterFind => entry.page_order == Some(PageOrder::AfterFind),
+            Ahead::Ending(ending) => entry.command == ending,
+        }
+    }
+
+    /// Whether a key bound to one that does nothing now still goes no further, so that it never reaches the box.
+    pub(super) fn stops_idle(self) -> bool {
+        self == Ahead::First
+    }
+}
+
+/// What is open on the thread's own pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadPane {
+    pub finding: bool,
+    pub menu: bool,
+    /// The command that ends the choosing open, if one is.
+    pub choosing: Option<Command>,
+    pub reviewing: bool,
+}
+
+/// What can have the keys, as it stands: the dialog over everything, the column given the keys, which a dialog may show
+/// over, and the pane the panes give the keys to, with what is open on the thread's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stack<P> {
+    pub dialog: Option<DialogKind>,
+    pub column: Option<Column>,
+    /// `None` where the thread's own pane has them.
+    pub pane: Option<P>,
+    pub thread: ThreadPane,
+}
+
+impl<P: Copy + PartialEq> Stack<P> {
+    /// Top down. The thread's pane is the message box over the page, its menu and a choosing over the box while they
+    /// are open, a request while the user reviews it, and find over all of them while it is open.
+    pub fn layers(self) -> impl Iterator<Item = Layer<P>> {
+        let thread = self.pane.is_none();
+        [
+            self.dialog.map(Layer::Dialog),
+            self.column.map(Layer::Column),
+            self.pane.map(Layer::Pane),
+            (thread && self.thread.finding).then_some(Layer::Page(PageLayer::Find)),
+            (thread && self.thread.menu).then_some(Layer::Page(PageLayer::Menu)),
+            self.thread.choosing.filter(|_| thread).map(|ending| Layer::Page(PageLayer::Choosing(ending))),
+            (thread && self.thread.reviewing).then_some(Layer::Page(PageLayer::Review)),
+            thread.then_some(Layer::Page(PageLayer::MessageBox)),
+            thread.then_some(Layer::Page(PageLayer::Shown)),
+            thread.then_some(Layer::Page(PageLayer::Typing)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The layers top down, each with the table's commands to run before it hears the key: each kind at the first layer
+    /// that lets it through.
+    pub(super) fn walk(self) -> Vec<(Layer<P>, Vec<Ahead>)> {
+        let mut tried = Vec::new();
+        let walk = self.layers().map(|layer| {
+            let ahead: Vec<Ahead> = layer.lets_through().into_iter().filter(|ahead| !tried.contains(ahead)).collect();
+            tried.extend(&ahead);
+            (layer, ahead)
+        });
+        walk.collect()
+    }
+
+    pub fn keys(self) -> Layer<P> {
+        self.layers().next().unwrap_or(Layer::Page(PageLayer::Shown))
+    }
+
+    pub fn dialog(self) -> Option<DialogKind> {
+        self.dialog
+    }
+
+    /// The column over the panes, whether it has the keys or a dialog shows over it.
+    pub fn column(self) -> Option<Column> {
+        self.column
+    }
+
+    /// Whether anything is over the panes.
+    pub fn covered(self) -> bool {
+        self.dialog.is_some() || self.column.is_some()
+    }
+
+    /// Whether the thread's own pane has the keys, with nothing over the panes.
+    pub fn thread_has_keys(self) -> bool {
+        matches!(self.keys(), Layer::Page(_))
+    }
+
+    /// The pane beside the thread's with the keys, with nothing over the panes.
+    pub fn companion(self) -> Option<P> {
+        match self.keys() {
+            Layer::Pane(pane) => Some(pane),
+            _ => None,
+        }
+    }
+
+    /// The pane beside the thread's with the keys or, under the projects list, the one that has them again once the
+    /// list goes: what a command run from the list acts on.
+    pub fn keyed_companion(self) -> Option<P> {
+        match self.past_the_list() {
+            Layer::Pane(pane) => Some(pane),
+            _ => None,
+        }
+    }
+
+    /// Whether the panes have the keys or will have them once the projects list goes.
+    pub fn panes_have_the_screen(self) -> bool {
+        !matches!(self.past_the_list(), Layer::Dialog(_) | Layer::Column(_))
+    }
+
+    /// Where a command runs from: the list's own commands only while it has the keys.
+    pub fn place(self) -> CommandPlace {
+        if self.keys() == Layer::Column(Column::Threads) { CommandPlace::List } else { CommandPlace::Page }
+    }
+
+    /// Whether a command of the page gives the page the keys back before it runs from the list.
+    pub fn leaves_the_list(self, command: Command) -> bool {
+        let entry = entry_of(command);
+        self.keys() == Layer::Column(Column::Threads)
+            && entry.place == CommandPlace::PageOrList
+            && !keeps_the_list(entry)
+    }
+
+    fn past_the_list(self) -> Layer<P> {
+        self.layers().find(|layer| *layer != Layer::Column(Column::Threads)).unwrap_or(Layer::Page(PageLayer::Shown))
+    }
+}
+
+/// Whether a command of the page runs from the list without the page taking the keys back first.
+fn keeps_the_list(entry: &CommandEntry) -> bool {
+    // The list hears these keys first, so that a question it asks keeps them.
+    let through_the_list = matches!(entry.command, Command::Threads | Command::Jump(_));
+    through_the_list || runs_over_the_list(entry)
+}
+
+/// Whether a command of the page runs ahead of the list hearing its key, even while the list asks a question.
+pub(super) fn runs_over_the_list(entry: &CommandEntry) -> bool {
+    let columns = matches!(entry.command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
+    columns || entry.reach.holds(Reach::LIST)
+}
+
+/// Whether the command can take a key while a pane has the keys: one run anywhere, or one whose key reaches a kind of
+/// pane. A pane names only keys such a command runs.
+pub fn takes_keys_in_panes(entry: &CommandEntry) -> bool {
+    Ahead::Anywhere.holds(entry) || entry.reach.meets(Reach::PANES)
+}
+
+/// A pane beside the thread's, as the keys see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneKeys {
+    /// Which of the kinds of pane the table's rows name it is.
+    pub kind: Reach,
+    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing.
+    pub ending: Option<Command>,
+    /// An input or confirmation keeps even the keys it leaves to its widget.
+    pub holds_keys: bool,
+    /// A terminal whose program may be running, which then has the keys that quit.
+    pub running: bool,
+}
+
+/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while it is
+/// choosing, as on the page, only the one that ends the choosing and those the page runs before it.
+pub struct Reaches {
+    kind: Reach,
+    ending: Option<Command>,
+}
+
+impl Reaches {
+    pub fn of(pane: PaneKeys) -> Self {
+        Self { kind: pane.kind, ending: pane.ending }
+    }
+
+    pub fn pane(&self, command: Command) -> bool {
+        let entry = entry_of(command);
+        let held = self.ending.is_some_and(|ending| command != ending && entry.page_order != Some(PageOrder::First));
+        !held && entry.reach.holds(self.kind)
+    }
+
+    /// Other conversations and shells own their input. The remaining panes give the thread its commands after their
+    /// own, including commands added to the page without a pane binding.
+    pub fn thread(&self, command: Command) -> bool {
+        let entry = entry_of(command);
+        !matches!(self.kind, Reach::TERMINAL | Reach::CHILD | Reach::SIDE_CHAT)
+            && entry.page_order.is_some()
+            && !entry.reach.holds(self.kind)
+            && !command.sends()
+    }
+}
