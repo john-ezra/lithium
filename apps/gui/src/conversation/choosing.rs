@@ -82,7 +82,7 @@ impl Conversation {
         self.marked = chosen.map(|(mark, _)| mark);
         self.copied = None;
         if let Some((_, row)) = chosen {
-            self.list.scroll_to_reveal_item(row);
+            self.reveal(row);
         }
         self.redraw_all();
         cx.notify();

@@ -9,6 +9,7 @@
 
 mod cards;
 mod choosing;
+mod finding;
 mod folding;
 mod rows;
 
@@ -16,11 +17,13 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane};
 use crate::look::{LANE, LINE, MARGIN};
+use crate::shown::Showing;
 use choosing::Mark;
+use finding::Find;
 use folding::Folding;
 use gpui::{
-    App, Context, EventEmitter, FollowMode, Global, IntoElement, Keystroke, ListAlignment, ListOffset, ListState,
-    ParentElement, Render, Styled, Task, Window, div, list, px,
+    App, Context, EventEmitter, FocusHandle, FollowMode, Global, IntoElement, Keystroke, ListAlignment, ListOffset,
+    ListState, ParentElement, Render, Styled, Task, Window, div, list, px,
 };
 use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, Part};
@@ -68,13 +71,17 @@ pub struct Conversation {
     marked: Option<Mark>,
     /// The message last copied, while it is still the one marked.
     copied: Option<Mark>,
+    find: Find,
+    /// What find was last shown at from elsewhere, as search's "find in this thread" names it, so that it is shown
+    /// there once.
+    found_at: Option<(String, ItemId)>,
 }
 
 impl EventEmitter<Ask> for Conversation {}
 
 impl Conversation {
     /// Of the thread at `at`, drawn from what the library holds of it, and from more as it comes to hold it.
-    pub fn new(at: ThreadAt, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(at: ThreadAt, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // At its end, it follows what is added there, as the terminal's sticks to its end.
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
@@ -88,6 +95,8 @@ impl Conversation {
             ticking: None,
             marked: None,
             copied: None,
+            find: Find::new(window, cx),
+            found_at: None,
         };
         conversation.draw_since(cx);
         conversation
@@ -121,6 +130,7 @@ impl Conversation {
             self.folding.lay_out(&thread);
             self.list.reset(self.rows.len());
             self.tick(cx);
+            self.find_again(cx);
             cx.notify();
             return;
         };
@@ -149,6 +159,13 @@ impl Conversation {
         touched.extend(self.folding.lay_out(&thread));
         self.remeasure(touched);
         self.tick(cx);
+        let found_anew = hints.iter().any(|hint| match hint {
+            ThreadChange::Item(id) => thread.items.iter().any(|item| item.id == *id && Self::searched(item)),
+            _ => false,
+        });
+        if found_anew {
+            self.find_again(cx);
+        }
         cx.notify();
     }
 
@@ -178,6 +195,13 @@ impl Conversation {
     /// follows again.
     fn hold_place(&self) {
         self.list.scroll_to(self.list.logical_scroll_top());
+    }
+
+    /// Brings the row into sight. At the conversation's end the list follows what is added there, which would take
+    /// the row out of sight again, so it stops following until the user is back at the end.
+    fn reveal(&self, row: usize) {
+        self.list.pause_following_tail();
+        self.list.scroll_to_reveal_item(row);
     }
 
     pub(crate) fn toggle_fold(&mut self, under: ItemId, cx: &mut Context<Self>) {
@@ -228,6 +252,19 @@ impl Conversation {
         }
     }
 
+    /// Where search's "find in this thread" turned the page to this thread, find shows the words at the message.
+    fn follow_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let showing = Showing::global(cx);
+        let found = showing.find().filter(|_| showing.page().thread() == Some(self.at)).cloned();
+        if found.is_none() || found == self.found_at {
+            return;
+        }
+        self.found_at = found.clone();
+        if let Some((query, item)) = found {
+            self.open_find(Some(&query), Some(item), window, cx);
+        }
+    }
+
     /// The keys that move through the conversation, as the terminal's: a page, a line, or to either end. Back at its
     /// end, it follows what is added there again.
     fn scroll_key(&self, keystroke: &Keystroke) -> bool {
@@ -256,14 +293,16 @@ impl View for Conversation {
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
             Command::Steps => self.has_steps(cx),
+            Command::Find => self.thread.is_some(),
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             _ => false,
         }
     }
 
-    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
             Command::Steps => self.choose_steps(cx),
+            Command::Find => self.open_find(None, None, window, cx),
             Command::PreviousTurn | Command::NextTurn => self.go_to_turn(command, cx),
             _ => {}
         }
@@ -271,14 +310,9 @@ impl View for Conversation {
 
     /// Its own keys, and while it chooses, the choosing's, which keep it chosen as the conversation scrolls. A key the
     /// choosing does not use ends it and goes on.
-    fn key_at(
-        &mut self,
-        layer: PageLayer,
-        keystroke: &Keystroke,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn key_at(&mut self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match layer {
+            PageLayer::Find => self.find_key(keystroke, window, cx),
             PageLayer::Choosing(_) | PageLayer::Shown if self.scroll_key(keystroke) => {
                 cx.notify();
                 true
@@ -290,15 +324,27 @@ impl View for Conversation {
 
     fn key_state(&self, _cx: &App) -> KeyState {
         let choosing = self.marked.map(|_| Command::Steps);
-        KeyState { page: ThreadPane { choosing, ..ThreadPane::default() }, ..KeyState::default() }
+        KeyState {
+            page: ThreadPane { finding: self.finding(), choosing, ..ThreadPane::default() },
+            ..KeyState::default()
+        }
     }
 
     fn hints(&self, _cx: &App) -> Vec<Hint> {
-        self.steps_hints().unwrap_or_default()
+        match self.finding() {
+            true => lithium_client::find::hints(),
+            false => self.steps_hints().unwrap_or_default(),
+        }
     }
 
-    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Find's line while it is open.
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.find_focus(cx)
+    }
+
+    fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
+            Heard::Shown => self.follow_found(window, cx),
             Heard::Notice(Notice::Thread(at)) if *at == self.at => self.draw_since(cx),
             Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) => self.follow_tool_calls(cx),
             Heard::Link => cx.notify(),
@@ -318,12 +364,18 @@ impl Render for Conversation {
                 folding: &conversation.folding,
                 now,
                 marked: conversation.marked,
+                find: &conversation.find,
             };
             let drawn = conversation.rows.draw(at, &drawing, cx);
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(drawn))
         });
-        div()
-            .size_full()
-            .child(list(self.list.clone(), move |at, window, cx| row(at, window, cx).into_any_element()).size_full())
+        let find = self.find_line(cx).map(|line| {
+            div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(line))
+        });
+        div().size_full().flex().flex_col().children(find).child(
+            div().flex_1().min_h_0().child(
+                list(self.list.clone(), move |at, window, cx| row(at, window, cx).into_any_element()).size_full(),
+            ),
+        )
     }
 }

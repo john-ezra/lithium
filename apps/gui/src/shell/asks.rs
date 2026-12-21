@@ -105,6 +105,7 @@ impl Shell {
 
     fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>, window: &mut Window, cx: &mut Context<Self>) {
         self.showing(|showing| showing.turn_to(page, find), window, cx);
+        cx.global_mut::<Showing>().found();
     }
 
     /// The page shows the thread at once where the library holds it, and else once it does.

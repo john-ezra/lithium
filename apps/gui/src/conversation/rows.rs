@@ -6,12 +6,13 @@
 use super::Conversation;
 use super::cards;
 use super::choosing::Mark;
+use super::finding::{self, Find};
 use super::folding::Folding;
 use crate::look::{LINE, Look, SMALL, UNIT};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, StyledText, div, px,
 };
 use gpui_component::text::{TextView, TextViewState};
 use lithium_client::comments;
@@ -43,6 +44,7 @@ pub(super) struct Drawing<'a> {
     /// Milliseconds since the Unix epoch.
     pub now: u64,
     pub marked: Option<Mark>,
+    pub find: &'a Find,
 }
 
 impl Drawing<'_> {
@@ -59,6 +61,11 @@ impl Rows {
 
     pub(super) fn row(&self, id: ItemId) -> Option<usize> {
         self.at.get(&id).copied()
+    }
+
+    /// The Markdown a reply or an opened thought is drawn from.
+    pub(super) fn said(&self, id: ItemId) -> Option<&Entity<TextViewState>> {
+        self.rows.get(self.row(id)?)?.said.as_ref().map(|(said, _)| said)
     }
 
     /// The items the thread holds beyond the rows, each a row of its own.
@@ -172,7 +179,7 @@ fn body(
                 .py(UNIT * 2.)
                 .line_height(LINE)
                 .children(from_parent)
-                .children((!typed.is_empty()).then(|| div().child(typed)))
+                .children((!typed.is_empty()).then(|| div().child(found_in(typed, item.id, drawing, cx))))
                 .children(attachments(item, colors.muted))
                 .into_any_element()
         }
@@ -205,6 +212,13 @@ fn body(
             note(said, colors.muted, colors.muted).children(attachments(item, colors.muted)).into_any_element()
         }
     }
+}
+
+/// A message's text, with what find found in it marked.
+fn found_in(text: String, id: ItemId, drawing: &Drawing, cx: &Context<Conversation>) -> StyledText {
+    let found = drawing.find.in_message(id);
+    let marks = found.into_iter().map(|(range, stepped)| (range, finding::marked(stepped, cx)));
+    StyledText::new(text).with_highlights(marks.collect::<Vec<_>>())
 }
 
 /// On a bar of its color, as the terminal quotes a note.
