@@ -1,5 +1,7 @@
 //! Which columns show beside the middle of an app's window, and how wide each is: the same rule in every app, in whatever
-//! unit it measures by, a terminal's cells or a window's pixels.
+//! unit it measures by, a terminal's cells or a window's pixels. Which the user has shown is kept in [`kept`].
+
+pub mod kept;
 
 /// How wide each column is, and the least the middle keeps, in the app's unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

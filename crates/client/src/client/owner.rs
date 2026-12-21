@@ -149,8 +149,12 @@ pub(super) fn start(
     posts: Sender<Post>,
     published: Arc<Published>,
 ) -> Result<Owner, StartFailed> {
-    let failed = |error: &dyn std::fmt::Display| StartFailed { reason: error.to_string(), outage: Outage::Retrying };
-    let refused = |Disconnected { reason, outage }| StartFailed { reason, outage };
+    let failed = |error: &dyn std::fmt::Display| StartFailed {
+        reason: error.to_string(),
+        outage: Outage::Retrying,
+        absent: false,
+    };
+    let refused = |(Disconnected { reason, outage }, absent)| StartFailed { reason, outage, absent };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build();
     let runtime = runtime.map_err(|error| failed(&error))?;
     let link = runtime.block_on(Link::reach_told(&socket, on.as_deref())).map_err(refused)?;

@@ -314,7 +314,7 @@ impl View for Threads {
         let enter = self.enter_hint(cx);
         let bindings = keys::bindings(cx);
         let works = |command: Command| self.works(command, cx);
-        let commands = keys::COMMANDS.iter().filter(|entry| entry.owner == keys::Owner::List);
+        let commands = keys::COMMANDS.iter().filter(|entry| keys::owner_of(entry.command) == keys::Owner::List);
         let commands = commands.filter_map(|entry| {
             let does = self.word(entry.command, cx)?;
             (enter != Some(does)).then(|| bindings.hint(entry.command, does, works)).flatten()
@@ -332,6 +332,11 @@ impl View for Threads {
 
     fn key_state(&self, _cx: &App) -> KeyState {
         KeyState { asking: self.asking.is_some(), ..KeyState::default() }
+    }
+
+    /// A name or a folder asked for, as the terminal's list counts what it asks.
+    fn has_input(&self, _cx: &App) -> bool {
+        self.asking.is_some_and(|asking| asking.types())
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,12 +1,13 @@
-//! `interface.json` in the state directory holds `threads_column` and `details_column`, and in `panes` the panes of
-//! each thread that has companions, as [`lithium_client::panes::kept`] keeps them for every app. `last_threads` stores
-//! one start ID per project visited, like the keys in `panes`. It also holds the preferences every app on the machine
-//! keeps, and the project the user last sent a message in, which [`Kept`] reads and writes.
-//! A missing column key means its column shows. A file that is missing, cannot be read, or is not that shape means all
-//! of those. The interface reads it on launch and rechecks permission when Settings opens and before a startup lookup.
+//! `interface.json` in the state directory holds which columns show, as [`lithium_client::columns::kept`] keeps them
+//! for every app, and in `panes` the panes of each thread that has companions, as [`lithium_client::panes::kept`]
+//! keeps them for every app. `last_threads` stores one start ID per project visited, like the keys in `panes`. It also
+//! holds the preferences every app on the machine keeps, and the project the user last sent a message in, which
+//! [`Kept`] reads and writes. A file that is missing, cannot be read, or is not that shape means none of those. The
+//! interface reads it on launch and rechecks permission when Settings opens and before a startup lookup.
 //! A write changes one key, or one thread's panes, and keeps every other as it was, including keys the interface does
 //! not know, so that of two interfaces each writes what it last changed.
 
+use lithium_client::columns::kept::Shown;
 use lithium_client::data::Channel;
 use lithium_client::data::SendId;
 use lithium_client::home::LastProject;
@@ -23,26 +24,12 @@ use std::path::{Path, PathBuf};
 const FILE: &str = "interface.json";
 
 /// Whatever else is in it is written back as it was.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct InterfaceFile {
-    #[serde(default = "on")]
-    threads_column: bool,
-    #[serde(default = "on")]
-    details_column: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     last_threads: Vec<SendId>,
     #[serde(flatten)]
     rest: Map<String, Value>,
-}
-
-fn on() -> bool {
-    true
-}
-
-impl Default for InterfaceFile {
-    fn default() -> Self {
-        Self { threads_column: true, details_column: true, last_threads: Vec::new(), rest: Map::new() }
-    }
 }
 
 impl InterfaceFile {
@@ -50,24 +37,11 @@ impl InterfaceFile {
         let text = std::fs::read_to_string(state.join(FILE)).ok();
         text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
-
-    fn shows(&self, column: Column) -> bool {
-        match column {
-            Column::Threads => self.threads_column,
-            Column::Details => self.details_column,
-        }
-    }
-
-    fn set(&mut self, column: Column, shows: bool) {
-        match column {
-            Column::Threads => self.threads_column = shows,
-            Column::Details => self.details_column = shows,
-        }
-    }
 }
 
 pub struct Interface {
     kept: InterfaceFile,
+    columns: Shown,
     layouts: Layouts,
     preferences: Kept,
     state: Option<PathBuf>,
@@ -77,6 +51,7 @@ impl Interface {
     pub fn in_state(state: &Path) -> Self {
         Self {
             kept: InterfaceFile::read(state),
+            columns: Shown::in_state(state),
             layouts: Layouts::in_state(state),
             preferences: Kept::in_state(state),
             state: Some(state.to_owned()),
@@ -87,6 +62,7 @@ impl Interface {
     pub fn kept_nowhere() -> Self {
         Self {
             kept: InterfaceFile::default(),
+            columns: Shown::kept_nowhere(),
             layouts: Layouts::kept_nowhere(),
             preferences: Kept::kept_nowhere(),
             state: None,
@@ -104,14 +80,11 @@ impl Interface {
 
     /// The user's choice, which holds only where the terminal has room for the column.
     pub fn shows(&self, column: Column) -> bool {
-        self.kept.shows(column)
+        self.columns.shows(column)
     }
 
     pub fn toggle(&mut self, column: Column) -> bool {
-        let shows = !self.kept.shows(column);
-        self.kept.set(column, shows);
-        self.write(|kept| kept.set(column, shows));
-        shows
+        self.columns.toggle(column)
     }
 
     /// The preferences every app on the machine keeps.

@@ -61,6 +61,11 @@ impl Setup {
         if self.on_waits { SETUP_WAITS_KEYS } else { SETUP_COMMAND_KEYS }.to_vec()
     }
 
+    /// Whether what it would save differs from what the project holds, as the terminal's setup counts it unsent.
+    pub fn has_input(&self, cx: &App) -> bool {
+        setup_actions(&self.actions, &self.field.read(cx).value(), self.waits) != self.actions
+    }
+
     /// The command's field, while it has the keys.
     pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
         (!self.on_waits).then(|| self.field.focus_handle(cx))
