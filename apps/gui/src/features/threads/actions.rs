@@ -90,6 +90,7 @@ impl Threads {
             Command::AddProject => listing::offers(command, &self.chosen(&read)),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
             command if command.cycles() => self.destination(&read, command, cx).is_some(),
+            Command::ThreadActionsCurrent => self.row_of_shown(&read, cx).is_some(),
             Command::ArchiveSettled => {
                 let rows = self.ordered(&read, listing::Listing::Projects { here: None, open: true }, cx);
                 let chosen = Chosen { shelf: !listing::on_shelf(&rows).is_empty(), ..self.chosen(&read) };
@@ -116,6 +117,13 @@ impl Threads {
     fn starts_alone(&self, read: &Listed) -> Option<Machine> {
         let new = read.snapshot().new_thread();
         (!new.starting).then_some(new.starts_alone).flatten()
+    }
+
+    /// The page's thread, where it has a row of its own in the projects list and the list asks nothing.
+    fn row_of_shown(&self, read: &Listed, cx: &App) -> Option<ThreadAt> {
+        let shown = Showing::global(cx).page().thread()?;
+        let has = !self.archive && self.asking.is_none() && self.order(read, cx).contains(&Spot::Thread(shown));
+        has.then_some(shown)
     }
 
     /// Where a cycling key goes from the page's thread: a thread's row, or a project's.
@@ -196,6 +204,15 @@ impl Threads {
             Command::Rename => self.ask_rename(&read, window, cx),
             Command::AddProject => self.ask_to_add(&read, window, cx),
             Command::ThreadActions => self.open_menu(window, cx),
+            // The shell gives the list the keys for it, which it hears of as it next draws.
+            Command::ThreadActionsCurrent => {
+                let Some(at) = self.row_of_shown(&read, cx) else { return };
+                self.keyed = true;
+                self.cursor = Some(Spot::Thread(at));
+                self.remember(&read, self.order(&read, cx));
+                self.follow_cursor();
+                self.open_menu(window, cx);
+            }
             command => {
                 let Some(Spot::Thread(at)) = self.cursor else { return };
                 let Some(thread) = read.list().threads.get(&at) else { return };

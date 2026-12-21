@@ -366,7 +366,10 @@ impl Feature for Threads {
         // GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.
         let taken = cx.on_focus_in(&focus, window, |threads, window, cx| {
             threads.keyed = true;
-            threads.choose_on_showing(cx);
+            // A menu opened as the list took the keys stays on the row it is for.
+            if threads.asking.is_none() {
+                threads.choose_on_showing(cx);
+            }
             threads.follow_cursor();
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
