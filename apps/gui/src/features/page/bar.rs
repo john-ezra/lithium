@@ -4,12 +4,14 @@
 
 use crate::daemons::Daemons;
 use crate::listing::Listed;
-use crate::look::{self, LINE, Look, TEXT, UNIT};
+use crate::look::{self, LINE, Look, UNIT};
+use crate::measure::Shaped;
 use crate::shown::Showing;
-use gpui::{App, Div, FontWeight, ParentElement, Pixels, SharedString, Styled, TextRun, Window, div, font};
+use gpui::{App, Div, FontWeight, ParentElement, Pixels, Styled, Window, div};
 use lithium_client::daemons::Page;
 use lithium_client::machine::{ProjectAt, ThreadAt};
-use lithium_client::page_bar::{self, Measure, Parts, Status};
+use lithium_client::measure::Measure;
+use lithium_client::page_bar::{self, Parts, Status};
 use lithium_client::search::Listing;
 use lithium_client::standing::ThreadStanding;
 use lithium_client::thread_list::branch_named;
@@ -79,48 +81,6 @@ fn said(cx: &App) -> Said {
     }
 }
 
-/// The window measures the bar's text in whole pixels, all of it at the title's weight, which nothing on the bar is
-/// drawn heavier than, so what is fitted is never wider than its room.
-struct Shaped<'a> {
-    window: &'a Window,
-    cx: &'a App,
-}
-
-impl Measure for Shaped<'_> {
-    fn width(&self, text: &str) -> usize {
-        let mut face = font(Look::global(self.cx).sans.clone());
-        face.weight = FontWeight::SEMIBOLD;
-        let run = TextRun {
-            len: text.len(),
-            font: face,
-            color: gpui::black(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = self.window.text_system().shape_line(SharedString::from(text.to_owned()), TEXT, &[run], None);
-        f32::from(line.width).ceil() as usize
-    }
-
-    fn cut(&self, text: &str, room: usize) -> String {
-        if self.width(text) <= room {
-            return text.to_owned();
-        }
-        let Some(beside) = room.checked_sub(self.width("…")) else { return String::new() };
-        let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
-        // A start only grows wider as it grows longer, so the longest that fits is found by halving.
-        let fits = ends.partition_point(|&end| self.width(&text[..end]) <= beside);
-        match fits {
-            0 => "…".to_owned(),
-            fits => format!("{}…", text[..ends[fits - 1]].trim_end()),
-        }
-    }
-
-    fn chars(&self, count: usize) -> usize {
-        count * self.width("n")
-    }
-}
-
 /// The bar, `wide` across: the title in the foreground's color and at the heading's weight, the rest muted, and how
 /// the thread stands in its tone.
 pub fn bar(wide: Pixels, window: &Window, cx: &App) -> Div {
@@ -132,7 +92,9 @@ pub fn bar(wide: Pixels, window: &Window, cx: &App) -> Div {
     let snapshot = daemons.snapshot();
     let name = snapshot.several_machines().then(|| look::one_line(&snapshot.roster().name(machine)));
     let status = Status { down, catching_up, state: &state, commands, machine: name.as_deref() };
-    let measure = Shaped { window, cx };
+    // All of it at the title's weight, which nothing on the bar is drawn heavier than, so what is fitted is never wider
+    // than its room.
+    let measure = Shaped::new(FontWeight::SEMIBOLD, window, cx);
     let room = f32::from(wide) as usize;
     let tone = look::tone(status.tone(standing), cx);
     let status = status.fitted(room, &measure);
