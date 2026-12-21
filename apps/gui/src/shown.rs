@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 /// What a pane beside the page shows, by which it is opened, found and closed: a pane showing the same is the same
 /// pane. As the terminal interface's companions; the pane slices add the kinds they draw.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum PaneOf {
     /// The changes of the page's thread.
