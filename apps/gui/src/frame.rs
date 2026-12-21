@@ -24,8 +24,8 @@ pub struct Frame {
     threads: f32,
     details: f32,
     /// The user's choice of whether each column shows, where there is room for it.
-    pub shows_threads: bool,
-    pub shows_details: bool,
+    shows_threads: bool,
+    shows_details: bool,
     /// The divider held down, while it is.
     pub dragging: Option<Column>,
 }
@@ -61,6 +61,14 @@ impl Frame {
             Some(Column::Threads) => self.threads = fitted(f32::from(x)),
             Some(Column::Details) => self.details = fitted(f32::from(width - x)),
             None => {}
+        }
+    }
+
+    /// Whether the user has the column shown, which it is where there is room.
+    pub fn shows(&self, column: Column) -> bool {
+        match column {
+            Column::Threads => self.shows_threads,
+            Column::Details => self.shows_details,
         }
     }
 

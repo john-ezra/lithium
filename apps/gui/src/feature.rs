@@ -1,17 +1,18 @@
 //! What a feature is, and what it may ask of the shell.
 //!
 //! Each region, dialog and pane of the window is one feature: a module under [`crate::features`] that owns its view
-//! and its state. A feature is a GPUI entity that implements [`Feature`]: it says where it shows ([`Feature::PLACE`]),
-//! draws itself ([`gpui::Render`]), says which of its commands can run now ([`Feature::available`]), runs them
-//! ([`Feature::run`]), takes the keys no command took while it has the keys ([`Feature::key`]), and redraws itself with
-//! `cx.notify()` when what it draws from moves. Adding one is a new module and one line in
-//! [`crate::features::register`].
+//! and its state. A feature is a GPUI entity that implements [`Feature`]: it says where it shows ([`Feature::PLACE`])
+//! and which owners of the shared command table it is ([`Feature::OWNERS`]), draws itself ([`gpui::Render`]), says
+//! which of its commands can run now ([`Feature::available`]), runs them ([`Feature::run`]), takes the keys no command
+//! took while it has the keys ([`Feature::key`]), names those keys for the keys line ([`Feature::hints`]), and redraws
+//! itself with `cx.notify()` when what it draws from moves. A dialog is told which of its kinds it is put up as
+//! ([`Feature::opened`]). Adding one is a new module and one line in [`crate::features::register`].
 //!
 //! A feature never reaches past itself. What it wants of the shell around it, such as putting up a dialog or taking
 //! the keys, it emits as an [`Ask`]; GPUI delivers it once the feature has returned, and the shell carries it out.
 //! What it knows of the daemons it reads from [`crate::daemons::Daemons`], which names nothing of GPUI's.
 
-use crate::keys::Command;
+use crate::keys::{Command, DialogKind, Hint, Owner};
 use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Keystroke, Render, Subscription, Window,
 };
@@ -29,31 +30,28 @@ pub enum Place {
     MessageBox,
     /// The column on the right.
     Details,
-    /// The foot of the page, under the message box, naming the keys of what has them.
-    KeysLine,
     /// The layer over everything, which shows one dialog at a time, the palette and confirmations among them.
+    #[expect(dead_code, reason = "the first dialog comes with a later slice")]
     Dialog,
 }
 
 /// What a feature asks of the shell. Asked by `cx.emit(ask)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
-    /// Show this dialog over everything, with the keys. Name it by [`Ask::put_up`].
-    PutUp(TypeId),
-    /// The dialog asking goes, and the keys go back to what had them before it.
-    Close,
+    /// Show the dialog of this kind over everything, with the keys.
+    #[expect(dead_code, reason = "the first feature to put up a dialog comes with a later slice")]
+    PutUp(DialogKind),
     /// The feature asking has the keys, as a click on it gives them.
     TakeKeys,
-}
-
-impl Ask {
-    pub fn put_up<F: Feature>() -> Self {
-        Ask::PutUp(TypeId::of::<F>())
-    }
+    /// The feature asking gives the keys up: a dialog goes, and a column gives them back to the page.
+    Leave,
 }
 
 pub trait Feature: Render + EventEmitter<Ask> + Sized + 'static {
     const PLACE: Place;
+    /// The owners the shared table names for the feature's commands. A dialog owns each of its kinds, by which it is
+    /// put up: the palette is both [`DialogKind::Search`] and [`DialogKind::Keys`], as in the terminal.
+    const OWNERS: &[Owner] = &[];
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self;
 
@@ -70,15 +68,24 @@ pub trait Feature: Render + EventEmitter<Ask> + Sized + 'static {
         false
     }
 
+    /// The keys it names while it has the keys, the most useful first, for the keys line at the foot of the page.
+    fn hints(&self, _cx: &App) -> Vec<Hint> {
+        Vec::new()
+    }
+
     /// What GPUI focuses while the feature has the keys, so that what is typed reaches it.
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
         None
     }
+
+    /// A dialog is put up as this kind, which it owns. It starts afresh here.
+    fn opened(&mut self, _kind: DialogKind, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
 /// A feature as the shell holds it, whatever its type.
 pub struct Registered {
     pub place: Place,
+    pub owners: &'static [Owner],
     pub id: TypeId,
     pub view: AnyView,
     held: Box<dyn Held>,
@@ -95,7 +102,9 @@ trait Held {
     fn available(&self, command: Command, cx: &App) -> bool;
     fn run(&self, command: Command, window: &mut Window, cx: &mut App);
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
+    fn hints(&self, cx: &App) -> Vec<Hint>;
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
+    fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App);
 }
 
 impl<F: Feature> Held for Entity<F> {
@@ -111,8 +120,16 @@ impl<F: Feature> Held for Entity<F> {
         self.update(cx, |feature, cx| feature.key(keystroke, window, cx))
     }
 
+    fn hints(&self, cx: &App) -> Vec<Hint> {
+        self.read(cx).hints(cx)
+    }
+
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         self.read(cx).focus(cx)
+    }
+
+    fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App) {
+        self.update(cx, |feature, cx| feature.opened(kind, window, cx));
     }
 }
 
@@ -129,8 +146,16 @@ impl Registered {
         self.held.key(keystroke, window, cx)
     }
 
+    pub fn hints(&self, cx: &App) -> Vec<Hint> {
+        self.held.hints(cx)
+    }
+
     pub fn focus(&self, cx: &App) -> Option<FocusHandle> {
         self.held.focus(cx)
+    }
+
+    pub fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App) {
+        self.held.opened(kind, window, cx);
     }
 }
 
@@ -150,6 +175,7 @@ impl Features {
         });
         self.all.push(Registered {
             place: F::PLACE,
+            owners: F::OWNERS,
             id,
             view: entity.clone().into(),
             held: Box::new(entity),
@@ -164,5 +190,11 @@ impl Features {
 
     pub fn get(&self, id: TypeId) -> Option<&Registered> {
         self.all.iter().find(|feature| feature.id == id)
+    }
+
+    /// The feature the table names by this owner. A command of the pane's goes to the pane with the keys, and of the
+    /// shell's to the shell, so neither is found here.
+    pub fn owning(&self, owner: Owner) -> Option<&Registered> {
+        self.all.iter().find(|feature| feature.owners.contains(&owner))
     }
 }

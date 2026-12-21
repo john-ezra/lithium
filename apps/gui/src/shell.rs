@@ -1,16 +1,16 @@
 //! The shell: what remains of the window when its features are taken out. It lays the frame out as the terminal
-//! interface lays out its screen (the projects column on the left, the thread's page, its activity line and its message
-//! box in the middle with the keys line at its foot, the details column on the right, and a layer over everything for a
-//! dialog), offers each key down the stack of what has the keys, and carries out what features ask.
+//! interface lays out its screen (the projects column on the left; the thread's page, its activity line, its message
+//! box and the keys line in the middle; the details column on the right; and a layer over everything for a dialog),
+//! offers each key down the stack of what has the keys, runs its own commands, and carries out what features ask.
 
 use crate::Places;
 use crate::daemons;
-use crate::feature::{Ask, Asked, Features, Place};
+use crate::feature::{Ask, Asked, Features, Place, Registered};
 use crate::features;
 use crate::focus::{Layer, Stack};
 use crate::frame::{Column, Frame};
-use crate::keys::{self, Command};
-use crate::look::{self, HAIRLINE, Look, TEXT, UNIT};
+use crate::keys::{self, Command, DialogKind, Hint, KeyContext, KeyResolution, Owner, PaneDirection, entry_of};
+use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, FocusHandle, InteractiveElement, IntoElement, Keystroke,
     MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, Styled, Subscription, TitlebarOptions, Window,
@@ -18,7 +18,8 @@ use gpui::{
 };
 use std::any::TypeId;
 
-pub fn open(_places: Places, cx: &mut App) {
+pub fn open(places: Places, cx: &mut App) {
+    keys::start(places.state.as_deref(), cx);
     daemons::start(cx);
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
@@ -44,7 +45,7 @@ pub struct Shell {
     stack: Stack,
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Shell {
@@ -60,43 +61,172 @@ impl Shell {
             }
         });
         let appearance = cx.observe_window_appearance(window, |_, window, cx| look::appeared(window.appearance(), cx));
+        let activation = cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                keys::read_again(cx);
+            }
+        });
         let mut shell = Self {
             features,
             frame: Frame::default(),
             stack: Stack::default(),
             own: cx.focus_handle(),
-            _subscriptions: [keys, appearance],
+            _subscriptions: [keys, appearance, activation],
         };
         shell.give_keys(window, cx);
         shell
     }
 
-    /// A key goes first to the table's commands, where the keys are, then to the feature that has the keys. One neither
-    /// takes goes on to what GPUI has focused, which types it.
+    /// The feature that has the keys.
+    fn keyed(&self) -> Option<&Registered> {
+        match self.stack.keys() {
+            Layer::Dialog(kind) => self.features.owning(Owner::Dialog(kind)),
+            layer => layer.place().and_then(|place| self.features.at(place)),
+        }
+    }
+
+    /// A key goes to the table's commands where the keys are, and to the feature that has the keys, in the order the
+    /// stack says. One neither takes goes on to what GPUI has focused, which types it.
     fn pressed(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(command) = keys::command(keystroke, &self.stack) {
-            self.run(command, window, cx);
+        let first = self.stack.hears_first();
+        if first && self.keyed().is_some_and(|feature| feature.key(keystroke, window, cx)) {
             return true;
         }
-        let keyed = match self.stack.keys() {
-            Layer::Dialog(dialog) => self.features.get(dialog),
-            layer => layer.place().and_then(|place| self.features.at(place)),
+        let resolved = match keys::press(keystroke) {
+            Some(press) => {
+                let context = self.key_context(window, cx);
+                keys::bindings(cx).pressed(
+                    &press,
+                    self.stack.place(),
+                    |command| self.works(command, window, cx),
+                    &context,
+                )
+            }
+            None => KeyResolution::Unbound,
         };
-        keyed.is_some_and(|feature| feature.key(keystroke, window, cx))
+        match resolved {
+            KeyResolution::Runs(command) => {
+                self.run(command, window, cx);
+                true
+            }
+            // Bound to a command that does nothing now, the key does nothing rather than what an unbound key would.
+            KeyResolution::Idle => true,
+            KeyResolution::Unbound => !first && self.keyed().is_some_and(|feature| feature.key(keystroke, window, cx)),
+        }
+    }
+
+    /// What a rule's `when` in the keybindings file can name, as it stands.
+    fn key_context(&self, window: &Window, cx: &App) -> KeyContext {
+        let composer = self.stack.keys() == Layer::MessageBox
+            && self.keyed().and_then(|feature| feature.focus(cx)).is_some_and(|focus| focus.is_focused(window));
+        KeyContext { composer, draft: true, ..KeyContext::default() }
+    }
+
+    /// `None` where the command's key does not reach it, or no part of the app owns it yet; else whether it can run.
+    fn works(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
+        if !self.stack.reaches(command) {
+            return None;
+        }
+        match entry_of(command).owner {
+            Owner::Shell => self.shell_can(command, window),
+            Owner::Pane => None,
+            owner => self.features.owning(owner).map(|feature| feature.available(command, cx)),
+        }
+    }
+
+    /// Whether each of the shell's own commands that is built can run.
+    fn shell_can(&self, command: Command, window: &Window) -> Option<bool> {
+        match command {
+            Command::ThreadsColumn | Command::DetailsColumn => Some(true),
+            Command::Palette | Command::Keys => {
+                let kind = Self::shows(command)?;
+                self.features.owning(Owner::Dialog(kind)).map(|_| self.stack.dialog != Some(kind))
+            }
+            Command::Focus(toward @ (PaneDirection::Left | PaneDirection::Right)) => {
+                Some(self.beside(toward, window).is_some())
+            }
+            _ => None,
+        }
     }
 
     /// In the feature the table says owns the command, or the shell's own.
-    fn run(&mut self, command: Command, _window: &mut Window, _cx: &mut Context<Self>) {
-        match command {}
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match entry_of(command).owner {
+            Owner::Shell => self.run_own(command, window, cx),
+            Owner::Pane => {}
+            owner => {
+                if let Some(feature) = self.features.owning(owner) {
+                    feature.run(command, window, cx);
+                }
+            }
+        }
+    }
+
+    fn run_own(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
+            Command::DetailsColumn => self.toggle(Column::Details, window, cx),
+            Command::Palette | Command::Keys => {
+                if let Some(kind) = Self::shows(command) {
+                    self.put_up(kind, window, cx);
+                }
+            }
+            Command::Focus(toward) => {
+                if let Some(column) = self.beside(toward, window) {
+                    self.stack.column = column;
+                    self.give_keys(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The dialog a command of the shell's puts up: the palette, or the same dialog open on its keys.
+    fn shows(command: Command) -> Option<DialogKind> {
+        match command {
+            Command::Palette => Some(DialogKind::Search),
+            Command::Keys => Some(DialogKind::Keys),
+            _ => None,
+        }
+    }
+
+    /// Over everything, with the keys, where a feature is that dialog.
+    fn put_up(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.features.owning(Owner::Dialog(kind)) {
+            dialog.opened(kind, window, cx);
+            self.stack.dialog = Some(kind);
+            self.give_keys(window, cx);
+        }
+    }
+
+    /// What has the keys after Alt and that arrow: the column on that side of the page, or the page from a column.
+    /// `None` where nothing shows on that side.
+    fn beside(&self, toward: PaneDirection, window: &Window) -> Option<Option<Column>> {
+        let shared = self.frame.share(window.viewport_size().width);
+        let shows = |column| match column {
+            Column::Threads => shared.threads > px(0.),
+            Column::Details => shared.details > px(0.),
+        };
+        match (self.stack.column, toward) {
+            (None, PaneDirection::Left) => shows(Column::Threads).then_some(Some(Column::Threads)),
+            (None, PaneDirection::Right) => shows(Column::Details).then_some(Some(Column::Details)),
+            (Some(Column::Threads), PaneDirection::Right) | (Some(Column::Details), PaneDirection::Left) => Some(None),
+            _ => None,
+        }
+    }
+
+    /// A column hidden while it has the keys gives them back to the page.
+    fn toggle(&mut self, column: Column, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame.toggle(column);
+        if self.stack.column == Some(column) && !self.frame.shows(column) {
+            self.stack.column = None;
+        }
+        self.give_keys(window, cx);
     }
 
     /// GPUI focuses what has the keys, so that what is typed goes there.
     fn give_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let feature = match self.stack.keys() {
-            Layer::Dialog(dialog) => self.features.get(dialog),
-            layer => layer.place().and_then(|place| self.features.at(place)),
-        };
-        let focus = feature.and_then(|feature| feature.focus(cx)).unwrap_or_else(|| self.own.clone());
+        let focus = self.keyed().and_then(|feature| feature.focus(cx)).unwrap_or_else(|| self.own.clone());
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -142,9 +272,39 @@ impl Shell {
         self.features.at(place).map(|feature| feature.view.clone().into_any_element())
     }
 
+    /// The keys of what has the keys, at the foot of the page, each as the feature names it: the key, in the monospace
+    /// face, and what it does. A click on the hint of a command runs it, as its key would.
+    fn keys_line(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = Look::global(cx);
+        let (colors, mono) = (look.colors, look.mono.clone());
+        let hints: Vec<Hint> = self.keyed().map(|feature| feature.hints(cx)).unwrap_or_default();
+        let named = hints.into_iter().enumerate().map(|(at, hint)| {
+            let key = div().font_family(mono.clone()).text_color(colors.foreground).child(hint.key.to_string());
+            let part = div().id(("hint", at)).flex().gap(UNIT).child(key).child(hint.does);
+            match hint.command {
+                Some(command) => part.cursor_pointer().on_click(cx.listener(move |shell, _, window, cx| {
+                    if shell.works(command, window, cx) == Some(true) {
+                        shell.run(command, window, cx);
+                    }
+                })),
+                None => part,
+            }
+        });
+        let line = div()
+            .w_full()
+            .max_w(LANE)
+            .h(LINE)
+            .flex()
+            .gap(UNIT * 4.)
+            .text_size(SMALL)
+            .text_color(colors.muted)
+            .children(named);
+        div().w_full().flex().justify_center().px(MARGIN * 2.).pb(MARGIN).child(line)
+    }
+
     /// The layer over everything: the dialog shown, over a scrim that dims what it covers.
     fn layer(&self, cx: &App) -> Option<AnyElement> {
-        let dialog = self.features.get(self.stack.dialog?)?;
+        let dialog = self.features.owning(Owner::Dialog(self.stack.dialog?))?;
         let colors = Look::global(cx).colors;
         let layer = div()
             .absolute()
@@ -160,18 +320,16 @@ impl Shell {
 
 impl Asked for Shell {
     fn asked(&mut self, by: TypeId, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
-        match ask {
-            Ask::PutUp(dialog) => self.stack.dialog = Some(dialog),
-            Ask::Close if self.stack.dialog == Some(by) => self.stack.dialog = None,
-            Ask::Close => {}
-            Ask::TakeKeys => {
-                let place = self.features.get(by).map(|feature| feature.place);
-                self.stack.column = match place {
-                    Some(Place::Threads) => Some(Column::Threads),
-                    Some(Place::Details) => Some(Column::Details),
-                    _ => None,
-                };
-            }
+        let Some(feature) = self.features.get(by) else { return };
+        let shown = self.stack.dialog.is_some_and(|kind| feature.owners.contains(&Owner::Dialog(kind)));
+        match (ask, feature.place) {
+            (Ask::PutUp(kind), _) => return self.put_up(kind, window, cx),
+            (Ask::TakeKeys, Place::Threads) => self.stack.column = Some(Column::Threads),
+            (Ask::TakeKeys, Place::Details) => self.stack.column = Some(Column::Details),
+            (Ask::TakeKeys, _) => self.stack.column = None,
+            (Ask::Leave, _) if shown => self.stack.dialog = None,
+            (Ask::Leave, Place::Threads | Place::Details) => self.stack.column = None,
+            (Ask::Leave, _) => {}
         }
         self.give_keys(window, cx);
     }
@@ -181,8 +339,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
-        let width = window.viewport_size().width;
-        let shared = self.frame.share(width);
+        let shared = self.frame.share(window.viewport_size().width);
         let middle = div()
             .flex_1()
             .min_w_0()
@@ -192,8 +349,8 @@ impl Render for Shell {
             .child(div().flex_1().min_h_0().children(self.at(Place::Page)))
             .children(self.at(Place::Activity))
             .children(self.at(Place::MessageBox))
-            .children(self.at(Place::KeysLine));
-        let mut row = div().flex_1().min_h_0().flex().flex_row();
+            .child(self.keys_line(cx));
+        let mut row = div().size_full().flex().flex_row();
         if shared.threads > px(0.) {
             row = row.child(self.column(Column::Threads, shared.threads, cx)).child(self.divider(Column::Threads, cx));
         }
@@ -206,8 +363,6 @@ impl Render for Shell {
             .track_focus(&self.own)
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
             .bg(colors.background)
             .text_color(colors.foreground)
             .font_family(sans)

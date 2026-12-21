@@ -4,7 +4,9 @@
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, Feature, Place};
 use crate::look::{self, LANE, MARGIN};
-use gpui::{Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Window, div};
+use gpui::{
+    Context, EventEmitter, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window, div,
+};
 
 pub struct Page;
 
@@ -32,6 +34,7 @@ impl Render for Page {
             .items_center()
             .px(MARGIN * 2.)
             .pt(MARGIN)
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(Ask::TakeKeys)))
             .child(div().w_full().max_w(LANE).child(bar))
     }
 }
