@@ -29,7 +29,11 @@ pub struct Standing {
 pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str> {
     let entry = entry_of(command);
     if !entry.offered(standing.place) {
-        return Some(if entry.place == CommandPlace::List { "Open the projects list" } else { "Focus the conversation" });
+        return Some(if entry.place == CommandPlace::List {
+            "Open the projects list"
+        } else {
+            "Focus the conversation"
+        });
     }
     if entry.place != CommandPlace::Anywhere && standing.covered {
         return Some("Close the current dialog first");

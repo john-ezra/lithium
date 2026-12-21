@@ -1,8 +1,8 @@
 use super::{DraftId, List, ListChoice, Page, PageContext, Parked};
 use crate::click::RowClick;
-use lithium_client::group::Group;
 use lithium_client::data::{ThreadPlace, ThreadState, ThreadSummary};
 use lithium_client::family::{ActivityKind, Family};
+use lithium_client::group::Group;
 use lithium_client::group::GroupKey;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;

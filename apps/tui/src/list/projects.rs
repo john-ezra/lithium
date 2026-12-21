@@ -234,9 +234,7 @@ impl List {
         let (list, family) = (self.copy.read(), self.family());
         list.threads
             .iter()
-            .filter(|(at, thread)| {
-                at.machine == id.machine && thread.project == id.id && family.lists(**at, thread)
-            })
+            .filter(|(at, thread)| at.machine == id.machine && thread.project == id.id && family.lists(**at, thread))
             .map(|(at, _)| *at)
             .max_by_key(|at| at.id.0)
     }

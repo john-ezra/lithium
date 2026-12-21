@@ -11,7 +11,6 @@ use crate::find;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::focus::PageLayer;
 use crate::frame::{Lane, Room};
-use lithium_client::group::NO_PROJECT;
 use crate::issues;
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
@@ -20,7 +19,6 @@ use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
 use crate::menu::{self, Then};
 use crate::message_box::{MessageBox, SendMode};
 use crate::recall::Direction;
-use lithium_client::search::capitalized;
 use crate::shown::{LeavePermit, PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::tray::Tray;
@@ -30,10 +28,12 @@ use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, Selection, TaskStatus, Thread, ThreadId,
     ThreadState,
 };
+use lithium_client::group::NO_PROJECT;
 use lithium_client::keys::{self, Command, Hint};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::search::capitalized;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
