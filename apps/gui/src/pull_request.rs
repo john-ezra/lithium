@@ -206,7 +206,9 @@ impl PullRequest {
             Request::Write(text) => {
                 let placeholder = self.state.placeholder();
                 self.writing.update(cx, |field, cx| {
+                    let end = text.len();
                     field.set_value(text, window, cx);
+                    field.set_selected_range(end..end, cx);
                     field.set_placeholder(placeholder, window, cx);
                 });
                 window.focus(&self.writing.focus_handle(cx), cx);
@@ -340,11 +342,8 @@ impl View for PullRequest {
         own.into_iter().chain(others.into_iter().flatten().flatten()).collect()
     }
 
-    fn focus(&self, cx: &App) -> Option<FocusHandle> {
-        match self.state.writes() {
-            true => Some(self.writing.focus_handle(cx)),
-            false => Some(self.focus.clone()),
-        }
+    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.focus.clone())
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
