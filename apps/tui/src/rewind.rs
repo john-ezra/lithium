@@ -9,16 +9,13 @@ use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_client::data::{Action, ItemId, Thread, ThreadId};
+use lithium_client::data::{ItemId, Thread, ThreadId};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::ThreadAt;
+use lithium_client::rewind::{self, SAID, TITLE};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-/// T3 Code's question, but for the files a message attached, which do not return with its prompt here.
-const TITLE: &str = "Edit from here?";
-const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
-                    also undoes your own edits.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RewindChoice {
@@ -71,14 +68,9 @@ impl Rewind {
         }
     }
 
-    pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
-        let rewound_to = thread.rewind_points();
-        rewound_to.map(|item| (item.id, lithium_client::comments::typed(&item.text))).collect()
-    }
-
     pub fn show(&mut self, app: &App, thread: &Thread) {
         self.thread = Some(thread.id);
-        self.messages = Self::messages(thread);
+        self.messages = rewind::messages(thread);
         self.cursor = self.messages.len().saturating_sub(1);
         self.worktree = thread.worktree;
         self.view.visible(true);
@@ -86,8 +78,12 @@ impl Rewind {
     }
 
     fn choices(&self) -> Confirm {
-        let choices = Confirm::new("Cancel", "Rewind chat");
-        if self.worktree { choices.also("Revert files too") } else { choices }
+        let choices = rewind::choices(self.worktree);
+        let confirm = Confirm::new(choices[0], choices[1]);
+        match choices.get(2) {
+            Some(files) => confirm.also(files),
+            None => confirm,
+        }
     }
 
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<RewindChoice> {
@@ -135,11 +131,7 @@ impl Rewind {
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
         let keys = match &self.confirming {
             Some(choice) => choice.draw(app, &self.named, width, height.saturating_sub(1)),
-            None => self.named.asked(
-                app,
-                &[Hint::own("↑↓", "message"), Hint::own("enter", "review"), Hint::own("esc", "cancel")],
-                width,
-            ),
+            None => self.named.asked(app, &rewind::KEYS, width),
         };
         self.keys.set_text(keys);
         let room = height.saturating_sub(self.named.rows());
@@ -172,7 +164,7 @@ impl Dialog for Rewind {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in Edit from here", self.named.all())
+        (rewind::HERE, self.named.all())
     }
 
     fn opened_by(&self) -> Option<Command> {
@@ -224,8 +216,8 @@ impl Dialog for Rewind {
 impl Feature for Rewind {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
         let Some(shown) = model.shown() else { return false };
-        let allows = model.thread(shown).is_some_and(|thread| thread.allows(Action::Rewind));
-        model.reachable() && allows && !model.rewinding(shown)
+        let thread = model.thread(shown);
+        thread.is_some_and(|thread| rewind::available(&thread, model.reachable(), model.rewinding(shown)))
     }
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {

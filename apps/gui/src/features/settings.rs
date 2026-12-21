@@ -90,7 +90,7 @@ struct DesktopFit;
 
 impl Fit for DesktopFit {
     fn one_line(&self, text: &str) -> String {
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
+        crate::look::one_line(text)
     }
 
     fn wrapped(&self, text: &str) -> Vec<String> {

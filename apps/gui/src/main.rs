@@ -17,6 +17,7 @@ mod listing;
 mod look;
 mod notify;
 mod panes;
+mod pictures;
 mod preferences;
 mod reopen;
 mod shell;

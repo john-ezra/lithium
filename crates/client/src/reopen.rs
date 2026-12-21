@@ -6,7 +6,8 @@
 
 use crate::daemons::Untaken;
 use crate::files::write_whole;
-use crate::new_thread::{HANDOFF_REQUEST, NewThread};
+use crate::handoff;
+use crate::new_thread::NewThread;
 use crate::unsent::Draft;
 use lithium_protocol::ThreadId;
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,7 @@ impl Left {
     /// known as one again: a handoff, a compaction or a goal.
     pub fn take_untaken(&mut self) -> Untaken {
         let mut untaken = std::mem::take(&mut self.untaken);
-        untaken.identify_commands(|text| text == HANDOFF_REQUEST || text == "/compact" || text.starts_with("/goal "));
+        untaken.identify_commands(|text| text == handoff::REQUEST || text == "/compact" || text.starts_with("/goal "));
         untaken
     }
 

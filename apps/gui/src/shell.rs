@@ -7,6 +7,8 @@
 
 mod asks;
 mod confirming;
+mod controls;
+mod dividers;
 mod navigation;
 mod notified;
 mod quitting;
@@ -29,9 +31,9 @@ use asks::Wanted;
 use confirming::{Asker, Confirming};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
-    InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, ParentElement,
-    Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    deferred, div, prelude::*, px, size,
+    InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press};
@@ -115,7 +117,8 @@ impl Shell {
         for feature in features.all() {
             if let Some(focus) = feature.focus(cx) {
                 let id = feature.id;
-                subscriptions.push(cx.on_focus_in(&focus, window, move |shell, _, cx| shell.focused(id, cx)));
+                subscriptions
+                    .push(cx.on_focus_in(&focus, window, move |shell, window, cx| shell.focused(id, window, cx)));
             }
         }
         let mut shell = Self {
@@ -217,24 +220,21 @@ impl Shell {
     }
 
     /// GPUI focused something in the view, as a click on it does: it has the keys, and of the page's, its pane does.
-    fn focused(&mut self, id: EntityId, cx: &mut Context<Self>) {
-        let column = match self.features.get(id).and_then(|feature| feature.place) {
-            Some(Place::Threads) => Some(Column::Threads),
-            Some(Place::Details) => Some(Column::Details),
+    /// GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.
+    fn focused(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let (column, moved) = match self.features.get(id).and_then(|feature| feature.place) {
+            Some(Place::Threads) => (Some(Column::Threads), false),
+            Some(Place::Details) => (Some(Column::Details), false),
             Some(Place::Dialog) => return,
-            Some(_) => {
-                self.give_pane(Pane::Thread, cx);
-                None
-            }
+            Some(_) => (None, self.give_pane(Pane::Thread, cx)),
             None => {
                 let Some(pane) = self.workspace.pane_of(id) else { return };
-                self.give_pane(Pane::Companion(pane), cx);
-                None
+                (None, self.give_pane(Pane::Companion(pane), cx))
             }
         };
-        if self.column != column {
+        if moved || self.column != column {
             self.column = column;
-            cx.notify();
+            cx.defer_in(window, |_, _, cx| cx.notify());
         }
     }
 
@@ -245,6 +245,15 @@ impl Shell {
         let keystroke = &event.keystroke;
         let repeat = self.down.as_ref() == Some(keystroke);
         self.down = Some(keystroke.clone());
+        if self.workspace.touched() {
+            cx.notify();
+        }
+        if keystroke.key == "escape" && self.let_go(window, cx) {
+            return true;
+        }
+        if self.confirming.is_none() && self.controls_key(keystroke, window, cx) {
+            return true;
+        }
         if self.confirming.is_some() {
             self.confirming_key(keystroke, repeat, window, cx);
             return true;
@@ -635,7 +644,7 @@ impl Shell {
             .text_size(SMALL)
             .text_color(colors.muted)
             .children(named);
-        div().w_full().flex().justify_center().px(MARGIN * 2.).pb(MARGIN).child(line)
+        div().w_full().flex_none().flex().justify_center().px(MARGIN * 2.).pb(MARGIN).child(line)
     }
 
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
@@ -656,6 +665,10 @@ impl Shell {
             .justify_center()
             .items_start()
             .pt(px(96.))
+            // A picture shown large covers the whole window, as the terminal's does.
+            .when(self.dialog == Some(DialogKind::Large) && self.confirming.is_none(), |layer| {
+                layer.p_0().items_stretch()
+            })
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())
     }
@@ -666,14 +679,7 @@ impl Render for Shell {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
         let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
-        let middle = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(self.workspace(window, cx))
-            .child(self.keys_line(cx));
+        let middle = div().flex_1().min_w_0().h_full().flex().flex_col().child(self.workspace(window, cx));
         let mut row = div().size_full().flex().flex_row();
         if shared.threads > px(0.) {
             row = row.child(self.column(Column::Threads, shared.threads, cx)).child(self.divider(Column::Threads, cx));
@@ -692,12 +698,15 @@ impl Render for Shell {
             .font_family(sans)
             .text_size(TEXT)
             .when(self.frame.dragging.is_some(), |shell| shell.cursor(CursorStyle::ResizeLeftRight))
+            .when_some(self.workspace.grip.as_ref().map(|grip| grip.cursor()), |shell, held| shell.cursor(held))
             .capture_key_up(cx.listener(|shell, event: &KeyUpEvent, _, _| {
                 if shell.down.as_ref().is_some_and(|down| down.key == event.keystroke.key) {
                     shell.down = None;
                 }
             }))
             .on_mouse_move(cx.listener(move |shell, event: &MouseMoveEvent, window, cx| {
+                let held = event.pressed_button == Some(MouseButton::Left);
+                shell.drag_divider(event.position, !held, window, cx);
                 if shell.frame.dragging.is_none() {
                     return;
                 }
@@ -710,7 +719,8 @@ impl Render for Shell {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|shell, _, _, cx| {
+                cx.listener(|shell, event: &MouseUpEvent, window, cx| {
+                    shell.drag_divider(event.position, true, window, cx);
                     if shell.frame.dragging.take().is_some() {
                         cx.notify();
                     }

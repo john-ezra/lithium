@@ -8,23 +8,27 @@ use crate::dialog;
 use crate::feature::{Confirmation, Heard};
 use crate::keys;
 use crate::look::{self, HAIRLINE, Look, MARGIN, UNIT};
+use crate::shown::PaneOf;
 use gpui::{Context, EntityId, IntoElement, Keystroke, ParentElement, Styled, Window, div, px};
 use lithium_client::confirm::{Choosing, KEYS};
 use lithium_client::keys::Hint;
 
-/// A confirmation asked for someone, and the choice the user is on.
+/// Who asked the confirmation shown, and so hears what the user chose.
+#[derive(Clone, Copy)]
+pub(super) enum Asker {
+    /// A view, a feature's or a pane's.
+    View(EntityId),
+    /// The pane menu, replacing a running terminal: the first, ended, by the second.
+    EndTerminal(PaneOf, PaneOf),
+    /// The shell, before the app ends with unsent work.
+    Quit,
+}
+
+/// A confirmation asked by `by`, and the choice the user is on.
 pub(super) struct Confirming {
     by: Asker,
     confirmation: Confirmation,
     choosing: Choosing,
-}
-
-/// Who asked, and hears what the user chose.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Asker {
-    View(EntityId),
-    /// The shell, before the app ends with unsent work.
-    Quit,
 }
 
 impl Confirming {
@@ -34,7 +38,7 @@ impl Confirming {
     }
 
     pub(super) fn quits(&self) -> bool {
-        self.by == Asker::Quit
+        matches!(self.by, Asker::Quit)
     }
 }
 
@@ -61,7 +65,7 @@ impl Shell {
         }
     }
 
-    /// The user chose: the view that asked hears which, unless it was the first, which backs out.
+    /// The user chose: what asked hears which, unless it was the first, which backs out.
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         match by {
@@ -72,6 +76,7 @@ impl Shell {
                     asker.heard(Heard::Confirmed(choice), window, cx);
                 }
             }
+            Asker::EndTerminal(old, new) => self.replace_view(old, new, true, window, cx),
         }
         cx.notify();
     }

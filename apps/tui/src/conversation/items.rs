@@ -5,6 +5,7 @@ use crate::fit::pre_wrapped;
 use crate::todos;
 use lithium_client::conversation::input;
 use lithium_client::data::Todo;
+use lithium_client::pictures::Named;
 use lithium_client::review as asked;
 use std::iter;
 
@@ -923,18 +924,14 @@ impl Said {
         app: &App,
         pictures: &mut Pictures,
         id: ItemId,
-        galleries: &[Vec<blocks::Image>],
+        galleries: &[Vec<Named>],
         room: usize,
     ) -> Vec<Range<usize>> {
         self.galleries.truncate(galleries.len());
         self.galleries.resize_with(galleries.len(), || Gallery::said(app));
         let mut hung = Vec::with_capacity(galleries.len());
         for (gallery, images) in self.galleries.iter_mut().zip(galleries) {
-            let named = |image: &blocks::Image| {
-                let name = image.path.rsplit('/').next().unwrap_or(&image.path);
-                let label = if image.alt.trim().is_empty() { name } else { &image.alt };
-                (Source::File { reply: id, path: image.path.clone() }, printable_line(label))
-            };
+            let named = |image: &Named| (image.source(id), printable_line(image.label()));
             hung.push(gallery.show(app, pictures, &images.iter().map(named).collect::<Vec<_>>(), room));
         }
         *self.places.borrow_mut() = self.galleries.iter().map(|gallery| gallery.view.clone()).collect();

@@ -1,52 +1,6 @@
-//! Only the reply to the requested turn can become a draft. Other turns may finish before the next frame.
+//! The handoff's rules are the client library's, in [`lithium_client::handoff`].
 
-use lithium_client::data::{ItemKind, ItemState, SendId, Thread};
-use lithium_client::new_thread::{Handoff, NewThread};
-use lithium_client::unsent::Draft;
-
-pub use lithium_client::new_thread::HANDOFF_REQUEST as REQUEST;
-
-pub enum Briefing {
-    Waiting,
-    Failed,
-    Ready(String),
-}
-
-pub fn briefing(thread: &Thread, request: SendId) -> Briefing {
-    let Some(start) = thread.items.iter().rposition(|item| item.send_id == Some(request)) else {
-        return Briefing::Failed;
-    };
-    let turn = thread.items[start].id;
-    if thread.running_turn == Some(turn) {
-        return Briefing::Waiting;
-    }
-    let Some(index) = thread.turns.iter().rposition(|id| *id == turn) else {
-        return Briefing::Failed;
-    };
-    let next = thread.turns.get(index + 1);
-    let mut reply = None;
-    for item in thread.items[start + 1..].iter().take_while(|item| Some(&item.id) != next) {
-        match item.kind {
-            ItemKind::UserMessage | ItemKind::Failure | ItemKind::Interruption => return Briefing::Failed,
-            ItemKind::AssistantText if item.state == ItemState::Complete && !item.text.trim().is_empty() => {
-                reply = Some(&item.text);
-            }
-            _ => {}
-        }
-    }
-    reply.map_or(Briefing::Failed, |text| Briefing::Ready(text.clone()))
-}
-
-pub fn draft(thread: &Thread, project: String, text: String) -> (NewThread, Draft) {
-    let mut new = NewThread::named(Some(thread.agent.clone()), project);
-    new.handoff = Some(Handoff { source: thread.id, folder: thread.folder.clone() });
-    if let Some(choice) = &thread.selection {
-        new.choice = Some(choice.clone());
-        new.mode = Some(choice.mode);
-        new.plan = Some(choice.plan);
-    }
-    (new, Draft { text, ..Draft::default() })
-}
+pub use lithium_client::handoff::{Briefing, REQUEST, briefing, draft};
 
 #[cfg(test)]
 mod tests {

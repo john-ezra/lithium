@@ -2,43 +2,19 @@
 //! running terminal or a conversation. Undo only restores geometry.
 use super::*;
 use lithium_client::panes::Divider;
-use opentui::input::KeyCode;
+use lithium_client::panes::menu::{self, Action, Facts, Menu, Pressed, Resizing, Row, Then};
 use std::time::Instant;
-use workspace::Adjustment;
 
 const WIDEST: u16 = 70;
 
 /// The two columns either side of a line.
 const SIDES: usize = 4;
 
-#[derive(Clone, Copy)]
-enum Action {
-    Run(Command),
-    Move,
-    Swap,
-    Resize,
-    Arrange(Adjustment),
-    Undo,
-    Choose,
-    Destination(Companion),
-    Replace(Companion, Companion),
-    Keep(Companion, Companion),
-    End(Companion, Companion),
-    Hide(Companion),
-}
-
-type Row = (String, Action);
-
 #[derive(Default)]
 enum Mode {
     #[default]
     Off,
-    List {
-        title: &'static str,
-        rows: Vec<Row>,
-        filter: String,
-        mark: usize,
-    },
+    List(Menu),
     Resize,
 }
 
@@ -84,26 +60,22 @@ impl Controls {
         let mut selected = None;
         match &mut self.mode {
             Mode::Off => return,
-            Mode::Resize => lines.push("Resize   ← ↑ ↓ →   shift ×5   enter done   esc cancel".to_owned()),
-            Mode::List { title, rows, filter, mark } => {
-                lines.push(if filter.is_empty() {
-                    format!("{title}   ·   type to filter")
-                } else {
-                    format!("{title}   / {filter}")
-                });
-                let query = filter.to_lowercase();
-                let found: Vec<_> = rows.iter().filter(|(label, _)| label.to_lowercase().contains(&query)).collect();
-                *mark = (*mark).min(found.len().saturating_sub(1));
+            Mode::Resize => lines.push(menu::RESIZING.to_owned()),
+            Mode::List(menu) => {
+                lines.push(menu.heading());
+                let found = menu.found();
+                let mark = menu.marked().unwrap_or_default();
                 let limit = usize::from(height.saturating_sub(1).min(15));
-                let start = (*mark + 1).saturating_sub(limit);
+                let start = (mark + 1).saturating_sub(limit);
                 if found.is_empty() {
-                    lines.push("No matches".into());
+                    lines.push(menu::NO_MATCHES.into());
                 } else {
-                    selected = Some((*mark + 1) - start);
+                    selected = Some((mark + 1) - start);
                 }
-                for (label, action) in found.into_iter().skip(start).take(limit) {
-                    self.visible.push(*action);
-                    lines.push(label.clone());
+                for row in found.into_iter().skip(start).take(limit) {
+                    self.visible.push(row.action);
+                    let key = row.key.as_deref().unwrap_or_default();
+                    lines.push(format!("{:<26}{key}", row.label).trim_end().to_owned());
                 }
             }
         }
@@ -130,43 +102,26 @@ impl Controls {
 
 impl Screen {
     pub(super) fn pane_menu(&mut self, app: &App) {
-        use Action::*;
-        let mut rows = Vec::new();
-        let command = |cmd| {
-            let key = self.keys.borrow().key_of(cmd, |_| true).unwrap_or_default();
-            let title = self.command_title(app, cmd);
-            (format!("{title:<26}{key}").trim_end().to_owned(), Run(cmd))
+        let menu = self.menu_facts(app, menu::pane_menu);
+        self.pane_list(app, menu);
+    }
+
+    /// What the menu is made from as the screen stands, given to `made`.
+    fn menu_facts<R>(&self, app: &App, made: impl FnOnce(&Facts) -> R) -> R {
+        let command = |command| {
+            let key = self.keys.borrow().key_of(command, |_| true);
+            Row { label: self.command_title(app, command).to_owned(), key, action: Action::Run(command) }
         };
-        if self.has_views() {
-            rows.extend([Command::SplitRight, Command::SplitDown, Command::SplitLeft, Command::SplitUp].map(command));
-            rows.push(("Open in…".into(), Choose));
-        }
-        if self.panes.has_companions() {
-            rows.extend([("Move to edge…".into(), Move), ("Swap with…".into(), Swap)]);
-            if self.works(app, Command::ResizePane(PaneDirection::Right)) {
-                rows.push(("Resize".into(), Resize));
-            }
-            rows.extend([
-                ("Rotate split".into(), Arrange(Adjustment::Rotate)),
-                ("Equalize panes".into(), Arrange(Adjustment::Equalize)),
-                command(Command::ZoomPane),
-            ]);
-        }
-        if self.panes.can_undo() {
-            rows.push(("Undo arrangement".into(), Undo));
-        }
-        if let Pane::Companion(old) = self.panes.keys() {
-            if self.has_views() && !matches!(old, Companion::Launcher(_)) {
-                rows.push(("Change contents…".into(), Destination(old)));
-            }
-            if matches!(old, Companion::Terminal(_)) {
-                rows.push(("Hide terminal".into(), Hide(old)));
-                rows.push(command(Command::TerminalClose));
-            } else {
-                rows.push(command(Command::ClosePane));
-            }
-        }
-        self.pane_list(app, "Pane", rows);
+        let runs = |number| self.companions.terminals().get(&number).is_some_and(TerminalPage::may_run);
+        made(&Facts {
+            panes: &self.panes.current,
+            views: self.has_views(),
+            resize: self.works(app, Command::ResizePane(PaneDirection::Right)),
+            command: &command,
+            line: &|text| one_line(app, text),
+            offers: &|| self.chooser_offers(app),
+            runs: &runs,
+        })
     }
 
     pub(super) fn choose_contents(&mut self, app: &App) {
@@ -175,8 +130,8 @@ impl Screen {
         }
     }
 
-    fn pane_list(&mut self, app: &App, title: &'static str, rows: Vec<Row>) {
-        self.controls.mode = Mode::List { title, rows, filter: String::new(), mark: 0 };
+    fn pane_list(&mut self, app: &App, menu: Menu) {
+        self.controls.mode = Mode::List(menu);
         self.draw_controls(app);
     }
 
@@ -187,158 +142,75 @@ impl Screen {
     }
 
     fn pane_action(&mut self, app: &App, action: Action) {
-        use Action::*;
         self.controls.dismiss();
         self.give_keys(app);
-        match action {
-            Run(cmd) => {
+        let then = self.menu_facts(app, |facts| menu::then(action, facts));
+        match then {
+            Then::List(menu) => self.pane_list(app, menu),
+            Then::Do(Action::Run(cmd)) => {
                 if self.works(app, cmd) {
                     self.run(app, cmd);
                 }
             }
-            Move => {
-                self.pane_list(
-                    app,
-                    "Move to edge",
-                    vec![
-                        ("Left".into(), Arrange(Adjustment::Edge(PaneDirection::Left))),
-                        ("Right".into(), Arrange(Adjustment::Edge(PaneDirection::Right))),
-                        ("Top".into(), Arrange(Adjustment::Edge(PaneDirection::Up))),
-                        ("Bottom".into(), Arrange(Adjustment::Edge(PaneDirection::Down))),
-                    ],
-                );
-            }
-            Swap | Choose => {
-                let mut rows: Vec<_> = self
-                    .panes
-                    .tree()
-                    .panes()
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, pane)| {
-                        let act = match (action, pane) {
-                            (Swap, _) if pane != self.panes.keys() => Arrange(Adjustment::Exchange(pane)),
-                            (Choose, Pane::Companion(old)) => Destination(old),
-                            _ => return None,
-                        };
-                        Some((format!("{}   {}", index + 1, one_line(app, &pane.name())), act))
-                    })
-                    .collect();
-                if matches!(action, Choose) {
-                    rows.push(("New pane to the right".into(), Run(Command::SplitRight)));
-                    rows.push(("New pane below".into(), Run(Command::SplitDown)));
-                }
-                self.pane_list(app, if matches!(action, Swap) { "Swap with" } else { "Open in" }, rows);
-            }
-            Destination(old) => {
-                let offers = self.chooser_offers(app);
-                let rows = offers
-                    .into_iter()
-                    .map(|o| {
-                        (
-                            match o.aside {
-                                Aside::Kind(kind) => format!("{} · {kind}", o.name),
-                                _ => o.name,
-                            },
-                            Replace(old, o.companion),
-                        )
-                    })
-                    .collect();
-                self.pane_list(app, "Show in this pane", rows);
-            }
-            Replace(old @ Companion::Terminal(n), new)
-                if self.companions.terminals().get(&n).is_some_and(TerminalPage::may_run) =>
-            {
-                self.pane_list(
-                    app,
-                    "Replace terminal",
-                    vec![("Keep running".into(), Keep(old, new)), ("End terminal…".into(), End(old, new))],
-                );
-            }
-            End(old, new) => self.confirm_replace(app, old, new),
-            Replace(old, new) | Keep(old, new) => self.replace_view(app, old, new, false),
-            Hide(old) => self.close_companion(app, old),
-            Arrange(change) => self.arrange_panes(app, change),
-            Undo => self.restore_layout(app),
-            Resize => {
-                self.panes.begin_resize();
+            Then::Do(Action::End(old, new)) => self.confirm_replace(app, old, new),
+            Then::Do(Action::Replace(old, new) | Action::Keep(old, new)) => self.replace_view(app, old, new, false),
+            Then::Do(Action::Hide(old)) => self.close_companion(app, old),
+            Then::Do(Action::Arrange(change)) => self.arrange_panes(app, change),
+            Then::Do(Action::Undo) => self.restore_layout(app),
+            Then::Do(Action::Resize) => {
+                self.panes.current.begin_resize();
                 self.controls.mode = Mode::Resize;
                 self.draw_controls(app);
             }
+            Then::Do(Action::Move | Action::Swap | Action::Choose | Action::Destination(_)) => {}
         }
     }
 
     pub(super) fn control_key(&mut self, app: &App, key: &KeyEvent) {
-        if key.matches("escape")
-            || self.pressed(key, |cmd| (cmd == Command::PaneMenu).then_some(true))
-                == KeyResolution::Runs(Command::PaneMenu)
-        {
-            let resize = matches!(self.controls.mode, Mode::Resize);
-            self.controls.dismiss();
-            if resize {
-                self.restore_layout(app);
-            } else {
-                self.give_keys(app);
-            }
-            return;
-        }
+        let press = crate::keys::press(key);
+        let menu_key = self.pressed(key, |cmd| (cmd == Command::PaneMenu).then_some(true))
+            == KeyResolution::Runs(Command::PaneMenu);
         match &mut self.controls.mode {
             Mode::Off => return,
-            Mode::Resize => {
-                if key.matches("enter") {
-                    self.controls.dismiss();
-                    self.give_keys(app);
-                    return;
-                }
-                let dir = match key.code {
-                    KeyCode::Left => PaneDirection::Left,
-                    KeyCode::Right => PaneDirection::Right,
-                    KeyCode::Up => PaneDirection::Up,
-                    KeyCode::Down => PaneDirection::Down,
-                    _ => return,
-                };
-                let (w, h) = self.panes_room(app);
-                let step = if key.modifiers.contains(Modifiers::SHIFT) { RESIZE_STEP } else { 1 };
-                if self.panes.resize(dir, step, w, h) {
-                    self.frame(app);
-                    self.marks.panes(app);
-                    self.marks.page(app);
-                }
-            }
-            Mode::List { rows, filter, mark, .. } => {
-                let query = filter.to_lowercase();
-                let mut found = rows.iter().filter(|(s, _)| s.to_lowercase().contains(&query));
-                if key.matches("enter") {
-                    if let Some((_, action)) = found.nth(*mark) {
-                        let action = *action;
-                        return self.pane_action(app, action);
+            Mode::Resize => match menu::resizing(&press) {
+                _ if menu_key => return self.end_resize(app, false),
+                Some(Resizing::Done) => return self.end_resize(app, true),
+                Some(Resizing::Cancel) => return self.end_resize(app, false),
+                Some(Resizing::Step(toward, steps)) => {
+                    let (w, h) = self.panes_room(app);
+                    if self.panes.current.resize_step(toward, steps, frame::space(w, h)) {
+                        self.frame(app);
+                        self.marks.panes(app);
+                        self.marks.page(app);
                     }
-                    return;
                 }
-                let count = found.count().max(1);
-                if key.matches("up") || key.matches("shift+tab") {
-                    *mark = (*mark + count - 1) % count;
-                } else if key.matches("down") || key.matches("tab") {
-                    *mark = (*mark + 1) % count;
-                } else if key.matches("backspace") {
-                    filter.pop();
-                    *mark = 0;
-                } else if let KeyCode::Char(c) = key.code
-                    && !key.modifiers.contains(Modifiers::CTRL)
-                    && !key.modifiers.contains(Modifiers::ALT)
-                {
-                    filter.push(c);
-                    *mark = 0;
+                None => {}
+            },
+            Mode::List(menu) => match if menu_key { Pressed::Back } else { menu.pressed(&press) } {
+                Pressed::Back => {
+                    self.controls.dismiss();
+                    return self.give_keys(app);
                 }
-            }
+                Pressed::Chose(action) => return self.pane_action(app, action),
+                Pressed::Took => {}
+            },
         }
         self.draw_controls(app);
+    }
+
+    /// Resizing by key ends, the panes as resized, or as they were before it began.
+    fn end_resize(&mut self, app: &App, keep: bool) {
+        self.controls.dismiss();
+        match keep {
+            true => self.give_keys(app),
+            false => self.restore_layout(app),
+        }
     }
 
     pub(super) fn cancel_drag(&mut self, app: &App) {
         if let Some(drag) = self.controls.drag.take() {
             self.controls.dismiss();
-            self.panes.cancel_drag(drag.original);
+            self.panes.current.cancel_drag(drag.original);
             self.redraw(app);
         }
     }
@@ -392,7 +264,7 @@ impl Screen {
                     self.controls.click = (!twice && pos == drag.start).then_some((app.now(), pos));
                 }
                 if let Some(layout) = drag.adjust((!twice).then_some(pos)) {
-                    self.panes.drag(layout, done.then_some(drag.original));
+                    self.panes.current.drag(layout, done.then_some(drag.original));
                     self.frame(app);
                     self.marks.page(app);
                     self.marks.panes(app);

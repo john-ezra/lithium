@@ -1,8 +1,10 @@
 //! Choosing among what the conversation shows, as the terminal's Steps command does: a mark moves through the lines
-//! that open or close, the cards that open a thread, the messages and the code blocks at a reply's top, and enter
-//! opens or closes what is marked or copies the message or the block. And going a turn back or on, from the turn in sight.
+//! that open or close, the cards that open a thread, the messages, the code blocks at a reply's top and the pictures,
+//! and enter opens or closes what is marked, copies the message or the block, or shows the picture large. And going a
+//! turn back or on, from the turn in sight.
 
 use super::Conversation;
+use super::gallery::{self, Hangs};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::keys::{Command, Hint};
@@ -22,6 +24,8 @@ pub(super) enum Mark {
     Group(u32),
     Card(u32),
     Message(ItemId),
+    /// Which of the pictures hung there.
+    Picture(Hangs, usize),
     /// Which of the code blocks at the reply's top, counted from nought.
     Code(ItemId, usize),
 }
@@ -42,6 +46,10 @@ impl Conversation {
             } else if shown {
                 marks.extend(item_marks(item, thread).into_iter().map(|mark| (mark, row)));
             }
+            for hanging in gallery::at(row, thread, &self.folding) {
+                let hangs = hanging.hangs;
+                marks.extend((0..hanging.pictures.len()).map(|at| (Mark::Picture(hangs, at), row)));
+            }
             if place.fold.is_some() {
                 marks.push((Mark::Fold(item.id), row));
             }
@@ -54,6 +62,12 @@ impl Conversation {
                     marks.extend(opens.map(|task| (Mark::Card(*task), row)));
                 }
             }
+        }
+        // The messages waiting their turn are the row at the foot.
+        for waiting in self.waiting(thread, cx) {
+            let hangs = Hangs::Waiting(waiting.message.id);
+            let hung = gallery::of(hangs, thread, &self.folding).map_or(0, |hanging| hanging.pictures.len());
+            marks.extend((0..hung).map(|at| (Mark::Picture(hangs, at), thread.items.len())));
         }
         marks
     }
@@ -151,6 +165,7 @@ impl Conversation {
                 }
             }
             Mark::Message(_) | Mark::Code(..) => self.copy(mark, cx),
+            Mark::Picture(hangs, at) => self.enlarge(hangs, at, cx),
         }
     }
 
@@ -198,6 +213,7 @@ impl Conversation {
             Mark::Card(_) => "open",
             mark @ (Mark::Message(_) | Mark::Code(..)) if self.copied == Some(mark) => "copied",
             Mark::Message(_) | Mark::Code(..) => "copy",
+            Mark::Picture(..) => "open large",
             _ => "open or close",
         };
         Some(vec![Hint::own("↑↓", "step"), Hint::own("enter", enter), Hint::own("esc", "back")])
