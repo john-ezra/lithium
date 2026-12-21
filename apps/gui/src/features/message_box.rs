@@ -133,6 +133,7 @@ impl MessageBox {
             }
             (Sending::Send { steer, then_new }, Page::Thread(at)) => {
                 client.send_draft(at, steer);
+                crate::preferences::use_page_project(cx);
                 self.clear(window, cx);
                 cx.emit(Ask::Say(Word::Typed));
                 cx.emit(Ask::ClearNotes);

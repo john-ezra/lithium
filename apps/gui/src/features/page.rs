@@ -4,6 +4,7 @@
 use crate::conversation::Conversation;
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
+use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
 use crate::look::{self, LANE, MARGIN, UNIT};
 use crate::shown::Showing;
@@ -16,6 +17,8 @@ use lithium_client::daemons::Page as Shows;
 
 pub struct Page {
     focus: FocusHandle,
+    /// What the page shows with no thread open, with what it asks passed on as the page's own.
+    home: (Entity<Home>, Subscription),
     /// Of the page's thread, made as the page turns to it, with what it asks passed on as the page's own.
     conversation: Option<(Entity<Conversation>, Subscription)>,
 }
@@ -89,6 +92,7 @@ impl View for Page {
         if let Some((conversation, _)) = &self.conversation {
             conversation.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
         }
+        self.home.0.update(cx, |home, cx| home.heard(heard, window, cx));
         if let Heard::Link | Heard::Shown | Heard::Notice(Notice::Changed(Part::Machines)) = heard {
             cx.notify();
         }
@@ -99,7 +103,9 @@ impl Feature for Page {
     const PLACE: Place = Place::Page;
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut page = Self { focus: cx.focus_handle(), conversation: None };
+        let home = cx.new(|_| Home::new());
+        let asks = cx.subscribe(&home, |_, _, ask: &Ask, cx| cx.emit(ask.clone()));
+        let mut page = Self { focus: cx.focus_handle(), home: (home, asks), conversation: None };
         page.follow(window, cx);
         page
     }
@@ -126,9 +132,11 @@ impl Render for Page {
         let bar = div().flex().flex_row().justify_between().child(look::heading(title)).child(look::note(stands, cx));
         let notes = showing.notes().iter().map(|note| look::note(note.clone(), cx));
         let head = div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).pb(UNIT * 3.);
-        let conversation = self.conversation.as_ref().map(|(conversation, _)| {
-            gpui::AnyView::from(conversation.clone()).cached(StyleRefinement::default().size_full())
-        });
+        let conversation = match &self.conversation {
+            Some((conversation, _)) => gpui::AnyView::from(conversation.clone()),
+            None => gpui::AnyView::from(self.home.0.clone()),
+        };
+        let conversation = conversation.cached(StyleRefinement::default().size_full());
         div()
             .track_focus(&self.focus)
             .size_full()
@@ -136,6 +144,6 @@ impl Render for Page {
             .flex_col()
             .on_mouse_down(MouseButton::Left, cx.listener(|page, _, window, cx| window.focus(&page.focus, cx)))
             .child(head.child(div().w_full().max_w(LANE).flex().flex_col().gap(UNIT).child(bar).children(notes)))
-            .child(div().flex_1().min_h_0().children(conversation))
+            .child(div().flex_1().min_h_0().child(conversation))
     }
 }

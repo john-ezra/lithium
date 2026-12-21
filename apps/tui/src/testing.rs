@@ -1,8 +1,9 @@
-use crate::interface::{Interface, LastProject};
+use crate::interface::Interface;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
 use crate::waker::AppWaker;
+use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::Keys;
 /// Sent by a test where a link would tell the app its connection is back.

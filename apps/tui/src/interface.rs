@@ -1,10 +1,10 @@
-//! `interface.json` in the state directory holds `threads_column` and `details_column`, in `panes` the panes of each
-//! thread that has companions, under the identifier of the start that made it, and in `last_project` the project the
-//! user last sent a message in. `last_threads` stores one start ID per project visited, like the keys in `panes`. It
-//! also holds the preferences every app on the machine keeps, which [`Kept`] reads and writes.
+//! `interface.json` in the state directory holds `threads_column` and `details_column`, and in `panes` the panes of each
+//! thread that has companions, under the identifier of the start that made it. `last_threads` stores one start ID per
+//! project visited, like the keys in `panes`. It also holds the preferences every app on the machine keeps, and the
+//! project the user last sent a message in, which [`Kept`] reads and writes.
 //! A missing column key means its column shows. A file that is missing,
-//! cannot be read, or is not that shape means all of those, and that no thread has panes and no project was used. A
-//! thread's panes that cannot be read are taken as none, and so is a last project. The interface reads it on launch
+//! cannot be read, or is not that shape means all of those, and that no thread has panes. A
+//! thread's panes that cannot be read are taken as none. The interface reads it on launch
 //! and rechecks permission when Settings opens and before a startup lookup. A write changes one key, or one
 //! thread's panes, and keeps every other as it was, including keys the interface does not know, so that of two
 //! interfaces each writes what it last changed.
@@ -12,6 +12,7 @@
 use crate::panes::{Panes, StoredChild};
 use lithium_client::data::Channel;
 use lithium_client::data::SendId;
+use lithium_client::home::LastProject;
 use lithium_client::keys::Column;
 use lithium_client::local::edit_interface;
 use lithium_client::settings::Kept;
@@ -30,8 +31,6 @@ struct InterfaceFile {
     details_column: bool,
     #[serde(default, deserialize_with = "threads", skip_serializing_if = "Map::is_empty")]
     panes: Map<String, Value>,
-    #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
-    last_project: Option<LastProject>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     last_threads: Vec<SendId>,
     #[serde(flatten)]
@@ -50,26 +49,12 @@ fn threads<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Map<String, Val
     }
 }
 
-/// `machine` is this machine's daemon's name for a member of its group, and `None` is this machine.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LastProject {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-    pub folder: String,
-}
-
-/// So that one it cannot read costs none of the rest.
-fn last_project<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<LastProject>, D::Error> {
-    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
-}
-
 impl Default for InterfaceFile {
     fn default() -> Self {
         Self {
             threads_column: true,
             details_column: true,
             panes: Map::new(),
-            last_project: None,
             last_threads: Vec::new(),
             rest: Map::new(),
         }
@@ -223,14 +208,11 @@ impl Interface {
     }
 
     pub fn last_project(&self) -> Option<&LastProject> {
-        self.kept.last_project.as_ref()
+        self.preferences.last_project()
     }
 
     pub fn use_project(&mut self, project: LastProject) {
-        if self.kept.last_project.as_ref() != Some(&project) {
-            self.kept.last_project = Some(project.clone());
-            self.write(|kept| kept.last_project = Some(project));
-        }
+        self.preferences.use_project(project);
     }
 
     fn write(&self, change: impl FnOnce(&mut InterfaceFile)) -> bool {

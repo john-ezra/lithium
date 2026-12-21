@@ -19,6 +19,7 @@ use lithium_client::data::{
     ThreadId,
 };
 use lithium_client::group::GroupKey;
+use lithium_client::home;
 use lithium_client::keys::{Command, DialogKind, entry_of};
 use lithium_client::link::Outage;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
@@ -323,9 +324,7 @@ impl<'a> Model<'a> {
 
     /// A controller with no peers needs a machine before it can offer a project.
     pub fn controller_setup(&self) -> Option<&MachinesListed> {
-        self.daemons
-            .machines_listed()
-            .filter(|group| group.members.is_empty() && self.daemons.machines().is_controller(Machine::HERE))
+        home::controller_setup(self.daemons.machines_listed(), &self.daemons.machines().read())
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.

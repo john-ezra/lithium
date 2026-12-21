@@ -26,6 +26,7 @@ use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState,
 };
 use lithium_client::group::NO_PROJECT;
+use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
 use lithium_client::keys::PageLayer;
 use lithium_client::keys::{Command, Hint};
 use lithium_client::limits::{Form, LimitsText};
@@ -412,8 +413,6 @@ const REWINDING: &str = "rewinding conversation";
 
 const RUNS_ALONE: &str = "Runs on its own";
 
-const BUILD_IN: &str = "What should we build in ";
-
 /// What the page asks, the key to start another way, and a blank row.
 const HERO_ROWS: u16 = 3;
 
@@ -750,16 +749,15 @@ impl Page {
             (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
-        let pair = self.unplaced(unsent) && model.controller_setup().is_some();
-        // As T3 Code offers its project picker below the headline of a thread without one.
-        let aside = match () {
-            () if pair => Some(Hint::own("enter", "connect via Tailscale or a code")),
-            () if alone => facts.hint(Command::Project, "choose a project"),
-            () if choosing => facts.hint(Command::NewWithoutProject, "start without a project"),
-            () => None,
+        let asking = self.asking(model, facts, None);
+        let aside = asking.as_ref().and_then(NewPage::aside).and_then(|aside| match aside.command() {
+            None => Some(Hint::own("enter", aside.words())),
+            Some(command) => facts.hint(command, aside.words()),
+        });
+        let headline_key = match asking.as_ref().and_then(NewPage::chooses) {
+            Some(Command::Pair) => key_named("enter"),
+            _ => facts.key(Command::Project).and_then(|key| key_named(&key)),
         };
-        let headline_key =
-            if pair { key_named("enter") } else { facts.key(Command::Project).and_then(|key| key_named(&key)) };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.rules.takes(&hint.key));
         let finding = matches!(&*self.shown, PageContents::Thread(conversation) if conversation.borrow().finding());
@@ -1099,27 +1097,36 @@ impl Page {
         facts: &PageFacts,
         room: usize,
     ) -> (Vec<Span<'static>>, Option<Range<usize>>) {
-        let Some(new) = self.new_shown(model.unsent()) else { return (Vec::new(), None) };
         let project = facts.project.as_deref().map(|project| one_line(app, project));
-        let asks = match project {
-            _ if self.shown.starting() && new.worktree => "Setting up worktree…",
-            _ if self.shown.starting() => "Thinking",
-            _ if model.alone() => "What should we work on?",
-            _ if new.folder.is_empty() && facts.awaiting_projects => "",
-            _ if new.folder.is_empty() => {
-                let label =
-                    model.controller_setup().map_or("Add a project to start", crate::machines_page::pairing_title);
+        let Some(asking) = self.asking(model, facts, project.as_deref()) else { return (Vec::new(), None) };
+        let asks = match asking.headline() {
+            Headline::Unplaced(label) => {
                 let asks = cut_end(app, label, room);
                 let chooses = 0..columns(app, &asks);
                 return (vec![asks.into()], Some(chooses));
             }
-            Some(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
+            Headline::BuildIn(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
                 let chooses = columns(app, BUILD_IN)..columns(app, &format!("{BUILD_IN}{project}"));
                 return (vec![BUILD_IN.into(), project.bold(), "?".into()], Some(chooses));
             }
-            _ => "What should we build?",
+            Headline::BuildIn(_) => BUILD,
+            headline => headline.words().0,
         };
         (vec![cut_end(app, asks, room).into()], None)
+    }
+
+    /// How the new thread the page shows stands for what it asks, and nothing for a thread.
+    fn asking<'a>(&self, model: &'a Model, facts: &PageFacts, project: Option<&'a str>) -> Option<NewPage<'a>> {
+        let new = self.new_shown(model.unsent())?;
+        Some(NewPage {
+            starting: self.shown.starting(),
+            worktree: new.worktree,
+            alone: model.alone(),
+            unplaced: new.folder.is_empty(),
+            awaiting: facts.awaiting_projects,
+            project,
+            pairing: model.controller_setup(),
+        })
     }
 
     /// Only the widgets whose colors stay as they are drawn.

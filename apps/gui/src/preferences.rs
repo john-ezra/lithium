@@ -7,8 +7,12 @@
 //! the notice that the group changed, where the daemon listed the group again.
 
 use crate::daemons::Daemons;
+use crate::shown::Showing;
 use gpui::{App, Global};
+use lithium_client::daemons::Page;
 use lithium_client::data::{ToolCalls, Values};
+use lithium_client::home::LastProject;
+use lithium_client::machine::ProjectAt;
 use lithium_client::settings::{self, Kept, StoredToolCalls};
 use std::path::Path;
 
@@ -70,4 +74,33 @@ pub fn keep_readable(readable: bool, cx: &mut App) {
 
 pub fn keep_every_project(every: bool, cx: &mut App) {
     cx.global_mut::<Preferences>().kept.list_every_project(every);
+}
+
+/// The project the user last sent a message in, which another app on the machine may have changed.
+pub fn last_project(cx: &App) -> Option<LastProject> {
+    cx.global::<Preferences>().kept.last_project().cloned()
+}
+
+/// The project of the page is the one last used, where it is a project: a thread without one is in none to come back
+/// to. Kept as a message goes from the page.
+pub fn use_page_project(cx: &mut App) {
+    let (showing, snapshot) = (Showing::global(cx), Daemons::global(cx).snapshot());
+    let machine = showing.machine();
+    let folder = match showing.page() {
+        Page::New(_) => snapshot.new_thread().choices.folder,
+        Page::Thread(at) => {
+            let Some(of) = snapshot.thread(at) else { return };
+            let project = ProjectAt::new(at.machine, of.thread().project);
+            let Some(project) = snapshot.list().projects.get(&project).map(|project| project.folder.clone()) else {
+                return;
+            };
+            project
+        }
+    };
+    let scratch = snapshot.offer(machine).and_then(|offer| offer.scratch);
+    if folder.is_empty() || scratch.as_ref() == Some(&folder) {
+        return;
+    }
+    let used = LastProject { machine: snapshot.roster().paired_name(machine), folder };
+    cx.global_mut::<Preferences>().kept.use_project(used);
 }
