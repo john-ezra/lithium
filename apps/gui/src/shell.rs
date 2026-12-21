@@ -34,8 +34,8 @@ use confirming::{Asker, Confirming};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, deferred, div, prelude::*, px, size,
+    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, WeakFocusHandle, Window,
+    WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press, Reaches};
@@ -95,6 +95,8 @@ pub struct Shell {
     navigation: Navigation,
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
+    /// What GPUI had focused when the shell last drew.
+    focused: Option<WeakFocusHandle>,
     workspace: workspace::Workspace,
     /// What the app was started to open, until the library has started.
     launch: Option<Request>,
@@ -145,6 +147,7 @@ impl Shell {
             then_new: None,
             navigation: Navigation::default(),
             own: cx.focus_handle(),
+            focused: None,
             workspace: workspace::Workspace::new(state),
             launch: Some(request),
             _subscriptions: subscriptions,
@@ -254,6 +257,32 @@ impl Shell {
             self.column = column;
             cx.defer_in(window, |_, _, cx| cx.notify());
         }
+    }
+
+    /// GPUI's focus goes back where the shell has the keys whenever it moves outside them. A click focuses whatever
+    /// it lands inside of that takes focus: a reply's text, the page beneath its message box, or, on a button or a
+    /// divider, the window's root. Of those only a view that takes the keys, as a pane or a column, has them for it,
+    /// which [`Self::focused`] hears; anywhere else, what has the keys takes the focus back, so that what is typed goes
+    /// there. GPUI tells of no move of its focus in general, but draws the whole window again on each one, so the shell
+    /// looks as it draws, and acts once the draw has told the views of it. A confirmation holds the focus itself.
+    /// This is the second half of a click: the first, before the click lands, gives the keys to the pane it is in
+    /// (`clicked_in`), so the record this follows is already the click's own.
+    fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx).map(|focused| focused.downgrade());
+        if focused == self.focused {
+            return;
+        }
+        self.focused = focused;
+        cx.defer_in(window, |shell, window, cx| {
+            if shell.confirming.is_some() {
+                return;
+            }
+            if let Some(focus) = shell.keyed(cx).and_then(|view| view.focus(cx))
+                && !focus.contains_focused(window, cx)
+            {
+                window.focus(&focus, cx);
+            }
+        });
     }
 
     /// The client library routes the key down what is up, as it does for the terminal interface. A command it runs
@@ -716,6 +745,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_focus(window, cx);
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
         let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
