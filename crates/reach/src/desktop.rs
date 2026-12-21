@@ -6,7 +6,7 @@ use crate::conversation::{
     DISABLED, DaemonRuns, Expected, MESSAGE, Run, RunRecorder, Scratch, SessionReport, ThreadFile, Turn, allowed, call,
     command, failed, judged, places, said, start_daemon, turns_ended,
 };
-use crate::screen::{NoScreen, Screen};
+use crate::screen::{NoScreen, Screen, Shown, wayland_summary, without_wayland};
 use lithium_protocol::{SendId, ThreadId, request};
 use lithium_reach::shell_stand_in::EXIT;
 use lithium_reach::{Bus, Desktop, ObservedProcess, Places, ProgramReach, Reach};
@@ -17,6 +17,13 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 const APP: &str = "lithium-gui, showing a thread, starting one, opening its changes, a terminal, Settings and usage";
+
+/// What the app names its window, by which the compositor tells of it.
+const APP_ID: &str = "lithium-gui";
+
+/// Long enough for the app's first frame where it is drawn without a graphics card, as on the check's runner, where the
+/// driver compiles every shader the window draws with on the processor before the window shows.
+const FIRST_FRAME: Duration = Duration::from_secs(90);
 
 /// Long enough for a dialog or a pane to have opened and asked the daemon for what it shows.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -80,7 +87,15 @@ fn run(scratch: &Scratch, screen: &Screen, daemon: &Path, app: &Path, shell: &Pa
     let read = |log: &Path| std::fs::read_to_string(log).unwrap_or_default();
     let log = match conversation {
         Ok(()) => String::new(),
-        Err(_) => format!("{}\nthe app's log:\n{}", read(&log), read(&scratch.0.join("app.log"))),
+        Err(_) => {
+            let app = read(&scratch.0.join("app.log"));
+            format!(
+                "{}\nthe app's log:\n{}\nwhat the app heard and showed over Wayland:\n{}",
+                read(&log),
+                without_wayland(&app),
+                wayland_summary(&app)
+            )
+        }
     };
     Ok(SessionReport { conversation, log, runs, allowed })
 }
@@ -104,8 +119,8 @@ fn converse(
     let start = request::Start { agent: Some("test".to_owned()), folder, worktree: None, first: None, send_id };
     call(started.until_it_answers(&places.socket)?, start)
         .map_err(|error| format!("cannot start a thread: {error}"))?;
-    let shown = ThreadFile::new(&places.lithium.userdata(), &[]);
-    let (id, kept) = shown.found()?;
+    let shown_thread = ThreadFile::new(&places.lithium.userdata(), &[]);
+    let (id, kept) = shown_thread.found()?;
     let thread = ThreadId(id.parse().map_err(|_| format!("{} is named for no thread", kept.display()))?);
     let send_id = SendId::new().map_err(|error| format!("cannot name the message: {error}"))?;
     let first = request::Send {
@@ -119,10 +134,19 @@ fn converse(
     };
     call(started.until_it_answers(&places.socket)?, first)
         .map_err(|error| format!("cannot send a message: {error}"))?;
-    shown.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
-    shown.holds(&[Turn { message: MESSAGE, items: vec![said(lithiumd::REPLY)] }])?;
+    shown_thread.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
+    shown_thread.holds(&[Turn { message: MESSAGE, items: vec![said(lithiumd::REPLY)] }])?;
 
     let showing = RunRecorder::new(APP, start_app(scratch, screen, places, app)?, runs);
+    let started_at = Instant::now();
+    // Asked while the app runs, as its window goes with it.
+    let shown = |result: Result<(), String>| {
+        result.map_err(|error| {
+            let elapsed = started_at.elapsed();
+            format!("{error}, the app having run {elapsed:.1?}; the compositor shows:\n{}", screen.described())
+        })
+    };
+    shown(window_focused(screen))?;
     // Typed again until the thread is shown, since keys typed before the window has the keyboard go nowhere; jumping to
     // the one thread shows it however often it is typed.
     let mut typed: Option<Instant> = None;
@@ -133,7 +157,8 @@ fn converse(
         typed = Some(Instant::now());
         screen.type_keys(CONTROL_1)
     };
-    shown.until("its turn seen in the app", jump, |thread| thread.ended.is_some() && thread.seen == thread.ended)?;
+    let seen = |thread: &lithium_protocol::Thread| thread.ended.is_some() && thread.seen == thread.ended;
+    shown(shown_thread.until("its turn seen in the app", jump, seen))?;
     // The new thread is on the agent the app was started with.
     screen.type_keys(ALT_N)?;
     std::thread::sleep(SETTLE);
@@ -182,6 +207,22 @@ fn converse(
 
 const OPENTUI: &str = "libopentui.so";
 
+/// Until the compositor shows the app's window with the keyboard, which it gives a window it maps once the app has drawn
+/// its first frame.
+fn window_focused(screen: &Screen) -> Result<(), String> {
+    let deadline = Instant::now() + FIRST_FRAME;
+    loop {
+        let shown = screen.window(APP_ID)?;
+        if shown == Shown::Focused {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the app's window was {shown:?}, not shown with the keyboard, within {FIRST_FRAME:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 const CONTROL_1: &[&str] = &["-M", "ctrl", "1", "-m", "ctrl"];
 const ALT_C: &[&str] = &["-M", "alt", "c", "-m", "alt"];
 const ALT_N: &[&str] = &["-M", "alt", "n", "-m", "alt"];
@@ -196,5 +237,7 @@ fn start_app(scratch: &Scratch, screen: &Screen, places: &Places, app: &Path) ->
     let output = log.try_clone().map_err(|error| format!("cannot keep the app's log: {error}"))?;
     let mut showing = command(places, app, None);
     showing.args(["--agent", "test"]).envs(screen.environment()).stdin(Stdio::null()).stdout(output).stderr(log);
+    // So that a check that fails says what the app heard and showed over Wayland.
+    showing.env("WAYLAND_DEBUG", "1");
     ObservedProcess::start(showing).map_err(|error| format!("cannot start the app: {error}"))
 }

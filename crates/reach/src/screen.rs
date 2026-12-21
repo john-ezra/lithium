@@ -1,7 +1,9 @@
 //! A desktop of the check's own for the desktop app to show on, in a runtime directory of its own, so that the app can
 //! reach nothing of the desktop the check runs in: a Wayland compositor whose only screen is a virtual one, and a session
 //! bus and a system bus that run no services, on which every message the app sends is heard. Keys are typed with `wtype`,
-//! which any compositor that takes a virtual keyboard accepts.
+//! which any compositor that takes a virtual keyboard accepts. A keyboard is held on the seat for as long as the screen
+//! is up, as a desktop has one: an app takes the seat's keyboard only when the seat says it has one, so keys typed by a
+//! `wtype` that brought the seat its first keyboard would reach nobody.
 //!
 //! The compositor is `sway` without a screen where it is installed, as on the check's runner, and otherwise Hyprland,
 //! nested inside the Wayland session the check runs in, with the window it would show there taken away once it has made
@@ -21,6 +23,9 @@ use std::time::{Duration, Instant};
 
 const STARTING: Duration = Duration::from_secs(20);
 
+/// Longer than the check runs: the held keyboard's `wtype` sleeps this long, in milliseconds, before it ends.
+const HELD_MS: &str = "1800000";
+
 /// The name the nested compositor finds the session it runs in by.
 const OUTER: &str = "outer";
 
@@ -35,6 +40,16 @@ pub struct Screen {
     display: OsString,
     keyboard: PathBuf,
     scratch: PathBuf,
+    compositor: Compositor,
+}
+
+/// How a window stands on the screen, as the compositor tells it.
+#[derive(Debug, PartialEq)]
+pub enum Shown {
+    /// Not mapped: the app has not yet drawn a frame of it.
+    Not,
+    Unfocused,
+    Focused,
 }
 
 /// Why there is no screen: nothing here can make one, or what can failed.
@@ -54,7 +69,9 @@ impl Screen {
         let keyboard = needed("wtype", "to type into the app with")?;
         let (bus, monitor) = (needed("dbus-daemon", "to run the buses")?, needed("dbus-monitor", "to hear them")?);
         let compositor = match (find("sway"), find("Hyprland"), outer_session()) {
-            (Some(sway), ..) => Compositor::Sway(sway),
+            (Some(sway), ..) => {
+                Compositor::Sway { program: sway, control: needed("swaymsg", "to ask sway what it shows")? }
+            }
             (None, Some(hyprland), Some(outer)) => {
                 let control = needed("hyprctl", "to give the nested Hyprland a virtual screen")?;
                 Compositor::Hyprland { program: hyprland, control, outer }
@@ -71,13 +88,98 @@ impl Screen {
         let runtime = temporary_path_for_sockets(&format!("lithium-{}", std::process::id()), HYPRLAND_SOCKETS)
             .and_then(|runtime| std::fs::DirBuilder::new().mode(0o700).create(&runtime).map(|()| runtime))
             .map_err(|error| NoScreen::Failed(format!("cannot make its runtime directory: {error}")))?;
-        let mut screen =
-            Self { programs: Vec::new(), runtime, display: OsString::new(), keyboard, scratch: scratch.to_owned() };
+        let mut screen = Self {
+            programs: Vec::new(),
+            runtime,
+            display: OsString::new(),
+            keyboard,
+            scratch: scratch.to_owned(),
+            compositor,
+        };
         for kind in [Bus::Session, Bus::System] {
             screen.start_bus(kind, &bus, &monitor).map_err(NoScreen::Failed)?;
         }
-        screen.start_compositor(compositor).map_err(NoScreen::Failed)?;
+        screen.start_compositor().map_err(NoScreen::Failed)?;
+        screen.hold_keyboard().map_err(NoScreen::Failed)?;
         Ok(screen)
+    }
+
+    /// How the window of the app that names itself `app_id` stands.
+    pub fn window(&self, app_id: &str) -> Result<Shown, String> {
+        let stands = |focused: bool| if focused { Shown::Focused } else { Shown::Unfocused };
+        Ok(match &self.compositor {
+            Compositor::Sway { .. } => {
+                let tree = self.ask_json(&["-t", "get_tree", "-r"])?;
+                views(&tree)
+                    .into_iter()
+                    .find(|view| view["app_id"] == app_id)
+                    .map_or(Shown::Not, |view| stands(view["focused"] == true))
+            }
+            Compositor::Hyprland { .. } => {
+                let clients = self.ask_json(&["-j", "clients"])?;
+                let clients = clients.as_array().map(Vec::as_slice).unwrap_or_default();
+                clients
+                    .iter()
+                    .find(|client| client["class"] == app_id && client["mapped"] == true)
+                    .map_or(Shown::Not, |client| stands(client["focusHistoryID"] == 0))
+            }
+        })
+    }
+
+    /// What the compositor shows and what its seat has, for a check that failed to say.
+    pub fn described(&self) -> String {
+        let asked = |args: &[&str]| self.ask_json(args).unwrap_or_else(serde_json::Value::String);
+        match &self.compositor {
+            Compositor::Sway { .. } => {
+                let tree = asked(&["-t", "get_tree", "-r"]);
+                let mut lines: Vec<String> = views(&tree)
+                    .into_iter()
+                    .map(|view| {
+                        format!(
+                            "window {} focused {} visible {} rect {}",
+                            view["app_id"], view["focused"], view["visible"], view["rect"]
+                        )
+                    })
+                    .collect();
+                let seats = asked(&["-t", "get_seats", "-r"]);
+                for seat in seats.as_array().map(Vec::as_slice).unwrap_or_default() {
+                    let devices: Vec<String> = seat["devices"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|device| format!("{} ({})", device["identifier"], device["type"]))
+                        .collect();
+                    lines.push(format!(
+                        "seat {} capabilities {} focus {} devices {devices:?}",
+                        seat["name"], seat["capabilities"], seat["focus"]
+                    ));
+                }
+                if lines.is_empty() {
+                    lines.push(format!("no window and no seat, as sway says {tree} and {seats}"));
+                }
+                lines.join("\n")
+            }
+            Compositor::Hyprland { .. } => {
+                let clients = asked(&["-j", "clients"]);
+                let mut lines: Vec<String> = clients
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|client| {
+                        format!(
+                            "window {} mapped {} focus history {} at {} size {}",
+                            client["class"], client["mapped"], client["focusHistoryID"], client["at"], client["size"]
+                        )
+                    })
+                    .collect();
+                let devices = self.ask(&["devices"]).unwrap_or_else(|error| error);
+                let keyboards = devices.lines().filter(|line| line.contains("Keyboard at")).count();
+                lines.push(format!("{keyboards} keyboards: {}", devices.replace('\n', " ")));
+                lines.join("\n")
+            }
+        }
     }
 
     /// The directory and the names an app finds its desktop by.
@@ -166,21 +268,21 @@ impl Screen {
         wait_for(&mut self.programs, "dbus-monitor", || std::fs::metadata(&heard).is_ok_and(|heard| heard.len() > 0))
     }
 
-    fn start_compositor(&mut self, compositor: Compositor) -> Result<(), String> {
+    fn start_compositor(&mut self) -> Result<(), String> {
         // Hyprland reads a configuration named so as Lua, its form from 0.57 on.
-        let settings = self.scratch.join(match compositor {
-            Compositor::Sway(_) => "sway.conf",
+        let settings = self.scratch.join(match self.compositor {
+            Compositor::Sway { .. } => "sway.conf",
             Compositor::Hyprland { .. } => "hyprland.lua",
         });
         std::fs::write(&settings, "").map_err(|error| format!("cannot write the compositor's settings: {error}"))?;
-        let mut command = Command::new(compositor.program());
+        let mut command = Command::new(self.compositor.program());
         // What the compositor starts would otherwise find the app's bus where a session's is, and speak on it.
         command.env_clear().env("XDG_RUNTIME_DIR", &self.runtime).env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
         command.arg("--config").arg(&settings);
         command.envs(std::env::var_os("HOME").map(|home| ("HOME", home)));
         command.envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
-        match &compositor {
-            Compositor::Sway(_) => {
+        match &self.compositor {
+            Compositor::Sway { .. } => {
                 command
                     .env("WLR_BACKENDS", "headless")
                     .env("WLR_RENDERER", "pixman")
@@ -199,38 +301,72 @@ impl Screen {
         let runtime = self.runtime.clone();
         wait_for(&mut self.programs, "the compositor's socket", || display_in(&runtime).is_some())?;
         self.display = display_in(&runtime).expect("the compositor's socket was found");
-        if let Compositor::Hyprland { control, .. } = &compositor {
-            self.virtual_screen_only(control)?;
+        wait_for(&mut self.programs, "the compositor's control socket", || control_socket(&runtime).is_some())?;
+        if let Compositor::Hyprland { .. } = &self.compositor {
+            // A virtual screen, and the window shown in the session it runs in taken away.
+            for args in [["output", "create", "headless", "check"].as_slice(), &["output", "remove", "WAYLAND-1"]] {
+                let said = self.ask(args)?;
+                if said != "ok" {
+                    return Err(format!("hyprctl {} said {said:?}", args.join(" ")));
+                }
+            }
         }
         Ok(())
     }
 
-    /// A virtual screen, and the window shown in the session it runs in taken away.
-    fn virtual_screen_only(&mut self, control: &Path) -> Result<(), String> {
-        let instances = self.runtime.join("hypr");
-        wait_for(&mut self.programs, "Hyprland's control socket", || {
-            std::fs::read_dir(&instances).is_ok_and(|mut listed| {
-                listed.next().and_then(Result::ok).is_some_and(|entry| is_socket(&entry.path().join(".socket.sock")))
-            })
-        })?;
-        let instance = std::fs::read_dir(&instances)
-            .ok()
-            .and_then(|mut listed| listed.next()?.ok())
-            .map(|entry| entry.file_name())
-            .ok_or("Hyprland made no instance")?;
-        let ask = |args: &[&str]| {
-            let mut asking = Command::new(control);
-            asking.env_clear().env("XDG_RUNTIME_DIR", &self.runtime).env("HYPRLAND_INSTANCE_SIGNATURE", &instance);
-            let said = asking.args(args).stdin(Stdio::null()).output();
-            let said = said.map_err(|error| format!("cannot run hyprctl: {error}"))?;
-            let text = String::from_utf8_lossy(&said.stdout).trim().to_owned();
-            match said.status.success() && text == "ok" {
-                true => Ok(()),
-                false => Err(format!("hyprctl {} said {text:?}", args.join(" "))),
+    /// A virtual keyboard on the seat until the screen is dropped, which ends it.
+    fn hold_keyboard(&mut self) -> Result<(), String> {
+        let mut holding = Command::new(&self.keyboard);
+        holding.env_clear().envs(self.environment()).args(["-s", HELD_MS]);
+        self.spawn("the held keyboard", holding, &self.scratch.join("keyboard.log"))?;
+        let deadline = Instant::now() + STARTING;
+        while !self.seat_has_keyboard()? {
+            if Instant::now() > deadline {
+                return Err(format!("the seat had no keyboard within {STARTING:?}: {}", self.described()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    fn seat_has_keyboard(&self) -> Result<bool, String> {
+        const KEYBOARD: u64 = 2;
+        Ok(match &self.compositor {
+            Compositor::Sway { .. } => {
+                let seats = self.ask_json(&["-t", "get_seats", "-r"])?;
+                let seats = seats.as_array().map(Vec::as_slice).unwrap_or_default();
+                seats.iter().any(|seat| seat["capabilities"].as_u64().is_some_and(|held| held & KEYBOARD != 0))
+            }
+            // Hyprland's devices are not written as JSON that reads, so its words are read.
+            Compositor::Hyprland { .. } => self.ask(&["devices"])?.contains("Keyboard at"),
+        })
+    }
+
+    fn ask_json(&self, args: &[&str]) -> Result<serde_json::Value, String> {
+        let said = self.ask(args)?;
+        serde_json::from_str(&said).map_err(|error| format!("the compositor said {said:?} to {args:?}: {error}"))
+    }
+
+    /// What the compositor's control program says to `args`.
+    fn ask(&self, args: &[&str]) -> Result<String, String> {
+        let socket = control_socket(&self.runtime).ok_or("the compositor has no control socket")?;
+        let mut asking = Command::new(self.compositor.control());
+        asking.env_clear().env("XDG_RUNTIME_DIR", &self.runtime);
+        match &self.compositor {
+            Compositor::Sway { .. } => asking.arg("--socket").arg(&socket),
+            // Hyprland's instance is the directory its socket is in.
+            Compositor::Hyprland { .. } => {
+                let instance = socket.parent().and_then(Path::file_name).unwrap_or_default();
+                asking.env("HYPRLAND_INSTANCE_SIGNATURE", instance)
             }
         };
-        ask(&["output", "create", "headless", "check"])?;
-        ask(&["output", "remove", "WAYLAND-1"])
+        let said = asking.args(args).stdin(Stdio::null()).output();
+        let said = said.map_err(|error| format!("cannot ask the compositor: {error}"))?;
+        let text = String::from_utf8_lossy(&said.stdout).trim().to_owned();
+        match said.status.success() {
+            true => Ok(text),
+            false => Err(format!("the compositor's control said {text:?} to {args:?}, ending with {}", said.status)),
+        }
     }
 
     fn spawn(&mut self, what: &str, mut command: Command, log: &Path) -> Result<(), String> {
@@ -289,17 +425,90 @@ fn display_in(runtime: &Path) -> Option<OsString> {
     })
 }
 
+/// Each with the program that asks it what it shows.
 enum Compositor {
-    Sway(PathBuf),
+    Sway { program: PathBuf, control: PathBuf },
     Hyprland { program: PathBuf, control: PathBuf, outer: PathBuf },
 }
 
 impl Compositor {
     fn program(&self) -> &Path {
         match self {
-            Self::Sway(program) | Self::Hyprland { program, .. } => program,
+            Self::Sway { program, .. } | Self::Hyprland { program, .. } => program,
         }
     }
+
+    fn control(&self) -> &Path {
+        match self {
+            Self::Sway { control, .. } | Self::Hyprland { control, .. } => control,
+        }
+    }
+}
+
+/// The socket the compositor is asked on: sway's in the runtime directory, Hyprland's in its instance's directory there.
+fn control_socket(runtime: &Path) -> Option<PathBuf> {
+    let listed = |directory: &Path| std::fs::read_dir(directory).into_iter().flatten().filter_map(Result::ok);
+    let sway = listed(runtime).map(|entry| entry.path()).find(|path| {
+        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("sway-ipc."))
+            && is_socket(path)
+    });
+    sway.or_else(|| {
+        listed(&runtime.join("hypr")).map(|instance| instance.path().join(".socket.sock")).find(|path| is_socket(path))
+    })
+}
+
+/// Every window in sway's tree, floating or tiled.
+fn views(tree: &serde_json::Value) -> Vec<&serde_json::Value> {
+    let mut found = Vec::new();
+    let mut unvisited = vec![tree];
+    while let Some(node) = unvisited.pop() {
+        if node.get("app_id").is_some_and(|app_id| !app_id.is_null()) {
+            found.push(node);
+        }
+        for children in ["nodes", "floating_nodes"] {
+            unvisited.extend(node[children].as_array().map(Vec::as_slice).unwrap_or_default());
+        }
+    }
+    found
+}
+
+/// What an app said and was told over Wayland that bears on whether its window was shown and had the keyboard, from its
+/// log with `WAYLAND_DEBUG` set: what the seat has, the keyboard's coming and going and the keys it heard, how the
+/// window was configured, and how many frames the app showed.
+pub fn wayland_summary(log: &str) -> String {
+    let wayland = |line: &&str| line.starts_with('[') && line.contains('#');
+    let kept = |line: &str| {
+        let event = |interface: &str, members: &[&str]| {
+            line.contains(&format!("{interface}#"))
+                && members.iter().any(|member| line.contains(&format!(".{member}(")))
+                && !line.contains("->")
+        };
+        event("wl_seat", &["capabilities"])
+            || event("wl_keyboard", &["enter", "leave", "keymap"])
+            || event("xdg_toplevel", &["configure"])
+    };
+    let lines: Vec<&str> = log.lines().filter(wayland).collect();
+    let count = |member: &str, request: bool| {
+        lines.iter().filter(|line| line.contains(member) && line.contains("->") == request).count()
+    };
+    let frames: Vec<&str> =
+        lines.iter().copied().filter(|line| line.contains("-> wl_surface#") && line.contains(".attach(")).collect();
+    let mut summary: Vec<String> =
+        lines.iter().copied().filter(|line| kept(line)).take(40).map(str::to_owned).collect();
+    summary.push(format!(
+        "{} Wayland lines; {} keys heard; {} frames attached, the first {} and the last {}",
+        lines.len(),
+        count(".key(", false),
+        frames.len(),
+        frames.first().copied().unwrap_or("never"),
+        frames.last().copied().unwrap_or("never"),
+    ));
+    summary.join("\n")
+}
+
+/// The app's own log, without the lines `WAYLAND_DEBUG` adds.
+pub fn without_wayland(log: &str) -> String {
+    log.lines().filter(|line| !(line.starts_with('[') && line.contains('#'))).collect::<Vec<_>>().join("\n")
 }
 
 /// The socket of the Wayland session the check runs in, if it runs in one.
