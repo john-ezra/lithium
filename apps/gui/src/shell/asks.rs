@@ -12,7 +12,9 @@ use gpui::{App, Context, EntityId, Window};
 use lithium_client::client::{Notice, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ItemId;
+use lithium_client::launch::Request;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::DraftOf;
 
 /// A thread the page is to show once the library holds it, as it opens it.
@@ -102,6 +104,23 @@ impl Shell {
         self.navigation.arrived(window, cx);
         self.tell_all(Heard::Shown, window, cx);
         cx.notify();
+    }
+
+    /// What the app was started to open, once the library has started: on the machine it started on, a new thread on
+    /// the agent named, which home then places, or the thread asked for.
+    pub(super) fn launched(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        let daemons = Daemons::global(cx);
+        let machine = daemons.snapshot().new_thread().machine;
+        match request {
+            Request::Home { agent } => {
+                if let (Some(agent), Some(client)) = (agent, daemons.client()) {
+                    client.open_new_thread(NewThread::named(Some(agent), String::new()));
+                }
+                self.turn_to(Page::New(machine), None, window, cx);
+            }
+            Request::Open(thread) => self.open(ThreadAt::new(machine, thread), None, window, cx),
+            Request::Resume(_) => {}
+        }
     }
 
     /// The page shows the thread, or a new thread, with the thread's panes as it last had them.

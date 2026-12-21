@@ -8,7 +8,7 @@ use crate::theme::{self, BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::message_box::menu::{self, MOST_SHOWN, MenuKey, MenuKeyOutcome};
-pub use lithium_client::message_box::menu::{MenuContext, Then, matching};
+pub use lithium_client::message_box::menu::{MenuContext, Then};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
