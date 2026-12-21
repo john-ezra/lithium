@@ -725,7 +725,7 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-Open **Connect a machine** on a new computer or **Add machine** on an existing member. Both are available in **Settings > Environments** and through `Alt+K`. You can also press Enter on an unpaired controller’s home screen. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals.
+Open **Connect a machine** on a new computer or **Add machine** on an existing member. Both are available in **Settings > Environments** and through `Alt+K`. You can also press Enter on an unpaired controller’s home screen. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals, and run agents with the accounts signed in there. Letting someone else use your account can break its provider’s terms.
 
 **With Tailscale**, choose **Allow my Tailscale devices** on the machine that will accept connections. On the second machine, select that computer by name and confirm. Both must be signed in as the same Tailscale user. On a machine without an interactive display, installing the service with `lithiumd service install --kind both` enables Tailscale on a fresh installation if Tailscale is installed. For an existing service, run `lithium pair --reachable-by tailscale` to allow devices on your account.
 

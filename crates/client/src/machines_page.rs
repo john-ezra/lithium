@@ -1055,7 +1055,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     || "Connect over local network?".to_owned(),
                     |name| format!("Connect to {name} over the local network?"),
                 ),
-                "Lithium will keep listening on local networks, even after restart. Pair only machines you trust with files and terminals.".into(),
+                "Lithium will keep listening on local networks, even after restart. Connect only your own machines: each can use the others' files, terminals and signed-in agents.".into(),
                 "Enable local network",
             ),
             Prompt::Tailnet(pairing) => (
@@ -1068,7 +1068,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             ),
             Prompt::Connect(pairing) => (
                 format!("Connect to {}?", peer(pairing)?),
-                "Only connect your own trusted machines. Group members can open conversations, files and terminals on each other.".into(),
+                "Connect only your own machines. Each can use the others' conversations, files, terminals and signed-in agents.".into(),
                 "Connect",
             ),
             Prompt::CreateGroup => (

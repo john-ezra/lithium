@@ -171,7 +171,7 @@ Lithium starts on this machine alone. To share work, open **Connect a machine** 
 - **With Tailscale**, choose **Allow my Tailscale devices** on the computer you usually leave on. On the other computer, select that computer by name. Both must use the same Tailscale account.
 - **On the same local network**, choose **Connect over local network** on both computers and confirm. On the first, choose **Create a pairing link**, give the other computer a name or accept the suggestion, then choose **Copy pairing link**. On the second, choose **Paste a pairing link**, paste and confirm. The link works once for five minutes.
 
-Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
+Keep the link private. Connect only your own computers. Each can open the others’ files, conversations and terminals, and run agents there with the accounts you signed in to. Pairing with someone else’s computer shares those accounts, which providers may forbid. [Anthropic does](https://www.anthropic.com/legal/consumer-terms), and can close an account for it. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
 
 Lithium creates the group automatically. The first computer manages membership and shared settings. To add a third, connect through either member while the first is available. Each computer can send and run work by default. You can [change that later](docs/TECHNICAL.md#what-a-machine-is-for).
 
@@ -206,5 +206,7 @@ See the [technical manual](docs/TECHNICAL.md) for configuration, command-line op
 Lithium is source-available under [FSL-1.1-MIT](LICENSE.md). You can use it for free at home and at work, including to build commercial software. You can read, modify and share the code under the license. You need separate permission to offer Lithium or a derivative as a competing commercial product or service.
 
 Each version also becomes available under MIT two years after we first make that version available. Third-party material keeps its own license.
+
+Lithium is an independent product. Anthropic, OpenAI and Google have not endorsed it. Your use of each agent is under your own agreement with its provider.
 
 Before submitting a change, read the [contributor agreement](CONTRIBUTING.md). You keep your copyright and allow us to release your contribution as part of Lithium under MIT sooner.

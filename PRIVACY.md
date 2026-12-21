@@ -34,7 +34,7 @@ Hourly token counts and costs remain without message text or thread IDs. Deletin
 
 ## What paired machines share
 
-Pair only machines you trust. Members connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+Pair only your own machines. Members can run agents with the accounts signed in on each other. They connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
 
 Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
 
