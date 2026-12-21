@@ -11,8 +11,8 @@ use gpui::{
     Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use lithium_client::keys::{Command, PaneKeys, Reach};
-use lithium_client::panes::Companion;
 use lithium_client::panes::offers::{self, Aside, LauncherChoice, Offer, Offering};
+use lithium_client::panes::{self, Companion};
 
 /// As wide as the terminal's rows of 24 columns at the least.
 const ROW: f32 = 320.;
@@ -54,7 +54,7 @@ pub fn offered(cx: &App) -> Vec<Offer> {
         panes: showing.panes(),
         changes: showing.changes(cx),
         terminals: showing.views(cx),
-        next_terminal: offers::next_terminal(&thread.terminals, open),
+        next_terminal: panes::new_terminal(thread.terminals.iter().copied().chain(open)),
         machine: &machine,
         child_of: &|task| snapshot.child(at.machine, task.clone()),
         side_chats: side_chats.iter().map(|(id, summary)| (*id, summary.title.as_str())).collect(),

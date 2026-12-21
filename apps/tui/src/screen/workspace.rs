@@ -321,7 +321,8 @@ impl Screen {
             PageContents::Thread(conversation) => conversation.borrow().thread().terminals.clone(),
             PageContents::New(_) => Vec::new(),
         };
-        offers::next_terminal(&running, self.companions.terminals().keys().copied())
+        let open = self.companions.terminals().keys().copied();
+        panes::new_terminal(running.into_iter().chain(open))
     }
 
     /// As T3 Code opens the one its panel is asked for: beside the thread, or given the keys where it shows.

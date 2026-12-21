@@ -65,7 +65,7 @@ impl Shell {
         match by {
             _ if choice == 0 => {}
             Asker::View(by) => {
-                if let Some(asker) = self.features.get(by).or_else(|| self.workspace.view_by(by)) {
+                if let Some(asker) = self.held(by) {
                     asker.heard(Heard::Confirmed(choice), window, cx);
                 }
             }

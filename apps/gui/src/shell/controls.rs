@@ -59,7 +59,7 @@ impl Shell {
         let bindings = keys::bindings(cx);
         let command = |command| {
             let entry = entry_of(command);
-            let label = self.owning(entry.owner, command, cx).map_or(entry.title, |owner| owner.title(command, cx));
+            let label = self.answering(command, cx).map_or(entry.title, |owner| owner.title(command, cx));
             Row { label: label.to_owned(), key: bindings.key_of(command, |_| true), action: Action::Run(command) }
         };
         let showing = Showing::global(cx);

@@ -5,7 +5,6 @@ use super::{Companion, Panes, PullRequestId};
 use crate::data::{Task, TerminalNumber, Thread};
 use crate::keys::{Key, Press};
 use crate::machine::ThreadAt;
-use std::collections::BTreeSet;
 
 /// One thing a new pane can show, with its name and what is said at the end of its row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +40,7 @@ pub struct Offering<'a> {
     pub changes: bool,
     /// A terminal can open, as its command can run.
     pub terminals: bool,
-    /// The number a new terminal takes, as [`next_terminal`] gives it.
+    /// The number a new terminal takes, as [`super::new_terminal`] gives it.
     pub next_terminal: TerminalNumber,
     /// The name of the machine the thread is on.
     pub machine: &'a str,
@@ -98,15 +97,6 @@ pub fn offers(offering: &Offering) -> Vec<Offer> {
 /// What a new pane's bar says: what it is and, where a key searches what it can show, that key.
 pub fn launcher_bar(search: Option<&str>) -> String {
     search.map_or_else(|| "New pane".to_owned(), |key| format!("New pane    {key} search"))
-}
-
-/// As T3 Code numbers a new one: the least that neither runs nor shows.
-pub fn next_terminal(running: &[TerminalNumber], open: impl IntoIterator<Item = TerminalNumber>) -> TerminalNumber {
-    let taken: BTreeSet<TerminalNumber> = running.iter().copied().chain(open).collect();
-    taken.into_iter().fold(TerminalNumber(1), |next, number| match number == next {
-        true => TerminalNumber(next.0 + 1),
-        false => next,
-    })
 }
 
 /// What the user did in a new pane.
