@@ -1150,6 +1150,27 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_fork_keeps_its_history_for_the_next_message_instead_of_sending_compact_as_a_prompt() {
+    let session = [ready(false), turn(2, "Blue")].concat();
+    let (antigravity, given) = scripted(vec![session.clone(), session]);
+    let path = SocketPath::new();
+    crate::client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut source) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.exchange(&mut source, "Pick a color").await;
+    let mut fork = client.fork(source.id, source.items[1].id).await;
+
+    client.exchange(&mut fork, "/compact").await;
+    assert_eq!(fork.items.last().unwrap().kind, ItemKind::Failure);
+    client.exchange(&mut fork, "Which color?").await;
+
+    let lines = sent(&given, 1);
+    let prompts: Vec<_> = lines.iter().filter(|line| line["method"] == "session/prompt").collect();
+    let [prompt] = prompts.as_slice() else { panic!("{prompts:?}") };
+    let text = prompt["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Blue") && text.contains("Which color?") && !text.contains("/compact"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
     let path = SocketPath::new();
     let (antigravity, given) = scripted(vec![[ready(false), turn(2, "Compacted")].concat()]);

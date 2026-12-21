@@ -20,7 +20,6 @@ use crate::child::group::{Groups, OutputLimits};
 use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
 use crate::goal::{self, Plan};
 use crate::guidance::{Guidance, Tools};
-use crate::handoff;
 use crate::skills;
 use crate::tools::{Bridge, Server, ToolToken};
 use crate::usage::Count;
@@ -1043,8 +1042,8 @@ impl Agent for AntigravityAgent {
                 }
                 Some(Plan::Nothing) => return Ok(()),
             };
-            let carried = turn.ahead(self.history.as_deref()).map(|ahead| handoff::with_history(&ahead, text));
-            let (connection, prompt) = self.deliver(carried.as_deref().unwrap_or(text), turn).await?;
+            let text = turn.prompt(text, self.history.as_deref())?;
+            let (connection, prompt) = self.deliver(&text, turn).await?;
             self.history = None;
             if let Some(objective) = pursued {
                 turn.set_goal(Some(Goal { objective, status: GoalStatus::Active }));

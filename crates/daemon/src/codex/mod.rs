@@ -1573,9 +1573,12 @@ impl Agent for CodexAgent {
             if let Some(command) = goal::command(text).filter(|_| bare) {
                 return self.goal(command, turn).await;
             }
-            let carried = turn.ahead(self.history.as_deref()).map(|ahead| handoff::with_history(&ahead, text));
-            let text = carried.as_deref().unwrap_or(text);
-            let begin = if bare && commands::compacts(text) { TurnInput::Compact } else { TurnInput::Message(text) };
+            let text = turn.prompt(text, self.history.as_deref())?;
+            let begin = if lithium_protocol::is_compact_command(&text, turn.attachments()) {
+                TurnInput::Compact
+            } else {
+                TurnInput::Message(&text)
+            };
             self.run(turn, begin, false).await
         })
     }

@@ -558,7 +558,7 @@ fn conversation(thread: &Snapshot) -> String {
         .items
         .iter()
         .filter_map(|item| match item.kind {
-            ItemKind::UserMessage => Some(format!("User:\n{}", item.text.trim())),
+            ItemKind::UserMessage if !item.requests_compaction() => Some(format!("User:\n{}", item.text.trim())),
             ItemKind::AssistantText => Some(format!("Assistant:\n{}", item.text.trim())),
             _ => None,
         })

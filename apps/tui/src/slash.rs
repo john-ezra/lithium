@@ -78,6 +78,8 @@ pub fn unavailable(command: Command, model: &Model) -> Option<&'static str> {
             let thread = model.thread_shown()?;
             if thread.items.is_empty() {
                 "Start a conversation first"
+            } else if command == Command::Compact && model.agent().is_some_and(|agent| agent != thread.agent) {
+                "Send a message to the new agent before compacting"
             } else if thread.running_turn.is_some()
                 || thread.state() == ThreadState::Working
                 || !thread.waiting.is_empty()

@@ -1523,6 +1523,14 @@ impl Daemons {
         self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id)).is_some_and(|sent| !sent.is_empty())
     }
 
+    /// From submitting the command until the thread shows it or the daemon refuses it.
+    pub fn submitting_compaction(&self, id: ThreadAt) -> bool {
+        let sent = self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id));
+        sent.and_then(|sent| sent.first()).is_some_and(|message| {
+            message.command && lithium_protocol::is_compact_command(&message.text, &message.files)
+        })
+    }
+
     /// What the user typed that no daemon has taken.
     pub fn has_input(&self) -> bool {
         self.unsent.has_input()

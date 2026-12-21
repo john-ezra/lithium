@@ -23,7 +23,6 @@ use crate::child::group::Groups;
 use crate::child::{Adapter, LineWait};
 use crate::goal::{self, Plan};
 use crate::guidance::{Guidance, Tools};
-use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{Bridge, Server, ToolToken};
 use lithium_protocol::{
@@ -1020,11 +1019,8 @@ impl ClaudeAgent {
     /// The message is written once, whichever adapter it goes to.
     async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<LiveAdapter, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
-        let mut prompt = attachments::with_paths(prompt, turn.attachments());
-        if let Some(ahead) = turn.ahead(self.history.as_deref()) {
-            prompt = handoff::with_history(&ahead, &prompt);
-        }
-        let prompt = &prompt;
+        let prompt = attachments::with_paths(prompt, turn.attachments());
+        let prompt = &turn.prompt(&prompt, self.history.as_deref())?;
         let on = SessionSettings::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await

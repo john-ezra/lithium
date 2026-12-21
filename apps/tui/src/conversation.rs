@@ -26,7 +26,7 @@ use lithium_client::comments;
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
     Action, Answer, Attachment, BackgroundCommand, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question,
-    Reply, Task, TaskStatus, Thread, ThreadId, ThreadState,
+    Reply, Task, TaskStatus, Thread, ThreadId, ThreadState, WaitingMessage,
 };
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -176,6 +176,7 @@ pub struct Conversation {
     /// it a moment after the interface starts and after each resize.
     cells: f64,
     activity: Activity,
+    submitting_compaction: bool,
     zen_preview: Text,
     waiting: View,
     /// Oldest first.
@@ -249,6 +250,7 @@ impl Conversation {
                 reading: HashMap::new(),
                 cells: app.session().cell_aspect(),
                 activity,
+                submitting_compaction: false,
                 zen_preview,
                 waiting,
                 waiting_messages: Vec::new(),
@@ -535,12 +537,12 @@ impl Conversation {
         self.add_items(app, &thread);
     }
 
-    fn starting(&self, thread: &Thread) -> Option<ItemId> {
+    fn starting<'a>(&self, thread: &'a Thread) -> Option<&'a WaitingMessage> {
         if !self.reachable || thread.running_turn.is_some() {
             return None;
         }
         let message = thread.next_waiting()?;
-        (thread.starting.is_some() || self.open_setup().is_none()).then_some(message.id)
+        (thread.starting.is_some() || self.open_setup().is_none()).then_some(message)
     }
 
     fn draw_waiting(&mut self, app: &App) {
@@ -549,9 +551,21 @@ impl Conversation {
         let theme = self.theme(app);
         let muted = theme.muted;
         let editing = self.editing;
-        let starting = self.starting(&thread);
+        let starting = self.starting(&thread).map(|message| message.id);
+        let mut visible = false;
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let text = wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text));
+            let compact = message.requests_compaction();
+            if compact && starting == Some(message.id) {
+                row.view.visible(false);
+                continue;
+            }
+            row.view.visible(true);
+            visible = true;
+            let text = if compact {
+                "Context compaction".to_owned()
+            } else {
+                wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text))
+            };
             let edited = editing == Some(row.id);
             let label = match (edited, message.held) {
                 (true, ..) => "editing",
@@ -569,7 +583,7 @@ impl Conversation {
                 row.shown = Some(shown);
             }
         }
-        self.waiting.visible(!self.waiting_messages.is_empty());
+        self.waiting.visible(visible);
     }
 
     /// Milliseconds since the Unix epoch.
@@ -597,20 +611,37 @@ impl Conversation {
 
     fn draw_activity(&mut self, app: &App) {
         let thread = self.thread.read();
-        let turn = thread.running_turn.filter(|_| self.reachable);
-        let starting = self.starting(&thread).is_some();
-        let state = (starting || turn.is_some()).then(|| thread.state());
-        let started = turn.and_then(|id| self.items.item(&thread, id)?.started);
-        let thinking = starting || state == Some(ThreadState::Working) && self.folding.thinking(&thread);
+        let turn = thread.running_turn.filter(|_| self.reachable).and_then(|id| self.items.item(&thread, id));
         let beside_mark = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
-        let (stands, said) = match self.between_turns(&thread) {
-            Some((stands, said)) => (Some(stands), Some(cut_end(app, &one_line(app, &said), beside_mark))),
-            None => (state.map(ThreadStanding::In), thinking.then(|| "Thinking".to_owned())),
+        let mut preview = None;
+        let working = Some(ThreadStanding::In(ThreadState::Working));
+        let (stands, said) = if let Some(opener) = turn {
+            let state = thread.state();
+            let label = if opener.requests_compaction() {
+                let mut items = thread.items.iter().rev().take_while(|item| item.id != opener.id);
+                let reported = items
+                    .any(|item| matches!(item.kind, ItemKind::Compaction | ItemKind::Failure | ItemKind::Interruption));
+                (!reported).then_some("Compacting context")
+            } else if state == ThreadState::Working && self.folding.thinking(&thread) {
+                preview = self.folding.live_answer(&thread);
+                Some("Thinking")
+            } else {
+                None
+            };
+            (Some(ThreadStanding::In(state)), label.map(str::to_owned))
+        } else if let Some(starting) = self.starting(&thread) {
+            let label = if starting.requests_compaction() { "Compacting context" } else { "Thinking" };
+            (working, Some(label.to_owned()))
+        } else if self.reachable && self.submitting_compaction {
+            (working, Some("Requesting compaction".to_owned()))
+        } else if let Some((stands, said)) = self.between_turns(&thread) {
+            (Some(stands), Some(cut_end(app, &one_line(app, &said), beside_mark)))
+        } else {
+            (None, None)
         };
         let muted = self.theme(app).muted;
-        self.activity.show(stands, started, said.as_deref(), muted, self.now_ms());
+        self.activity.show(stands, turn.and_then(|item| item.started), said.as_deref(), muted, self.now_ms());
 
-        let preview = thinking.then(|| self.folding.live_answer(&thread)).flatten();
         self.zen_preview.visible(preview.is_some());
         if let Some(preview) = preview {
             let rows = wrapped_within(app, &one_line(app, &preview), beside_mark, THOUGHT_ROWS);
@@ -1184,16 +1215,22 @@ impl Feature for Conversation {
     }
 
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        let id = ThreadAt::new(cx.model().on(), self.thread.read().id);
+        let submitting = cx.daemons().submitting_compaction(id);
+        let changed = self.submitting_compaction != submitting;
+        self.submitting_compaction = submitting;
         let moved = self.thread.revision() != self.drawn_at;
         if moved {
             self.draw_since(app);
+        } else if changed {
+            self.draw_activity(app);
         }
         let named = self.refresh_children(app);
         if app.session().cell_aspect() != self.cells {
             self.fit_pictures(app);
         }
         self.ask_for_pictures(app, cx);
-        moved || named
+        moved || changed || named
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {

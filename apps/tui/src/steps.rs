@@ -16,9 +16,10 @@ pub struct Layout {
 
 pub fn layout(thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility) -> Layout {
     let delegations = delegations(thread);
-    let left_out = left_out(thread, visibility);
+    let opens = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+    let left_out = left_out(thread, visibility, &opens);
     // Zen leaves nothing to fold.
-    let folds = if visibility == Visibility::Zen { Vec::new() } else { folds(thread, &delegations, &left_out) };
+    let folds = if visibility == Visibility::Zen { Vec::new() } else { folds(thread, &delegations, &left_out, &opens) };
     let closed = folds.iter().filter(|fold| !opened.contains(&fold.under));
     let hidden: HashSet<ItemId> = closed.flat_map(|fold| fold.hides.iter().copied()).collect();
     Layout { runs: runs(thread, &hidden, &left_out, &delegations), folds, delegations, left_out }
@@ -31,10 +32,16 @@ fn asked_about(thread: &Thread) -> HashSet<ItemId> {
 }
 
 /// T3 Code's `timelineRowEntries`. Its kinds of tool call that a mode can hide are all [`ItemKind::ToolCall`] here.
-fn left_out(thread: &Thread, visibility: Visibility) -> HashSet<ItemId> {
+fn left_out(thread: &Thread, visibility: Visibility, opens: &HashSet<ItemId>) -> HashSet<ItemId> {
     let asked_about = asked_about(thread);
-    let answers = if visibility == Visibility::Zen { answers(thread) } else { HashSet::new() };
-    let shows = |item: &Item| match (visibility, item.kind) {
+    let answers = if visibility == Visibility::Zen { answers(thread, opens) } else { HashSet::new() };
+    let shows = |at: usize, item: &Item| match (visibility, item.kind) {
+        // The activity line covers a manual compaction until its outcome arrives. Only a turn that ended
+        // without one needs a neutral entry in history.
+        (_, ItemKind::UserMessage) if item.requests_compaction() => {
+            let mut turn = thread.items[at + 1..].iter().take_while(|next| !opens.contains(&next.id));
+            thread.running_turn != Some(item.id) && !turn.any(|next| next.kind == ItemKind::Compaction)
+        }
         (Visibility::ShowAll, _) => true,
         (_, ItemKind::ToolCall) if asked_about.contains(&item.id) => true,
         (Visibility::HideSuccessful, ItemKind::ToolCall) => item.state != ItemState::Complete,
@@ -49,13 +56,12 @@ fn left_out(thread: &Thread, visibility: Visibility) -> HashSet<ItemId> {
         (Visibility::Zen, ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos) => false,
         (Visibility::Zen, _) => true,
     };
-    thread.items.iter().filter(|item| !shows(item)).map(|item| item.id).collect()
+    thread.items.iter().enumerate().filter_map(|(at, item)| (!shows(at, item)).then_some(item.id)).collect()
 }
 
 /// The replies Zen shows: the last of each turn that has ended, and the first reply to a message sent into a turn
 /// where the next thing the agent said was another reply, as T3 Code's `deriveInFlightSteerAnswerIds` keeps it.
-fn answers(thread: &Thread) -> HashSet<ItemId> {
-    let opens: HashSet<ItemId> = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+fn answers(thread: &Thread, opens: &HashSet<ItemId>) -> HashSet<ItemId> {
     let mut answers = HashSet::new();
     let (mut last, mut running) = (None, false);
     let (mut awaited, mut candidate) = (false, None);
@@ -193,8 +199,7 @@ fn duration(millis: u64) -> String {
 }
 
 /// A failed turn never folds, so the failure reads in place.
-fn folds(thread: &Thread, delegations: &Delegations, left_out: &HashSet<ItemId>) -> Vec<Fold> {
-    let opens: HashSet<ItemId> = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+fn folds(thread: &Thread, delegations: &Delegations, left_out: &HashSet<ItemId>, opens: &HashSet<ItemId>) -> Vec<Fold> {
     let latest = thread.turns.last().or(thread.inherited_turns.last()).copied();
     let mut cards: HashMap<ItemId, Vec<&Task>> = HashMap::new();
     for task in &thread.tasks {

@@ -502,7 +502,7 @@ While an agent works, Enter sends your message into its turn and Alt+Enter queue
 | --- | --- |
 | `/model`, `/effort`, `/permissions` | Opens a picker. These choices also appear in Alt+K. |
 | `/goal Fix the failing test` | Sets the agent’s goal. Open **Manage agent goal** in search to edit, pause, resume or clear it. The editor warns when an action will stop the current turn. |
-| `/compact` | Asks the agent to summarize an idle conversation when the provider offers it. |
+| `/compact` | Asks the provider to summarize an idle conversation when it supports compaction. The activity line shows **Compacting context** and the conversation keeps the result. If a new agent needs a copy of the conversation, send a message first. |
 | `/handoff` | Asks the agent for an editable briefing for a fresh thread. Open Agents to move between the two threads. |
 | `/side Which file is this?` | Opens a side chat and sends the question with the attached files. `/btw` also works. |
 
@@ -566,7 +566,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show usage and limits | `usage.show` | Alt+U | The page, the list and panes except terminals |
 | Rename this thread | `thread.renameCurrent` | None | A thread's page |
 | Manage agent goal | `thread.goal` | None | The page |
-| Ask agent to compact context | `thread.compact` | None | An idle conversation |
+| Ask agent to compact context | `thread.compact` | None | An idle conversation the agent already has |
 | Ask agent for a handoff | `thread.handoff` | None | An idle conversation |
 | Start a side chat | `thread.sideChat` | Ctrl+Alt+A | A thread's page |
 | Add side chat to the thread's message | `sideChat.addToChat` | Ctrl+Alt+A | A side chat's pane |
