@@ -90,9 +90,6 @@ impl Update {
             println!("Keeping Lithium {after}.");
             return Ok(());
         }
-        if before.contains('-') || after.contains('-') || before.split('.').nth(1) != after.split('.').nth(1) {
-            println!("Update linked machines together. Different protocol versions cannot work together.");
-        }
         if self.restart(socket, &after).await {
             self.installer.remove_older();
         }
