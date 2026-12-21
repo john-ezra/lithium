@@ -9,7 +9,7 @@
 mod hunks;
 mod layout;
 
-pub use hunks::{HunkLine, Kind, Number, NumberedLine, digits, hunked, numbered, side};
+pub use hunks::{HunkLine, Kind, Number, NumberedLine, digits, hunked, lines, numbered, selected, side};
 pub use layout::{Half, Layout, Row, comment_said, lay_out, said};
 
 use crate::comments::{Comment, Rows};

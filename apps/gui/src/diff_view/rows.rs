@@ -5,23 +5,25 @@
 //! inside a comment or a string that began lines before is colored as one.
 
 use crate::look::{LINE, Look, UNIT, hsla};
+use crate::selecting::Selecting;
 use gpui::{
-    AnyElement, App, Div, HighlightStyle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, ClickEvent, Context, Div, HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_component::{ActiveTheme, Rope};
-use lithium_client::comments::Comment;
+use lithium_client::comments::{Comment, Side};
 use lithium_client::data::{Contents, FileDiff};
 use lithium_client::diff::{self, Half, Kind, Number, Row};
+use lithium_client::viewer::shown;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 /// How much of the success and error colors a line added or removed is filled with, as the terminal fills it.
 const CHANGED: f32 = 0.2;
 
-/// What a press on a line does.
-pub type OnPress = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+/// What a click on a line does.
+pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// The chosen file's change as laid out, kept until the file, the way it shows, its comments or the code colors
 /// change.
@@ -35,6 +37,18 @@ pub struct Laid {
     pub rows: Vec<Row>,
     /// Each of the hunk's lines' colors, by its place among them.
     colors: Vec<LineColors>,
+    /// The bytes of the hunks each of their lines' text is at, by its place among them.
+    bytes: Vec<Range<usize>>,
+    pub selecting: Selecting,
+}
+
+/// The selection of the text of a file's change, which copies its lines' own.
+pub fn selecting<V: 'static>(file: &FileDiff, cx: &mut Context<V>) -> Selecting {
+    let hunks = match &file.contents {
+        Contents::Hunks(hunks) => hunks.as_str(),
+        _ => "",
+    };
+    Selecting::new(hunks.into(), |hunks, chosen| diff::selected(hunks, chosen.side, &chosen.bytes), cx)
 }
 
 #[derive(Default)]
@@ -44,12 +58,22 @@ struct LineColors {
 }
 
 impl Laid {
-    pub fn of(file: &FileDiff, number: usize, side_by_side: bool, comments: Vec<Comment>, cx: &App) -> Self {
+    pub fn of(
+        file: &FileDiff,
+        number: usize,
+        side_by_side: bool,
+        comments: Vec<Comment>,
+        selecting: Selecting,
+        cx: &App,
+    ) -> Self {
         let code = cx.theme().highlight_theme.clone();
         let laid_out = diff::lay_out(file, side_by_side, &comments);
-        let colors = match &file.contents {
-            Contents::Hunks(hunks) if diff::said(file).is_none() => color(&diff::hunked(hunks), &file.path, &code),
-            _ => Vec::new(),
+        let (bytes, colors) = match &file.contents {
+            Contents::Hunks(hunks) if diff::said(file).is_none() => {
+                let (bytes, hunked): (Vec<_>, Vec<_>) = diff::lines(hunks).unzip();
+                (bytes, color(&hunked, &file.path, &code))
+            }
+            _ => (Vec::new(), Vec::new()),
         };
         Self {
             file: number,
@@ -60,6 +84,8 @@ impl Laid {
             digits: laid_out.digits,
             rows: laid_out.rows,
             colors,
+            bytes,
+            selecting,
         }
     }
 
@@ -80,13 +106,13 @@ impl Laid {
         self.rows.iter().position(|row| row.lines().any(|at| at == line))
     }
 
-    /// The row at `at`, its lines in `marked` showing their numbers the other way round. `click` makes what a press on
+    /// The row at `at`, its lines in `marked` showing their numbers the other way round. `click` makes what a click on
     /// a line does.
     pub fn draw(
         &self,
         at: usize,
         marked: Option<&RangeInclusive<usize>>,
-        click: &dyn Fn(usize) -> OnPress,
+        click: &dyn Fn(usize) -> OnClick,
         cx: &App,
     ) -> AnyElement {
         let Some(row) = self.rows.get(at) else { return div().into_any_element() };
@@ -117,13 +143,10 @@ impl Laid {
                 };
                 let gutter = format!("{} {} ", number(old), number(new));
                 let first = old.is_some() || new.is_some();
-                let spans = self.spans(*line_at, *kind == Kind::Removed);
-                let drawn = self.line(gutter, *kind, first, text, spans, is_marked(*line, marked), cx);
+                let drawn = self.line(gutter, *kind, first, text, (*line_at, None), is_marked(*line, marked), cx);
                 let drawn = div().px(UNIT * 2.).bg(background(*kind, cx)).child(drawn);
                 match line {
-                    Some(line) => {
-                        drawn.id(("line", at)).on_mouse_down(MouseButton::Left, click(*line)).into_any_element()
-                    }
+                    Some(line) => drawn.id(("line", at)).on_click(click(*line)).into_any_element(),
                     None => drawn.into_any_element(),
                 }
             }
@@ -131,9 +154,9 @@ impl Laid {
                 .w_full()
                 .px(UNIT * 2.)
                 .flex()
-                .child(self.half(left.as_ref(), true, marked, click, cx))
+                .child(self.half(left.as_ref(), Side::Old, marked, click, cx))
                 .child(div().flex_none().text_color(colors.border).whitespace_nowrap().child(" │ "))
-                .child(self.half(right.as_ref(), false, marked, click, cx))
+                .child(self.half(right.as_ref(), Side::New, marked, click, cx))
                 .into_any_element(),
         }
     }
@@ -141,23 +164,25 @@ impl Laid {
     fn half(
         &self,
         half: Option<&Half>,
-        old: bool,
+        of: Side,
         marked: Option<&RangeInclusive<usize>>,
-        click: &dyn Fn(usize) -> OnPress,
+        click: &dyn Fn(usize) -> OnClick,
         cx: &App,
-    ) -> Div {
+    ) -> AnyElement {
         let side = div().flex_1().flex_basis(px(0.)).min_w_0();
-        let Some(Half { number, kind, text, at, line }) = half else { return side };
+        let Some(Half { number, kind, text, at, line }) = half else { return side.into_any_element() };
         let gutter = match number {
             Some(number) => format!("{number:>digits$} ", digits = self.digits),
             None => " ".repeat(self.digits + 1),
         };
-        let drawn =
-            self.line(gutter, *kind, number.is_some(), text, self.spans(*at, old), is_marked(*line, marked), cx);
+        let drawn = self.line(gutter, *kind, number.is_some(), text, (*at, Some(of)), is_marked(*line, marked), cx);
         let side = side.bg(background(*kind, cx)).child(drawn);
         match line {
-            Some(line) => side.on_mouse_down(MouseButton::Left, click(*line)),
-            None => side,
+            Some(line) => {
+                let named = if of == Side::Old { "old line" } else { "new line" };
+                side.id((named, *at)).on_click(click(*line)).into_any_element()
+            }
+            None => side.into_any_element(),
         }
     }
 
@@ -169,7 +194,8 @@ impl Laid {
         }
     }
 
-    /// A line's numbers, its sign on its first row, and its text, which wraps under itself.
+    /// A line's numbers, its sign on its first row, and its text, which wraps under itself. `at` is its place among
+    /// the hunk's lines, and the side it is drawn on where two show.
     #[expect(clippy::too_many_arguments, reason = "the parts of one line, each drawn as the terminal draws it")]
     fn line(
         &self,
@@ -177,7 +203,7 @@ impl Laid {
         kind: Kind,
         first: bool,
         text: &str,
-        spans: &[(Range<usize>, HighlightStyle)],
+        (at, side): (usize, Option<Side>),
         marked: bool,
         cx: &App,
     ) -> Div {
@@ -193,12 +219,13 @@ impl Laid {
             (Kind::Removed, true) => div().text_color(colors.error).child("- "),
             _ => div().child("  "),
         };
-        let shown = clean(text);
         let text = match kind {
-            Kind::Note => div().text_color(colors.muted).child(SharedString::from(shown)),
+            Kind::Note => div().text_color(colors.muted).child(SharedString::from(clean(text))),
             _ => {
-                let spans = spans.iter().filter(|(range, _)| range.end <= shown.len()).cloned();
-                div().child(StyledText::new(shown.clone()).with_highlights(spans.collect::<Vec<_>>()))
+                let old = side.map_or(kind == Kind::Removed, |side| side == Side::Old);
+                let styled = StyledText::new(shown(text)).with_highlights(self.spans(at, old).to_vec());
+                let chosen = self.selecting.chosen(cx);
+                div().child(self.selecting.line(self.bytes[at].clone(), side, styled, chosen.as_ref()))
             }
         };
         div().flex().child(gutter).child(sign.flex_none().whitespace_nowrap()).child(text.flex_1().min_w_0())
@@ -245,9 +272,9 @@ fn background(kind: Kind, cx: &App) -> Hsla {
     }
 }
 
-/// A line of a change as it shows: a tab as four spaces, and no other control character, which would show as nothing
-/// or as a box.
-pub fn clean(text: &str) -> String {
+/// What is said beside a change's lines as it shows: a tab as four spaces, and no other control character, which would
+/// show as nothing or as a box.
+fn clean(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -264,14 +291,14 @@ pub fn one_line(text: &str) -> String {
     clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Each side's lines, cleaned as they show, read as one text in the language the path names, and its colors given back
+/// Each side's lines, as they show, read as one text in the language the path names, and its colors given back
 /// to each line.
 fn color(hunked: &[diff::HunkLine], path: &str, code: &HighlightTheme) -> Vec<LineColors> {
     let mut colored: Vec<LineColors> = hunked.iter().map(|_| LineColors::default()).collect();
     let language = language(path);
     for old in [true, false] {
         let (at, lines): (Vec<usize>, Vec<String>) =
-            diff::side(hunked, old).map(|(at, text)| (at, clean(text))).unzip();
+            diff::side(hunked, old).map(|(at, text)| (at, shown(text))).unzip();
         let text = lines.join("\n");
         let mut highlighter = SyntaxHighlighter::new(&language);
         highlighter.update(None, &Rope::from(text.as_str()), None);

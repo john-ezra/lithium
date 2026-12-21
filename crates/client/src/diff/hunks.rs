@@ -1,6 +1,7 @@
 //! A file's change as Git writes it: its hunks read into lines, each numbered as its sides number it.
 
 use crate::comments::{Point, QuotedLine, Side, Sign};
+use std::ops::Range;
 
 /// A header's number is read as no more than `u32::MAX`, and a hunk holds fewer lines than a `usize` counts, so no
 /// count overflows.
@@ -31,10 +32,17 @@ pub struct NumberedLine<'a> {
 }
 
 pub fn hunked(hunks: &str) -> Vec<HunkLine<'_>> {
-    hunks
-        .split_inclusive('\n')
-        .map(|line| line.strip_suffix('\n').unwrap_or(line))
-        .map(|line| match line.as_bytes().first() {
+    lines(hunks).map(|(_, line)| line).collect()
+}
+
+/// Each line, with the bytes of `hunks` its text is at: without the mark Git starts it with, or its line break.
+pub fn lines(hunks: &str) -> impl Iterator<Item = (Range<usize>, HunkLine<'_>)> {
+    let mut next = 0;
+    hunks.split_inclusive('\n').map(move |whole| {
+        let start = next;
+        next += whole.len();
+        let line = whole.strip_suffix('\n').unwrap_or(whole);
+        let read = match line.as_bytes().first() {
             Some(b'@') => {
                 let number = |mark: char| {
                     let from = line.find(mark)? + 1;
@@ -50,8 +58,34 @@ pub fn hunked(hunks: &str) -> Vec<HunkLine<'_>> {
             Some(b'\\') => HunkLine::Line(Kind::Note, line),
             // A line Git would not write, shown whole.
             _ => HunkLine::Line(Kind::Context, line),
-        })
-        .collect()
+        };
+        let (HunkLine::Header { text, .. } | HunkLine::Line(_, text)) = read;
+        let end = start + line.len();
+        (end - text.len()..end, read)
+    })
+}
+
+/// What a selection of the bytes `chosen` of `hunks` copies: the lines' own text, with the line break between two lines
+/// and no mark, header or note of Git's. In one column `side` is none, and the lines removed and added both count, in
+/// the order shown; side by side it is the side the selection is in, whose lines alone do.
+pub fn selected(hunks: &str, side: Option<Side>, chosen: &Range<usize>) -> String {
+    let mut copied = String::new();
+    for (bytes, line) in lines(hunks) {
+        let shows = match line {
+            HunkLine::Header { .. } | HunkLine::Line(Kind::Note, _) => false,
+            HunkLine::Line(Kind::Context, _) => true,
+            HunkLine::Line(Kind::Removed, _) => side != Some(Side::New),
+            HunkLine::Line(Kind::Added, _) => side != Some(Side::Old),
+        };
+        if !shows || bytes.end < chosen.start || chosen.end < bytes.start {
+            continue;
+        }
+        copied.push_str(&hunks[bytes.start.max(chosen.start)..bytes.end.min(chosen.end)]);
+        if chosen.end > bytes.end {
+            copied.push('\n');
+        }
+    }
+    copied
 }
 
 pub fn numbered<'a>(hunked: &[HunkLine<'a>]) -> Vec<NumberedLine<'a>> {
@@ -126,4 +160,23 @@ pub fn quoted(line: &NumberedLine) -> QuotedLine {
         Kind::Context | Kind::Note => Sign::Unchanged,
     };
     QuotedLine { sign, old: line.old, new: line.new, text: line.text.to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy that took a number, a mark or the other side's text would look right until it was used.
+    #[test]
+    fn a_selection_copies_the_lines_own_text_of_the_side_it_is_in() {
+        let hunks = "@@ -1,3 +1,4 @@ fn main\n one\n-\ttwo\n-three\n+\t2\n+\n+3\n@@ -9 +10,2 @@\n nine\n+ten\n\\ No newline at end of file\n";
+        let at = |text: &str| hunks.find(text).unwrap();
+        let whole = at("one")..at("ten") + 3;
+
+        assert_eq!(selected(hunks, None, &whole), "one\n\ttwo\nthree\n\t2\n\n3\nnine\nten");
+        assert_eq!(selected(hunks, Some(Side::Old), &(whole.start..at("nine") + 4)), "one\n\ttwo\nthree\nnine");
+        assert_eq!(selected(hunks, Some(Side::New), &whole), "one\n\t2\n\n3\nnine\nten");
+        assert_eq!(selected(hunks, None, &(at("ne\n")..at("wo\n"))), "ne\n\tt");
+        assert_eq!(selected(hunks, None, &(at("\ttwo")..at("three"))), "\ttwo\n");
+    }
 }
