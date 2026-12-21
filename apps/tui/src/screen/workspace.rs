@@ -4,12 +4,13 @@
 use super::*;
 use crate::companions::{self, PaneDrawFacts};
 use crate::launcher::{Aside, Offer};
+use lithium_client::beside;
 use lithium_client::data::TerminalNumber;
 use lithium_client::keys::Hint;
 use lithium_client::panes::{Adjustment, Arrangement, Axis, NoRoom, Panes, kept, menu, offers};
 
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
-pub(super) const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
+pub(super) const SIDE_CHAT_PLACEHOLDER: &str = beside::PLACEHOLDER;
 
 pub(super) struct Layout {
     pub(super) current: Arrangement,
@@ -589,7 +590,7 @@ impl Screen {
         if self.daemons.thread(id).is_some() {
             self.show_child(app, id);
         } else if !self.open_thread(id) {
-            self.unopened(app, id, "the daemon cannot be reached");
+            self.unopened(app, id, beside::UNREACHED);
         }
     }
 
@@ -664,7 +665,7 @@ impl Screen {
 
     pub(super) fn unopened(&mut self, app: &App, id: ThreadAt, reason: &str) {
         if let Some(pane) = self.companions.child_mut(id) {
-            pane.unopened(format!("Cannot open it: {}", shown_reason(app, reason)));
+            pane.unopened(beside::not_opened(&shown_reason(app, reason)));
             self.marks.pane(app, Companion::Child(id));
         }
     }

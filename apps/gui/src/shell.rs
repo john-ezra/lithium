@@ -391,6 +391,11 @@ impl Shell {
                 self.dialog_view(kind).map(|_| self.dialog != Some(kind))
             }
             Command::Focus(toward) => Some(self.focus_to(toward, window, cx).is_some()),
+            // The details column shows them, and says whether the page's thread has any.
+            Command::PreviousAgents => self
+                .features
+                .at(Place::Details)
+                .map(|details| self.frame.shows(Column::Details) && details.available(command, cx)),
             command if Self::runs_pane(command) => Some(self.pane_works(command, window, cx)),
             _ => None,
         }
@@ -451,6 +456,11 @@ impl Shell {
                 self.list_runs(command, window, cx);
             }
             Command::DetailsColumn => self.toggle(Column::Details, window, cx),
+            Command::PreviousAgents => {
+                if let Some(details) = self.features.at(Place::Details) {
+                    details.run(command, window, cx);
+                }
+            }
             Command::Palette | Command::Keys => {
                 if let Some(kind) = Self::shows(command) {
                     self.put_up(Opening::Plain(kind), window, cx);
@@ -532,9 +542,13 @@ impl Shell {
                 let unavailable = search::unavailable(command, &standing(command));
                 Offered {
                     command,
-                    title: match self.answering(command, cx) {
-                        Some(owner) => owner.title(command, cx),
-                        None => entry.title,
+                    title: match (self.answering(command, cx), command) {
+                        (Some(owner), _) => owner.title(command, cx),
+                        // The details column says whether the previous agents show.
+                        (None, Command::PreviousAgents) => {
+                            self.features.at(Place::Details).map_or(entry.title, |details| details.title(command, cx))
+                        }
+                        (None, _) => entry.title,
                     },
                     key: unavailable.is_none().then(|| keys::key_shown(&bindings, command, &under)).flatten(),
                     slash: lithium_client::slash::name(command),

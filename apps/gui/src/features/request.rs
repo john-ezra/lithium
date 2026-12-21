@@ -1,4 +1,4 @@
-//! The request that asks of the page's thread, between the activity line and the message box, as the terminal interface
+//! The request that asks of the page's thread, or of a side chat's in its pane, between the activity line and the message box, as the terminal interface
 //! shows it: while it waits, a line that says what asks and how to review it, which leaves the message box and its
 //! draft as they are; once the user reviews it, the request itself in the message box's place, the box's draft kept. An
 //! approval shows a button for each response its provider accepts, with feedback written in a line of its own; a
@@ -27,9 +27,12 @@ use std::sync::Arc;
 
 pub struct Request {
     focus: FocusHandle,
-    /// Of the page's thread, made as the page turns to it.
+    /// The thread it reviews for, a side chat's in its pane, or else the page's.
+    of: Option<ThreadAt>,
+    /// Of its thread, made as it turns to it.
     review: Option<(ThreadAt, Review)>,
-    /// What the user began of each answer, kept while they look elsewhere.
+    /// What the user began of each answer, kept while they look elsewhere: the app's one store of them, so that an
+    /// answer begun in a side chat's pane is there again on the page, and the other way round.
     answers: Answers,
     /// Where the user writes why an approval is denied.
     feedback: Entity<InputState>,
@@ -42,7 +45,31 @@ pub struct Request {
 
 impl EventEmitter<Ask> for Request {}
 
+/// The answers begun, by thread, which every request view shares.
+#[derive(Default)]
+struct Begun(Answers);
+
+impl gpui::Global for Begun {}
+
 impl Request {
+    /// Reviews what asks in the thread, as a side chat's pane does.
+    pub fn of(at: ThreadAt, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::reviewing(Some(at), window, cx)
+    }
+
+    fn reviewing(of: Option<ThreadAt>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        let feedback = cx.new(|cx| InputState::new(window, cx).placeholder(WHY_DENY));
+        let own = cx.new(|cx| InputState::new(window, cx).placeholder(OWN_ANSWER));
+        // Whatever takes the keys from the review, a click elsewhere or a dialog put up, leaves it.
+        let left = cx.on_focus_out(&focus, window, |request: &mut Self, _, _, cx| request.left(cx));
+        let answers = cx.default_global::<Begun>().0.clone();
+        let details = details::Details::default();
+        let mut request = Self { focus, of, review: None, answers, feedback, own, details, _subscriptions: vec![left] };
+        request.follow(window, cx);
+        request
+    }
+
     /// The page's thread as the library holds it.
     fn thread(&self, cx: &App) -> Option<Arc<OfThread>> {
         let (at, _) = self.review.as_ref()?;
@@ -80,7 +107,7 @@ impl Request {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let written = self.written(cx);
         let reviewing = self.review.as_ref().is_some_and(|(_, review)| review.reviewing());
-        let at = Showing::global(cx).page().thread();
+        let at = self.of.or(Showing::global(cx).page().thread());
         if self.review.as_ref().map(|(shown, _)| *shown) != at {
             if let Some((_, review)) = &mut self.review {
                 review.leave(&written);
@@ -283,16 +310,7 @@ impl Feature for Request {
     const PLACE: Place = Place::Request;
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        let feedback = cx.new(|cx| InputState::new(window, cx).placeholder(WHY_DENY));
-        let own = cx.new(|cx| InputState::new(window, cx).placeholder(OWN_ANSWER));
-        // Whatever takes the keys from the review, a click elsewhere or a dialog put up, leaves it.
-        let left = cx.on_focus_out(&focus, window, |request: &mut Self, _, _, cx| request.left(cx));
-        let answers = Answers::default();
-        let details = details::Details::default();
-        let mut request = Self { focus, review: None, answers, feedback, own, details, _subscriptions: vec![left] };
-        request.follow(window, cx);
-        request
+        Self::reviewing(None, window, cx)
     }
 }
 

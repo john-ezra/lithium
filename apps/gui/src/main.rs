@@ -3,6 +3,7 @@
 //! everything the app knows of the daemons apart from drawing.
 
 mod changes;
+mod child;
 mod choices;
 mod conversation;
 mod daemons;
@@ -16,6 +17,7 @@ mod home;
 mod keys;
 mod listing;
 mod look;
+mod opener;
 mod panes;
 mod pictures;
 mod preferences;
@@ -24,6 +26,7 @@ mod shell;
 mod shown;
 mod tabs;
 mod terminal;
+mod viewer;
 
 use gpui::App;
 use lithium_client::launch::Request;

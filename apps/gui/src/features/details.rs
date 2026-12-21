@@ -1,16 +1,16 @@
 //! The details column on the right, as the terminal interface's: what the thread on the page is, what opens beside it,
 //! its terminals, what its next message runs on, how full its context is, its provider's limits, what it has cost, the
-//! issues and pull requests linked to it, the skills its agent loaded, and the agent's tasks. What it says, and in what
-//! order, is the client library's, in [`lithium_client::details`]; this draws it, and scrolls where it is taller than
-//! the window.
+//! issues and pull requests linked to it, the skills its agent loaded, the agents it came from and delegated to, and the
+//! agent's tasks. What it says, and in what order, is the client library's, in [`lithium_client::details`]; this draws
+//! it, and scrolls where it is taller than the window.
 //!
 //! A click on a row that does something does it, wherever the keys are. While the column has the keys a mark is on one
 //! such row: the arrows move it, Enter does what a click would and gives the keys back to the page, and Escape gives
 //! them back.
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
-use crate::keys::{self, Hint};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
+use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
 use crate::preferences;
 use crate::shown::{PaneOf, Showing};
@@ -19,6 +19,7 @@ use gpui::{
     AnyElement, App, Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, Keystroke, ParentElement,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
 };
+use lithium_client::agents::{self, Agent, AgentGroup, Lineage};
 use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::conversation::skills::Loaded;
 use lithium_client::conversation::todos;
@@ -32,7 +33,7 @@ use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
-use lithium_client::standing;
+use lithium_client::standing::{self, SPIN_EVERY};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +50,11 @@ pub struct Details {
     choices: Vec<(usize, Choice)>,
     /// What the page's thread showed its agent loaded, as it stood at that revision.
     skills: Option<(ThreadAt, Revision, Loaded)>,
+    /// The thread whose previous agents show, while it is the page's.
+    previous: Option<ThreadAt>,
+    /// Of the agents' marks, which turn in step while one that turns shows.
+    turn: usize,
+    spinner: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
 }
@@ -92,7 +98,42 @@ impl Details {
             Choice::Issue(address) => cx.open_url(&address),
             Choice::PullRequest(id) => cx.emit(Ask::OpenPane(PaneOf::PullRequest(id))),
             Choice::Skill(id) => cx.emit(Ask::OpenPane(PaneOf::File(id))),
+            Choice::Parent(at) => cx.emit(Ask::Open(at)),
+            Choice::Child(at) => cx.emit(Ask::OpenPane(PaneOf::Child(at))),
+            Choice::MoreAgents(group) => cx.emit(Ask::PutUp(Opening::Agents(group))),
         }
+    }
+
+    /// Whether the page's thread's previous agents show.
+    fn previous_open(&self, cx: &App) -> bool {
+        self.previous.is_some_and(|at| Some(at) == Showing::global(cx).page().thread())
+    }
+
+    /// The page's thread's agents, as the agents' view lists them.
+    fn lineage(cx: &App) -> Option<Lineage> {
+        let at = Showing::global(cx).page().thread()?;
+        Daemons::global(cx).snapshot().lineage(at, now())
+    }
+
+    /// Turns the marks that turn, in step, for as long as one shows.
+    fn spin(&mut self, turning: bool, cx: &mut Context<Self>) {
+        if turning == self.spinner.is_some() {
+            return;
+        }
+        self.spinner = turning.then(|| {
+            cx.spawn(async move |details, cx| {
+                loop {
+                    cx.background_executor().timer(SPIN_EVERY).await;
+                    let turned = details.update(cx, |details, cx| {
+                        details.turn = details.turn.wrapping_add(1);
+                        cx.notify();
+                    });
+                    if turned.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
     }
 
     /// What the library is told of the page.
@@ -137,6 +178,25 @@ fn now() -> u64 {
 impl gpui::EventEmitter<Ask> for Details {}
 
 impl View for Details {
+    /// Of the shell's, which asks the column: whether the page's thread has previous agents to show or hide.
+    fn available(&self, command: Command, cx: &App) -> bool {
+        command == Command::PreviousAgents && Self::lineage(cx).is_some_and(|lineage| !lineage.previous.is_empty())
+    }
+
+    fn title(&self, command: Command, cx: &App) -> &'static str {
+        match command {
+            Command::PreviousAgents if self.previous_open(cx) => agents::HIDE_PREVIOUS,
+            command => entry_of(command).title,
+        }
+    }
+
+    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+        if command == Command::PreviousAgents {
+            self.previous = if self.previous_open(cx) { None } else { Showing::global(cx).page().thread() };
+            cx.notify();
+        }
+    }
+
     fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         if keystroke.modifiers.modified() {
             return false;
@@ -172,11 +232,18 @@ impl View for Details {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         let page = Showing::global(cx).page();
         let moved = match heard {
-            Heard::Notice(Notice::Thread(at)) => page.thread() == Some(*at),
+            // Its agents are threads of their own.
+            Heard::Notice(Notice::Thread(_)) => page.thread().is_some(),
             Heard::Notice(Notice::Changed(part)) => {
                 matches!(
                     part,
-                    Part::Offers | Part::Models | Part::NewThread | Part::Drafts | Part::Machines | Part::Group
+                    Part::Offers
+                        | Part::Models
+                        | Part::NewThread
+                        | Part::Drafts
+                        | Part::Machines
+                        | Part::Group
+                        | Part::List
                 )
             }
             Heard::Word(Word::Preferences) => true,
@@ -219,6 +286,9 @@ impl Feature for Details {
             marked: None,
             choices: Vec::new(),
             skills: None,
+            previous: None,
+            turn: 0,
+            spinner: None,
             _subscriptions: subscriptions,
             _again: again,
         }
@@ -233,11 +303,19 @@ impl Render for Details {
         self.read_skills(at.zip(of.as_deref()));
         let skills = self.skills.as_ref().map(|(_, _, loaded)| loaded);
         let said = Self::said(of.as_deref(), thread.as_deref(), skills, cx);
-        let mut pen = Pen { rows: Vec::new(), choices: Vec::new(), marked: self.marked.as_ref(), cx };
+        let lineage = Self::lineage(cx);
+        let agents = lineage.as_ref().map(|lineage| (lineage, self.previous_open(cx), self.turn));
+        let mut pen = Pen { rows: Vec::new(), choices: Vec::new(), marked: self.marked.as_ref(), agents, cx };
         for section in details::sections(&said) {
             pen.section(section);
         }
         let Pen { rows, choices, .. } = pen;
+        let turning = lineage.as_ref().is_some_and(|lineage| {
+            let open = self.previous_open(cx);
+            let previous = lineage.previous.iter().filter(|_| open);
+            lineage.related.iter().chain(&lineage.active).chain(previous).any(|agent| agent.stands().turns())
+        });
+        self.spin(turning, cx);
         self.choices = choices;
         // A mark whose row is gone goes on the first row that does something.
         if let Some(marked) = &self.marked
@@ -266,6 +344,8 @@ struct Pen<'a, 'b> {
     /// What each row that does something does, at its place among `rows`.
     choices: Vec<(usize, Choice)>,
     marked: Option<&'a Choice>,
+    /// The page's thread's agents, whether its previous agents show, and how far their marks have turned.
+    agents: Option<(&'a Lineage, bool, usize)>,
     cx: &'a Context<'b, Details>,
 }
 
@@ -287,13 +367,11 @@ impl Pen<'_, '_> {
                     self.row(false, drawn, choice);
                 }
             }
-            // The app has none of these yet.
             Section::Terminals(terminals) => {
                 self.head(head(None));
                 self.listed(terminals, Self::terminal);
             }
-            // The agents' list draws it, once the app has one.
-            Section::Agents => {}
+            Section::Agents => self.agents(),
             Section::Issues(issues) => {
                 self.head(head(None));
                 self.listed(issues, Self::issue);
@@ -355,6 +433,57 @@ impl Pen<'_, '_> {
                 }
             }
         }
+    }
+
+    /// As the terminal's column lists them: the threads delegated or forked from and those delegated to that still
+    /// run, under a heading that counts those running, then the previous agents behind a heading that shows them.
+    fn agents(&mut self) {
+        let Some((lineage, previous_open, turn)) = self.agents else { return };
+        let listed: Vec<(&Agent, bool)> = lineage.listed().collect();
+        if !listed.is_empty() {
+            let heading = div().font_weight(FontWeight::SEMIBOLD).child(lineage.heading());
+            self.row(true, spread(heading, None::<Div>), None);
+            self.entries(&listed, lineage.most_listed(), AgentGroup::Active, turn);
+        }
+        if lineage.previous.is_empty() {
+            return;
+        }
+        let colors = self.colors();
+        let mark = if previous_open { "▾" } else { "▸" };
+        let name = div().text_color(colors.muted).child(format!("{mark} {}", agents::PREVIOUS));
+        let said = lineage.previous_said(previous_open).into_iter();
+        let said = said.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
+        let right = div().flex().gap(UNIT * 2.).children(said);
+        self.row(listed.is_empty(), spread(name, Some(right)), Some(Choice::Run(Command::PreviousAgents)));
+        if previous_open {
+            let previous: Vec<(&Agent, bool)> = lineage.previous.iter().map(|agent| (agent, false)).collect();
+            self.entries(&previous, agents::FIRST_SHOWN, AgentGroup::Previous, turn);
+        }
+    }
+
+    /// No more than `most` of them, and a row that counts the rest and shows them all in the agents' view.
+    fn entries(&mut self, agents: &[(&Agent, bool)], most: usize, group: AgentGroup, turn: usize) {
+        for &(agent, related) in agents.iter().take(most) {
+            self.row(false, self.agent(agent, related, turn), Choice::agent(agent, related));
+        }
+        let rest = agents.len().saturating_sub(most);
+        if rest > 0 {
+            self.row(false, self.muted(format!("{rest} more")), Some(Choice::MoreAgents(group)));
+        }
+    }
+
+    /// Its mark, its title and how long it ran or that it failed, and under them how it stands and where it runs.
+    fn agent(&self, agent: &Agent, related: bool, turn: usize) -> Div {
+        let colors = self.colors();
+        let stands = agent.stands();
+        let mark = div().flex_none().w(UNIT * 4.).text_color(look::tone(stands.tone(), self.cx));
+        let ending = agent.ending().map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
+        let title = div()
+            .flex()
+            .child(mark.child(stands.mark(turn)))
+            .child(div().min_w_0().truncate().child(one_line(&agent.title)));
+        let beneath = self.muted(one_line(&agent.beneath(related))).pl(UNIT * 4.);
+        div().child(spread(title.text_color(colors.foreground), ending)).child(beneath)
     }
 
     fn colors(&self) -> look::Colors {

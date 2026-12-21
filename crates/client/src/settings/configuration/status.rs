@@ -1,10 +1,8 @@
 //! The group names the expected skills. Only a complete local observation can establish a missing link.
 
-use super::{Configuration, Line};
-use crate::accounts::provider_name;
-use crate::fit::{one_line, shown_reason, wrapped};
-use lithium_client::data::{Harness, SkillAccess};
-use opentui::prelude::App;
+use super::{Fit, Line, shown_reason};
+use crate::data::{Configuration, Harness, SkillAccess};
+use crate::models::provider_name;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn skills<'a>(status: &'a Configuration, catalogue: &'a [String]) -> BTreeSet<&'a String> {
@@ -65,7 +63,7 @@ pub(super) fn summary(status: &Configuration, catalogue: &[String]) -> String {
     details.join(" · ")
 }
 
-fn label(app: &App, access: &SkillAccess) -> String {
+fn label(fit: &dyn Fit, access: &SkillAccess) -> String {
     match access {
         SkillAccess::Linked => "Linked".into(),
         SkillAccess::Existing => "Manual link".into(),
@@ -73,22 +71,22 @@ fn label(app: &App, access: &SkillAccess) -> String {
         SkillAccess::Missing => "Missing".into(),
         SkillAccess::Disabled => "Disabled".into(),
         SkillAccess::Conflict => "Conflict".into(),
-        SkillAccess::Blocked(why) => format!("Blocked ({})", shown_reason(app, why)),
+        SkillAccess::Blocked(why) => format!("Blocked ({})", shown_reason(fit, why)),
     }
 }
 
-pub(super) fn lines(app: &App, lines: &mut Vec<Line>, width: usize, status: &Configuration, catalogue: &[String]) {
-    let say = |lines: &mut Vec<Line>, text: &str| {
-        lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
+pub(super) fn lines<A>(fit: &dyn Fit, lines: &mut Vec<Line<A>>, status: &Configuration, catalogue: &[String]) {
+    let say = |lines: &mut Vec<Line<A>>, text: &str| {
+        lines.extend(fit.wrapped(&fit.one_line(text)).into_iter().map(Line::Said));
     };
     say(lines, &summary(status, catalogue));
     let Some(report) = &status.report else { return };
     if let Some(why) = &report.problem {
-        say(lines, &shown_reason(app, why));
+        say(lines, &shown_reason(fit, why));
     }
     if let Some(peers) = &status.peers {
         for name in &peers.conflicts {
-            say(lines, &format!("Sync conflict · {}", one_line(app, name)));
+            say(lines, &format!("Sync conflict · {}", fit.one_line(name)));
         }
         for issue in &peers.issues {
             say(lines, issue);
@@ -98,13 +96,13 @@ pub(super) fn lines(app: &App, lines: &mut Vec<Line>, width: usize, status: &Con
     for harness in Harness::ALL {
         let name = provider_name(harness.id());
         let state = if report.providers.contains(&harness) { "" } else { " · Provider off" };
-        lines.extend(wrapped(app, &format!("{name}{state}"), width).into_iter().map(Line::Heading));
+        lines.extend(fit.wrapped(&format!("{name}{state}")).into_iter().map(Line::Heading));
         let Some(seen) = report.observed.get(&harness) else {
             say(lines, "Links unknown");
             continue;
         };
         if let Some(why) = &seen.problem {
-            say(lines, &shown_reason(app, why));
+            say(lines, &shown_reason(fit, why));
             continue;
         }
         let names = expected.iter().copied().chain(seen.skills.keys().filter(|name| !expected.contains(name)));
@@ -116,14 +114,14 @@ pub(super) fn lines(app: &App, lines: &mut Vec<Line>, width: usize, status: &Con
             let found = found(access);
             present += usize::from(found);
             // Show missing or conflicting skills before the longer lists of working ones.
-            groups.entry((found, label(app, access))).or_default().push(one_line(app, name));
+            groups.entry((found, label(fit, access))).or_default().push(fit.one_line(name));
         }
         let count = match (total, &status.source) {
             (0, _) => "No skills".into(),
             (_, None) => format!("{present}/{total} found"),
             _ => format!("{present}/{total} linked"),
         };
-        say(lines, &format!("{count} · Instructions · {}", label(app, &seen.instructions)));
+        say(lines, &format!("{count} · Instructions · {}", label(fit, &seen.instructions)));
         for ((_, state), names) in groups {
             say(lines, &format!("{state} · {}", names.join(", ")));
         }

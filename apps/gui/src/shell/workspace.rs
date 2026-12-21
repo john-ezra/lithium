@@ -155,7 +155,12 @@ impl Shell {
             self.workspace.views.clear();
             self.reset_controls();
         }
-        self.workspace.views.retain(|pane, _| shown.contains(pane));
+        let closed: Vec<PaneOf> = self.workspace.views.keys().filter(|pane| !shown.contains(pane)).copied().collect();
+        for pane in closed {
+            if let Some(held) = self.workspace.views.remove(&pane) {
+                held.view.closed(cx);
+            }
+        }
         for pane in shown {
             if self.workspace.views.contains_key(&pane) {
                 continue;

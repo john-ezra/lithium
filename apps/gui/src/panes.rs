@@ -14,7 +14,7 @@
 //!    a GPUI entity that implements [`View`], made by a constructor of its own that takes what it shows, as
 //!    `Terminal::new(number, window, cx)` takes its number. A kind that shows something of the page's thread, as
 //!    `Changes` does, reads the thread from [`Showing::global`]. Hear what moved in [`View::heard`].
-//! 2. Answer the shell's questions as a pane's view, which [`NotYet`] below does in the fewest lines:
+//! 2. Answer the shell's questions as a pane's view, which [`Launcher`] does in the fewest lines:
 //!    - [`View::key_state`] sets `pane`, which says what the keys need of it: its `kind` (`Reach::CHANGES`,
 //!      `Reach::TERMINAL`, `Reach::FILE` and so on), by which the table's commands for that kind reach it; `ending`,
 //!      while it chooses among its rows, the command that ends the choosing; `holds_keys`, while a field or a question
@@ -35,17 +35,16 @@
 //!    - [`View::bar`] says what the pane's bar says beyond its name, where the terminal interface's bar for that kind
 //!      says more: a title, a detail such as a folder or a path, and its parts on the right, words and keys, as a
 //!      terminal's says its folder, its program's status and its keys. It is the one way a pane says more there.
-//! 3. Add one arm to the `match` in [`view_of`], above the stand-in, that makes it:
+//! 3. Add one arm to the `match` in [`view_of`] that makes it:
 //!    `PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),`
 //!    or, for a kind that carries nothing, `PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),`
 //!
-//! Nothing else changes: not the shell, the traits, the layout or the keys. Until a kind has its arm it shows
-//! [`NotYet`], one muted line saying it is not in the desktop app yet.
+//! Nothing else changes: not the shell, the traits, the layout or the keys. The `match` names every kind, so a new kind
+//! of pane does not compile until it has its arm.
 //!
-//! The page's conversation is not yet a pane's view: it hears the page's layers through `key_at`, says what it has up
-//! in `KeyState::page`, and has no focus of its own, as the page holds those. To show a subagent's or a side chat's
-//! conversation in a pane, it also takes its keys in `key`, sets `pane` (`Reach::CHILD` or `Reach::SIDE_CHAT`, with
-//! `ending: Some(Command::Steps)` while it chooses) where it is a pane's, and tracks a focus handle of its own.
+//! A subagent's or a side chat's pane, [`ChildPane`], holds the page's own views made for its thread: the
+//! conversation, and a side chat's request and message box. It offers each key down their layers in the order the
+//! thread's pane has them, [`lithium_client::keys::ThreadPane::layers`], as the shell does for the page.
 //!
 //! # The commands that come to a pane's view
 //!
@@ -75,6 +74,8 @@
 //!   and says there what the view gives in [`View::bar`]. The view draws everything under the bar, in whatever room it
 //!   is given.
 //! - It gives the pane the keys, as above, and takes them from a column for any change to the panes.
+//! - It tells the view in [`View::closed`] as its pane closes or another takes its place, but not as the page shows
+//!   another thread.
 //! - The view closes its pane with [`crate::feature::Ask::Close`], and opens another with
 //!   [`crate::feature::Ask::OpenPane`]. Opened while a launcher shows, the pane takes the launcher's place, the
 //!   launcher with the keys first, rather than taking room of its own, so a launcher asking to open what it offers is
@@ -86,20 +87,17 @@
 mod launcher;
 
 use crate::changes::Changes;
-use crate::feature::{Ask, Asked, KeyState, Registered, View};
-use crate::look::{Look, MARGIN};
+use crate::child::ChildPane;
+use crate::feature::{Asked, Registered, View};
 use crate::pull_request::PullRequest;
 use crate::shown::PaneOf;
 #[cfg(doc)]
 use crate::shown::Showing;
 use crate::terminal::Terminal;
-use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, Styled, Window, div,
-};
+use crate::viewer::Viewer;
+use gpui::{AppContext, Context, Entity, Window};
 use launcher::Launcher;
 pub use launcher::offered;
-use lithium_client::keys::{PaneKeys, Reach};
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
@@ -107,49 +105,12 @@ pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -
         PaneOf::Launcher(_) => pane(cx.new(Launcher::new), window, cx),
         PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
+        PaneOf::Child(at) => pane(cx.new(|cx| ChildPane::new(at, window, cx)), window, cx),
         PaneOf::PullRequest(id) => pane(cx.new(|cx| PullRequest::new(id, window, cx)), window, cx),
-        _ => pane(cx.new(NotYet::new), window, cx),
+        PaneOf::File(id) => pane(cx.new(|cx| Viewer::new(id, window, cx)), window, cx),
     }
 }
 
 fn pane<V: View, S: Asked>(view: Entity<V>, window: &mut Window, cx: &mut Context<S>) -> Registered {
     Registered::of(view, None, window, cx)
-}
-
-/// Stands in for the view of a kind of pane the desktop app does not draw yet. To the keys it is an empty pane: the
-/// keys every pane hears reach it, and none of a kind's own.
-pub struct NotYet {
-    focus: FocusHandle,
-}
-
-impl NotYet {
-    fn new(cx: &mut Context<Self>) -> Self {
-        Self { focus: cx.focus_handle() }
-    }
-}
-
-impl EventEmitter<Ask> for NotYet {}
-
-impl View for NotYet {
-    fn key_state(&self, _cx: &App) -> KeyState {
-        let pane = PaneKeys { kind: Reach::LAUNCHER, ending: None, holds_keys: false, running: false };
-        KeyState { pane: Some(pane), ..KeyState::default() }
-    }
-
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
-    }
-}
-
-impl Render for NotYet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        div()
-            .track_focus(&self.focus)
-            .size_full()
-            .p(MARGIN)
-            .text_color(colors.muted)
-            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| window.focus(&view.focus, cx)))
-            .child("Not in the desktop app yet")
-    }
 }
