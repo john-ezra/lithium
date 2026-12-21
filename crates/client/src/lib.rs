@@ -14,6 +14,7 @@
 //! and commands in.
 
 pub mod amounts;
+pub mod asking;
 pub mod branches;
 mod catch_up;
 pub mod change;
@@ -30,10 +31,12 @@ pub mod family;
 pub mod files;
 pub mod find;
 pub mod group;
+pub mod history;
 pub mod inbox;
 pub mod keys;
 pub mod limits;
 pub mod link;
+pub mod listing;
 pub mod local;
 pub mod machine;
 pub mod message_box;

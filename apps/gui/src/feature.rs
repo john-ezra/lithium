@@ -157,6 +157,8 @@ pub enum Word {
     Removed(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
+    /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
+    Archive,
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
@@ -232,7 +234,7 @@ pub enum Ask {
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
     New { machine: Machine, folder: String, text: Option<String> },
-    /// The page goes to the project: a new thread in it.
+    /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },

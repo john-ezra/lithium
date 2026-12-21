@@ -1,10 +1,10 @@
 //! How a thread stands, apart from what any app draws for it: which of a few standings it is in, by its state, its
 //! terminal and the commands its agent left running, as its page tells it or as a list of threads does, and the mark,
-//! the word and the color each standing shows, the mark turning for work under way.
+//! the word and the color each standing shows, the mark turning for work under way, and the word for its pull requests.
 
-use crate::data::{Thread, ThreadState, ThreadSummary};
+use crate::data::{PullRequestBadge, PullRequestStanding, Thread, ThreadState, ThreadSummary};
 use crate::family::{Activity, ActivityKind};
-use crate::palette::{Palette, Rgb};
+use crate::palette::Tone;
 use std::time::Duration;
 
 /// How a thread stands, by its own state, its terminal and the commands left running.
@@ -115,28 +115,6 @@ impl ThreadStanding {
     }
 }
 
-/// Which of the palette's colors a standing is drawn in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    Foreground,
-    Muted,
-    Success,
-    Warning,
-    Error,
-}
-
-impl Tone {
-    pub fn of(self, palette: &Palette) -> Rgb {
-        match self {
-            Tone::Foreground => palette.foreground,
-            Tone::Muted => palette.muted,
-            Tone::Success => palette.success,
-            Tone::Warning => palette.warning,
-            Tone::Error => palette.error,
-        }
-    }
-}
-
 /// What a thread has running beside its own turn: its subagents and the commands left running, as `2 subagents, 1
 /// command running`, or, `narrow`, as `↳2 $1`. Empty where nothing runs.
 pub fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
@@ -183,4 +161,26 @@ pub fn watch_holds_for(thread: &Thread) -> Option<String> {
     let (link, watch) = held?;
     let reason = if watch.until_merged { "merge" } else { "checks" };
     Some(format!("PR #{} {reason}", link.number))
+}
+
+/// The word a pull request's standing is said in, and its color.
+pub fn pull_request_word(standing: PullRequestStanding) -> (&'static str, Tone) {
+    match standing {
+        PullRequestStanding::Open => ("open", Tone::Success),
+        PullRequestStanding::Draft => ("draft", Tone::Muted),
+        PullRequestStanding::Merged => ("merged", Tone::Accent),
+        PullRequestStanding::Closed => ("closed", Tone::Error),
+    }
+}
+
+/// The pull requests of a thread as a list of threads names them, as `#12 open` or `3 PRs merged`.
+pub fn pull_requests_word(badge: PullRequestBadge) -> (String, Tone) {
+    let (named, standing) = match badge {
+        PullRequestBadge::One { number, standing } => (format!("#{number}"), standing),
+        PullRequestBadge::Several { count, standing } => (format!("{count} PRs"), Some(standing)),
+    };
+    match standing.map(pull_request_word) {
+        Some((word, tone)) => (format!("{named} {word}"), tone),
+        None => (named, Tone::Muted),
+    }
 }

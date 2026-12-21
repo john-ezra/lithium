@@ -30,7 +30,7 @@ use crate::interface::{Interface, LastProject};
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
 use crate::links::{self, Target};
-use crate::list::{DraftId, List, ListChoice, PageContext, Parked, SPIN_EVERY, Spot};
+use crate::list::{DraftId, List, ListChoice, PageContext, Parked, Spot, choice};
 use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::Notifications;
@@ -52,6 +52,7 @@ use lithium_client::data::{
     BranchList, GitStanding, ItemId, Selection, SendId, Thread, ThreadState, ThreadSummary, Upload,
 };
 use lithium_client::group::GroupKey;
+use lithium_client::history::Visited;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::{
     self, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection, Placed,
@@ -66,6 +67,7 @@ use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::settings::StoredToolCalls;
+use lithium_client::standing::SPIN_EVERY;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -222,7 +224,7 @@ pub fn build(
             beside,
             columns: Columns::default(),
             interface,
-            visited: None,
+            visited: Visited::default(),
             page_drawn: Revision::default(),
             drafts_shown: HashMap::new(),
             focused: true,
@@ -548,7 +550,7 @@ struct Screen {
     columns: Columns,
     interface: Interface,
     /// The last turn of the thread shown to end while the user had it on screen.
-    visited: Option<ItemId>,
+    visited: Visited,
     /// Of everything the library holds, as the page and the dialog last drew from it.
     page_drawn: Revision,
     /// What each box on screen last showed of its draft.
@@ -1157,7 +1159,7 @@ impl Screen {
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
             Command::Jump(_) => {
-                let choice = self.destination(command).and_then(Spot::choice);
+                let choice = self.destination(command).and_then(choice);
                 self.list_chose(app, choice);
             }
             Command::ThreadActionsCurrent => {
@@ -2362,15 +2364,8 @@ impl Screen {
         {
             self.interface.remember(&starts, Some(start));
         }
-        if self.visited == ended {
-            return;
-        }
-        if let Some(turn) = ended.filter(|_| unseen)
-            && self.daemons.mark_seen(ThreadAt::new(self.on, id), turn).is_err()
-        {
-            return;
-        }
-        self.visited = ended;
+        let at = ThreadAt::new(self.on, id);
+        self.visited.visit(ended, unseen, |turn| self.daemons.mark_seen(at, turn).is_ok());
     }
 
     /// Whether the pane's controls or a question of the screen's own has the keys, so that nothing under them is typed
