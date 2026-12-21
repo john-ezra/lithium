@@ -1,117 +1,137 @@
 //! Where the app reaches its daemons, and nowhere else: the one [`Client`] the client library offers native apps,
-//! started here, and its observer's notices, each turned here into a redraw. Features read what the daemons hold
-//! through [`Daemons::global`], send through its client, and hear each notice in [`crate::feature::Feature::heard`].
-//! The snapshot is read here and nowhere else, so that a change to the library's surface is a change to this file. The
-//! app never touches a socket, a wire message or the library's insides.
+//! started here, and its observer's notices, each carried here to the app's thread. Views read the library's
+//! [`Snapshot`] and send through its client, both from [`Daemons::global`], and hear each notice as
+//! [`crate::feature::Heard::Notice`]. The app never touches a socket, a wire message or the library's insides.
 
 use futures::StreamExt;
-use futures::channel::mpsc::{self, UnboundedSender};
-use gpui::{App, AppContext, Entity, EventEmitter, Global};
+use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
 use lithium_client::client::{Client, Notice, Observer, Snapshot};
 use lithium_client::link::Disconnected;
 use lithium_client::local::local_socket_path;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the app waits after this machine's daemon could not be reached before it tries again, as it does until
+/// the daemon is there.
+const AGAIN: Duration = Duration::from_secs(2);
 
 /// How the link to this machine's daemon stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
-    /// The client is starting, and nothing is known of the daemon yet.
+    /// Nothing is known of the daemon yet.
     Starting,
     Linked,
-    /// The link is down, or the client could not start, for the reason given in words for the user.
+    /// The link is down, or the daemon could not be reached yet, for the reason given in words for the user.
     Down(String),
 }
 
 pub struct Daemons {
-    client: Result<Option<Arc<Client>>, String>,
+    client: Option<Arc<Client>>,
+    /// Why the client could not start, the last time it tried.
+    failed: Option<String>,
     snapshot: Arc<Snapshot>,
 }
 
-/// GPUI hands out a global only by reference, so the entity that emits the notices is kept in one.
+/// What the daemons told the app, emitted by [`Daemons::entity`] once [`Daemons::snapshot`] holds it.
+pub enum Told {
+    Notice(Notice),
+    /// The client started, or could not, which no notice tells.
+    Link,
+}
+
+/// GPUI hands out a global only by reference, so the entity that emits is kept in one.
 struct Held(Entity<Daemons>);
 
 impl Global for Held {}
 
-impl EventEmitter<Notice> for Daemons {}
+impl EventEmitter<Told> for Daemons {}
 
 impl Daemons {
     pub fn global(cx: &App) -> &Self {
         cx.global::<Held>().0.read(cx)
     }
 
-    /// What emits each notice, once the snapshot holds what it tells.
     pub fn entity(cx: &App) -> Entity<Self> {
         cx.global::<Held>().0.clone()
     }
 
-    /// Through which a feature sends, once it has started.
-    #[expect(dead_code, reason = "the first feature to send comes with a later slice")]
+    /// Through which a view sends, once the client has started.
     pub fn client(&self) -> Option<&Client> {
-        self.client.as_ref().ok().and_then(Option::as_deref)
+        self.client.as_deref()
     }
 
-    /// This machine's name, while its daemon is linked.
-    pub fn here(&self) -> Option<String> {
-        match self.link() {
-            Link::Linked => self.snapshot.machines().into_iter().next().map(|this| this.name),
-            _ => None,
-        }
-    }
-
-    /// How many projects the daemons list.
-    pub fn projects(&self) -> usize {
-        self.snapshot.list().projects.len()
+    /// What the library held when it last told the app something. Empty until the client starts.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
 
     pub fn link(&self) -> Link {
-        match &self.client {
-            Err(reason) => Link::Down(reason.clone()),
-            Ok(None) => Link::Starting,
-            Ok(Some(_)) => match self.snapshot.machines().into_iter().next().and_then(|this| this.down) {
-                Some(Disconnected { reason, .. }) => Link::Down(reason),
-                None => Link::Linked,
-            },
+        if self.client.is_none() {
+            return self.failed.clone().map_or(Link::Starting, Link::Down);
+        }
+        match self.snapshot.machines().into_iter().next().and_then(|here| here.down) {
+            Some(Disconnected { reason, .. }) => Link::Down(reason),
+            None => Link::Linked,
         }
     }
 }
 
 /// Carries each notice from the library's thread to the app's. Sending never waits, so the library is never held up.
-struct Told(UnboundedSender<Notice>);
+struct Forward(UnboundedSender<Notice>);
 
-impl Observer for Told {
+impl Observer for Forward {
     fn notice(&self, notice: Notice) {
         _ = self.0.unbounded_send(notice);
     }
 }
 
-/// Starts the client, away from the app's thread since it waits for the daemon's first answer, and from then on has
-/// each notice bring the snapshot up to date, go to whatever hears it, and draw the window again.
+/// Starts the client, trying again quietly until this machine's daemon answers, and from then on has each notice
+/// bring the snapshot up to date and go to whatever hears it. Nothing is drawn again here: each view redraws itself
+/// from what it hears.
 pub fn start(cx: &mut App) {
-    let daemons = cx.new(|_| Daemons { client: Ok(None), snapshot: Arc::default() });
+    let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
-    let (told, mut notices) = mpsc::unbounded();
-    let starting = cx.background_spawn(async move {
-        Client::start(local_socket_path(), None, Box::new(Told(told))).map(Arc::new).map_err(|failed| failed.reason)
-    });
     cx.spawn(async move |cx| {
-        let started = starting.await;
-        let client = started.as_ref().ok().cloned();
-        daemons.update(cx, |daemons, cx| {
-            daemons.client = started.map(Some);
-            if let Some(client) = &client {
-                daemons.snapshot = client.snapshot();
-            }
-            cx.notify();
-        });
-        cx.update(|cx| cx.refresh_windows());
-        let Some(client) = client else { return };
+        let (client, mut notices) = started(&daemons, cx).await;
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {
                 daemons.snapshot = client.snapshot();
-                cx.emit(notice);
+                cx.emit(Told::Notice(notice));
             });
-            cx.update(|cx| cx.refresh_windows());
         }
     })
     .detach();
+}
+
+/// The client, once this machine's daemon has answered, with the notices it tells.
+async fn started(daemons: &Entity<Daemons>, cx: &mut AsyncApp) -> (Arc<Client>, UnboundedReceiver<Notice>) {
+    let socket = local_socket_path().to_string_lossy().into_owned();
+    loop {
+        let (told, notices) = mpsc::unbounded();
+        let socket = socket.clone();
+        // Away from the app's thread, as it waits for the daemon's first answer.
+        let starting = cx.background_spawn(async move { Client::start(socket, None, Box::new(Forward(told))) });
+        match starting.await {
+            Ok(client) => {
+                let client = Arc::new(client);
+                daemons.update(cx, |daemons, cx| {
+                    daemons.snapshot = client.snapshot();
+                    daemons.client = Some(client.clone());
+                    daemons.failed = None;
+                    cx.emit(Told::Link);
+                });
+                return (client, notices);
+            }
+            Err(failed) => {
+                daemons.update(cx, |daemons, cx| {
+                    if daemons.failed.as_ref() != Some(&failed.reason) {
+                        daemons.failed = Some(failed.reason);
+                        cx.emit(Told::Link);
+                    }
+                });
+                cx.background_executor().timer(AGAIN).await;
+            }
+        }
+    }
 }

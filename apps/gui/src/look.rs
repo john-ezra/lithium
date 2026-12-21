@@ -153,14 +153,22 @@ fn apply(cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The kit's theme from the same palette: flat, square, with no shadow and no ring around what has the keys.
+/// The kit's theme from the same palette: flat, square, with no shadow and no ring around what has the keys. Through
+/// the kit's own `update`, which carries it to the layer under the kit that draws its Markdown, selectable text,
+/// scrollbars and resizable panels; a switch of mode loads the kit's theme for that mode, so the palette is set after.
 fn kit(colors: &Colors, sans: SharedString, mono: SharedString, mode: Mode, cx: &mut App) {
     use gpui_component::{Theme, ThemeMode};
-    let theme = Theme::global_mut(cx);
-    theme.mode = match mode {
+    let mode = match mode {
         Mode::Dark => ThemeMode::Dark,
         Mode::Light => ThemeMode::Light,
     };
+    if Theme::global(cx).mode != mode {
+        Theme::update(cx, |theme| theme.mode = mode);
+    }
+    Theme::update(cx, |theme| painted(theme, colors, sans, mono));
+}
+
+fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedString, mono: SharedString) {
     theme.font_family = sans;
     // The kit's root sets the window's rem to this, and sets its fields at 0.875 rem, which at GPUI's own rem of 16
     // pixels is the reading size.

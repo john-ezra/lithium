@@ -1,72 +1,245 @@
-//! What a feature is, and what it may ask of the shell.
+//! What a part of the window is, and what it may ask of the shell around it: the contract every feature slice builds
+//! to. `docs/TECHNICAL.md` says the same in short.
 //!
-//! Each region, dialog and pane of the window is one feature: a module under [`crate::features`] that owns its view
-//! and its state. A feature is a GPUI entity that implements [`Feature`]: it says where it shows ([`Feature::PLACE`])
-//! and which owners of the shared command table it is ([`Feature::OWNERS`]), draws itself ([`gpui::Render`]), says
-//! which of its commands can run now ([`Feature::available`]), runs them ([`Feature::run`]), takes the keys no command
-//! took while it has the keys ([`Feature::key`]), names those keys for the keys line ([`Feature::hints`]), and redraws
-//! itself with `cx.notify()` when what it draws from moves. It hears every notice of the daemons' once the snapshot
-//! holds what it tells ([`Feature::heard`]), the answers to what it sent among them, and the window is drawn again after
-//! each. A dialog is told which of its kinds it is put up as ([`Feature::opened`]). Adding one is a new module and one
-//! line in [`crate::features::register`].
+//! # Views and features
 //!
-//! A feature never reaches past itself. What it wants of the shell around it, such as putting up a dialog or taking
-//! the keys, it emits as an [`Ask`]; GPUI delivers it once the feature has returned, and the shell carries it out.
-//! What it knows of the daemons it reads from [`crate::daemons::Daemons`]'s snapshot, and it sends through its client.
+//! Everything the window shows beside the shell's own frame is a [`View`]: a GPUI entity that draws itself
+//! ([`gpui::Render`]) and answers the shell's questions. A view the window has one of, in one place, is a [`Feature`]:
+//! the projects column, the page, the activity line, the message box, the details column, and each dialog. It is made
+//! once, as the window opens, by one line in [`crate::features::register`], and a new feature is a new module under
+//! `features/` and that one line.
+//!
+//! # A view that shows more than once
+//!
+//! A conversation, a diff, a terminal or a file can show more than once: the page's conversation and a side chat's
+//! beside it are two conversations. Such a view is made for what it shows, with a constructor of its own that takes
+//! it, as `Conversation::new(at, window, cx)`, and it implements [`View`] and not [`Feature`]. Whatever holds it, the
+//! page for the page's thread or a pane beside it, makes it, renders it as a child view, and hands it the shell's
+//! questions about the commands it owns. Panes are views of this kind kept by the shell, each found by what it shows,
+//! a [`crate::shown::PaneOf`], and opened with [`Ask::OpenPane`]. So a view written for the page now goes into a pane
+//! later unchanged, and the pane slice adds panes without changing either trait. The shell asks a view only through
+//! [`View`], and holds each by its own entity, never by its type, so that two of one kind can be held.
+//!
+//! # Reading
+//!
+//! What the daemons hold is read from the client library's snapshot, `Daemons::global(cx).snapshot()` in
+//! [`crate::daemons`], at render. What the window shows, the page's thread or new thread, the panes, and what is said
+//! on the page, is read from [`crate::shown::Showing::global`]. The look is read from [`crate::look::Look::global`].
+//!
+//! # Hearing and redrawing
+//!
+//! Each view hears everything in [`View::heard`]: each notice from the daemons, once the snapshot holds what it tells;
+//! the link coming up or failing; what the window shows moving; and what other views say. It calls `cx.notify()` only
+//! for what moved of what it draws from. Nothing else draws it again: the shell draws each column and the page as a
+//! cached view, so that one view redrawing leaves the others as they were. A conversation reads
+//! [`lithium_client::client::OfThread::since`] the revision it last drew, to draw only what changed of the thread.
+//!
+//! # Sending
+//!
+//! A view sends through the client, `Daemons::global(cx).client()`, whose commands each return a ticket at once. What
+//! came of one comes to every view as a [`Heard::Notice`] holding a `Notice::Answered` with that ticket, and the view
+//! that kept the ticket takes it.
+//!
+//! # Asking the shell
+//!
+//! A view never reaches past itself. What it wants of the shell, it emits as an [`Ask`] with `cx.emit(ask)`; GPUI
+//! delivers it once the view has returned, and the shell carries it out: what the page shows, a dialog, a
+//! confirmation, a note, a command run, a pane, or a word for the other views.
+//!
+//! # Dialogs
+//!
+//! A dialog is a feature at [`Place::Dialog`] whose [`View::OWNERS`] name each kind of dialog it is shown as. Anything
+//! puts one up with [`Ask::PutUp`] and an [`Opening`] that says what it is to show, and the dialog sets itself up from
+//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`].
+//!
+//! # Keys
+//!
+//! A key reaches the table's commands first, as `keybindings.json` binds them, then the view that has the keys
+//! ([`View::key`]), then whatever GPUI has focused in it, which types it. A view says which of the commands it owns
+//! can run now ([`View::available`]), runs them ([`View::run`]), names its keys for the keys line ([`View::hints`]),
+//! and says what is true of it for a rule's `when` ([`View::context`]). The view that has the keys is the one whose
+//! [`View::focus`] holds GPUI's focus: a view takes the keys by focusing itself, as a click on it does.
 
-use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, entry_of};
+use crate::shown::PaneOf;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Keystroke, Render, Subscription, Window,
+    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Keystroke, Render, Subscription,
+    Window,
 };
 use lithium_client::client::Notice;
-use std::any::TypeId;
+use lithium_client::data::{ItemId, OrganizeAction};
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Place {
     /// The projects and their threads, in the column on the left.
     Threads,
-    /// The thread's own page in the middle: its bar and its conversation.
+    /// The page in the middle: its bar, and the conversation of the thread it shows or the new thread.
     Page,
     /// The fixed line under the conversation that says what the agent is doing.
     Activity,
     MessageBox,
     /// The column on the right.
     Details,
-    /// The layer over everything, which shows one dialog at a time, the palette and confirmations among them.
-    #[expect(dead_code, reason = "the first dialog comes with a later slice")]
+    /// The layer over everything, which shows one dialog at a time.
     Dialog,
 }
 
-/// What a feature asks of the shell. Asked by `cx.emit(ask)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ask {
-    /// Show the dialog of this kind over everything, with the keys.
-    #[expect(dead_code, reason = "the first feature to put up a dialog comes with a later slice")]
-    PutUp(DialogKind),
-    /// The feature asking has the keys, as a click on it gives them.
-    TakeKeys,
-    /// The feature asking gives the keys up: a dialog goes, and a column gives them back to the page.
-    Leave,
+/// What a view hears, each thing by every view.
+#[derive(Clone, Copy, Debug)]
+#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
+pub enum Heard<'a> {
+    /// The daemons told something, which the snapshot now holds.
+    Notice(&'a Notice),
+    /// How the link to this machine's daemon stands moved without a notice: the client started, or it could not.
+    Link,
+    /// What the window shows moved: the page, its panes, or what is said on it.
+    Shown,
+    /// What another view said, for whichever view it concerns.
+    Word(&'a Word),
+    /// The user went on with what this view asked to confirm. Only the view that asked hears it; where the user backs
+    /// out, nothing is heard.
+    Confirmed,
 }
 
-pub trait Feature: Render + EventEmitter<Ask> + Sized + 'static {
-    const PLACE: Place;
-    /// The owners the shared table names for the feature's commands. A dialog owns each of its kinds, by which it is
-    /// put up: the palette is both [`DialogKind::Search`] and [`DialogKind::Keys`], as in the terminal.
+/// What a view says for other views, carried by the shell to every one of them as [`Heard::Word`], as the terminal
+/// interface's features say them to each other through its screen.
+#[derive(Clone, Debug, PartialEq)]
+#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
+pub enum Word {
+    /// The thread goes on the page's message box as a reference to read.
+    Refer { thread: ThreadAt, title: String },
+    /// What the page's message box holds changed, as though typed: the conversation marks the message edited, and the
+    /// panes show what goes with it.
+    Typed,
+    /// The projects list asks the thread's daemon for the change, and tells of the answer as of its own rows'.
+    Organize(ThreadAt, OrganizeAction),
+    /// The projects list says the project, by the name it showed by, is removed.
+    Removed(String),
+    /// Said in the place's own notice line.
+    Say(SaidIn, String),
+}
+
+/// A place with a notice line of its own, which a view elsewhere says something in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
+pub enum SaidIn {
+    /// The projects list's status line, whether or not the list shows.
+    List,
+    /// Settings' notice line where Settings shows, and else a note on the page.
+    Settings,
+}
+
+/// What a view asks the user before it does what cannot be taken back, in a dialog over everything, as T3 Code asks in
+/// its confirm dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirmation {
+    pub question: String,
+    /// What going on costs, under the question.
+    pub says: String,
+    /// The word of the button that goes on, as "Delete".
+    pub go_on: String,
+}
+
+/// How a dialog is put up: its kind, and what it is to show where the kind alone does not say. A dialog slice whose
+/// dialog opens on something adds its variant here.
+#[derive(Clone, Debug, PartialEq)]
+#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
+pub enum Opening {
+    /// A dialog its kind says all of.
+    Plain(DialogKind),
+    /// The palette, as search or open on its keys, with each command listed as it stands under the palette. The shell
+    /// makes this of [`Opening::Plain`] with [`DialogKind::Search`] or [`DialogKind::Keys`].
+    Palette(DialogKind, Vec<Offered>),
+    /// The chooser, choosing what the command chooses, for the thread named or else the page's.
+    Chooser(Command, Option<ThreadAt>),
+}
+
+impl Opening {
+    pub fn kind(&self) -> DialogKind {
+        match self {
+            Self::Plain(kind) | Self::Palette(kind, _) => *kind,
+            Self::Chooser(..) => DialogKind::Chooser,
+        }
+    }
+}
+
+/// A command as the palette lists it, as it stands under the palette, which runs it with [`Ask::Run`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offered {
+    pub command: Command,
+    /// As the view that owns it calls it.
+    pub title: &'static str,
+    /// The key that runs it, as the keys line writes it.
+    pub key: Option<String>,
+    /// Whether it can run now.
+    pub works: bool,
+}
+
+/// What a view wants of the shell, carried out in the order asked once the view has returned, as the terminal
+/// interface's features ask of its screen.
+#[derive(Clone, Debug, PartialEq)]
+#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
+pub enum Ask {
+    /// The view asking goes: its dialog is put away, or its pane closes; of a column, the keys go back to the page.
+    Close,
+    /// The dialog shows over everything, with the keys, set up from the opening.
+    PutUp(Opening),
+    /// Asked in a dialog over everything. [`Heard::Confirmed`] comes back where the user goes on.
+    Confirm(Confirmation),
+    /// The command runs where it works, as its key would: from the palette, once the palette has gone.
+    Run(Command),
+    /// The page shows the thread, opening it where the library holds no copy of it.
+    Open(ThreadAt),
+    /// As [`Ask::Open`], and where `find` names a message, find shows the words there.
+    Found { thread: ThreadAt, find: Option<(String, ItemId)> },
+    /// The page leaves the thread, where it still shows it, for `to` or, with none, a new thread in its project.
+    Leave { thread: ThreadAt, to: Option<ThreadAt> },
+    /// A new thread's page, in the project of the page shown.
+    NewHere,
+    /// A new thread's page in the folder, with `text` in its box.
+    New { machine: Machine, folder: String, text: Option<String> },
+    /// The page goes to the project: a new thread in it.
+    Enter(ProjectAt),
+    /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
+    MoveNew { machine: Machine, folder: String },
+    /// The new thread the page shows starts, with what its box holds as its first message: `alone` in no project, and
+    /// with `then_new` a new thread's page follows once it has, in place of the thread it makes.
+    Start { alone: bool, then_new: bool },
+    /// Said on the page, under its bar.
+    Note(String),
+    /// What is said on the page goes.
+    ClearNotes,
+    /// Said of the thread: on the page where it shows, and else kept until it does.
+    Tell(ThreadAt, String),
+    /// The pane showing this shows beside the page, opening it.
+    OpenPane(PaneOf),
+    /// Told to every view, as [`Heard::Word`].
+    Say(Word),
+}
+
+/// What the shell asks of anything it shows. Every method has a default, so a view says only what it has.
+pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
+    /// The owners the shared command table names for the view's commands. A dialog owns each of its kinds, by which it
+    /// is put up: the palette is both [`DialogKind::Search`] and [`DialogKind::Keys`], as in the terminal.
     const OWNERS: &[Owner] = &[];
 
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self;
-
-    /// Asked only of the commands the shared table says the feature owns.
+    /// Asked only of the commands the table says the view owns.
     fn available(&self, _command: Command, _cx: &App) -> bool {
         false
     }
 
+    /// What the palette calls one of its commands, where it says more than the table's title.
+    fn title(&self, command: Command, _cx: &App) -> &'static str {
+        entry_of(command).title
+    }
+
     fn run(&mut self, _command: Command, _window: &mut Window, _cx: &mut Context<Self>) {}
 
-    /// A key the table's commands did not take, while the feature has the keys. Says whether it took it; one it does
-    /// not take goes on to what is focused in it, so that it is typed.
+    /// A key the table's commands did not take, while the view has the keys. Says whether it took it; one it does not
+    /// take goes on to what is focused in it, so that it is typed.
     fn key(&mut self, _keystroke: &Keystroke, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         false
     }
@@ -76,56 +249,72 @@ pub trait Feature: Render + EventEmitter<Ask> + Sized + 'static {
         Vec::new()
     }
 
-    /// What GPUI focuses while the feature has the keys, so that what is typed reaches it.
+    /// What GPUI focuses while the view has the keys. Focusing it, as a click on the view does, gives it the keys.
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
         None
     }
 
-    /// A dialog is put up as this kind, which it owns. It starts afresh here.
-    fn opened(&mut self, _kind: DialogKind, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// Sets what is true of the view for a rule's `when` in `keybindings.json`: the message box whether it is empty,
+    /// the conversation whether a turn runs, a terminal whether it has the keys. `keyed` says whether it has them.
+    fn context(&self, _context: &mut KeyContext, _keyed: bool, _cx: &App) {}
 
-    /// Every notice goes to every feature, which takes what concerns it: the answers under its own tickets, and what
-    /// moved of the threads and parts it draws.
-    fn heard(&mut self, _notice: &Notice, _window: &mut Window, _cx: &mut Context<Self>) {}
+    fn heard(&mut self, _heard: Heard, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
+    fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
-/// A feature as the shell holds it, whatever its type.
+/// A view the window has one of, in one place, made once as the window opens.
+pub trait Feature: View {
+    const PLACE: Place;
+
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self;
+}
+
+/// A view as the shell holds it, whatever its type.
 pub struct Registered {
-    pub place: Place,
+    /// `None` for a view that is not a feature, as a pane.
+    pub place: Option<Place>,
     pub owners: &'static [Owner],
-    pub id: TypeId,
+    pub id: EntityId,
     pub view: AnyView,
     held: Box<dyn Held>,
     _asks: Subscription,
 }
 
-/// The shell carries out a feature's asks, told which feature asked.
+/// The shell carries out a view's asks, told which view asked.
 pub trait Asked: Sized + 'static {
-    fn asked(&mut self, by: TypeId, ask: Ask, window: &mut Window, cx: &mut Context<Self>);
+    fn asked(&mut self, by: EntityId, ask: Ask, window: &mut Window, cx: &mut Context<Self>);
 }
 
-/// [`Feature`]'s methods, callable on a feature of any type.
+/// [`View`]'s methods, callable on a view of any type.
 trait Held {
     fn available(&self, command: Command, cx: &App) -> bool;
+    fn title(&self, command: Command, cx: &App) -> &'static str;
     fn run(&self, command: Command, window: &mut Window, cx: &mut App);
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn hints(&self, cx: &App) -> Vec<Hint>;
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
-    fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App);
-    fn heard(&self, notice: &Notice, window: &mut Window, cx: &mut App);
+    fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
+    fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
+    fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
 }
 
-impl<F: Feature> Held for Entity<F> {
+impl<V: View> Held for Entity<V> {
     fn available(&self, command: Command, cx: &App) -> bool {
         self.read(cx).available(command, cx)
     }
 
+    fn title(&self, command: Command, cx: &App) -> &'static str {
+        self.read(cx).title(command, cx)
+    }
+
     fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
-        self.update(cx, |feature, cx| feature.run(command, window, cx));
+        self.update(cx, |view, cx| view.run(command, window, cx));
     }
 
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
-        self.update(cx, |feature, cx| feature.key(keystroke, window, cx))
+        self.update(cx, |view, cx| view.key(keystroke, window, cx))
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
@@ -136,18 +325,40 @@ impl<F: Feature> Held for Entity<F> {
         self.read(cx).focus(cx)
     }
 
-    fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App) {
-        self.update(cx, |feature, cx| feature.opened(kind, window, cx));
+    fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {
+        self.read(cx).context(context, keyed, cx);
     }
 
-    fn heard(&self, notice: &Notice, window: &mut Window, cx: &mut App) {
-        self.update(cx, |feature, cx| feature.heard(notice, window, cx));
+    fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.heard(heard, window, cx));
+    }
+
+    fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.opened(opening, window, cx));
     }
 }
 
 impl Registered {
+    /// Holds the view, and has the shell hear what it asks.
+    pub fn of<V: View, S: Asked>(
+        view: Entity<V>,
+        place: Option<Place>,
+        window: &mut Window,
+        cx: &mut Context<S>,
+    ) -> Self {
+        let id = view.entity_id();
+        let asks = cx.subscribe_in(&view, window, move |shell: &mut S, _, ask: &Ask, window, cx| {
+            shell.asked(id, ask.clone(), window, cx);
+        });
+        Self { place, owners: V::OWNERS, id, view: view.clone().into(), held: Box::new(view), _asks: asks }
+    }
+
     pub fn available(&self, command: Command, cx: &App) -> bool {
         self.held.available(command, cx)
+    }
+
+    pub fn title(&self, command: Command, cx: &App) -> &'static str {
+        self.held.title(command, cx)
     }
 
     pub fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
@@ -166,16 +377,24 @@ impl Registered {
         self.held.focus(cx)
     }
 
-    pub fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App) {
-        self.held.opened(kind, window, cx);
+    pub fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {
+        self.held.context(context, keyed, cx);
     }
 
-    pub fn heard(&self, notice: &Notice, window: &mut Window, cx: &mut App) {
-        self.held.heard(notice, window, cx);
+    pub fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
+        self.held.heard(heard, window, cx);
+    }
+
+    pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
+        self.held.opened(opening, window, cx);
+    }
+
+    pub fn owns(&self, owner: Owner) -> bool {
+        self.owners.contains(&owner)
     }
 }
 
-/// Every feature there is, in the order registered.
+/// Every view the shell holds, in the order added.
 #[derive(Default)]
 pub struct Features {
     all: Vec<Registered>,
@@ -184,37 +403,25 @@ pub struct Features {
 impl Features {
     /// Makes the feature, and has the shell hear what it asks.
     pub fn add<F: Feature, S: Asked>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        let entity = cx.new(|cx| F::new(window, cx));
-        let id = TypeId::of::<F>();
-        let asks = cx.subscribe_in(&entity, window, move |shell: &mut S, _, ask: &Ask, window, cx| {
-            shell.asked(id, *ask, window, cx);
-        });
-        self.all.push(Registered {
-            place: F::PLACE,
-            owners: F::OWNERS,
-            id,
-            view: entity.clone().into(),
-            held: Box::new(entity),
-            _asks: asks,
-        });
-    }
-
-    /// The one feature shown at a place, where one is registered.
-    pub fn at(&self, place: Place) -> Option<&Registered> {
-        self.all.iter().find(|feature| feature.place == place)
+        let feature = cx.new(|cx| F::new(window, cx));
+        self.all.push(Registered::of(feature, Some(F::PLACE), window, cx));
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Registered> {
         self.all.iter()
     }
 
-    pub fn get(&self, id: TypeId) -> Option<&Registered> {
-        self.all.iter().find(|feature| feature.id == id)
+    /// The one feature shown at a place, where one is registered.
+    pub fn at(&self, place: Place) -> Option<&Registered> {
+        self.all.iter().find(|view| view.place == Some(place))
     }
 
-    /// The feature the table names by this owner. A command of the pane's goes to the pane with the keys, and of the
-    /// shell's to the shell, so neither is found here.
+    pub fn get(&self, id: EntityId) -> Option<&Registered> {
+        self.all.iter().find(|view| view.id == id)
+    }
+
+    /// A view the table names by this owner. A command of the shell's goes to the shell, so none is found here.
     pub fn owning(&self, owner: Owner) -> Option<&Registered> {
-        self.all.iter().find(|feature| feature.owners.contains(&owner))
+        self.all.iter().find(|view| view.owns(owner))
     }
 }

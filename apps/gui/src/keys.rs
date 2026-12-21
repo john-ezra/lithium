@@ -7,7 +7,7 @@ use lithium_client::keys::{KeyCode, Keys, Modifiers, Press};
 use std::path::Path;
 
 pub use lithium_client::keys::{
-    Command, CommandPlace, DialogKind, Hint, KeyContext, KeyResolution, Owner, PaneDirection, entry_of,
+    COMMANDS, Command, CommandPlace, DialogKind, Hint, KeyContext, KeyResolution, Owner, PaneDirection, entry_of,
 };
 
 pub struct Bindings(pub Keys);
