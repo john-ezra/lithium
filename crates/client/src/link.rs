@@ -82,6 +82,19 @@ pub enum Outage {
 }
 
 impl Outage {
+    /// The word a machine whose link is down is shown by, and how it is meant: `updating` while an update asked from
+    /// here is installed on it, and `here` for this machine's own daemon.
+    pub fn word(self, updating: bool, here: bool) -> (&'static str, crate::palette::Tone) {
+        use crate::palette::Tone;
+        match self {
+            _ if updating => ("updating", Tone::Muted),
+            Outage::Newer if here => ("reopening", Tone::Muted),
+            Outage::Older | Outage::Newer => ("needs update", Tone::Warning),
+            Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Error),
+            Outage::Refused => ("disconnected", Tone::Error),
+        }
+    }
+
     /// Whether the link, or the one an app that replaces this one makes, is still to come back, so that what the
     /// daemon had yet to show it took waits to be sent again.
     pub fn ends(self) -> bool {

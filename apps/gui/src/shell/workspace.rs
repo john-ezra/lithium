@@ -7,14 +7,14 @@
 
 use super::Shell;
 use crate::daemons::{Daemons, Link};
-use crate::feature::{Place, Registered};
+use crate::feature::{BarPart, Place, Registered};
 use crate::keys::{Column, Command, PaneDirection};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
     AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    StyleRefinement, Styled, Subscription, Window, div, prelude::*, px,
+    StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
@@ -232,6 +232,7 @@ impl Shell {
                 | Command::ClosePane
                 | Command::Changes
                 | Command::Terminal
+                | Command::TerminalNew
                 | Command::PullRequest
         )
     }
@@ -252,6 +253,7 @@ impl Shell {
             }
             Command::Changes => self.toggle_pane(PaneOf::Changes, window, cx),
             Command::Terminal => self.toggle_terminals(window, cx),
+            Command::TerminalNew => self.new_terminal(window, cx),
             // The one that had the keys, which may not be the thread's latest.
             Command::PullRequest => match keyed {
                 Some(pane @ PaneOf::PullRequest(_)) => self.close_pane(pane, window, cx),
@@ -288,6 +290,19 @@ impl Shell {
         self.column = None;
         let shown = numbers.into_iter().map(PaneOf::Terminal);
         self.arrange(|panes, space| shown.for_each(|pane| _ = panes.open(pane, space)), window, cx);
+    }
+
+    /// The thread's next terminal, beside the one with the keys.
+    fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = Showing::global(cx).page().thread() else { return };
+        let snapshot = Daemons::global(cx).snapshot();
+        let running = snapshot.thread(at).map(|of| of.thread().terminals.clone()).unwrap_or_default();
+        let open = Showing::global(cx).panes().companions().into_iter().filter_map(|pane| match pane {
+            PaneOf::Terminal(number) => Some(number),
+            _ => None,
+        });
+        let next = lithium_client::terminal_pane::next_number(running.into_iter().chain(open));
+        self.open_pane(PaneOf::Terminal(next), window, cx);
     }
 
     /// Where the focus key toward that side takes the keys from what has them, by the library's rule.
@@ -356,7 +371,8 @@ impl Shell {
                     }
                     Pane::Companion(companion) => {
                         let view = self.workspace.view(*companion).map(|held| held.view.clone());
-                        at.child(self.bar(*companion, keyed == Some(*companion), cx))
+                        let width = px(f32::from(area.width));
+                        at.child(self.bar(*companion, keyed == Some(*companion), width, window, cx))
                             .child(div().flex_1().min_h_0().children(view))
                             .into_any_element()
                     }
@@ -366,20 +382,64 @@ impl Shell {
         div().relative().flex_1().min_h_0().w_full().when(!laid.alone, |room| room.bg(colors.border)).children(placed)
     }
 
-    /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them. A
-    /// click on it gives the pane the keys.
-    fn bar(&self, pane: PaneOf, lit: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        let (fill, words) = if lit { (colors.highlight, colors.foreground) } else { (colors.surface, colors.muted) };
+    /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them,
+    /// and what its view says there beyond its name. A click on it gives the pane the keys, and on a key does what the
+    /// key does.
+    fn bar(&self, pane: PaneOf, lit: bool, width: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = Look::global(cx);
+        let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
+        let said = self.workspace.view(pane).and_then(|held| held.bar(cx)).unwrap_or_default();
+        let (fill, ink) = match (said.asking, lit) {
+            (true, _) => (colors.warning, colors.background),
+            (false, true) => (colors.highlight, colors.foreground),
+            (false, false) => (colors.surface, colors.muted),
+        };
+        let title = said.title.clone().unwrap_or_else(|| Pane::Companion(pane).name());
+        let measure = |text: String, size: Pixels| {
+            let run = TextRun { len: text.len(), font: font(sans.clone()), color: ink, ..TextRun::default() };
+            window.text_system().shape_line(text.into(), size, &[run], None).width
+        };
+        let spoken = |part: &BarPart, short: bool| {
+            let words = if short { &part.short } else { &part.words };
+            part.key.as_ref().map_or_else(|| words.clone(), |(key, _)| format!("{key} {words}"))
+        };
+        let full = said.parts.iter().map(|part| spoken(part, false)).collect::<Vec<_>>().join(" · ");
+        let short = measure(full, SMALL) + measure(title.clone(), TEXT) + UNIT * 8. > width;
+        let parts = said.parts.iter().enumerate().map(|(at, part)| {
+            let words = if short { part.short.clone() } else { part.words.clone() };
+            let shown = div().id(("bar", at)).flex().gap(UNIT).when(at > 0, |shown| shown.child("·"));
+            match &part.key {
+                Some((key, command)) => {
+                    // Keys are not lit on the warning's fill, where only one color reads.
+                    let lit = if said.asking { ink } else { colors.foreground };
+                    let command = *command;
+                    shown
+                        .child(div().font_family(mono.clone()).text_color(lit).child(key.clone()))
+                        .child(words)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            if shell.works(command, window, cx) {
+                                shell.run(command, window, cx);
+                            }
+                        }))
+                }
+                None => shown.child(words),
+            }
+        });
+        let detail = said.detail.map(|detail| div().min_w_0().flex_shrink(1.).text_ellipsis_start().child(format!("· {detail}")));
         div()
             .h(LINE + UNIT * 2.)
             .flex_none()
             .flex()
             .items_center()
+            .gap(UNIT * 2.)
             .px(UNIT * 2.)
             .bg(fill)
-            .text_color(words)
-            .child(div().truncate().child(Pane::Companion(pane).name()))
+            .text_color(ink)
+            .child(div().flex_none().child(title))
+            .children(detail)
+            .child(div().flex_1())
+            .child(div().flex_none().flex().gap(UNIT).text_size(SMALL).children(parts))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),

@@ -7,7 +7,6 @@ use crate::launcher::Offer;
 use lithium_client::data::TerminalNumber;
 use lithium_client::keys::Hint;
 use lithium_client::panes::{Axis, Panes, kept};
-use std::collections::BTreeSet;
 
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
 pub(super) const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
@@ -406,17 +405,13 @@ impl Screen {
         }
     }
 
-    /// As T3 Code numbers a new one: the least that neither runs nor shows.
     fn next_terminal(&self) -> TerminalNumber {
         let running = match &*self.page.shown {
             PageContents::Thread(conversation) => conversation.borrow().thread().terminals.clone(),
             PageContents::New(_) => Vec::new(),
         };
         let open = self.companions.terminals().keys().copied();
-        let taken: BTreeSet<TerminalNumber> = running.into_iter().chain(open).collect();
-        taken
-            .into_iter()
-            .fold(TerminalNumber(1), |next, number| if number == next { TerminalNumber(next.0 + 1) } else { next })
+        lithium_client::terminal_pane::next_number(running.into_iter().chain(open))
     }
 
     /// As T3 Code opens the one its panel is asked for: beside the thread, or given the keys where it shows.
