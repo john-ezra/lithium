@@ -113,6 +113,7 @@ impl Shell {
             self.column = None;
         }
         self.arranged(window, cx);
+        cx.global_mut::<Showing>().found();
     }
 
     /// The page shows the thread at once where the library holds it, and else once it does.

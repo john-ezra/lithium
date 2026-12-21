@@ -73,7 +73,7 @@ impl Settings {
                     cx.daemons()
                         .machines_listed()
                         .and_then(|g| g.local_name.clone())
-                        .unwrap_or_else(|| crate::machines::THIS_MACHINE.to_owned())
+                        .unwrap_or_else(|| lithium_client::pairing::THIS_MACHINE.to_owned())
                 } else {
                     cx.model().machine_name(target.machine)
                 },
@@ -293,7 +293,7 @@ impl Environment {
             _ => "Environment",
         };
         let name = self.project(held).map_or("", |project| project.name.as_str());
-        if self.target.machine == Machine::HERE && self.machine == crate::machines::THIS_MACHINE {
+        if self.target.machine == Machine::HERE && self.machine == lithium_client::pairing::THIS_MACHINE {
             return format!("{title} · {name}");
         }
         format!("{title} · {name} on {}", one_line(app, &self.machine))

@@ -18,7 +18,7 @@ pub const PICTURES: &str = "lithium-pictures";
 pub struct CodeBlock {
     /// Which of the top-level blocks it is, of the reply as drawn.
     pub block: usize,
-    /// Without the line break that ends its last line, as T3 Code copies it.
+    /// As [`words::code_blocks`] reads it.
     pub code: String,
 }
 
@@ -68,12 +68,14 @@ pub fn starts(markdown: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+use lithium_client::conversation::words;
+
 /// A reply still being written reads as what it holds so far: an image counts once its address has closed.
 pub fn read(markdown: &str) -> Reply<'_> {
     let (mut code_blocks, mut galleries) = (Vec::new(), Vec::new());
     let (mut drawn, mut copied) = (String::new(), 0);
     let (mut depth, mut blocks) = (0usize, 0usize);
-    let mut code: Option<String> = None;
+    let mut codes = words::code_blocks(markdown).into_iter();
     // Of the block at the top being read: its images, and whether it is a paragraph of nothing else.
     let (mut images, mut alone) = (Vec::new(), false);
     // Of the image being read: how deep in images, its address, and its alt text.
@@ -84,9 +86,6 @@ pub fn read(markdown: &str) -> Reply<'_> {
                 if depth == 0 {
                     blocks += 1;
                     alone = matches!(tag, Tag::Paragraph);
-                    if let Tag::CodeBlock(_) = tag {
-                        code = Some(String::new());
-                    }
                 } else if let Tag::Image { dest_url, .. } = &tag {
                     if within == 0 {
                         (address, alt) = (dest_url.to_string(), String::new());
@@ -111,11 +110,10 @@ pub fn read(markdown: &str) -> Reply<'_> {
                 if depth > 0 {
                     continue;
                 }
-                if let (TagEnd::CodeBlock, Some(mut whole)) = (end, code.take()) {
-                    if whole.ends_with('\n') {
-                        whole.pop();
-                    }
-                    code_blocks.push(CodeBlock { block: blocks - 1, code: whole });
+                if let TagEnd::CodeBlock = end
+                    && let Some(read) = codes.next()
+                {
+                    code_blocks.push(CodeBlock { block: blocks - 1, code: read.code });
                 }
                 if !images.is_empty() {
                     let kept = if alone { range.start } else { range.end };
@@ -129,12 +127,7 @@ pub fn read(markdown: &str) -> Reply<'_> {
             Event::Text(text) if within > 0 => alt.push_str(&text),
             Event::Code(text) if within > 0 => alt.push_str(&text),
             Event::SoftBreak | Event::HardBreak if within > 0 => alt.push(' '),
-            Event::Text(text) => {
-                if let (1, Some(code)) = (depth, &mut code) {
-                    code.push_str(&text);
-                }
-                alone &= text.trim().is_empty();
-            }
+            Event::Text(text) => alone &= text.trim().is_empty(),
             Event::SoftBreak | Event::HardBreak => {}
             Event::Rule if depth == 0 => blocks += 1,
             _ => alone &= within > 0,
