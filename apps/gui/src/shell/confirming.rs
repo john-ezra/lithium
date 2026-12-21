@@ -49,7 +49,8 @@ impl Shell {
         }
     }
 
-    /// The user chose: the view that asked hears which, unless it was the first, which backs out.
+    /// The user chose: the view that asked hears which, unless it was the first, which backs out, and what has the
+    /// keys has them again.
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         if choice > 0
@@ -57,7 +58,7 @@ impl Shell {
         {
             asker.heard(Heard::Confirmed(choice), window, cx);
         }
-        cx.notify();
+        self.give_keys(window, cx);
     }
 
     /// The question, what going on costs, and a button for each choice, as T3 Code's confirm dialog asks.

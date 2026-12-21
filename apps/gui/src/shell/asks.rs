@@ -29,6 +29,9 @@ impl Asked for Shell {
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
             Ask::Confirm(confirmation) => {
                 self.confirming = Some(super::Confirming::new(by, confirmation));
+                // It takes every key, and a dialog that asked it is not drawn behind it, so the shell has the focus:
+                // else GPUI sends a key's release only to the window, and the shell takes the key as still held.
+                window.focus(&self.own, cx);
                 cx.notify();
             }
             Ask::Run(command) => {
