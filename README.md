@@ -71,6 +71,14 @@ irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 
 See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
 
+On Linux, the desktop app installs beside Lithium and updates with it. This adds it, and installs Lithium first where the script has not:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- app
+```
+
+No release carries the desktop app yet. Until one does, [build its archive](docs/TECHNICAL.md#the-desktop-app) on Linux.
+
 <details>
 <summary>Install with mise instead</summary>
 
@@ -82,6 +90,23 @@ versions_host_exclude = ["john-ezra/lithium"]
 
 [tools]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
+```
+
+For the desktop app on Linux, write Lithium's entry as this table in place of its line. It adds the app on Linux alone, so a Mac can read the same config.
+
+```toml
+[tools."github:john-ezra/lithium"]
+version = "latest"
+minimum_release_age = "0s"
+platforms.linux-x64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-x64.tar.gz"]
+platforms.linux-arm64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-arm64.tar.gz"]
+```
+
+Then add the app to the version you have, and list it in your app launcher:
+
+```sh
+mise install "github:john-ezra/lithium@$(lithiumd --version | cut -d' ' -f2)"
+lithium-gui launcher install
 ```
 
 </details>

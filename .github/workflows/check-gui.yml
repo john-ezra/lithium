@@ -12,7 +12,9 @@ on:
       - Cargo.lock
       - rustfmt.toml
       - bin/check-gui
+      - bin/crate-notices
       - bin/fetch-opentui
+      - licenses/**
       - .github/workflows/check-gui.yml
   push:
     branches: [main, dev]

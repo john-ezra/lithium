@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-const { readdirSync, readFileSync } = require("node:fs");
+const { existsSync, readdirSync, readFileSync } = require("node:fs");
 const { basename, dirname, join, relative } = require("node:path");
 
 // Cargo reports each compiled target, including cached ones. A crate can produce several.
@@ -19,6 +19,15 @@ for (const root of [...crates].sort()) {
     .map(file => relative(root, join(file.parentPath, file.name)))
     .sort();
   console.log(`\n=== ${crate} ===\n`);
+  // The MPL asks that whoever receives a covered file in executable form be told where its source is.
+  const manifest = readFileSync(join(root, "Cargo.toml"), "utf8");
+  const field = name => manifest.match(new RegExp(`^${name} = "([^"]*)"$`, "m"))?.[1];
+  if (/\bMPL\b/.test(field("license") ?? "")) {
+    let from = field("repository") ? ` It came from ${field("repository")}` : "";
+    const vcs = join(root, ".cargo_vcs_info.json");
+    if (from && existsSync(vcs)) from += ` at commit ${JSON.parse(readFileSync(vcs, "utf8")).git.sha1}`;
+    console.log(`Built unchanged from its source, at https://crates.io/crates/${field("name")}/${field("version")}.${from && `${from}.`}\n`);
+  }
   // Some crates omit the upstream license from the published package. Keep a copy for that exact version.
   if (!files.some(file => dirname(file) === "." && /^(licen[cs]e|copying)\b/i.test(file))) {
     console.log(readFileSync(join("licenses", crate), "utf8"));

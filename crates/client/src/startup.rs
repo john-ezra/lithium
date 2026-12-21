@@ -142,8 +142,19 @@ pub fn install<T>(mut connect: impl FnMut() -> io::Result<T>) -> Result<T, Box<d
         Err(error) if absent(&error) && unconfigured()? => {}
         result => return Ok(result?),
     }
+    // An install puts each app beside the daemon it was installed with, and an app unpacked on its own has none.
     let daemon = started_as()?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
-    let output = Command::new(daemon).args(["service", "install"]).output()?;
+    let output = match Command::new(&daemon).args(["service", "install"]).output() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "There is no lithiumd beside this program, at {}. Install Lithium, or run lithiumd in another \
+                 terminal to continue.",
+                daemon.display()
+            )
+            .into());
+        }
+        output => output?,
+    };
     if !output.status.success() {
         return Err(format!(
             "Cannot start the service. {} Run lithiumd manually in another terminal to continue.",
