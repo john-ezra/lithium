@@ -2,6 +2,9 @@
 //! their own; and under a step, those its call gave back of what the agent looked at or made. A run of steps shows those
 //! of every call it gathers, each once, under its line while it is closed and under its last step while it is open, as
 //! T3 Code shows a group's in a row under the group. A step gathered into a run shows none of its own.
+//!
+//! A reply's pictures show where it names them, each as large as T3 Code keeps one, and its other images as the words
+//! they were written with: the Markdown view draws them through [`Images`], and loads nothing itself.
 
 use super::Conversation;
 use super::choosing::Mark;
@@ -11,17 +14,22 @@ use crate::feature::{Ask, Enlarged, Opening};
 use crate::look::{LINE, UNIT, one_line};
 use crate::pictures;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div,
 };
+use gpui_component::text::markdown_ast::Node;
+use gpui_component::text::{InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin};
 use lithium_client::conversation::words::size_in_words;
 use lithium_client::data::{Attachment, Item, ItemId, ItemKind, Thread};
 use lithium_client::message_box::attach;
-use lithium_client::pictures::{Hung, Source, pictured};
+use lithium_client::pictures::{self as shared, Hung, Source, pictured};
 
-/// Where a set of pictures hangs: under the item, or of a run, under the step that leads it.
+/// Where a set of pictures hangs: under the item, or of a run, under the step that leads it; or in a reply, counted
+/// among its sets as [`shared::said`] reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Hangs {
     Under(ItemId),
+    Said(ItemId, usize),
 }
 
 pub(super) struct Hanging {
@@ -38,7 +46,15 @@ fn step(item: &Item) -> bool {
 
 /// The pictures hung there, where there are any.
 pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding) -> Option<Hanging> {
-    let Hangs::Under(id) = hangs;
+    let id = match hangs {
+        Hangs::Under(id) => id,
+        Hangs::Said(id, at) => {
+            let reply = rows::item(thread, id)?;
+            let said = shared::said(&reply.text).into_iter().nth(at)?;
+            let pictures = said.pictures.iter().map(|named| (named.source(id), one_line(named.label())));
+            return Some(Hanging { hangs, hung: Hung::Said, pictures: pictures.collect() });
+        }
+    };
     let row = thread.items.iter().rposition(|item| item.id == id)?;
     let item = &thread.items[row];
     let (hung, items): (Hung, Vec<&Item>) = match (step(item), folding.place(row).and_then(|place| place.run.as_ref()))
@@ -79,10 +95,15 @@ pub(super) fn returned_at(row: usize, thread: &Thread, folding: &Folding) -> Opt
 /// Every set of pictures hung at the row, in the order they read.
 pub(super) fn at(row: usize, thread: &Thread, folding: &Folding) -> Vec<Hanging> {
     let Some((item, place)) = thread.items.get(row).zip(folding.place(row)) else { return Vec::new() };
-    let own = (!step(item) && !place.hidden && rows::shows(item, thread))
-        .then(|| of(Hangs::Under(item.id), thread, folding))
-        .flatten();
-    own.into_iter().chain(returned_at(row, thread, folding)).collect()
+    if step(item) || place.hidden || !rows::shows(item, thread) {
+        return returned_at(row, thread, folding).into_iter().collect();
+    }
+    let said = match item.kind {
+        ItemKind::AssistantText => shared::said(&item.text).len(),
+        _ => 0,
+    };
+    let said = (0..said).filter_map(|at| of(Hangs::Said(item.id, at), thread, folding));
+    said.chain(of(Hangs::Under(item.id), thread, folding)).chain(returned_at(row, thread, folding)).collect()
 }
 
 /// What a picture's line says, where the picture has yet to come or cannot be shown.
@@ -104,9 +125,8 @@ pub(super) fn draw(hanging: &Hanging, drawing: &Drawing, cx: &mut Context<Conver
         let standing = drawing.pictures.standing(source);
         let marked = drawing.marked == Some(Mark::Picture(hangs, at));
         let picture = pictures::drawn(standing, shape, drawing.room, label, marked, cx);
-        let Hangs::Under(id) = hangs;
         div()
-            .id(("picture", (id.0 as usize) << 8 | at))
+            .id(("picture", at))
             .cursor_pointer()
             .child(picture)
             .on_click(cx.listener(move |conversation, _, _, cx| conversation.enlarge(hangs, at, cx)))
@@ -124,5 +144,92 @@ impl Conversation {
             (label, image)
         });
         cx.emit(Ask::PutUp(Opening::Large(Enlarged { pictures: pictures.collect(), at, draft: None })));
+    }
+}
+
+/// How the Markdown view of a reply or a thought draws its images: a reply's pictures as pictures where it names them,
+/// and every other image as its alt text.
+pub(super) struct Images {
+    /// Of a reply that names pictures.
+    said: Option<Said>,
+}
+
+struct Said {
+    conversation: WeakEntity<Conversation>,
+    reply: ItemId,
+    /// Where each picture is written in the reply, with its set and its place in it.
+    written: Vec<(usize, Source, String, usize, usize)>,
+    marked: Option<(usize, usize)>,
+    room: Pixels,
+}
+
+/// Where an image of the Markdown is written in it, by which a reply's picture is known.
+struct Written(usize);
+
+impl Images {
+    /// Of a thought, whose images all show as their alt text.
+    pub fn none() -> Self {
+        Self { said: None }
+    }
+
+    pub fn of(reply: &Item, drawing: &Drawing, cx: &Context<Conversation>) -> Self {
+        let said = shared::said(&reply.text);
+        if said.is_empty() {
+            return Self::none();
+        }
+        let written = said.iter().enumerate().flat_map(|(set, said)| {
+            said.pictures.iter().enumerate().map(move |(at, named)| {
+                (named.written.start, named.source(reply.id), one_line(named.label()), set, at)
+            })
+        });
+        let marked = match drawing.marked {
+            Some(Mark::Picture(Hangs::Said(id, set), at)) if id == reply.id => Some((set, at)),
+            _ => None,
+        };
+        let (conversation, reply, room) = (cx.weak_entity(), reply.id, drawing.room);
+        Self { said: Some(Said { conversation, reply, written: written.collect(), marked, room }) }
+    }
+}
+
+impl MarkdownPlugin for Images {
+    fn name(&self) -> &str {
+        "lithium-image"
+    }
+
+    fn parse(&self, node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let (alt, at) = match node {
+            Node::Image(image) => (&image.alt, image.position.as_ref()?.start.offset),
+            Node::ImageReference(image) => (&image.alt, image.position.as_ref()?.start.offset),
+            _ => return None,
+        };
+        Some(MarkdownNode::new(self.name().to_owned(), Written(cx.offset() + at)).text(alt.clone()))
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        _: &InlineRenderContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let said = self.said.as_ref()?;
+        let Written(written) = node.data::<Written>()?;
+        let (_, source, label, set, at) = said.written.iter().find(|(start, ..)| start == written)?;
+        let conversation = said.conversation.upgrade()?;
+        let pictures = &conversation.read(cx).pictures;
+        let standing = pictures.standing(source);
+        if pictures.wants() {
+            let conversation = said.conversation.clone();
+            cx.defer(move |cx| {
+                _ = conversation.update(cx, |conversation, cx| conversation.pictures.ask(conversation.at, cx));
+            });
+        }
+        let (marked, shape) = (said.marked == Some((*set, *at)), Hung::Said.shape(1));
+        let picture = pictures::drawn(standing, shape, said.room, label, marked, cx);
+        let (hangs, at, conversation) = (Hangs::Said(said.reply, *set), *at, said.conversation.clone());
+        let clicked = div().id(("said", *written)).cursor_pointer().child(picture).on_click(move |_, _, cx| {
+            _ = conversation.update(cx, |conversation, cx| conversation.enlarge(hangs, at, cx));
+        });
+        Some(InlineElement::new(clicked))
     }
 }

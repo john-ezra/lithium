@@ -18,6 +18,7 @@ use crate::window::Window;
 use crate::{attach, page};
 use lithium_client::change::ThreadChange;
 use lithium_client::comments;
+use lithium_client::conversation::commands::{self, ReadChange};
 use lithium_client::conversation::words;
 use lithium_client::conversation::{Visibility, activity, steps};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
@@ -1024,30 +1025,25 @@ impl Conversation {
 
     fn copy_reference(&self, app: &App, cx: &mut dyn Context) {
         let thread = self.thread.read();
-        let (reference, copied) = if let Some(link) = thread.current_pull_request() {
-            (link.url.clone(), "Copied pull request link.")
+        let on = cx.model().on();
+        let machine = if on == Machine::HERE {
+            cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
         } else {
-            let on = cx.model().on();
-            let machine = if on == Machine::HERE {
-                cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
-            } else {
-                Some(cx.model().machine_name(on))
-            };
-            let reference = match machine.filter(|name| !name.is_empty()) {
-                Some(name) => format!("threadId {} on {name}", thread.id.0),
-                None => format!("threadId {}", thread.id.0),
-            };
-            (reference, "Copied thread reference.")
+            Some(cx.model().machine_name(on))
         };
+        let (reference, copied) = commands::reference(&thread, machine.as_deref());
         let note = if (self.clipboard)(app, &reference) { copied } else { "Could not copy to the clipboard." };
         cx.note(note.to_owned());
     }
 
     fn toggle_read(&self, cx: &mut dyn Context) {
         let thread = self.thread.read();
-        let Some(turn) = thread.ended else { return };
+        let Some(change) = commands::read_change(&thread) else { return };
         let at = ThreadAt::new(cx.model().on(), thread.id);
-        let sent = if thread.unseen() { cx.daemons().mark_seen(at, turn) } else { cx.daemons().mark_unread(at) };
+        let sent = match change {
+            ReadChange::Seen(turn) => cx.daemons().mark_seen(at, turn),
+            ReadChange::Unread => cx.daemons().mark_unread(at),
+        };
         if sent.is_err() {
             cx.note("Could not reach the daemon.".to_owned());
         }
@@ -1104,11 +1100,7 @@ impl Feature for Conversation {
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find | Command::Links | Command::CopyReference => true,
-            Command::ToggleRead => {
-                let thread = self.thread.read();
-                let interrupted = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
-                self.reachable && !interrupted && (thread.unseen() || thread.allows(Action::MarkUnread))
-            }
+            Command::ToggleRead => commands::toggles_read(&self.thread.read(), self.reachable),
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             Command::SettleCurrent => {
                 let thread = self.thread.read();
@@ -1119,13 +1111,7 @@ impl Feature for Conversation {
     }
 
     fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
-        match command {
-            Command::CopyReference if self.thread.read().current_pull_request().is_some() => "Copy pull request link",
-            Command::ToggleRead if self.thread.read().unseen() => "Mark thread read",
-            Command::ToggleRead => "Mark thread unread",
-            Command::SettleCurrent if self.thread.read().place.settled.is_some() => "Un-settle thread",
-            _ => entry_of(command).title,
-        }
+        commands::title(command, &self.thread.read()).unwrap_or(entry_of(command).title)
     }
 
     /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn can be interrupted.

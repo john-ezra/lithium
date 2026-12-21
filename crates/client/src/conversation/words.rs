@@ -4,7 +4,8 @@
 
 use crate::data::{Attachment, BackgroundCommand, Item, ItemId, ItemKind, Switch, Task, TaskStatus, Thread};
 use crate::models::provider_name;
-use pulldown_cmark::{Event, Options, Parser, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
 
 /// How long something has run, as `7s`, `3m 04s` or `2h 05m`.
 pub fn elapsed(ms: u64) -> String {
@@ -200,4 +201,46 @@ pub fn preview(markdown: &str) -> String {
         }
     }
     shown
+}
+
+/// A code block at a reply's top, which is copied on its own. One in a list or a quote is copied with its message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeBlock {
+    /// Where it is written in the reply, its fences included.
+    pub written: Range<usize>,
+    /// Without the line break that ends its last line, as T3 Code copies it.
+    pub code: String,
+}
+
+/// The code blocks at a reply's top, in the order they read. A reply still being written reads as what it holds so
+/// far.
+pub fn code_blocks(markdown: &str) -> Vec<CodeBlock> {
+    let (mut blocks, mut depth) = (Vec::new(), 0usize);
+    let mut code: Option<String> = None;
+    for (event, range) in Parser::new_ext(markdown, WRITTEN_AS).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 && matches!(tag, Tag::CodeBlock(_)) {
+                    code = Some(String::new());
+                }
+                depth += 1;
+            }
+            Event::End(end) => {
+                depth -= 1;
+                if let (0, TagEnd::CodeBlock, Some(mut whole)) = (depth, end, code.take()) {
+                    if whole.ends_with('\n') {
+                        whole.pop();
+                    }
+                    blocks.push(CodeBlock { written: range, code: whole });
+                }
+            }
+            Event::Text(text) => {
+                if let (1, Some(code)) = (depth, &mut code) {
+                    code.push_str(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
 }

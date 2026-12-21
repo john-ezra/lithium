@@ -1,14 +1,17 @@
-//! Images shown as pictures, apart from drawing them: which of what a thread holds shows as one and where its bytes
-//! are, how large each shows beside the others, how many of a draft's show before the rest are counted, how much an app
-//! keeps decoded, and how a set of them is looked through large. Every app draws its pictures by these.
+//! Images shown as pictures, apart from drawing them: which of what a thread holds shows as one, a reply's images among it,
+//! and where its bytes are, how large each shows beside the others, how many of a draft's show before the rest are counted,
+//! how much an app keeps decoded, and how a set of them is looked through large. Every app draws its pictures by these.
 //!
 //! A picture's bytes come only from where the thread keeps them: a daemon's stored attachments, or a file a reply names,
 //! which the thread's daemon reads. A reply that names a picture on the web shows it as the words it was written with,
 //! and nothing is fetched.
 
+use crate::conversation::links;
 use crate::data::{Attachment, ContentHash, ItemId, Upload};
 use crate::keys::Hint;
 use crate::unsent::Draft;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
 
 /// Where a picture's bytes are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -115,6 +118,96 @@ impl Hung {
             (Hung::Said, _) => Shape::Within(SAID_ROWS),
         }
     }
+}
+
+/// An image a reply holds that names a file every app shows as a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// As [`links::picture_path`] reads the image's address.
+    pub path: String,
+    pub alt: String,
+    /// Where the image is written in the reply.
+    pub written: Range<usize>,
+}
+
+impl Named {
+    /// What says which picture it is: its alt text, or the name of its file where that is blank.
+    pub fn label(&self) -> &str {
+        match self.alt.trim().is_empty() {
+            true => self.path.rsplit('/').next().unwrap_or(&self.path),
+            false => &self.alt,
+        }
+    }
+
+    pub fn source(&self, reply: ItemId) -> Source {
+        Source::File { reply, path: self.path.clone() }
+    }
+}
+
+/// The pictures of a block at a reply's top that names any, which show together and are looked through large as one
+/// set. A reply's other images show as the words they were written with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    /// Where the block is written in the reply.
+    pub block: Range<usize>,
+    /// Whether the block is a paragraph of nothing but these pictures, which say all of it.
+    pub alone: bool,
+    pub pictures: Vec<Named>,
+}
+
+/// The pictures a reply names, by the blocks at its top that hold them, in the order they read. Markdown is read with
+/// GitHub's tables, strikethrough, and task lists. A reply still being written reads as what it holds so far: an image
+/// counts once its address has closed.
+pub fn said(markdown: &str) -> Vec<Said> {
+    const READ_AS: Options =
+        Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
+    let (mut said, mut depth) = (Vec::new(), 0usize);
+    // Of the block at the top being read: its pictures, and whether it is a paragraph of nothing else.
+    let (mut pictures, mut alone) = (Vec::new(), false);
+    // Of the image being read: how deep in images, its address, its alt text, and where it starts.
+    let (mut within, mut address, mut alt, mut from) = (0usize, String::new(), String::new(), 0);
+    for (event, range) in Parser::new_ext(markdown, READ_AS).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    alone = matches!(tag, Tag::Paragraph);
+                } else if let Tag::Image { dest_url, .. } = &tag {
+                    if within == 0 {
+                        (address, alt, from) = (dest_url.to_string(), String::new(), range.start);
+                    }
+                    within += 1;
+                } else if within == 0 {
+                    alone = false;
+                }
+                depth += 1;
+            }
+            Event::End(end) => {
+                depth -= 1;
+                if let TagEnd::Image = end {
+                    within -= 1;
+                    if within == 0 {
+                        match links::picture_path(&address) {
+                            Some(path) => {
+                                let alt = std::mem::take(&mut alt);
+                                pictures.push(Named { path, alt, written: from..range.end });
+                            }
+                            None => alone = false,
+                        }
+                    }
+                }
+                if depth == 0 && !pictures.is_empty() {
+                    said.push(Said { block: range, alone, pictures: std::mem::take(&mut pictures) });
+                }
+            }
+            Event::Text(text) if within > 0 => alt.push_str(&text),
+            Event::Code(text) if within > 0 => alt.push_str(&text),
+            Event::SoftBreak | Event::HardBreak if within > 0 => alt.push(' '),
+            Event::Text(text) => alone &= text.trim().is_empty(),
+            Event::SoftBreak | Event::HardBreak => {}
+            _ => alone &= within > 0,
+        }
+    }
+    said
 }
 
 /// Of a draft's `pictured` images in a strip of thumbnails `room` wide, each taking `each` with what removes it, how many
