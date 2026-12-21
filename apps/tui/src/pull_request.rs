@@ -12,7 +12,7 @@ use crate::diff_view::DiffView;
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, Reach, key_named};
+use crate::keys::key_named;
 use crate::keys_line::KeysLine;
 use crate::limits::duration;
 use crate::list::standing_word;
@@ -25,6 +25,7 @@ use lithium_client::data::{
     PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
     PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
+use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;

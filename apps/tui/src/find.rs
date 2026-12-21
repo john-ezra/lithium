@@ -1,9 +1,9 @@
 use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
-use crate::keys::Hint;
 use crate::theme::{BAR, RIGHT, Themed, in_room, mixed};
 use lithium_client::data::folded;
+use lithium_client::keys::Hint;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};

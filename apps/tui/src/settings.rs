@@ -10,12 +10,11 @@ use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{LANE, Room};
 use crate::home::Preferences;
-use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
@@ -27,6 +26,7 @@ use lithium_client::data::{
     Account, AccountChange, Availability, DefaultModel, Defaults, Member, Project, RuntimeMode, Writer,
 };
 use lithium_client::data::{Preference, PreferenceAction, Profile, fold_search_query};
+use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
@@ -1421,7 +1421,7 @@ impl Feature for Settings {
     /// The archive's keys name only what acts on what it shows.
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         let named = model.listed() != Some(Listed::Archive) && self.available(app, command, model);
-        named.then(|| crate::keys::entry_of(command).hint)
+        named.then(|| lithium_client::keys::entry_of(command).hint)
     }
 
     /// Asks for the models of what it names while it shows, as only those are named, and a provider may start its

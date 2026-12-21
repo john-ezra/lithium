@@ -1,9 +1,9 @@
 //! The service choice comes before there is a daemon to talk to. It must never reinstall a stopped service.
 use crate::click::{Click, Clicks};
 use crate::dialog;
-use crate::keys::{Hint, Keys};
 use crate::keys_line::KeysLine;
 use crate::{screen, theme};
+use lithium_client::keys::{Hint, Keys};
 use lithium_client::link::Link;
 use lithium_client::local::{LoginService, private_folder, started_as};
 use opentui::input::{KeyEventKind, MouseButton, MouseEventKind};

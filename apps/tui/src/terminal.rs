@@ -8,7 +8,7 @@ use crate::confirm::Confirm;
 use crate::feature::{Answer, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, Reach, key_named};
+use crate::keys::key_named;
 use crate::keys_line::{self, Line, NamedKeys};
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
@@ -16,6 +16,7 @@ use lithium_client::data::{
     Foreground, ProgramKind, ProgramState, TerminalEvent, TerminalHint, TerminalId, TerminalNumber, TerminalSize,
     Thread, ThreadId, ThreadState,
 };
+use lithium_client::keys::{Command, Hint, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
@@ -72,14 +73,6 @@ pub struct BarKeys {
 }
 
 pub struct TerminalFocused(pub TerminalNumber);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Scroll {
-    PageUp,
-    PageDown,
-    Top,
-    Bottom,
-}
 
 pub struct TerminalInput {
     pub thread: ThreadId,

@@ -3,7 +3,8 @@
 
 use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
-use crate::keys::{Command, Hint, Keys, entry_of};
+use crate::keys;
+use lithium_client::keys::{Command, Hint, Keys, entry_of};
 use opentui::input::KeyEvent;
 use opentui::prelude::{App, Color, Theme, Widget};
 use opentui::style::{Span, Stylize};
@@ -51,7 +52,7 @@ impl Line {
 
     pub fn naming(app: &App, from: usize, hints: &[&Hint], wide: usize) -> Self {
         let named: Vec<(String, Option<KeyEvent>)> =
-            hints.iter().map(|hint| (hint.to_string(), hint.pressed())).collect();
+            hints.iter().map(|hint| (hint.to_string(), hint.pressed().map(keys::event))).collect();
         Self::of(app, from, named.iter().map(|(text, key)| (text.as_str(), *key)), wide)
     }
 }

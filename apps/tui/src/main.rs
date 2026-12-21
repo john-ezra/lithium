@@ -504,7 +504,7 @@ fn show(
         Some(state) => Notifications::in_state(state, terminal),
         None => Notifications::kept_nowhere(terminal),
     };
-    let keys = state.as_deref().map_or_else(keys::Keys::defaults, keys::Keys::in_state);
+    let keys = state.as_deref().map_or_else(lithium_client::keys::Keys::defaults, lithium_client::keys::Keys::in_state);
     let visibility = state
         .as_deref()
         .map_or_else(visibility::StoredVisibility::kept_nowhere, visibility::StoredVisibility::in_state);
