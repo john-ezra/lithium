@@ -425,8 +425,8 @@ impl MessageBox {
     }
 
     /// The box's own keys: Ctrl+V with an image on the clipboard attaches it, where the text field would paste text;
-    /// Backspace in an empty box takes off the last thing attached; and while a waiting message is edited, Enter saves
-    /// it, Escape cancels and Ctrl+X removes it, as in the terminal.
+    /// Backspace in an empty box takes off the last thing attached; Enter sends a slash line; and while a waiting
+    /// message is edited, Enter saves it, Escape cancels and Ctrl+X removes it, as in the terminal.
     fn box_key(&mut self, keystroke: &Keystroke, plain: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let held = &keystroke.modifiers;
         if keystroke.key == "v" && held.secondary(cx) && held.number_of_modifiers() == 1 {
@@ -440,6 +440,10 @@ impl MessageBox {
             self.unattach(None, cx);
             return true;
         }
+        if plain && keystroke.key == "enter" && !editing && self.slash_line(cx) {
+            self.send(SendMode::Steering, window, cx);
+            return true;
+        }
         if !editing || !self.stands(cx).reachable {
             return false;
         }
@@ -450,6 +454,13 @@ impl MessageBox {
             _ => return false,
         }
         true
+    }
+
+    /// Whether the box holds one of Lithium's commands, or one it refuses, which Enter takes before the conversation
+    /// hears it, as in the terminal.
+    fn slash_line(&self, cx: &App) -> bool {
+        let text = self.input.read(cx).value();
+        self.here(cx, |here| slash::typed(&text, here).taken())
     }
 
     /// An image on the clipboard attaches; anything else is left to the text field to paste.
