@@ -402,14 +402,19 @@ impl Settings {
         cx.notify();
     }
 
-    fn row(&self, at: usize, line: &Line, marked: Option<Mark>, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match line {
             Line::Heading(text) | Line::Setting(text) => dialog::heading(text.clone()).into_any_element(),
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
                 let mark = *mark;
-                let name = dialog::valued(*chosen, name.clone(), said.clone(), cx);
+                let name = match (mark, &self.accounts) {
+                    (Mark::Act(Act::Account(accounts::Row::Account(of))), Some(accounts)) => {
+                        accounts.account(of, name, window, cx)
+                    }
+                    _ => dialog::valued(*chosen, name.clone(), said.clone(), cx),
+                };
                 dialog::row(("setting", at), Some(mark) == marked, name, None, cx)
                     .on_click(cx.listener(move |settings, _, window, cx| {
                         settings.said = None;
@@ -755,7 +760,8 @@ impl Render for Settings {
         let colors = Look::global(cx).colors;
         let lines = self.lines(cx);
         let marked = self.marked(&lines);
-        let rows: Vec<AnyElement> = lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, cx)).collect();
+        let rows: Vec<AnyElement> =
+            lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect();
         // A field over the rows, as the palette sets its own.
         let field = |question: Option<String>, input: &Entity<InputState>| {
             div()

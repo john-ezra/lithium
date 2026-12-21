@@ -392,6 +392,10 @@ impl View for Conversation {
         self.find_focus(cx)
     }
 
+    fn files_named(&self, _cx: &App) -> Vec<String> {
+        self.reply_files()
+    }
+
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Shown => self.follow_found(window, cx),

@@ -5,7 +5,7 @@
 use super::Shell;
 use super::confirming::Asker;
 use crate::daemons::Daemons;
-use crate::feature::Confirmation;
+use crate::feature::{Confirmation, Place};
 use crate::keys::{self, Command, CommandPlace, KeyResolution, PaneDirection, entry_of};
 use crate::look::{self, LINE, Look, UNIT};
 use crate::panes;
@@ -74,7 +74,10 @@ impl Shell {
             resize: self.works(Command::ResizePane(PaneDirection::Right), window, cx),
             command: &command,
             line: &look::one_line,
-            offers: &|| panes::offered(cx),
+            offers: &|| {
+                let named = self.features.at(Place::Page).map(|page| page.files_named(cx)).unwrap_or_default();
+                panes::offered_in_place(named, cx)
+            },
             runs: &runs,
         })
     }

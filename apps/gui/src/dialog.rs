@@ -27,6 +27,7 @@ pub fn frame(title: impl IntoElement, status: Option<impl IntoElement>, cx: &App
         .children(status);
     div()
         .w(WIDE)
+        .max_w_full()
         .self_start()
         .flex()
         .flex_col()

@@ -3,7 +3,7 @@ use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature};
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{Columns, columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::limits;
@@ -366,13 +366,10 @@ impl Accounts {
         let said = lithium_client::limits::text(&account.limits, (self.now)());
         let name = one_line(app, &account.name);
         let room = inside.saturating_sub(4);
-        let fits = said
-            .fuller
-            .iter()
-            .chain(&said.kept)
-            .find(|form| columns(app, &name) + 2 + limits::width(app, form) <= room);
+        let measure = Columns(app);
+        let fits = said.beside(&name, room.saturating_sub(2), &measure);
         let right: Vec<Span<'static>> = fits.map(|form| limits::spans(form, &theme)).unwrap_or_default();
-        let taken = fits.map_or(0, |form| limits::width(app, form) + 2);
+        let taken = fits.map_or(0, |form| form.width(&measure) + 2);
         view.add(&Text::new(app, cut_end(app, &name, room.saturating_sub(taken))).grow(1.0).wrap(WrapMode::None));
         view.add(&Text::new(app, right).wrap(WrapMode::None));
         view
