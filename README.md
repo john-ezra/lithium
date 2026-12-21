@@ -97,8 +97,6 @@ No release carries the desktop app yet. Until one does, [build its archive](docs
 
 Add this to `~/.config/mise/config.toml` and run `mise install`.
 
-**Upgrading from an older version?** Remove the `postinstall` option that runs `npm ci` from Lithium's entry before updating. If mise downloaded the update but still runs the old version, [retry the install](docs/TECHNICAL.md#mise).
-
 ```toml
 [settings]
 versions_host_exclude = ["john-ezra/lithium"]
