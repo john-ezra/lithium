@@ -26,7 +26,7 @@ use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, S
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
-use crate::interface::{Interface, LastProject};
+use crate::interface::Interface;
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
 use crate::links::{self, Target};
@@ -53,6 +53,7 @@ use lithium_client::data::{
 };
 use lithium_client::group::GroupKey;
 use lithium_client::history::Visited;
+use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::{
     self, Answers, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection,

@@ -7,7 +7,7 @@ use super::thread::{OfThread, Standing};
 use super::{Notice, Observer, Outcome, StartFailed, Ticket};
 use crate::daemons::{self, Daemons, ThreadCopy};
 use crate::inbox::{Inbox, Waker};
-use crate::link::{Link, Links};
+use crate::link::{Disconnected, Link, Links, Outage};
 use crate::machine::{Machine, Machines, ThreadAt};
 use crate::response::Response;
 use crate::response::thread::ThreadResponse;
@@ -149,14 +149,11 @@ pub(super) fn start(
     posts: Sender<Post>,
     published: Arc<Published>,
 ) -> Result<Owner, StartFailed> {
-    let failed = |error: &dyn std::fmt::Display| StartFailed { reason: error.to_string() };
+    let failed = |error: &dyn std::fmt::Display| StartFailed { reason: error.to_string(), outage: Outage::Retrying };
+    let refused = |Disconnected { reason, outage }| StartFailed { reason, outage };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build();
     let runtime = runtime.map_err(|error| failed(&error))?;
-    let link = match &on {
-        Some(on) => runtime.block_on(Link::connect_on(&socket, on)),
-        None => runtime.block_on(Link::connect(&socket)),
-    };
-    let link = link.map_err(|error| failed(&error))?;
+    let link = runtime.block_on(Link::reach_told(&socket, on.as_deref())).map_err(refused)?;
     let machines = runtime.block_on(Machines::of_group(&socket)).map_err(|error| failed(&error))?;
     let named = match &on {
         Some(name) => machines.member(name).map_err(|error| failed(&error))?,

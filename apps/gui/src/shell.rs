@@ -444,6 +444,8 @@ impl Shell {
                 Opening::Palette(kind, self.offered(window, cx), self.here(cx))
             }
             Opening::Plain(kind @ DialogKind::Keys) => Opening::Palette(kind, Vec::new(), self.here(cx)),
+            // A first launch's setup covers no dialog the user has opened.
+            Opening::Welcome { first: true, .. } if self.dialog.is_some() => return,
             opening => opening,
         };
         let kind = opening.kind();
