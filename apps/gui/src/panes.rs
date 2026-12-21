@@ -88,6 +88,7 @@ mod launcher;
 use crate::changes::Changes;
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
+use crate::pull_request::PullRequest;
 use crate::shown::PaneOf;
 #[cfg(doc)]
 use crate::shown::Showing;
@@ -106,6 +107,7 @@ pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -
         PaneOf::Launcher(_) => pane(cx.new(Launcher::new), window, cx),
         PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
+        PaneOf::PullRequest(id) => pane(cx.new(|cx| PullRequest::new(id, window, cx)), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),
     }
 }
