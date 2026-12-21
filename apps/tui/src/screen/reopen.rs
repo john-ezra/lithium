@@ -104,7 +104,10 @@ impl Screen {
             new.start(false);
         }
         if !version.is_empty() && version != env!("CARGO_PKG_VERSION") {
-            self.note(Note { said: format!("Lithium is updated to {}.", env!("CARGO_PKG_VERSION")), tone: Tone::News });
+            self.note(Note {
+                said: format!("Lithium is updated to {}.", env!("CARGO_PKG_VERSION")),
+                tone: Tone::Muted,
+            });
         }
         for note in notes {
             self.note(note);

@@ -6,15 +6,17 @@
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
-use lithium_client::client::{Client, Notice, Observer, Snapshot};
-use lithium_client::link::Disconnected;
+use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
+use lithium_client::down;
+use lithium_client::link::{Disconnected, Outage};
 use lithium_client::local::local_socket_path;
 use lithium_client::machine::Machine;
+use lithium_client::palette::Tone;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long the app waits after this machine's daemon could not be reached before it tries again, as it does until
-/// the daemon is there.
+/// How long the app waits after this machine's daemon could not be used before it tries again, as it does until one it
+/// can use is there, unless trying again cannot help.
 const AGAIN: Duration = Duration::from_secs(2);
 
 /// How the link to this machine's daemon stands.
@@ -30,7 +32,7 @@ pub enum Link {
 pub struct Daemons {
     client: Option<Arc<Client>>,
     /// Why the client could not start, the last time it tried.
-    failed: Option<String>,
+    failed: Option<Disconnected>,
     snapshot: Arc<Snapshot>,
 }
 
@@ -75,13 +77,40 @@ impl Daemons {
     }
 
     pub fn link(&self) -> Link {
-        if self.client.is_none() {
-            return self.failed.clone().map_or(Link::Starting, Link::Down);
-        }
-        match self.snapshot.machines().into_iter().next().and_then(|here| here.down) {
+        match self.down(Machine::HERE) {
             Some(Disconnected { reason, .. }) => Link::Down(reason),
+            None if self.client.is_none() => Link::Starting,
             None => Link::Linked,
         }
+    }
+
+    /// Why the machine's daemon cannot be reached, and whether trying again can bring it: this machine's from before
+    /// the client started, as it could not.
+    pub fn down(&self, machine: Machine) -> Option<Disconnected> {
+        match &self.client {
+            None => self.failed.clone().filter(|_| machine == Machine::HERE),
+            Some(_) => self.snapshot.machines().into_iter().find(|state| state.machine == machine)?.down,
+        }
+    }
+
+    /// What a view of what the machine's daemon has says of it while the link is down, as a bar says it.
+    pub fn down_word(&self, machine: Machine) -> Option<(&'static str, Tone)> {
+        let outage = self.down(machine)?.outage;
+        let updating = self.snapshot.machines().iter().any(|state| state.machine == machine && state.updating);
+        // The app does not replace itself on an update, as the terminal interface does.
+        Some(down::word(machine, outage, updating, false))
+    }
+
+    /// Each machine whose link is down, with what is said of it, in the order of the machines.
+    pub fn down_words(&self) -> Vec<(Machine, &'static str, Tone)> {
+        let machines = match self.client {
+            None => vec![Machine::HERE],
+            Some(_) => self.snapshot.machines().into_iter().map(|state| state.machine).collect(),
+        };
+        let mut words: Vec<_> =
+            machines.into_iter().filter_map(|machine| Some((machine, self.down_word(machine)?))).collect();
+        words.sort_unstable_by_key(|(machine, _)| *machine);
+        words.into_iter().map(|(machine, (word, tone))| (machine, word, tone)).collect()
     }
 }
 
@@ -101,7 +130,7 @@ pub fn start(cx: &mut App) {
     let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
     cx.spawn(async move |cx| {
-        let (client, mut notices) = started(&daemons, cx).await;
+        let Some((client, mut notices)) = started(&daemons, cx).await else { return };
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {
                 daemons.snapshot = client.snapshot();
@@ -116,8 +145,11 @@ pub fn start(cx: &mut App) {
     .detach();
 }
 
-/// The client, once this machine's daemon has answered, with the notices it tells.
-async fn started(daemons: &Entity<Daemons>, cx: &mut AsyncApp) -> (Arc<Client>, UnboundedReceiver<Notice>) {
+/// The client, once this machine's daemon has answered, with the notices it tells; or nothing, where trying again
+/// cannot bring it, as where the daemon's Lithium is newer than the app's. A daemon whose Lithium is older is tried
+/// again, as restarting it on its update brings the two level, and the app sends it nothing but its first hello until
+/// then.
+async fn started(daemons: &Entity<Daemons>, cx: &mut AsyncApp) -> Option<(Arc<Client>, UnboundedReceiver<Notice>)> {
     let socket = local_socket_path().to_string_lossy().into_owned();
     loop {
         let (told, notices) = mpsc::unbounded();
@@ -133,15 +165,19 @@ async fn started(daemons: &Entity<Daemons>, cx: &mut AsyncApp) -> (Arc<Client>, 
                     daemons.failed = None;
                     cx.emit(Told::Link);
                 });
-                return (client, notices);
+                return Some((client, notices));
             }
-            Err(failed) => {
+            Err(StartFailed { reason, outage }) => {
+                let failed = Disconnected { reason, outage };
                 daemons.update(cx, |daemons, cx| {
-                    if daemons.failed.as_ref() != Some(&failed.reason) {
-                        daemons.failed = Some(failed.reason);
+                    if daemons.failed.as_ref() != Some(&failed) {
+                        daemons.failed = Some(failed);
                         cx.emit(Told::Link);
                     }
                 });
+                if matches!(outage, Outage::Newer | Outage::Refused) {
+                    return None;
+                }
                 cx.background_executor().timer(AGAIN).await;
             }
         }
