@@ -56,6 +56,7 @@ pub mod listing;
 pub mod local;
 pub mod machine;
 pub mod machines_page;
+pub mod measure;
 pub mod message_box;
 pub mod models;
 pub mod new_thread;
