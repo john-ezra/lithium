@@ -6,8 +6,8 @@
 
 use crate::look::{LINE, Look, UNIT, hsla};
 use gpui::{
-    AnyElement, App, Div, HighlightStyle, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, StyledText, div, prelude::FluentBuilder, px,
+    AnyElement, App, Div, HighlightStyle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_component::{ActiveTheme, Rope};
@@ -19,6 +19,9 @@ use std::sync::Arc;
 
 /// How much of the success and error colors a line added or removed is filled with, as the terminal fills it.
 const CHANGED: f32 = 0.2;
+
+/// What a press on a line does.
+pub type OnPress = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 /// The chosen file's change as laid out, kept until the file, the way it shows, its comments or the code colors
 /// change.
@@ -72,15 +75,14 @@ impl Laid {
         &self,
         at: usize,
         marked: Option<&RangeInclusive<usize>>,
-        click: &dyn Fn(usize) -> Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut App)>,
+        click: &dyn Fn(usize) -> OnPress,
         cx: &App,
     ) -> AnyElement {
         let Some(row) = self.rows.get(at) else { return div().into_any_element() };
         let look = Look::global(cx);
         let colors = look.colors;
-        let whole = |text: &str, color: Hsla| {
-            div().px(UNIT * 2.).text_color(color).child(SharedString::from(clean(text)))
-        };
+        let whole =
+            |text: &str, color: Hsla| div().px(UNIT * 2.).text_color(color).child(SharedString::from(clean(text)));
         match row {
             Row::Hunk(text) => whole(text, colors.accent).into_any_element(),
             // Said as prose, in the face the app is read in.
@@ -130,7 +132,7 @@ impl Laid {
         half: Option<&Half>,
         old: bool,
         marked: Option<&RangeInclusive<usize>>,
-        click: &dyn Fn(usize) -> Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut App)>,
+        click: &dyn Fn(usize) -> OnPress,
         cx: &App,
     ) -> Div {
         let side = div().flex_1().flex_basis(px(0.)).min_w_0();

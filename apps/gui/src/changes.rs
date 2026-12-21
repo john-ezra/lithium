@@ -31,7 +31,7 @@ use lithium_client::machine::ThreadAt;
 use lithium_client::response::Response;
 use lithium_client::response::git::GitResponse;
 use lithium_client::unsent::DraftOf;
-use rows::Laid;
+use rows::{Laid, OnPress};
 
 /// Lines of the comment's field, as the terminal's three inside its border.
 const WRITING_LINES: usize = 3;
@@ -117,7 +117,7 @@ impl Changes {
         if !quietly {
             self.close_writing(window, cx);
             if self.state.thread() != Some(thread) {
-                self.to_first();
+                self.scroll_to_first();
             }
         }
         let turn = self.state.reading(thread, turns, mutations(thread, cx), quietly);
@@ -170,7 +170,7 @@ impl Changes {
         }
     }
 
-    fn to_first(&mut self) {
+    fn scroll_to_first(&mut self) {
         self.change.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
         self.files.scroll_to_item(0, ScrollStrategy::Top);
     }
@@ -395,7 +395,13 @@ impl Render for Changes {
         let notes: Vec<String> = self.state.diff.partial().into_iter().chain(self.state.diff.narrow(wide)).collect();
         let notes = (!notes.is_empty()).then(|| {
             let notes = notes.into_iter().map(|said| div().child(said));
-            div().flex_none().px(UNIT * 2.).pb(UNIT).font_family(sans.clone()).text_color(colors.warning).children(notes)
+            div()
+                .flex_none()
+                .px(UNIT * 2.)
+                .pb(UNIT)
+                .font_family(sans.clone())
+                .text_color(colors.warning)
+                .children(notes)
         });
         let body = match self.state.diff.instead() {
             Some((said, tone)) => {
@@ -457,7 +463,7 @@ impl Changes {
         let row = cx.processor(move |changes: &mut Self, at: usize, _window, cx| {
             let Some(laid) = changes.laid.as_ref() else { return div().into_any_element() };
             let entity = cx.entity();
-            let click = |line: usize| -> Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)> {
+            let click = |line: usize| -> OnPress {
                 let entity = entity.clone();
                 Box::new(move |_, window, cx| entity.update(cx, |changes, cx| changes.click_line(line, window, cx)))
             };
