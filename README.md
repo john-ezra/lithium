@@ -43,14 +43,14 @@ Each machine keeps working when you close Lithium. Your machines connect directl
 
 ## Installing
 
-Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The experimental Windows build (x86-64) is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). The release needs no compiler, Node.js or npm.
+Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The experimental Windows build (x86-64) is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). You can install and run Lithium without a compiler, Node.js, npm or the Claude Agent SDK.
 
 You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs). Install only the tools you use on each machine. If you only control other machines from here, skip this table.
 
 | To use | You'll need |
 | --- | --- |
 | Codex | Signed-in `codex` |
-| Claude Code | Signed-in `claude` |
+| Claude Code | Signed-in `claude` ([native installer](https://code.claude.com/docs/en/setup)) |
 | Antigravity | Signed-in `agy` |
 | Git repositories | `git` on each machine with a checkout |
 | GitHub pull requests and checks | Signed-in `gh` where the thread runs |
@@ -66,7 +66,7 @@ Run `lithium` to open it. Add `~/.local/bin` to your `PATH` if needed.
 <details>
 <summary>Install just the daemon on another machine</summary>
 
-For a machine you use through another computer, choose [headless installation](docs/TECHNICAL.md#the-install-script). Once the first release with a daemon archive is available, the command is
+For a machine you use through another computer, [install just the daemon](docs/TECHNICAL.md#the-install-script) with this command.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- headless
@@ -95,7 +95,9 @@ No release carries the desktop app yet. Until one does, [build its archive](docs
 <details>
 <summary>Install with mise instead</summary>
 
-Add this to `~/.config/mise/config.toml` and run `mise install`. If an older Lithium entry has a `postinstall` that runs `npm ci`, remove that option first.
+Add this to `~/.config/mise/config.toml` and run `mise install`.
+
+**Upgrading from an older version?** Remove the `postinstall` option that runs `npm ci` from Lithium's entry before updating. If mise downloaded the update but still runs the old version, [retry the install](docs/TECHNICAL.md#mise).
 
 ```toml
 [settings]
