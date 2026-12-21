@@ -3,13 +3,13 @@
 //! everything the app knows of the daemons apart from drawing.
 
 mod daemons;
-#[allow(dead_code, reason = "the palette reads `under`; the merge that brings the palette in removes this")]
 mod dialog;
 mod feature;
 mod features;
 mod fonts;
 mod frame;
 mod keys;
+mod listing;
 mod look;
 mod preferences;
 mod shell;

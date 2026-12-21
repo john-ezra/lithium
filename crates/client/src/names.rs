@@ -1,16 +1,7 @@
-//! What every app calls a provider and a permission mode, so that each says it in the same words.
+//! What every app calls a permission mode, so that each says it in the same words. A provider's name is
+//! [`crate::models::provider_name`].
 
 use lithium_protocol::RuntimeMode;
-
-/// `kind` is the id of the provider's first account.
-pub fn provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-}
 
 pub fn mode_name(mode: RuntimeMode) -> &'static str {
     match mode {

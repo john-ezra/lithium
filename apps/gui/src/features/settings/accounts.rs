@@ -11,7 +11,7 @@ use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::machine::Machine;
-use lithium_client::names::provider_name;
+use lithium_client::models::provider_name;
 use lithium_client::response::Response;
 use lithium_client::settings::{self, LaunchAsk, removal_question};
 

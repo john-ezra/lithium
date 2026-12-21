@@ -6,40 +6,15 @@ use crate::feature::Model;
 use crate::menu::MenuContext;
 use lithium_client::data::{Action, CommandList, ThreadState};
 use lithium_client::keys::Command;
+pub use lithium_client::slash::{OWN, Own, name};
 
-pub struct Own {
-    pub name: &'static str,
-    pub command: Command,
-    pub description: &'static str,
-    pub argument: bool,
-}
-
-impl Own {
-    pub fn offered(&self, context: &MenuContext, listed: Option<&CommandList>, query: &str) -> bool {
-        // An explicit prefix still completes old spellings, without advertising them on a bare slash.
-        let compatibility = matches!(self.name, "usage" | "rename" | "btw");
-        (!compatibility || (!query.is_empty() && self.name.starts_with(query)))
-            && context.commands.contains(&self.command)
-            && (self.command != Command::Compact || compact_reason(listed).is_none())
-    }
-}
-
-#[rustfmt::skip]
-pub const OWN: &[Own] = &[
-    Own { name: "model", command: Command::Model, description: "Choose the response model", argument: false },
-    Own { name: "effort", command: Command::Effort, description: "Choose reasoning effort", argument: false },
-    Own { name: "permissions", command: Command::Mode, description: "Choose permissions", argument: false },
-    Own { name: "goal", command: Command::Goal, description: "Set, pause, resume or clear the agent's goal", argument: true },
-    Own { name: "compact", command: Command::Compact, description: "Ask the agent to summarize the conversation", argument: false },
-    Own { name: "handoff", command: Command::Handoff, description: "Ask the agent for an editable briefing", argument: false },
-    Own { name: "side", command: Command::SideChat, description: "Ask a question in a new side chat", argument: true },
-    Own { name: "btw", command: Command::SideChat, description: "Same as /side", argument: true },
-    Own { name: "rename", command: Command::RenameCurrent, description: "Rename this thread", argument: true },
-    Own { name: "usage", command: Command::Usage, description: "Show usage limits, tokens and cost", argument: false },
-];
-
-pub fn name(command: Command) -> Option<&'static str> {
-    OWN.iter().find(|own| own.command == command).map(|own| own.name)
+/// Whether the `/` menu offers it, for what follows the slash.
+pub fn offered(own: &Own, context: &MenuContext, listed: Option<&CommandList>, query: &str) -> bool {
+    // An explicit prefix still completes old spellings, without advertising them on a bare slash.
+    let compatibility = matches!(own.name, "usage" | "rename" | "btw");
+    (!compatibility || (!query.is_empty() && own.name.starts_with(query)))
+        && context.commands.contains(&own.command)
+        && (own.command != Command::Compact || compact_reason(listed).is_none())
 }
 
 pub const CHECKING: &str = "Checking agent commands";

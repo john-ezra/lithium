@@ -1,5 +1,6 @@
 //! Columns are measured as the app's terminal draws the text.
 
+pub use lithium_client::local::folder_as_shown;
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
 use unicode_segmentation::UnicodeSegmentation;
@@ -116,16 +117,6 @@ pub fn shown_reason(app: &App, reason: &str) -> String {
     match one_line(app, reason) {
         reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
         reason => reason,
-    }
-}
-
-pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
-    // A home of only slashes is the root, from which folders show as they are rather than from a `~`.
-    let home = home.map(|home| home.trim_end_matches('/')).filter(|home| !home.is_empty());
-    match home.and_then(|home| folder.strip_prefix(home)) {
-        Some("") => "~".to_owned(),
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-        _ => folder.to_owned(),
     }
 }
 
@@ -305,19 +296,5 @@ mod tests {
                 assert!(pieces.iter().all(|piece| columns(&app, piece) <= room.max(2)), "{line:?} {room}");
             }
         }
-    }
-
-    #[test]
-    fn a_folder_in_the_home_directory_shows_from_a_tilde_and_any_other_as_it_is() {
-        let home = Some("/home/someone");
-
-        assert_eq!(folder_as_shown("/home/someone/project", home), "~/project");
-        assert_eq!(folder_as_shown("/home/someone", home), "~");
-        assert_eq!(folder_as_shown("/home/someone-else/project", home), "/home/someone-else/project");
-        assert_eq!(folder_as_shown("/srv/project", home), "/srv/project");
-        assert_eq!(folder_as_shown("/srv/project", Some("/")), "/srv/project");
-        assert_eq!(folder_as_shown("/srv/project", None), "/srv/project");
-        assert_eq!(folder_as_shown("/home/someone/project", Some("/home/someone/")), "~/project");
-        assert_eq!(folder_as_shown("/home/someone", Some("/home/someone//")), "~");
     }
 }

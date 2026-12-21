@@ -4,7 +4,8 @@
 use super::{Choice, Line, Mark};
 use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values, Writer};
 use crate::machine::Machine;
-use crate::names::{mode_description, mode_name, provider_name};
+use crate::models::provider_name;
+use crate::names::{mode_description, mode_name};
 use crate::theme::ThemeChoice;
 use std::collections::HashMap;
 
