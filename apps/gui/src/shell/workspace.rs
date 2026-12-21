@@ -186,7 +186,7 @@ impl Shell {
     }
 
     /// The pane takes the keys, and what has them over the panes gives them up.
-    fn keys_to(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn keys_to(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         self.column = None;
         cx.global_mut::<Showing>().arrange(|panes| panes.give(pane));
         self.keep_panes(cx);
@@ -401,8 +401,8 @@ impl Shell {
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
         // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
         let reviewing = self.stack(cx).thread.reviewing;
-        // The keys line sits at the foot of the thread's pane, as the terminal draws it in the page, naming the keys of
-        // whichever pane has them; when the thread's pane is not shown, at the foot of the one pane that is.
+        // The page's keys line sits at the foot of the thread's pane, as the terminal draws it in the page; when the
+        // thread's pane is not shown, at the foot of the one pane that is.
         let footed = match laid.area(Pane::Thread) {
             Some(_) => Pane::Thread,
             None => Showing::global(cx).panes().keys(),
@@ -421,7 +421,7 @@ impl Shell {
                     .bg(colors.background)
                     .flex()
                     .flex_col();
-                let foot = (*pane == footed).then(|| self.keys_line(cx).into_any_element());
+                let foot = self.pane_keys(*pane, *pane == footed, area, window, cx);
                 let at = match pane {
                     Pane::Thread => {
                         let page = self

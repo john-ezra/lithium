@@ -5,14 +5,15 @@
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
+use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::one_line;
+use crate::look::{TEXT, one_line};
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
-    ScrollHandle, Window,
+    ScrollHandle, Styled, Window,
 };
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Subject, Taken};
 use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
@@ -400,7 +401,7 @@ impl Render for Chooser {
                 Row::Choice(choice) => {
                     let (name, description) = choosing.named(models, &choice);
                     let chosen = choosing.chosen(models, &choice);
-                    Line::Choice { name, description, chosen, on_cursor: choosing.on_cursor(&choice) }
+                    Line::Choice { name, description, beside: None, chosen, on_cursor: choosing.on_cursor(&choice) }
                 }
             })
             .collect();
@@ -412,6 +413,6 @@ impl Render for Chooser {
             chooser.choose(cx);
         };
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
-        choices::panel(title, cx).track_focus(&self.focus).child(rows)
+        dialog::frame(title, None::<&str>, cx).text_size(TEXT).track_focus(&self.focus).child(rows)
     }
 }

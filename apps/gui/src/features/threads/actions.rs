@@ -44,6 +44,8 @@ pub(super) enum Awaiting {
     RenameProject,
     /// With the folder as typed, to ask for again if the daemon does not add it.
     AddProject(Machine, String),
+    /// The folders of the path typed, which the browser tells apart by their tickets.
+    Browse(Machine),
 }
 
 /// What the list asked to confirm, with its name as the list tells of it once it is gone.
@@ -86,7 +88,8 @@ impl Threads {
         let read = Listed::of(cx);
         match command {
             Command::NewWithoutProject => self.starts_alone(&read).is_some(),
-            // Offered from the page too, as the first launch's "Open a project" is: it acts on no row.
+            // Offered from the page too, as the first launch's "Open a project" is: it acts on no row. The shell then
+            // shows the list, with the keys, first.
             Command::AddProject => listing::offers(command, &self.chosen(&read)),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
             command if command.cycles() => self.destination(&read, command, cx).is_some(),
@@ -406,6 +409,10 @@ impl Threads {
             _ => None,
         };
         match (awaited, outcome) {
+            (Awaiting::Browse(machine), Outcome::Response(Response::Project(ProjectResponse::Browsed(listed)))) => {
+                self.browsed(machine, ticket, listed.clone());
+            }
+            (Awaiting::Browse(_), _) => {}
             (
                 Awaiting::Organize { thread, change, leaving },
                 Outcome::Response(Response::Thread(ThreadResponse::Organized)),

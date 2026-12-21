@@ -220,7 +220,8 @@ pub enum Word {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum SaidIn {
-    /// The projects list's status line, whether or not the list shows.
+    /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
+    /// the list has the keys, until the list's next key.
     List,
     /// Settings' notice line where Settings shows, and else a note on the page.
     Settings,
@@ -282,6 +283,8 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// Issues, at the personal API key that connects Linear, as Settings > Source control & issues opens it.
+    LinearKey,
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
@@ -320,6 +323,7 @@ impl Opening {
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,
+            Self::LinearKey => DialogKind::Issues,
             Self::Large(_) => DialogKind::Large,
         }
     }
@@ -410,7 +414,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         KeyState::default()
     }
 
-    /// The keys it names while it has the keys, the most useful first, for the keys line at the foot of the page.
+    /// The keys it names, the most useful first, as the last give way where room runs short. The shell names them where
+    /// the view is, while it has the keys: inside the projects column, under a dialog's panel, or on the line at the
+    /// foot of the thread's pane. A pane beside the thread names its own at its foot whether or not it has the keys, as
+    /// the terminal interface's do.
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         Vec::new()
     }
