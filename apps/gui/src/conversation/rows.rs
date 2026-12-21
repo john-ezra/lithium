@@ -438,10 +438,7 @@ fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyE
 /// As many as T3 Code's setup card shows.
 const SETUP_LINES: usize = 4;
 
-/// Outside text on one line, its runs of white space each a space.
-pub(super) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub(super) use crate::look::one_line;
 
 pub(super) fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
     // Searched from the end: almost always one of the newest.

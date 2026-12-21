@@ -14,7 +14,8 @@
 //! 2. In [`View::key_state`], set `pane` to what the keys need of it, its kind first (`Reach::CHANGES`, `Reach::FILE`,
 //!    and so on), so that the table's commands for that kind reach it; give [`View::focus`] a handle the view tracks and
 //!    focuses when clicked; and list its keys in [`View::hints`]. Commands the table gives to `Owner::Pane` come to the
-//!    pane that has the keys, through [`View::available`] and [`View::run`].
+//!    pane that has the keys, through [`View::available`] and [`View::run`]. Where its bar says more than the pane's
+//!    name, as the terminal's bar for that kind does, say it in [`View::bar`].
 //! 3. Add one arm to the `match` in [`view_of`], above the stand-in, that makes it:
 //!    `PaneOf::Child(at) => pane(cx.new(|cx| Conversation::new(at, window, cx)), window, cx),`
 //!    or, for a kind that carries nothing, `PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),`
@@ -36,6 +37,8 @@
 //! - The view closes its pane with [`crate::feature::Ask::Close`], and opens another with
 //!   [`crate::feature::Ask::OpenPane`]. It hears everything every view hears.
 
+mod launcher;
+
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
 use crate::shown::PaneOf;
@@ -45,12 +48,13 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, Window, div,
 };
+use launcher::Launcher;
 use lithium_client::keys::{PaneKeys, Reach};
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.
-#[expect(clippy::match_single_binding, reason = "each kind's view adds its arm above the stand-in")]
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
     match of {
+        PaneOf::Launcher(_) => pane(cx.new(Launcher::new), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),
     }
 }

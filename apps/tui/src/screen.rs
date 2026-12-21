@@ -62,7 +62,7 @@ use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::panes::layout::{self, Area, PaneLayout};
-use lithium_client::panes::{self, Companion, FileId, Focus, Pane, PullRequestId};
+use lithium_client::panes::{self, Companion, FileId, Focus, Pane, Panes, PullRequestId};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
@@ -1962,9 +1962,14 @@ impl Screen {
     }
 
     fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
+        self.share_for(app, &self.panes, zoomed)
+    }
+
+    /// As [`Screen::share`], were the panes arranged so.
+    fn share_for(&self, app: &App, panes: &Panes, zoomed: bool) -> frame::Columns {
         let (width, height) = app.size();
-        let (columns, rows) = layout::least(self.panes.tree(), &frame::MEASURES);
-        let together = self.panes.has_companions() && !zoomed && rows <= height;
+        let (columns, rows) = layout::least(panes.tree(), &frame::MEASURES);
+        let together = panes.has_companions() && !zoomed && rows <= height;
         let wants = frame::WantedColumns {
             threads: self.interface.shows(Column::Threads),
             details: self.interface.shows(Column::Details),

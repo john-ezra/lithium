@@ -2,11 +2,12 @@
 //! features ask, tells the client library each time so that it follows what shows, and tells every feature through
 //! [`crate::feature::Heard::Shown`]. A feature reads it with [`Showing::global`].
 
+use crate::daemons::Daemons;
 use gpui::{App, Global};
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::ItemId;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::panes::{Companion, Panes};
+use lithium_client::panes::{Arrangement, Companion, Panes};
 use std::collections::HashMap;
 
 /// What a pane beside the thread's own shows, by which it is opened, found and closed: a pane showing the same is the
@@ -14,11 +15,19 @@ use std::collections::HashMap;
 /// arrangement is kept for every app; [`crate::panes`] says which view draws each kind.
 pub type PaneOf = Companion;
 
+/// What can show beside the page's thread, as [`Showing::beside`] says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Beside {
+    pub views: bool,
+    pub changes: bool,
+}
+
 #[derive(Debug)]
 pub struct Showing {
     page: Page,
-    /// The arrangement of the page's thread's panes: the tree of them, which has the keys, and whether it is zoomed.
-    panes: Panes,
+    /// The arrangement of the page's thread's panes: the tree of them, which has the keys, whether it is zoomed, and
+    /// the arrangement undo would restore.
+    panes: Arrangement,
     /// Said under the page's bar, oldest first, until the page changes or a feature clears them.
     notes: Vec<String>,
     /// What find shows in the page's thread, at the message named.
@@ -33,7 +42,7 @@ impl Default for Showing {
     fn default() -> Self {
         Self {
             page: Page::New(Machine::HERE),
-            panes: Panes::default(),
+            panes: Arrangement::default(),
             notes: Vec::new(),
             find: None,
             kept: HashMap::new(),
@@ -58,8 +67,20 @@ impl Showing {
         }
     }
 
-    pub fn panes(&self) -> &Panes {
+    /// The page's thread's panes, as the user arranged them: which show, where, which has the keys
+    /// ([`Panes::keys`]), and whether it is zoomed. Read it as a `&Panes`; it is one.
+    pub fn panes(&self) -> &Arrangement {
         &self.panes
+    }
+
+    /// What can show beside the page's thread now: views, where it is a thread whose daemon can be reached, and its
+    /// changes, where it is in a project too.
+    pub fn beside(cx: &App) -> Beside {
+        let showing = Self::global(cx);
+        let daemons = Daemons::global(cx);
+        let Some(at) = showing.page.thread() else { return Beside::default() };
+        let views = daemons.reaches(at.machine);
+        Beside { views, changes: views && !daemons.snapshot().without_project(at) }
     }
 
     pub fn notes(&self) -> &[String] {
@@ -84,7 +105,7 @@ impl Showing {
     pub(crate) fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>, panes: Panes) {
         if self.page != page {
             self.notes = page.thread().and_then(|at| self.kept.remove(&at)).unwrap_or_default();
-            self.panes = panes;
+            self.panes = Arrangement::of(panes);
         }
         self.page = page;
         self.find = find;
@@ -107,7 +128,7 @@ impl Showing {
     }
 
     /// The page's panes as `change` rearranges them.
-    pub(crate) fn arrange<R>(&mut self, change: impl FnOnce(&mut Panes) -> R) -> R {
+    pub(crate) fn arrange<R>(&mut self, change: impl FnOnce(&mut Arrangement) -> R) -> R {
         change(&mut self.panes)
     }
 }

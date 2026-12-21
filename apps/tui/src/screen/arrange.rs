@@ -1,10 +1,9 @@
 //! Temporary controls for the focused pane. A layout change never reopens a
 //! running terminal or a conversation. Undo only restores geometry.
 use super::*;
-use lithium_client::panes::Divider;
+use lithium_client::panes::{Adjustment, Divider};
 use opentui::input::KeyCode;
 use std::time::Instant;
-use workspace::Adjustment;
 
 const WIDEST: u16 = 70;
 
@@ -261,7 +260,7 @@ impl Screen {
             Arrange(change) => self.arrange_panes(app, change),
             Undo => self.restore_layout(app),
             Resize => {
-                self.panes.begin_resize();
+                self.panes.current.begin_resize();
                 self.controls.mode = Mode::Resize;
                 self.draw_controls(app);
             }
@@ -299,7 +298,7 @@ impl Screen {
                 };
                 let (w, h) = self.panes_room(app);
                 let step = if key.modifiers.contains(Modifiers::SHIFT) { RESIZE_STEP } else { 1 };
-                if self.panes.resize(dir, step, w, h) {
+                if self.panes.current.resize_step(dir, step, frame::space(w, h)) {
                     self.frame(app);
                     self.marks.panes(app);
                     self.marks.page(app);
@@ -338,7 +337,7 @@ impl Screen {
     pub(super) fn cancel_drag(&mut self, app: &App) {
         if let Some(drag) = self.controls.drag.take() {
             self.controls.dismiss();
-            self.panes.cancel_drag(drag.original);
+            self.panes.current.cancel_drag(drag.original);
             self.redraw(app);
         }
     }
@@ -392,7 +391,7 @@ impl Screen {
                     self.controls.click = (!twice && pos == drag.start).then_some((app.now(), pos));
                 }
                 if let Some(layout) = drag.adjust((!twice).then_some(pos)) {
-                    self.panes.drag(layout, done.then_some(drag.original));
+                    self.panes.current.drag(layout, done.then_some(drag.original));
                     self.frame(app);
                     self.marks.page(app);
                     self.marks.panes(app);

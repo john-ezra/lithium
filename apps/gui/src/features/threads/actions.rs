@@ -480,7 +480,4 @@ impl Threads {
     }
 }
 
-/// Text from outside on one line, as a row or the status line shows it.
-pub(super) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub(super) use crate::look::one_line;

@@ -9,6 +9,7 @@ use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
 use lithium_client::client::{Client, Notice, Observer, Snapshot};
 use lithium_client::link::Disconnected;
 use lithium_client::local::local_socket_path;
+use lithium_client::machine::Machine;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +76,12 @@ impl Daemons {
             Some(Disconnected { reason, .. }) => Link::Down(reason),
             None => Link::Linked,
         }
+    }
+
+    /// Whether the machine's daemon can be reached: the link is up, and the machine is not down.
+    pub fn reaches(&self, machine: Machine) -> bool {
+        let up = self.snapshot.machines().into_iter().find(|state| state.machine == machine);
+        self.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
     }
 }
 

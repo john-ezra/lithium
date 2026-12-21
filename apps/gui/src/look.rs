@@ -259,6 +259,11 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedStrin
 }
 
 /// A heading in a column or a dialog: the reading size, set apart by weight alone.
+/// Text from outside, from the user, an agent or a repository, on one line: its runs of white space each a space.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
 }

@@ -229,6 +229,9 @@ impl Shell {
         let keystroke = &event.keystroke;
         let repeat = self.down.as_ref() == Some(keystroke);
         self.down = Some(keystroke.clone());
+        if self.workspace.touched() {
+            cx.notify();
+        }
         if self.confirming.is_some() {
             match keystroke.key.as_str() {
                 "enter" => self.decided(true, window, cx),

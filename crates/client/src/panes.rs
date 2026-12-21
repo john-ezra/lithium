@@ -5,12 +5,15 @@
 //!
 //! A split owns its geometry. Moving a view between panes keeps its live content and input intact.
 
+mod arrangement;
 mod commands;
 mod focus;
 pub mod kept;
 pub mod layout;
 mod named;
+pub mod offers;
 
+pub use arrangement::{Adjustment, Arrangement, NoRoom, Proposed};
 pub use commands::{Standing, works};
 pub use focus::{Focus, focus_to};
 pub use layout::{Area, Measures, PaneLayout, Space};

@@ -305,6 +305,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         None
     }
 
+    /// In a pane, what the bar along its top says, where it says more than the pane's name, as a new pane says "New
+    /// pane" and a terminal says how its shell stands. The shell draws the bar.
+    fn bar(&self, _cx: &App) -> Option<String> {
+        None
+    }
+
     /// Sets what is true of the view for a rule's `when` in `keybindings.json`: the message box whether it is empty,
     /// the conversation whether a turn runs, a terminal whether it has the keys. `keyed` says whether it has them.
     fn context(&self, _context: &mut KeyContext, _keyed: bool, _cx: &App) {}
@@ -348,6 +354,7 @@ trait Held {
     fn key_state(&self, cx: &App) -> KeyState;
     fn hints(&self, cx: &App) -> Vec<Hint>;
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
+    fn bar(&self, cx: &App) -> Option<String>;
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
@@ -384,6 +391,10 @@ impl<V: View> Held for Entity<V> {
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         self.read(cx).focus(cx)
+    }
+
+    fn bar(&self, cx: &App) -> Option<String> {
+        self.read(cx).bar(cx)
     }
 
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {
@@ -444,6 +455,10 @@ impl Registered {
 
     pub fn focus(&self, cx: &App) -> Option<FocusHandle> {
         self.held.focus(cx)
+    }
+
+    pub fn bar(&self, cx: &App) -> Option<String> {
+        self.held.bar(cx)
     }
 
     pub fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {
