@@ -18,11 +18,14 @@ mod home;
 mod keys;
 mod listing;
 mod look;
+mod measure;
+mod notify;
 mod opener;
 mod panes;
 mod pictures;
 mod preferences;
 mod pull_request;
+mod reopen;
 mod shell;
 mod shown;
 mod tabs;
@@ -32,6 +35,7 @@ mod viewer;
 use gpui::App;
 use lithium_client::launch::Request;
 use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};
+use lithium_client::reopen::{Left, kept_in};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -44,6 +48,7 @@ Options:
   --on <machine>  Open on a linked machine
   --agent <name>  Choose the agent for a new thread
   --thread <id>   Open an existing thread
+  --resume <file> Bring back what an update kept
   -V, --version   Show the version
   -h, --help      Show help";
 
@@ -68,12 +73,7 @@ fn main() -> ExitCode {
         println!("lithium-gui {}", lithium_client::VERSION);
         return ExitCode::SUCCESS;
     }
-    // What an update kept is the terminal interface's to bring back.
-    let launch = match Request::from_args(&args) {
-        Ok((_, Request::Resume(_))) => Err("unknown option '--resume'".to_owned()),
-        parsed => parsed,
-    };
-    let (on, request) = match launch {
+    let (on, request) = match Request::from_args(&args) {
         Ok(launch) => launch,
         Err(error) => {
             eprintln!("lithium-gui: {error}\n\nRun 'lithium-gui --help' for usage.");
@@ -84,12 +84,34 @@ fn main() -> ExitCode {
         eprintln!("lithium-gui: {unread}");
         return ExitCode::FAILURE;
     }
+    // What an update kept is read before anything opens, as the terminal interface reads it, and the file stays until
+    // the app has taken it up.
+    let resume = match &request {
+        Request::Resume(file) => Some(file.clone()),
+        Request::Home { .. } | Request::Open(_) => None,
+    };
+    let resumed = match resume.clone().map(Left::read).transpose() {
+        Ok(resumed) => resumed,
+        Err(error) => {
+            eprintln!("lithium-gui: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        reopen::start(&places, resumed, cx);
         look::start(&places, cx);
         preferences::start(places.state.as_deref(), cx);
         shell::open(places, on, request, cx);
     });
+    if let Some(failed) = reopen::replace_now() {
+        eprintln!("lithium-gui: {failed}");
+        return ExitCode::FAILURE;
+    }
+    // Where the app ended before any daemon answered, what was kept is still to be taken up.
+    if let Some(file) = resume.filter(|file| file.exists()) {
+        eprintln!("lithium-gui: {}", kept_in(reopen::PROGRAM, &file));
+    }
     ExitCode::SUCCESS
 }

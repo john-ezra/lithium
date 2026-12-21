@@ -17,6 +17,7 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::notify;
 use crate::preferences;
 use asked::Asked;
 use gpui::{
@@ -43,6 +44,8 @@ pub enum Act {
     /// A row of the launch options.
     Account(accounts::Row),
     Updates(updates::Act),
+    /// How a thread that wants attention is told of.
+    Notify(lithium_client::notify::Mode),
     Configure(ConfigAction),
     Project(ProjectRow),
     /// A row of a checkout's environment.
@@ -80,7 +83,7 @@ impl Act {
             Act::Account(accounts::Row::Arguments(_)) => "edit",
             Act::Account(accounts::Row::Account(_)) => "",
             Act::Updates(act) => act.does(),
-            Act::Configure(_) => "choose",
+            Act::Notify(_) | Act::Configure(_) => "choose",
             Act::Project(row) => row.does(),
             Act::Environment(_) => "open",
         }
@@ -152,10 +155,15 @@ impl Settings {
                 let listed = snapshot.machines_listed();
                 let profile = listed.as_ref().and_then(|group| group.preferences.as_deref());
                 let presets = listed.as_ref().map(|group| group.presets.clone()).unwrap_or_default();
-                let notifications = vec![
-                    Line::Setting("Thread notifications".to_owned()),
-                    Line::Said("The desktop app does not tell of threads yet.".to_owned()),
-                ];
+                let notify = notify::mode(cx);
+                let modes = lithium_client::notify::Mode::ALL.into_iter().map(|mode| Line::Choice {
+                    mark: Mark::Act(Act::Notify(mode)),
+                    name: mode.label().to_owned(),
+                    said: String::new(),
+                    chosen: mode == notify,
+                });
+                let notifications =
+                    [Line::Setting("Thread notifications".to_owned())].into_iter().chain(modes).collect();
                 let page = General {
                     theme,
                     themes: &themes,
@@ -371,6 +379,7 @@ impl Settings {
                     self.said = Some(said);
                 }
             }
+            Act::Notify(mode) => self.said = notify::choose(mode, cx).map(str::to_owned),
             Act::Configure(action) => {
                 for ask in self.configuration.chose(action, window, cx) {
                     cx.emit(ask);
@@ -393,14 +402,19 @@ impl Settings {
         cx.notify();
     }
 
-    fn row(&self, at: usize, line: &Line, marked: Option<Mark>, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match line {
             Line::Heading(text) | Line::Setting(text) => dialog::heading(text.clone()).into_any_element(),
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
                 let mark = *mark;
-                let name = dialog::valued(*chosen, name.clone(), said.clone(), cx);
+                let name = match (mark, &self.accounts) {
+                    (Mark::Act(Act::Account(accounts::Row::Account(of))), Some(accounts)) => {
+                        accounts.account(of, name, window, cx)
+                    }
+                    _ => dialog::valued(*chosen, name.clone(), said.clone(), cx),
+                };
                 dialog::row(("setting", at), Some(mark) == marked, name, None, cx)
                     .on_click(cx.listener(move |settings, _, window, cx| {
                         settings.said = None;
@@ -461,6 +475,7 @@ impl View for Settings {
             return;
         }
         preferences::read_again(cx);
+        notify::read_again(cx);
         (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);
         self.projects.put_away(cx);
         self.refreshed.clear();
@@ -479,9 +494,13 @@ impl View for Settings {
                 self.updates.look(cx);
             }
         }
-        if let Opening::Project(project) = opening {
+        if let Opening::Project(project) | Opening::ProjectDefaults(project) = opening {
             self.enter(Section::Projects, window, cx);
             self.cursor = Some(Act::Project(ProjectRow::Defaults(*project)));
+        }
+        if let Opening::ProjectDefaults(project) = opening {
+            let focus = self.focus.clone();
+            self.said = self.projects.chose(ProjectRow::Defaults(*project), &mut self.cursor, &focus, window, cx);
         }
         self.scroll.scroll_to_item(0);
         cx.notify();
@@ -634,6 +653,14 @@ impl View for Settings {
         }
     }
 
+    /// What is typed for a launch option, or a project's setup or environment not yet saved, as the terminal's
+    /// Settings counts it.
+    fn has_input(&self, cx: &App) -> bool {
+        self.accounts.as_ref().is_some_and(|accounts| accounts.has_input(cx))
+            || self.configuration.typing()
+            || self.projects.has_input(cx)
+    }
+
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
@@ -699,7 +726,8 @@ impl Feature for Settings {
                 cx.notify();
             }
         });
-        if preferences::checks_updates_on_startup(cx) {
+        // An app that takes the place of one an update replaced has just been updated, as the terminal interface's has.
+        if preferences::checks_updates_on_startup(cx) && !crate::reopen::resumes(cx) {
             cx.spawn(async move |settings, cx| {
                 cx.background_executor().timer(STARTUP_CHECK_AFTER).await;
                 _ = settings.update(cx, |settings, cx| settings.updates.check_on_startup(cx));
@@ -732,7 +760,8 @@ impl Render for Settings {
         let colors = Look::global(cx).colors;
         let lines = self.lines(cx);
         let marked = self.marked(&lines);
-        let rows: Vec<AnyElement> = lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, cx)).collect();
+        let rows: Vec<AnyElement> =
+            lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect();
         // A field over the rows, as the palette sets its own.
         let field = |question: Option<String>, input: &Entity<InputState>| {
             div()

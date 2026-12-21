@@ -162,7 +162,7 @@ impl Schedules {
     }
 
     fn beside(&self, cx: &App) -> String {
-        let down = Daemons::global(cx).down_word(self.on()).map(|(word, _)| word);
+        let down = Daemons::global(cx).down_word(self.on(), cx).map(|(word, _)| word);
         self.tasks.beside(down)
     }
 
@@ -317,6 +317,11 @@ impl View for Schedules {
 
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         self.tasks.keys().to_vec()
+    }
+
+    fn has_input(&self, cx: &App) -> bool {
+        let typed = |input: &Entity<InputState>| !input.read(cx).value().is_empty();
+        self.tasks.form().is_some() && (typed(&self.prompt) || typed(&self.name))
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {

@@ -1,7 +1,7 @@
 //! Replacing this interface with the one an update installed, and taking up what the one before this left.
 use super::*;
 use crate::feature::Tone;
-use crate::reopen::{Found, Left, LeftDraft, Replace, Wanted};
+use crate::reopen::{self, Found, Left, Replace, Wanted};
 
 /// How far this interface is from being replaced.
 #[derive(Default)]
@@ -52,14 +52,11 @@ impl Screen {
                 self.reopening = Reopening::No;
                 let lost = self.daemons.down(Machine::HERE).is_some_and(|down| down.outage == Outage::Newer);
                 if lost {
-                    let reason = format!(
-                        "its daemon runs a newer Lithium, which could not take over here ({why}); copy anything \
-                         unsent, then quit and open lithium again"
-                    );
+                    let reason = reopen::not_taken_over("lithium", &why);
                     self.daemons.give_up(Machine::HERE, reason);
                     self.hear(app);
                 }
-                let said = format!("Lithium did not reopen: {why}.");
+                let said = reopen::not_reopened(&why);
                 if self.stack().dialog() == Some(DialogKind::Settings) {
                     self.dialogs.borrow_mut().settings.tell(&said);
                     self.marks.over(app);
@@ -77,7 +74,14 @@ impl Screen {
             machine: self.machines.paired_name(self.on),
             thread: self.shown_id().map(|id| id.id),
             explicit_draft: self.staging.explicit_draft,
-            parked: self.list.parked().map(|parked| LeftDraft::of(parked, &self.machines)).collect(),
+            parked: self
+                .daemons
+                .unsent()
+                .aside()
+                .parked
+                .iter()
+                .map(|(_, parked)| reopen::left_draft(parked, &self.machines))
+                .collect(),
             notes: self.dialogs.borrow().settings.updates.not_updated(),
             untaken: self.daemons.untaken(),
             file: None,
@@ -86,13 +90,12 @@ impl Screen {
 
     /// As the screen is built, before anything is typed in it.
     pub(super) fn take_up(&mut self, app: &App, left: Left) {
-        let Left { version, explicit_draft, parked, notes, mut untaken, .. } = left;
-        untaken.identify_commands(|text| {
-            text == crate::handoff::REQUEST || text == "/compact" || text.starts_with("/goal ")
-        });
-        self.daemons.take_up(untaken);
-        for parked in parked.into_iter().filter_map(|draft| draft.parked(&self.machines)) {
-            self.list.park(parked);
+        let mut left = left;
+        self.daemons.take_up(left.take_untaken());
+        let updated = left.updated();
+        let Left { explicit_draft, parked, notes, .. } = left;
+        for parked in parked.into_iter().filter_map(|draft| reopen::parked(draft, &self.machines)) {
+            self.daemons.park(parked);
         }
         match self.shown_id() {
             Some(id) => self.take_up_edit(app, id),
@@ -103,11 +106,8 @@ impl Screen {
         {
             new.start(false);
         }
-        if !version.is_empty() && version != env!("CARGO_PKG_VERSION") {
-            self.note(Note {
-                said: format!("Lithium is updated to {}.", env!("CARGO_PKG_VERSION")),
-                tone: Tone::Muted,
-            });
+        if let Some(said) = updated {
+            self.note(Note { said, tone: Tone::Muted });
         }
         for note in notes {
             self.note(note);

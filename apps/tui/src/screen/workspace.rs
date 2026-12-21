@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::companions::{self, PaneDrawFacts};
-use crate::launcher::{Aside, Offer};
+use crate::launcher::Offer;
 use lithium_client::beside;
 use lithium_client::data::TerminalNumber;
 use lithium_client::keys::Hint;
@@ -692,17 +692,12 @@ impl Screen {
     fn offer_files(&self, app: &App, offers: &mut Vec<Offer>) {
         let PageContents::Thread(conversation) = &*self.page.shown else { return };
         let conversation = conversation.borrow();
-        let thread = conversation.thread();
-        let mut seen = std::collections::HashSet::new();
-        for link in conversation.reply_links().into_iter().rev() {
-            let Target::File { path, .. } = link.target else { continue };
-            let id = FileId::of(&path);
-            let companion = Companion::File(id);
-            if seen.insert(id) && !self.panes.shows(companion) {
-                let name = one_line(app, links::within(&thread.folder, &path));
-                offers.push(Offer { companion, name, aside: Aside::Kind("file") });
-            }
-        }
+        let named = conversation.reply_links().into_iter().filter_map(|link| match link.target {
+            Target::File { path, .. } => Some(path),
+            _ => None,
+        });
+        let folder = &conversation.thread().folder;
+        offers.extend(offers::files(named.collect(), folder, &self.panes, &|text| one_line(app, text)));
     }
 
     pub(super) fn place_companions(&self, height: u16) {

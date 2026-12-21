@@ -1,10 +1,12 @@
 //! What a new pane offers to show, as T3 Code's empty panel offers its surfaces, in the order every app lists it, and
 //! how the keys choose among it.
 
-use super::{Companion, Panes, PullRequestId};
+use super::{Companion, FileId, Panes, PullRequestId};
+use crate::conversation::links;
 use crate::data::{Task, TerminalNumber, Thread};
 use crate::keys::{Key, Press};
 use crate::machine::ThreadAt;
+use std::collections::HashSet;
 
 /// One thing a new pane can show, with its name and what is said at the end of its row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +93,21 @@ pub fn offers(offering: &Offering) -> Vec<Offer> {
         offers.push(Offer { companion: Companion::Child(id), name: line(title), aside: Aside::Kind("side chat") });
     }
     offers.retain(|offer| !panes.shows(offer.companion));
+    offers
+}
+
+/// The files the thread's replies name, which "Show in this pane" offers after the rest: `named` is their paths in the
+/// order the replies shown name them, and the one named last comes first. Each is offered once, none a pane shows
+/// already, and each is named as it lies within the thread's folder.
+pub fn files(named: Vec<String>, folder: &str, panes: &Panes, line: &dyn Fn(&str) -> String) -> Vec<Offer> {
+    let mut seen = HashSet::new();
+    let mut offers = Vec::new();
+    for path in named.into_iter().rev() {
+        let companion = Companion::File(FileId::of(&path));
+        if seen.insert(companion) && !panes.shows(companion) {
+            offers.push(Offer { companion, name: line(links::within(folder, &path)), aside: Aside::Kind("file") });
+        }
+    }
     offers
 }
 

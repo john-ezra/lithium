@@ -122,7 +122,15 @@ impl Shell {
         )
         .absolute()
         .size_full();
-        div().relative().flex().flex_col().child(measured).child(panel).children(self.dialog_keys(window, cx))
+        // No wider than the window, so that a dialog narrows with it as the terminal's does.
+        div()
+            .relative()
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .child(measured)
+            .child(panel)
+            .children(self.dialog_keys(window, cx))
     }
 
     /// Whether the keys are those of a question the user answers, or of the keys view itself, which the key to the

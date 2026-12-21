@@ -1,16 +1,23 @@
 //! Launch options, shown in Settings in place of the providers' page as the terminal interface shows its accounts
 //! dialog over Settings: each provider's presets of this machine's daemon, with their launch arguments, renamed, added,
-//! edited and removed as the daemon takes the change. Lithium offers no sign-in: each provider's own program signs in.
+//! edited and removed as the daemon takes the change, each account's row saying how much of its limits is used. Lithium
+//! offers no sign-in: each provider's own program signs in.
 
-use super::{Act, Line, Mark};
+use super::{Act, Line, Mark, Settings};
+use crate::conversation::now_ms;
 use crate::daemons::Daemons;
 use crate::feature::Confirmation;
 use crate::keys::Hint;
-use gpui::{App, AppContext, Entity, FocusHandle, Focusable, Keystroke, Window};
+use crate::look::{self, UNIT};
+use crate::measure::Shaped;
+use gpui::{
+    App, AppContext, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, Keystroke,
+    ParentElement, Pixels, Styled, StyledText, Window, canvas, div, px,
+};
 use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
-use lithium_client::limits;
+use lithium_client::limits::{self, Form};
 use lithium_client::machine::Machine;
 use lithium_client::models::provider_name;
 use lithium_client::response::Response;
@@ -33,6 +40,8 @@ pub struct Accounts {
     said: Option<String>,
     /// The account a removal was asked to confirm, by id.
     removing: Option<String>,
+    /// How wide an account's row has for its name and its limits, as last laid out.
+    room: Pixels,
 }
 
 /// This machine's accounts, in the order shown.
@@ -44,7 +53,7 @@ fn accounts(cx: &App) -> Vec<Account> {
 impl Accounts {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         let field = cx.new(|cx| InputState::new(window, cx));
-        Self { asking: None, field, changing: Vec::new(), said: None, removing: None }
+        Self { asking: None, field, changing: Vec::new(), said: None, removing: None, room: px(0.) }
     }
 
     pub fn lines(&self, cx: &App) -> Vec<Line> {
@@ -73,8 +82,55 @@ impl Accounts {
         lines
     }
 
+    /// The row of the account listed `at`, named `name`: as much of how much of its limits is used as fits beside its
+    /// whole name, at the row's right, in the client library's order of forms, as the terminal interface's row says it.
+    pub fn account(&self, at: usize, name: &str, window: &Window, cx: &Context<Settings>) -> Div {
+        let gap = UNIT * 4.;
+        let measure = Shaped::new(FontWeight::NORMAL, window, cx);
+        let room = f32::from(self.room - gap).max(0.) as usize;
+        let name = look::one_line(name);
+        let said = accounts(cx).get(at).map(|account| limits::text(&account.limits, now_ms() / 1000));
+        let form = said.as_ref().and_then(|said| said.beside(&name, room, &measure));
+        let settings = cx.entity().downgrade();
+        // Measured as the window draws, when a notice to draw again goes unheard, so it is sent once the frame is done.
+        let measured = canvas(
+            move |bounds, _, cx| {
+                let moved = settings.update(cx, |settings, _| match &mut settings.accounts {
+                    Some(accounts) if accounts.room != bounds.size.width => {
+                        accounts.room = bounds.size.width;
+                        true
+                    }
+                    _ => false,
+                });
+                if moved.unwrap_or(false) {
+                    cx.defer(move |cx| _ = settings.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let row = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .justify_between()
+            .gap(gap)
+            .child(measured)
+            .child(div().min_w_0().truncate().child(name))
+            .children(form.map(|form| div().flex_none().whitespace_nowrap().child(toned(form, cx))));
+        // Set in as the names of rows that are a setting's values are, past where those mark the value in force.
+        div().w_full().flex().gap(UNIT * 2.).child(div().w(UNIT * 3.).flex_none()).child(row)
+    }
+
     pub fn typing(&self) -> bool {
         self.asking.is_some()
+    }
+
+    /// Whether something is typed where a launch option is asked.
+    pub fn has_input(&self, cx: &App) -> bool {
+        self.asking.is_some() && !self.field.read(cx).value().is_empty()
     }
 
     pub fn take_said(&mut self) -> Option<String> {
@@ -207,4 +263,19 @@ impl Accounts {
         }
         keys
     }
+}
+
+/// Each part of `form` in its tone.
+fn toned(Form(parts): &Form, cx: &App) -> StyledText {
+    let mut text = String::new();
+    let mut tones = Vec::new();
+    for (part, tone) in parts {
+        let start = text.len();
+        text.push_str(part);
+        tones.push((
+            start..text.len(),
+            HighlightStyle { color: Some(look::tone(*tone, cx)), ..HighlightStyle::default() },
+        ));
+    }
+    StyledText::new(text).with_highlights(tones)
 }

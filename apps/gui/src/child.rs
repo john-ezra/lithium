@@ -405,7 +405,7 @@ impl View for ChildPane {
         let next = self.side_chat.as_ref().and_then(|_| of.as_ref()?.agent());
         let running = thread.as_ref().is_some_and(|thread| thread.running_turn.is_some());
         let named = look::one_line(&beside::named(&title, &agent, next.as_deref(), running, name));
-        let down = daemons.down_word(self.at.machine).map(|(word, _)| word);
+        let down = daemons.down_word(self.at.machine, cx).map(|(word, _)| word);
         let follows = of.as_ref().is_some_and(|of| of.follows());
         let status = look::one_line(&beside::status(down, thread.as_deref(), follows));
         let asking = down.is_none() && thread.as_ref().is_some_and(|thread| thread.state() == ThreadState::Asking);

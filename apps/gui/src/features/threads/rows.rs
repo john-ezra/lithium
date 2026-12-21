@@ -1,7 +1,7 @@
 //! How the list draws: its bar, its rows as [`lithium_client::listing::ordered`] gives them with what each says, and
 //! the status line at its foot. A click on a row chooses it and does what enter does.
 
-use super::{DRAFT, Threads, WORDS_FROM};
+use super::{Threads, WORDS_FROM, current_draft};
 use crate::daemons::Daemons;
 use crate::listing::Listed;
 use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
@@ -32,7 +32,7 @@ impl Threads {
         let asking = listing::asking_besides(read.list(), read.family(), None);
         let title = if self.archive { "Archived threads" } else { "Projects" };
         let roster = read.snapshot().roster();
-        let down = Daemons::global(cx).down_words().into_iter().map(|(machine, word, tone)| {
+        let down = Daemons::global(cx).down_words(cx).into_iter().map(|(machine, word, tone)| {
             let said = roster.paired_name(machine).map_or_else(|| word.to_owned(), |name| format!("{name} {word}"));
             (said, look::tone(tone, cx))
         });
@@ -82,7 +82,7 @@ impl Threads {
         let page = Showing::global(cx).page();
         let open = listing::row_shown(read.list(), read.family(), page.thread())
             .map(Spot::Thread)
-            .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(DRAFT)));
+            .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(current_draft(&read))));
         let chosen = self.cursor.filter(|_| keyed);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         let mut turning = false;
@@ -156,8 +156,12 @@ impl Threads {
             div().flex_1().min_w(px(48.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(text)
         };
         match row {
-            Row::Draft(_) => {
-                let typed = one_line(&read.snapshot().draft(DraftOf::New).text);
+            Row::Draft(id) => {
+                let aside = read.snapshot().new_thread().aside;
+                let typed = match aside.get(*id) {
+                    Some(parked) => one_line(&parked.input.text),
+                    None => one_line(&read.snapshot().draft(DraftOf::New).text),
+                };
                 let named = if typed.is_empty() { "New thread".to_owned() } else { typed };
                 let line = div()
                     .flex()

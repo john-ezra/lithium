@@ -7,8 +7,10 @@ use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot, first, 
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::ThreadList;
+use lithium_client::unsent::Aside;
 use opentui::prelude::App;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(crate) fn choice(spot: Spot) -> Option<ListChoice> {
     match spot {
@@ -32,8 +34,7 @@ pub(super) struct Rows {
     here: Option<ThreadAt>,
     drafting: Option<ProjectAt>,
     show_draft: bool,
-    current: DraftId,
-    parked: Vec<(DraftId, Parked)>,
+    aside: Arc<Aside>,
 }
 
 pub(super) enum Change {
@@ -71,14 +72,8 @@ enum Chosen {
 }
 
 impl Rows {
-    fn drafts<'a>(&'a self, list: &'a ThreadList) -> impl Iterator<Item = (ProjectAt, DraftId)> {
-        let current =
-            self.drafting.filter(|at| self.show_draft && list.projects.contains_key(at)).map(|at| (at, self.current));
-        let parked = self.parked.iter().rev().filter_map(|(id, draft)| {
-            let project = list.project_in(draft.machine, &draft.new.folder)?;
-            Some((ProjectAt::new(draft.machine, project.id), *id))
-        });
-        current.into_iter().chain(parked)
+    fn drafts(&self, list: &ThreadList) -> Vec<(ProjectAt, DraftId)> {
+        self.aside.rows(list, self.drafting.filter(|_| self.show_draft))
     }
 
     fn jumps(&self, list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> Listing {
@@ -105,7 +100,7 @@ impl Rows {
 
 impl List {
     fn ordered<'a>(&self, list: &'a ThreadList, family: &Family, listing: Listing) -> Vec<Row<'a>> {
-        let drafts: Vec<_> = self.rows.drafts(list).collect();
+        let drafts = self.rows.drafts(list);
         let beside = Beside { drafts: &drafts, drafting: self.rows.drafting, every_project: self.rows.every_project };
         listing::ordered(list, family, self.groups(list), listing, beside)
     }
@@ -121,7 +116,7 @@ impl List {
         let (list, family) = (self.copy.read(), self.family());
         let jumps = self.rows.jumps(&list, &family, here);
         let threads = jumps.members(&list, &family).filter(|(at, thread)| jumps.visible(*at, thread));
-        self.rows.drafts(&list).map(|_| ()).chain(threads.map(|_| ())).nth(nth).is_some()
+        self.rows.drafts(&list).into_iter().map(|_| ()).chain(threads.map(|_| ())).nth(nth).is_some()
     }
 
     /// Every thread the Settled shelf counts, whether it is open or shut.
@@ -144,8 +139,7 @@ impl List {
         if anew { Change::Relisted } else { Change::Changed }
     }
 
-    pub(super) fn forget_rows(&mut self, machine: Machine, shown: Option<ThreadAt>) {
-        self.rows.parked.retain(|(_, draft)| draft.machine != machine);
+    pub(super) fn forget_rows(&mut self, shown: Option<ThreadAt>) {
         self.restore_cursor(shown);
         self.see();
     }
@@ -173,7 +167,7 @@ impl List {
         self.rows.remember(list, &rows);
         let open = row_shown(list, family, self.rows.here)
             .map(Spot::Thread)
-            .or_else(|| self.rows.drafting.map(|_| Spot::Draft(self.rows.current)));
+            .or_else(|| self.rows.drafting.map(|_| Spot::Draft(self.rows.aside.current)));
         Visible { rows, open, marked: self.rows.cursor.filter(|_| keyboard) }
     }
 
@@ -203,11 +197,11 @@ impl List {
     }
 
     pub(super) fn current_draft(&self) -> DraftId {
-        self.rows.current
+        self.rows.aside.current
     }
 
     pub(super) fn mark_current_draft(&mut self) {
-        self.rows.cursor = Some(Spot::Draft(self.rows.current));
+        self.rows.cursor = Some(Spot::Draft(self.rows.aside.current));
     }
 
     pub(super) fn enter(&mut self, app: &App) -> Option<ListChoice> {
@@ -234,30 +228,13 @@ impl List {
         true
     }
 
-    pub fn park(&mut self, draft: Parked) -> DraftId {
-        let id = self.rows.current;
-        self.rows.parked.push((id, draft));
-        self.rows.current = self.rows.current.next();
-        id
-    }
-
-    pub fn parked(&self) -> impl Iterator<Item = &Parked> {
-        self.rows.parked.iter().map(|(_, draft)| draft)
-    }
-
-    pub fn take_draft(&mut self, id: DraftId) -> Option<Parked> {
-        let at = self.rows.parked.iter().position(|(key, _)| *key == id)?;
-        Some(self.rows.parked.remove(at).1)
-    }
-
-    pub fn empty_in(&self, machine: Machine, folder: &str) -> Option<DraftId> {
-        self.rows.parked.iter().find_map(|(id, draft)| {
-            (draft.machine == machine && draft.new.folder == folder && draft.input.is_empty()).then_some(*id)
-        })
+    /// The new threads put aside, as the library last said, which a change to them says again.
+    pub fn see_aside(&mut self, aside: Arc<Aside>) {
+        self.rows.aside = aside;
     }
 
     pub(super) fn draft(&self, id: DraftId) -> Option<&Parked> {
-        self.rows.parked.iter().find(|(key, _)| *key == id).map(|(_, draft)| draft)
+        self.rows.aside.get(id)
     }
 
     pub fn list_every_project(&mut self, every: bool) {
@@ -313,6 +290,7 @@ impl List {
 
     pub fn take_here(&mut self, here: &PageContext) {
         self.rows.here = here.thread;
+        self.rows.aside = here.aside.clone();
         let list = self.copy.read();
         let drafting = here.thread.is_none().then(|| list.project_in(here.machine, here.folder)).flatten();
         self.rows.show_draft = here.draft;
@@ -356,7 +334,7 @@ impl List {
     pub fn adjacent_thread(&self, here: Option<ThreadAt>, previous: bool) -> Option<ThreadAt> {
         let rows = self.jump_rows(here);
         let shown = row_shown(&self.copy.read(), &self.family(), here);
-        let open = shown.map_or(Spot::Draft(self.rows.current), Spot::Thread);
+        let open = shown.map_or(Spot::Draft(self.rows.aside.current), Spot::Thread);
         listing::adjacent_thread(&rows, open, previous)
     }
 

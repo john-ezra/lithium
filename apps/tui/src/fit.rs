@@ -1,9 +1,27 @@
 //! Columns are measured as the app's terminal draws the text.
 
 pub use lithium_client::local::folder_as_shown;
+use lithium_client::measure::Measure;
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
 use unicode_segmentation::UnicodeSegmentation;
+
+/// A terminal measures in columns, for what the client library fits.
+pub struct Columns<'a>(pub &'a App);
+
+impl Measure for Columns<'_> {
+    fn width(&self, text: &str) -> usize {
+        columns(self.0, text)
+    }
+
+    fn cut(&self, text: &str, room: usize) -> String {
+        cut_end(self.0, text, room)
+    }
+
+    fn chars(&self, count: usize) -> usize {
+        count
+    }
+}
 
 pub fn columns(app: &App, text: &str) -> usize {
     let measured = app.session().context().text_width(text, app.width_method());
@@ -114,10 +132,7 @@ pub fn one_line(app: &App, text: &str) -> String {
 
 /// If nothing of it shows, words that say so, so that the words around it still say something true.
 pub fn shown_reason(app: &App, reason: &str) -> String {
-    match one_line(app, reason) {
-        reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
-        reason => reason,
-    }
+    lithium_client::message_box::not_taken::reason(one_line(app, reason))
 }
 
 /// As [`printable`] leaves it, so that it is measured as it shows. Broken between words or after a slash in one, as a

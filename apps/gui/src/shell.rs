@@ -11,6 +11,10 @@ mod controls;
 mod dividers;
 mod keys_line;
 mod navigation;
+mod not_taken;
+mod notified;
+mod quitting;
+mod reopening;
 mod routing;
 mod workspace;
 
@@ -21,12 +25,12 @@ use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of,
+    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of, owner_of,
 };
 use crate::look::{self, HAIRLINE, Look, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
-use confirming::Confirming;
+use confirming::{Asker, Confirming};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
@@ -47,6 +51,7 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     keys::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
     daemons::start(on, cx);
+    crate::notify::start(places.state.as_deref(), cx);
     let state = places.state.clone();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
@@ -126,7 +131,7 @@ impl Shell {
         }
         let mut shell = Self {
             features,
-            frame: Frame::default(),
+            frame: Frame::new(state),
             dialog: None,
             column: None,
             down: None,
@@ -140,6 +145,8 @@ impl Shell {
             launch: Some(request),
             _subscriptions: subscriptions,
         };
+        Self::ask_before_closing(window, cx);
+        Self::open_chosen(window, cx);
         shell.give_keys(window, cx);
         shell
     }
@@ -159,6 +166,7 @@ impl Shell {
                 {
                     self.launched(request, window, cx);
                 }
+                self.reopen_if_newer(window, cx);
                 self.follow(cx);
                 self.tell_all(Heard::Link, window, cx);
             }
@@ -309,7 +317,7 @@ impl Shell {
         if list.key_state(cx).asking {
             return false;
         }
-        let own = |command| (entry_of(command).owner == Owner::List).then(|| list.available(command, cx));
+        let own = |command| (owner_of(command) == Owner::List).then(|| list.available(command, cx));
         let command =
             runs.or_else(|| match keys::bindings(cx).pressed(press, CommandPlace::List, own, &self.key_context(cx)) {
                 KeyResolution::Runs(command) => Some(command),
@@ -339,7 +347,7 @@ impl Shell {
 
     /// As [`Shell::can`], but `None` where no part of the app does the command yet.
     fn does(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
-        match entry_of(command).owner {
+        match owner_of(command) {
             Owner::Shell => self.shell_can(command, window, cx),
             owner => match self.answering(command, cx) {
                 Some(view) => Some(view.available(command, cx)),
@@ -370,7 +378,7 @@ impl Shell {
     fn answered(&self, answers: Answers<PaneOf>, command: Command, cx: &App) -> Option<&Registered> {
         match answers {
             Answers::Pane(pane) => self.workspace.view(pane),
-            Answers::Owner => self.features.doing(entry_of(command).owner, command, cx),
+            Answers::Owner => self.features.doing(owner_of(command), command, cx),
         }
     }
 
@@ -426,7 +434,7 @@ impl Shell {
         if self.stack(cx) != before {
             self.give_keys(window, cx);
         }
-        match entry_of(command).owner {
+        match owner_of(command) {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
                 // A command of the list's that runs from the page shows the list, with the keys, first.
@@ -442,7 +450,7 @@ impl Shell {
 
     fn run_own(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::Quit => cx.quit(),
+            Command::Quit => _ = self.quit(window, cx),
             Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
             Command::Threads => self.show_threads(window, cx),
             Command::Back | Command::Forward => self.step(command, window, cx),
