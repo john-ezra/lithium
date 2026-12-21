@@ -2,12 +2,12 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::Hint;
 use crate::slash;
 use crate::theme::{self, BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{CommandList, FileEntry, Skill};
+use lithium_client::keys::Hint;
 use lithium_client::machine::{FolderAt, Machine};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -102,7 +102,7 @@ pub struct MenuContext {
     pub machine: Machine,
     pub agent: Option<String>,
     pub folder: String,
-    pub commands: Vec<crate::keys::Command>,
+    pub commands: Vec<lithium_client::keys::Command>,
 }
 
 impl MenuContext {

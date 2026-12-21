@@ -2,8 +2,8 @@
 //! anything. An answer travels as the terminal's mouse events do, from the widget under the pointer up through what
 //! holds it, so the nearest widget that says anything answers, and no view works out where on the screen its rows are.
 
-use crate::keys::Command;
 use crate::links::Target;
+use lithium_client::keys::Command;
 use lithium_client::machine::ThreadAt;
 use opentui::input::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::layout::Rect;

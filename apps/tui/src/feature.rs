@@ -1,17 +1,16 @@
-//! Each command belongs to one feature, which its row in [`crate::keys::COMMANDS`] names. The feature says whether the
-//! command can run, the word its key is named by and its title, and what running it does, and it hears the answers to
-//! what it asked of a daemon. It acts through a [`Context`] lent to it for one call: [`Model`], and the context's
-//! sending and asking, face the daemons and name nothing of the terminal, so that they can become the client library's
-//! own surface; what the feature wants of the shell around it is queued as an [`Ask`], which the shell carries out once
-//! the feature has returned, since the feature is held while it runs.
+//! Each command belongs to one feature, which its row in [`lithium_client::keys::COMMANDS`] names. The feature says
+//! whether the command can run, the word its key is named by and its title, and what running it does, and it hears the
+//! answers to what it asked of a daemon. It acts through a [`Context`] lent to it for one call: [`Model`], and the
+//! context's sending and asking, face the daemons and name nothing of the terminal, so that they can become the client
+//! library's own surface; what the feature wants of the shell around it is queued as an [`Ask`], which the shell
+//! carries out once the feature has returned, since the feature is held while it runs.
 //!
 //! A command runs in the feature where the keys are, but an answer goes back to the feature that asked, wherever the
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
 use crate::confirm::Confirm;
-use crate::dialogs::{DialogKind, DialogOpen};
-use crate::keys::{Command, entry_of};
+use crate::dialogs::DialogOpen;
 use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
@@ -20,6 +19,7 @@ use lithium_client::data::{
     Thread, ThreadId,
 };
 use lithium_client::group::GroupKey;
+use lithium_client::keys::{Command, DialogKind, entry_of};
 use lithium_client::link::Outage;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
@@ -64,20 +64,6 @@ pub fn apart_said(name: &str, outage: Outage) -> Option<String> {
         Outage::Newer => Some(format!("{name} is on a newer Lithium. Update this machine to continue")),
         Outage::Untried | Outage::Retrying | Outage::Refused => None,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner {
-    /// The layout of the page and its panes, which is the shell's own.
-    Shell,
-    /// The pane with the keys, where it lists the command, and else the page's conversation.
-    Conversation,
-    /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
-    List,
-    MessageBox,
-    Dialog(DialogKind),
-    /// The pane that has the keys.
-    Pane,
 }
 
 pub trait Feature {

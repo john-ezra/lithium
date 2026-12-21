@@ -5,7 +5,6 @@ use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
-use crate::keys::Hint;
 use crate::keys::key_named;
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
@@ -17,6 +16,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
 };
+use lithium_client::keys::Hint;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;

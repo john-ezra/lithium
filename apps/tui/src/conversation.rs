@@ -10,7 +10,6 @@ use crate::feature::{self, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindLine};
 use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable_line, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, entry_of};
 use crate::large;
 use crate::links::Target;
 use crate::list::{ThreadStanding, settle_change, settling, watch_holds_for};
@@ -28,6 +27,7 @@ use lithium_client::data::{
     Action, Answer, Attachment, BackgroundCommand, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question,
     Reply, Task, TaskStatus, Thread, ThreadId, ThreadState, WaitingMessage,
 };
+use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;

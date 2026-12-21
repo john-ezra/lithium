@@ -6,10 +6,10 @@ use crate::confirm::Confirm;
 use crate::dialog::{self, Layer};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
-use crate::keys::Hint;
 use crate::keys_line::{self, KeysLine};
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::keys::Hint;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
