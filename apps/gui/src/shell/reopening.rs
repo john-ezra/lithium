@@ -79,7 +79,7 @@ impl Shell {
         }
         let Some(mut left) = reopen::take_resumed(cx) else { return };
         let untaken = left.take_untaken();
-        self.then_new = untaken.starts().then_some(false);
+        let starts = untaken.starts();
         let daemons = Daemons::global(cx);
         daemons.client().expect("started, as read above").take_up(untaken);
         let machine = daemons.snapshot().roster().of_paired(left.machine.as_deref());
@@ -99,6 +99,10 @@ impl Shell {
             (machine, thread) => {
                 if thread.is_some() {
                     said.push(not_opened("its machine is no longer in this group"));
+                }
+                // A new thread that was starting starts again, and the page follows it once it has.
+                if starts {
+                    self.then_new = Some(false);
                 }
                 self.turn_to(Page::New(machine.unwrap_or(Machine::HERE)), None, window, cx);
                 self.showing(|showing| said.into_iter().for_each(|said| showing.note(said)), window, cx);
