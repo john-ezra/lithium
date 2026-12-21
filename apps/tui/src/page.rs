@@ -13,7 +13,7 @@ use crate::frame::{Lane, Room};
 use crate::issues;
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
-use crate::limits::{self, Form, LimitsText};
+use crate::limits;
 use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
 use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
@@ -28,6 +28,7 @@ use lithium_client::data::{
 use lithium_client::group::NO_PROJECT;
 use lithium_client::keys::PageLayer;
 use lithium_client::keys::{Command, Hint};
+use lithium_client::limits::{Form, LimitsText};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
@@ -865,10 +866,12 @@ impl Page {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let theme = app.theme();
-        let said = limits::text(&thread.limits, model.now(), &theme);
-        let said = limits::with_context(said, thread.context, &theme);
+        let said = lithium_client::limits::with_context(
+            lithium_client::limits::text(&thread.limits, model.now()),
+            thread.context,
+        );
         session(app, &said, width.saturating_sub(usize::from(LEFT + RIGHT)))
-            .map(|form| form.0.clone())
+            .map(|form| limits::spans(form, &theme))
             .unwrap_or_default()
     }
 
@@ -1421,7 +1424,7 @@ fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(S
 
 /// Forms are tried in one order at every width, so a narrower row never shows what a wider one did not.
 fn session<'a>(app: &App, said: &'a LimitsText, room: usize) -> Option<&'a Form> {
-    said.fuller.iter().chain(&said.kept).find(|form| form.columns(app) <= room)
+    said.fuller.iter().chain(&said.kept).find(|form| limits::width(app, form) <= room)
 }
 
 /// Cut to its rows as one text is, the last holding the start of what is left out.

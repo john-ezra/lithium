@@ -243,6 +243,36 @@ impl Palette {
     }
 }
 
+/// A color named by its job, where the library says which a figure is drawn in and each app turns it into its own: a
+/// limit near its end in the warning color, a provider's bars in its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tone {
+    Foreground,
+    Muted,
+    Accent,
+    Border,
+    Track,
+    Warning,
+    Error,
+    /// This many hundredths of the way from the surface to the text, as the parts of one whole are told apart.
+    Shade(u8),
+}
+
+impl Palette {
+    pub fn tone(&self, tone: Tone) -> Rgb {
+        match tone {
+            Tone::Foreground => self.foreground,
+            Tone::Muted => self.muted,
+            Tone::Accent => self.accent,
+            Tone::Border => self.border,
+            Tone::Track => self.track,
+            Tone::Warning => self.warning,
+            Tone::Error => self.error,
+            Tone::Shade(hundredths) => self.surface.mixed(self.foreground, f32::from(hundredths) / 100.0),
+        }
+    }
+}
+
 /// One of the [`Hues`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hue {
