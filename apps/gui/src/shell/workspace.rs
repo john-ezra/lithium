@@ -152,12 +152,15 @@ impl Shell {
         let (page, shown) = (showing.page(), showing.panes().companions());
         if self.workspace.page != page {
             self.workspace.page = page;
-            self.workspace.views.clear();
+            for (_, held) in self.workspace.views.drain() {
+                held.view.put_away(window, cx);
+            }
             self.reset_controls();
         }
         let closed: Vec<PaneOf> = self.workspace.views.keys().filter(|pane| !shown.contains(pane)).copied().collect();
         for pane in closed {
             if let Some(held) = self.workspace.views.remove(&pane) {
+                held.view.put_away(window, cx);
                 held.view.closed(cx);
             }
         }
@@ -191,6 +194,19 @@ impl Shell {
         cx.global_mut::<Showing>().arrange(|panes| panes.give(pane));
         self.keep_panes(cx);
         self.give_keys(window, cx);
+    }
+
+    /// A click within the pane gives it the keys before anything within hears the click, as GPUI tells of focus only
+    /// as it draws, so that a control acts for its own pane: the thread's message box for the thread, a side chat's for
+    /// the side chat. What the click focuses within then keeps the keyboard.
+    fn clicked_in(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let keyed = match pane {
+            Pane::Thread => self.stack(cx).thread_has_keys(),
+            Pane::Companion(companion) => self.stack(cx).companion() == Some(companion),
+        };
+        if self.dialog.is_none() && !keyed {
+            self.keys_to(pane, window, cx);
+        }
     }
 
     /// The thread's arrangement, kept as every app keeps it, so that it comes back as the thread shows again.
@@ -444,7 +460,10 @@ impl Shell {
                             .child(div().flex_1().min_h_0().children(view))
                     }
                 };
-                at.children(foot).into_any_element()
+                let pane = *pane;
+                at.children(foot)
+                    .capture_any_mouse_down(cx.listener(move |shell, _, window, cx| shell.clicked_in(pane, window, cx)))
+                    .into_any_element()
             })
             .collect();
         let keys = Showing::global(cx).panes().keys();

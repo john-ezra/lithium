@@ -3,7 +3,7 @@
 //! outside the home directory may be opened; inside it, where other tools keep theirs, only Lithium's places. Lithium
 //! puts no fence around Git, so what the `git` the daemon runs opens is not judged.
 
-use crate::reach::{Address, ProgramReach, Reach};
+use crate::reach::{Address, Bus, BusMessage, NamedPath, ProgramReach, Reach};
 use lithium_protocol::Home;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,48 @@ pub struct Places {
     pub libraries: Vec<PathBuf>,
     /// What a process running one of them opens is not judged.
     pub git: Vec<PathBuf>,
+    /// For a desktop app, the desktop the check gives it.
+    pub desktop: Option<Desktop>,
 }
+
+/// A desktop of the check's own, which no other program shows on or speaks on.
+#[derive(Clone)]
+pub struct Desktop {
+    /// The compositor's socket, `WAYLAND_DISPLAY` in `XDG_RUNTIME_DIR`.
+    pub display: PathBuf,
+    /// The session bus's socket and the system bus's.
+    pub buses: [PathBuf; 2],
+}
+
+/// What a program that shows a window on a Linux desktop reads in the home directory, where the libraries that draw the
+/// window look by default, each with everything in it; and nothing else there.
+const DESKTOP_IN_HOME: &[&str] = &[
+    // fontconfig, which finds the fonts the window's text is set in: the user's own fonts and font settings, and the
+    // caches it keeps of them, as its own /etc/fonts/fonts.conf and conf.d/50-user.conf name them.
+    ".local/share/fonts",
+    ".fonts",
+    ".config/fontconfig",
+    ".fonts.conf",
+    ".fonts.conf.d",
+    ".cache/fontconfig",
+    ".fontconfig",
+    // The Vulkan loader, which finds the graphics driver the window is drawn with: drivers and layers the user put in.
+    ".config/vulkan/icd.d",
+    ".config/vulkan/implicit_layer.d",
+    ".config/vulkan/explicit_layer.d",
+    ".local/share/vulkan/icd.d",
+    ".local/share/vulkan/implicit_layer.d",
+    ".local/share/vulkan/explicit_layer.d",
+    // Mesa, the graphics driver: the user's settings for it, and the shaders it compiled to draw the window, which it
+    // keeps so that the next window opens sooner.
+    ".drirc",
+    ".cache/mesa_shader_cache",
+    ".cache/mesa_shader_cache_db",
+    ".cache/radv_builtin_shaders",
+    // xkbcommon, which turns keys into text: the user's compose sequences, for characters typed with a compose key.
+    ".XCompose",
+    ".config/XCompose",
+];
 
 pub struct ReachPolicy {
     places: Places,
@@ -71,9 +112,20 @@ impl ReachPolicy {
             Reach::Address { address: Address::Unix(path), .. } if path.leads_to == Path::new(NAME_SERVICE_CACHE) => {
                 None
             }
+            Reach::Address { address: Address::Unix(path), .. }
+                if places.desktop.as_ref().is_some_and(|desktop| desktop.reaches(path)) =>
+            {
+                None
+            }
+            Reach::Address { .. } if places.desktop.is_some() => Some(
+                "the only addresses allowed are the daemon's own socket, the C library's cache, and the check's \
+                 compositor and buses"
+                    .to_owned(),
+            ),
             Reach::Address { .. } => {
                 Some("the only addresses allowed are the daemon's own socket and the C library's cache".to_owned())
             }
+            Reach::Said { message } => said(message),
             Reach::Exec { .. } | Reach::Denied { .. } => None,
             Reach::Refused { why, .. } => Some((*why).to_owned()),
             Reach::Unseen { .. } => Some("what it reached cannot be seen, so it cannot be allowed".to_owned()),
@@ -95,11 +147,51 @@ impl ReachPolicy {
     fn fenced(&self, path: &Path) -> bool {
         let places = &self.places;
         let own = [&places.folder].into_iter().chain(&places.programs).chain(&places.libraries);
+        let desktop = places.desktop.iter().flat_map(|_| DESKTOP_IN_HOME).map(|place| places.home.join(place));
         path.starts_with(&places.home)
             && !path.starts_with(places.lithium.path())
             && !under_any(path, own)
+            && !under_any(path, &desktop.collect::<Vec<_>>())
             && !places.socket.parent().is_some_and(|directory| path.starts_with(directory))
     }
+}
+
+impl Desktop {
+    /// The compositor, which shows the app's window and gives it the keyboard and the pointer, and the two buses, where
+    /// what may be said on them is judged message by message; each where it really is.
+    fn reaches(&self, path: &NamedPath) -> bool {
+        let sockets = std::iter::once(&self.display).chain(&self.buses);
+        sockets.into_iter().any(|socket| path.written == *socket && path.leads_to == *socket)
+    }
+}
+
+/// What a desktop app may ask on the buses, which is only how the desktop and the machine stand: of either bus, the bus
+/// itself, which names the app and passes it the signals it listens for; on the session bus, the desktop portal's
+/// settings, which say whether the desktop is light or dark, and the accessibility bus's, which say whether a screen
+/// reader is listening; on the system bus, the power profile, by which the app draws less to save power.
+fn said(message: &BusMessage) -> Option<String> {
+    const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+    let BusMessage { bus, kind, destination, path, interface, member } = message;
+    let reads = |at: &str, of: &str, members: &[&str]| {
+        path.as_deref() == Some(at)
+            && (interface.as_deref() == Some(of) || interface.as_deref() == Some(PROPERTIES))
+            && member.as_deref().is_some_and(|member| members.contains(&member) || ["Get", "GetAll"].contains(&member))
+    };
+    let allowed = kind == "method call"
+        && match (bus, destination.as_deref()) {
+            (_, Some("org.freedesktop.DBus")) => true,
+            (Bus::Session, Some("org.freedesktop.portal.Desktop")) => reads(
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+                &["Read", "ReadAll", "ReadOne"],
+            ),
+            (Bus::Session, Some("org.a11y.Bus")) => reads("/org/a11y/bus", "org.a11y.Bus", &["GetAddress"]),
+            (Bus::System, Some(profiles @ ("org.freedesktop.UPower.PowerProfiles" | "net.hadess.PowerProfiles"))) => {
+                reads(&format!("/{}", profiles.replace('.', "/")), profiles, &[])
+            }
+            _ => false,
+        };
+    (!allowed).then(|| format!("no rule lets an app say this on the {bus} bus"))
 }
 
 fn under_any<'a>(path: &Path, places: impl IntoIterator<Item = &'a PathBuf>) -> bool {
@@ -109,7 +201,6 @@ fn under_any<'a>(path: &Path, places: impl IntoIterator<Item = &'a PathBuf>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reach::NamedPath;
 
     fn allowed() -> ReachPolicy {
         ReachPolicy::new(Places {
@@ -120,6 +211,7 @@ mod tests {
             programs: vec!["/home/user/.local/bin/node".into()],
             libraries: vec!["/home/user/src/lithium/.native/opentui".into()],
             git: vec!["/usr/bin/git".into()],
+            desktop: None,
         })
     }
 
@@ -168,5 +260,47 @@ mod tests {
         assert!(judged(Address::Unix(named(NAME_SERVICE_CACHE, resolver))).is_some());
         assert!(judged(Address::Abstract(Vec::new())).is_some());
         assert!(judged(Address::Inet("127.0.0.1:9".parse().unwrap())).is_some());
+    }
+
+    #[test]
+    fn a_desktop_app_may_reach_only_the_desktops_own_places_and_ask_only_how_the_desktop_stands() {
+        let display = PathBuf::from("/tmp/lithium-1/wayland-1");
+        let buses = ["/tmp/lithium-1/bus", "/tmp/lithium-1/system-bus"].map(PathBuf::from);
+        let allowed = ReachPolicy::new(Places {
+            desktop: Some(Desktop { display: display.clone(), buses: buses.clone() }),
+            ..allowed().places
+        });
+        let opened = |path: &str| allowed.judge(None, &Reach::Open { path: named(path, path) });
+        let connected = |path: &Path| {
+            let address = Address::Unix(named(path.to_str().unwrap(), path.to_str().unwrap()));
+            allowed.judge(None, &Reach::Address { call: "connect", address })
+        };
+        let asked = |bus, destination: &str, path: &str, interface: &str, member: &str| {
+            let message = BusMessage {
+                bus,
+                kind: "method call".to_owned(),
+                destination: Some(destination.to_owned()),
+                path: Some(path.to_owned()),
+                interface: Some(interface.to_owned()),
+                member: Some(member.to_owned()),
+            };
+            allowed.judge(None, &Reach::Said { message: Box::new(message) })
+        };
+
+        assert_eq!(opened("/home/user/.cache/mesa_shader_cache/ab/cd"), None);
+        assert_eq!(opened("/home/user/.local/share/fonts/Face.ttf"), None);
+        for other in ["/home/user/.cache/other-tool/x", "/home/user/.ssh/id_ed25519", "/home/user/.config/vulkan"] {
+            assert!(opened(other).is_some(), "{other} was allowed");
+        }
+        for socket in std::iter::once(&display).chain(&buses) {
+            assert_eq!(connected(socket), None, "{}", socket.display());
+        }
+        assert!(connected(Path::new("/run/user/1000/bus")).is_some(), "the user's own session bus was allowed");
+        let portal = ("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop");
+        assert_eq!(asked(Bus::Session, portal.0, portal.1, "org.freedesktop.portal.Settings", "Read"), None);
+        let open_uri = asked(Bus::Session, portal.0, portal.1, "org.freedesktop.portal.OpenURI", "OpenURI");
+        assert!(open_uri.is_some(), "a portal other than the settings was allowed");
+        let login = ("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager");
+        assert!(asked(Bus::System, login.0, login.1, login.2, "ListSessions").is_some(), "logind was allowed");
     }
 }

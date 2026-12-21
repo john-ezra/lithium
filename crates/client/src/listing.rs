@@ -643,6 +643,24 @@ pub fn deleted_said(named: &str, remove_worktree: bool, not_removed: Option<&str
     }
 }
 
+/// What deleting a new thread's draft asks: its question, around the words typed in it, or [`DraftDeletion::unnamed`]
+/// where it has none; what going on costs; and its choices, the safe one first.
+pub struct DraftDeletion {
+    pub before: &'static str,
+    pub after: &'static str,
+    pub unnamed: &'static str,
+    pub says: &'static str,
+    pub choices: [&'static str; 2],
+}
+
+pub const DRAFT_DELETION: DraftDeletion = DraftDeletion {
+    before: "Delete draft “",
+    after: "”?",
+    unnamed: "Delete this draft?",
+    says: "Its unsent input will be lost.",
+    choices: ["Keep", "Discard"],
+};
+
 /// Of a removal the link dropped before its answer came.
 pub const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answered the removal, which it may have carried \
                                   out: the list shows whether the project is still there once the link is back.";

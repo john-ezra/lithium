@@ -153,8 +153,13 @@ impl MessageBox {
         self.thread.is_none() || entry_of(command).reach.holds(Reach::SIDE_CHAT)
     }
 
+    /// Whether Backspace takes off what goes with the message: nothing is typed, and the box does not edit.
+    pub fn unattaches(&self, cx: &App) -> bool {
+        self.draft.edit.is_none() && self.draft.carries() && self.input.read(cx).value().is_empty()
+    }
+
     /// How the page stands for the box, as the library reads it.
-    fn stands(&self, cx: &App) -> Stands {
+    pub fn stands(&self, cx: &App) -> Stands {
         let (daemons, page) = (Daemons::global(cx), self.page(cx));
         let snapshot = daemons.snapshot();
         let of = page.thread().and_then(|at| snapshot.thread(at));
@@ -946,10 +951,16 @@ impl View for MessageBox {
 
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
-            command if slash::name(command).is_some() => self.here(cx, |here| slash::reason(command, here)).is_none(),
+            command if slash::name(command).is_some() => self.why_not(command, cx).is_none(),
             Command::OpenImage => lithium_client::pictures::opens(&self.draft),
             command => self.stands(cx).available(command),
         }
+    }
+
+    /// A slash command's reason, of the thread the box sends to.
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        slash::name(command)?;
+        self.here(cx, |here| slash::reason(command, here))
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {

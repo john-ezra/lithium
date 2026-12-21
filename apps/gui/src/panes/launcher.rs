@@ -73,7 +73,7 @@ impl View for Launcher {
     }
 
     fn key_state(&self, _cx: &App) -> KeyState {
-        let pane = PaneKeys { kind: Reach::LAUNCHER, ending: None, holds_keys: false, running: false };
+        let pane = PaneKeys { kind: Reach::LAUNCHER, over: None, holds_keys: false, running: false };
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 

@@ -19,12 +19,11 @@ use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
+    ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
 };
-use lithium_client::beside;
+use lithium_client::beside::{self, Pressed};
 use lithium_client::client::{Notice, OfThread, Outcome, Ticket};
-use lithium_client::data::ThreadState;
-use lithium_client::keys::{PaneKeys, Reach};
+use lithium_client::keys::PaneKeys;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
 use lithium_client::panes::kept;
@@ -212,31 +211,6 @@ impl ChildPane {
             None => cx.emit(Ask::Note(beside::NOT_DELETED.to_owned())),
         }
     }
-
-    /// The side chat's keys, as the terminal's pane names them, where the conversation has nothing open.
-    fn side_chat_hints(&self, side_chat: &SideChat, cx: &App) -> Vec<Hint> {
-        let writing = side_chat.writing.0.read(cx);
-        let mut hints = writing.hints(cx);
-        if writing.key_state(cx).page.menu {
-            return hints;
-        }
-        let bindings = keys::bindings(cx);
-        let key = |command| bindings.hint(command, entry_of(command).hint, |_| true);
-        let editing = Daemons::global(cx).snapshot().draft(DraftOf::Thread(self.at)).edit.is_some();
-        let stop = self.conversation(cx).available(Command::Stop, cx);
-        let steps = self.conversation(cx).available(Command::Steps, cx);
-        let own = [
-            (!editing).then(|| Hint::own("esc", "close")),
-            stop.then(|| key(Command::Stop)).flatten(),
-            self.added(cx).and_then(|_| key(Command::AddToChat)),
-            key(Command::DeleteSideChat),
-            steps.then(|| key(Command::Steps)).flatten(),
-            key(Command::Threads),
-            key(Command::NextPane),
-        ];
-        hints.extend(own.into_iter().flatten());
-        hints
-    }
 }
 
 impl EventEmitter<Ask> for ChildPane {}
@@ -253,6 +227,11 @@ impl View for ChildPane {
             (Command::Review, _) => side_chat.is_some_and(|it| it.request.0.read(cx).available(command, cx)),
             (command, _) => self.conversation(cx).available(command, cx),
         }
+    }
+
+    /// A side chat's box says it for the slash commands it sends to the side chat.
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        self.side_chat.as_ref()?.writing.0.read(cx).why_not(command, cx)
     }
 
     fn title(&self, command: Command, cx: &App) -> &'static str {
@@ -317,43 +296,49 @@ impl View for ChildPane {
         if keystroke.modifiers.modified() {
             return false;
         }
-        match keystroke.key.as_str() {
-            "enter" if self.side_chat.is_none() && self.held(cx) => cx.emit(Ask::Open(self.at)),
-            "escape" => cx.emit(Ask::Close),
-            _ => return false,
+        match beside::pressed(&keystroke.key, self.side_chat.is_some(), self.held(cx)) {
+            Some(Pressed::Open) => cx.emit(Ask::Open(self.at)),
+            Some(Pressed::Close) => cx.emit(Ask::Close),
+            None => return false,
         }
         true
     }
 
-    /// A side chat's pane or a subagent's, whose choosing or find ends by its command.
+    /// A side chat's pane or a subagent's, with what is open on it.
     fn key_state(&self, cx: &App) -> KeyState {
-        let open = self.open_on_it(cx);
-        let ending = if open.finding { Some(Command::Find) } else { open.choosing };
-        let kind = if self.side_chat.is_some() { Reach::SIDE_CHAT } else { Reach::CHILD };
-        let pane = PaneKeys { kind, ending, holds_keys: false, running: false };
+        let pane = PaneKeys::conversation(self.side_chat.is_some(), self.open_on_it(cx));
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 
-    /// As the terminal's pane names its keys: find's, the choosing's or the review's while one is open, and else its
-    /// own.
+    /// As the terminal's pane names its keys: find's, the choosing's, the review's or the menu's while one is open, and
+    /// else its own.
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let conversation = self.conversation(cx);
         let open = conversation.hints(cx);
         if !open.is_empty() {
             return open;
         }
+        let writing = self.side_chat.as_ref().map(|side_chat| side_chat.writing.0.read(cx));
         if let Some(side_chat) = &self.side_chat {
             let request = side_chat.request.0.read(cx);
             if request.key_state(cx).page.reviewing {
                 return request.hints(cx);
             }
-            return self.side_chat_hints(side_chat, cx);
         }
+        if let Some(writing) = writing.filter(|writing| writing.key_state(cx).page.menu) {
+            return writing.hints(cx);
+        }
+        let doing = beside::Doing {
+            writing: writing.map(|writing| writing.stands(cx)),
+            held: self.held(cx),
+            unattaches: writing.is_some_and(|writing| writing.unattaches(cx)),
+            stops: conversation.available(Command::Stop, cx).then_some(entry_of(Command::Stop).hint),
+            adds: self.added(cx).is_some(),
+            steps: conversation.available(Command::Steps, cx),
+            ..beside::Doing::default()
+        };
         let bindings = keys::bindings(cx);
-        let key = |command| bindings.hint(command, entry_of(command).hint, |_| true);
-        let steps = conversation.available(Command::Steps, cx).then(|| key(Command::Steps)).flatten();
-        let own = [self.held(cx).then(|| Hint::own("enter", "open thread")), Some(Hint::own("esc", "close"))];
-        own.into_iter().flatten().chain(steps).chain(key(Command::Threads)).chain(key(Command::NextPane)).collect()
+        beside::hints(doing, |command, does| bindings.hint(command, does, |other| self.available(other, cx)))
     }
 
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
@@ -408,9 +393,16 @@ impl View for ChildPane {
         let down = daemons.down_word(self.at.machine, cx).map(|(word, _)| word);
         let follows = of.as_ref().is_some_and(|of| of.follows());
         let status = look::one_line(&beside::status(down, thread.as_deref(), follows));
-        let asking = down.is_none() && thread.as_ref().is_some_and(|thread| thread.state() == ThreadState::Asking);
+        let asking = thread.as_ref().is_some_and(|thread| beside::asking(thread, down.is_some()));
         let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
         Some(PaneBar { title: Some(named), detail: None, parts: parts.into_iter().collect(), asking })
+    }
+
+    /// What the user began of an answer to what the side chat asks outlives the pane.
+    fn put_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(side_chat) = &self.side_chat {
+            side_chat.request.0.update(cx, |request, cx| request.put_away(window, cx));
+        }
     }
 
     /// A side chat never used goes with its pane, as in the terminal.
@@ -447,15 +439,6 @@ impl Render for ChildPane {
             .size_full()
             .flex()
             .flex_col()
-            // A click within gives the pane the keys, where nothing within took them for itself.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|pane, _, window, cx| {
-                    if !pane.focus.contains_focused(window, cx) {
-                        window.focus(&pane.focus, cx);
-                    }
-                }),
-            )
             .child(div().flex_1().min_h_0().child(shown))
             .children(foot)
     }

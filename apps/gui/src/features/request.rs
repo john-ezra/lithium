@@ -235,6 +235,14 @@ impl Request {
     }
 }
 
+/// The threads with an answer begun to a request they still ask unchanged, which the library keeps following while no
+/// view shows them, so that the answer is there when one does.
+pub fn answering(cx: &App) -> Vec<ThreadAt> {
+    let Some(begun) = cx.try_global::<Begun>() else { return Vec::new() };
+    let snapshot = Daemons::global(cx).snapshot();
+    begun.0.owners(|at| snapshot.thread(at).map(|of| of.thread()))
+}
+
 impl View for Request {
     /// Review, of the conversation's commands, which the page's conversation leaves to it.
     const OWNERS: &[Owner] = &[Owner::Conversation];
@@ -296,6 +304,11 @@ impl View for Request {
     /// An answer begun to what asks now, or kept for a request the user looked away from.
     fn has_input(&self, cx: &App) -> bool {
         self.answers.pending() || self.review.as_ref().is_some_and(|(_, review)| review.answering(&self.written(cx)))
+    }
+
+    /// Of a side chat's, its pane going leaves the review, keeping what the user began.
+    fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.left(cx);
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {

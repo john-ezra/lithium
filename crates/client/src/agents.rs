@@ -416,6 +416,16 @@ impl AgentsList {
         self.shown.of(group).len().saturating_sub(self.showing[group as usize]).min(MORE_SHOWN)
     }
 
+    /// What the row that counts the group's rest says.
+    pub fn more_said(&self, group: AgentGroup) -> String {
+        format!("+ Show {} more", self.more(group))
+    }
+
+    /// The view's title: how many agents run, and the thread's `title`, on one line.
+    pub fn title(&self, title: &str) -> String {
+        format!("{} · {title}", self.shown.heading())
+    }
+
     /// Why the subagent last asked to stop did not.
     pub fn note(&self) -> Option<&str> {
         self.not_stopped.as_ref().map(|(_, note)| note.as_str())

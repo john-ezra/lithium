@@ -25,6 +25,11 @@ impl Client {
         self.change(move |daemons| _ = daemons.take_up_parked(id));
     }
 
+    /// The new thread put aside goes, with what was typed in it.
+    pub fn discard_parked(&self, id: DraftId) {
+        self.change(move |daemons| _ = daemons.take_parked(id));
+    }
+
     pub fn move_new(&self, machine: Machine, folder: String) {
         self.change(move |daemons| daemons.move_new(machine, folder));
     }

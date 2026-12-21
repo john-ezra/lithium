@@ -99,7 +99,10 @@ impl Confirmation {
     fn choices(&self) -> Confirm {
         match (&self.target, &self.offer) {
             (Target::Project(_), _) => Confirm::new("Keep", "Remove"),
-            (Target::Draft(_), _) => Confirm::new("Keep", "Discard"),
+            (Target::Draft(_), _) => {
+                let [keep, discard] = listing::DRAFT_DELETION.choices;
+                Confirm::new(keep, discard)
+            }
             (Target::Thread(_), offer) => {
                 let words = listing::deletion_choices(matches!(offer, Offer::Worktree(_)));
                 words[2..].iter().fold(Confirm::new(words[0], words[1]), |choice, also| choice.also(also))
@@ -242,12 +245,10 @@ impl List {
             Target::Draft(id) => {
                 let inside = self.asked_inside();
                 let title = self.draft(id).map_or("", |draft| draft.input.text.as_str());
-                let question = question(app, "Delete draft “", title, "”?", inside)
-                    .unwrap_or_else(|| wrapped(app, "Delete this draft?", inside));
-                Some(Warning {
-                    question,
-                    says: colored(app, "Its unsent input will be lost.", inside, app.theme().muted),
-                })
+                let asked = listing::DRAFT_DELETION;
+                let question = question(app, asked.before, title, asked.after, inside)
+                    .unwrap_or_else(|| wrapped(app, asked.unnamed, inside));
+                Some(Warning { question, says: colored(app, asked.says, inside, app.theme().muted) })
             }
             Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
             Target::Project(project) => self.removal(app, project, self.asked_inside()),
