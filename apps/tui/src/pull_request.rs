@@ -986,8 +986,8 @@ struct Pen<'a> {
 type Line = Vec<Span<'static>>;
 
 pub(crate) fn line_counts(added: u64, removed: u64, theme: &Theme) -> [Span<'static>; 3] {
-    let colors = theme::diff(theme);
-    [format!("+{added}").fg(colors.added_sign), " ".into(), format!("−{removed}").fg(colors.removed_sign)]
+    let (colors, (added, removed)) = (theme::diff(theme), lithium_client::details::lines(added, removed));
+    [added.fg(colors.added_sign), " ".into(), removed.fg(colors.removed_sign)]
 }
 
 impl Pen<'_> {

@@ -2,6 +2,7 @@
 //! features ask, tells the client library each time so that it follows what shows, and tells every feature through
 //! [`crate::feature::Heard::Shown`]. A feature reads it with [`Showing::global`].
 
+use crate::daemons::Daemons;
 use gpui::{App, Global};
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::ItemId;
@@ -60,6 +61,17 @@ impl Showing {
 
     pub fn panes(&self) -> &Panes {
         &self.panes
+    }
+
+    /// Whether the page shows a thread whose daemon can be reached, which can show views beside it.
+    pub fn views(&self, cx: &App) -> bool {
+        self.page.thread().is_some() && Daemons::global(cx).reaches(self.machine())
+    }
+
+    /// Whether the thread's changes can show beside it: it can show views, and it is in a project.
+    pub fn changes(&self, cx: &App) -> bool {
+        let in_project = |at| !Daemons::global(cx).snapshot().without_project(at);
+        self.views(cx) && self.page.thread().is_some_and(in_project)
     }
 
     pub fn notes(&self) -> &[String] {

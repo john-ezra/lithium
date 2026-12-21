@@ -2,14 +2,15 @@
 //! its code spans that read as a path. A file's path is spelled whole, from the folder of the thread whose reply it is,
 //! so that nothing after pairs a path with a folder, which could be another thread's.
 
+use crate::addresses;
 use crate::data::PullRequestAddress;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// By its path spelled whole, as [`named`] spells it from the folder of the thread that names it. Only what reads
+    /// By its path spelled whole, as [`addresses::file`] spells it from the folder of the thread that names it. Only what reads
     /// a reply's own words, in here, holds one as the reply writes it.
     File { path: String, line: Option<u32> },
     /// A pull request's address, which shows in its own pane.
@@ -27,7 +28,7 @@ pub fn target(link: Option<&str>, code: Option<&str>, folder: &str) -> Option<Ta
         (None, None) => None,
     };
     Some(match written? {
-        Target::File { path, line } => Target::File { path: named(folder, &path), line },
+        Target::File { path, line } => Target::File { path: addresses::file(folder, &path), line },
         address => address,
     })
 }
@@ -92,8 +93,7 @@ pub fn destination(link: &str) -> Option<Target> {
 
 /// An `http` or `https` address, which a click reads from the link the terminal is given.
 pub fn address(url: &str) -> Option<Target> {
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    if !addresses::is_web(url) {
         return None;
     }
     Some(match PullRequestAddress::parse(url) {
@@ -392,7 +392,7 @@ fn decoded(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-/// The file at a path [`named`], on this machine, whose home folder `~/` is.
+/// The file at a path [`addresses::file`], on this machine, whose home folder `~/` is.
 pub fn local(named: &str) -> PathBuf {
     let home = || crate::local::home().unwrap_or_default();
     match named.strip_prefix("~/") {
@@ -402,32 +402,10 @@ pub fn local(named: &str) -> PathBuf {
     }
 }
 
-/// How a path [`named`] reads beside its thread: from the thread's folder where it is inside it, and else whole.
+/// How a path [`addresses::file`] reads beside its thread: from the thread's folder where it is inside it, and else whole.
 pub fn within<'a>(folder: &str, named: &'a str) -> &'a str {
     let inside = named.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/'));
     inside.filter(|_| !folder.is_empty()).unwrap_or(named)
-}
-
-/// One spelling for each file a thread names, whichever way the reply wrote it: absolute where it is from the thread's
-/// folder, with `.` and `..` taken away, and as written under `~/`, which only the daemon's machine reads. So spelled
-/// it names one file on the thread's machine, whichever thread there is asked for it.
-pub fn named(folder: &str, path: &str) -> String {
-    if path == "~" || path.starts_with("~/") {
-        return path.to_owned();
-    }
-    let mut named = PathBuf::new();
-    for component in Path::new(folder).join(path).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                named.pop();
-            }
-            other => named.push(other),
-        }
-    }
-    let named = named.to_string_lossy();
-    // A thread on a Unix machine names its files with `/`, whichever system shows them.
-    if folder.starts_with('/') { named.replace(std::path::MAIN_SEPARATOR, "/") } else { named.into_owned() }
 }
 
 const ROOTS: [&str; 24] = [

@@ -2,7 +2,7 @@
 //! through its inline hook, so that what is chosen is what shows. A file becomes a link the terminal itself can follow
 //! where it is on this machine, and one a click follows wherever it is.
 
-pub use lithium_client::conversation::links::{Target, address, local, named, picture_path, within};
+pub use lithium_client::conversation::links::{Target, address, local, picture_path, within};
 use lithium_client::data::ItemId;
 use opentui::style::Style;
 use opentui::widget::InlineSpan;
@@ -148,7 +148,7 @@ pub fn from_click(span: &str) -> Option<Target> {
     Some(Target::File { path: path.to_owned(), line: line.parse().ok().filter(|line| *line > 0) })
 }
 
-/// A path [`named`], on this machine, as the terminal's own links name one.
+/// A path [`lithium_client::addresses::file`] spells, on this machine, as the terminal's own links name one.
 fn file_url(path: &str) -> String {
     let absolute = local(path);
     let mut url = "file://".to_owned();

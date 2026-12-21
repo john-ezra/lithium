@@ -1968,7 +1968,7 @@ dependencies = [
  "smol",
  "tracing",
  "tree-sitter",
- "tree-sitter-bash",
+ "tree-sitter-bash 0.23.3",
  "tree-sitter-c",
  "tree-sitter-cpp",
  "tree-sitter-css",
@@ -3187,8 +3187,11 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "shlex",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
+ "tree-sitter",
+ "tree-sitter-bash 0.25.1",
 ]
 
 [[package]]
@@ -5873,6 +5876,16 @@ name = "tree-sitter-bash"
 version = "0.23.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "329a4d48623ac337d42b1df84e81a1c9dbb2946907c102ca72db158c1964a52e"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-bash"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e5ec769279cc91b561d3df0d8a5deb26b0ad40d183127f409494d6d8fc53062"
 dependencies = [
  "cc",
  "tree-sitter-language",
