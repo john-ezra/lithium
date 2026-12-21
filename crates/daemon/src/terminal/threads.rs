@@ -21,6 +21,14 @@ pub(crate) struct ThreadTerminals {
     kept: Mutex<HashMap<ThreadId, BTreeMap<TerminalNumber, Terminal>>>,
 }
 
+impl Drop for ThreadTerminals {
+    fn drop(&mut self) {
+        // Dropping the table ends the shells, possibly before the store closes and Terminals::stop runs.
+        // Their relays must already know to keep history for the restart.
+        self.terminals.groups.begin_stop();
+    }
+}
+
 impl ThreadTerminals {
     pub(crate) fn new(terminals: Terminals, histories: Histories) -> Self {
         Self { terminals, histories, kept: Mutex::default() }
