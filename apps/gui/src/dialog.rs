@@ -1,12 +1,12 @@
 //! What a dialog is drawn with, whichever it is: its frame, with its title and what is said at the right of its bar;
-//! the heading of a group of rows; and a row of a list, chosen or not, with its name and what is said at its right,
-//! such as a key. Square and flat, in the look's palette, as the shell draws its confirmation.
+//! the heading of a group of rows; a row of a list, chosen or not, with its name and what is said at its right, such
+//! as a key; and a row of buttons, one for each named choice. Square and flat, in the look's palette.
 
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
-    Styled, div, px,
+    App, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 /// How wide a dialog of rows is.
@@ -101,4 +101,32 @@ pub fn under(text: impl IntoElement, cx: &App) -> Div {
 /// Said in place of rows, or under them.
 pub fn said(text: impl Into<SharedString>, cx: &App) -> Div {
     div().px(MARGIN).py(UNIT * 2.).text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
+}
+
+/// A button for each choice, side by side and each outlined, so that it reads as one on any ground, the one `chosen`
+/// filled in the accent apart from the rest, as the terminal fills the button Enter takes. A click on one tells `clicked` which, counted from the first.
+pub fn buttons<V: 'static>(
+    labels: impl IntoIterator<Item = impl Into<SharedString>>,
+    chosen: Option<usize>,
+    clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> Div {
+    let colors = Look::global(cx).colors;
+    let buttons = labels.into_iter().enumerate().map(|(at, label)| {
+        let clicked = clicked.clone();
+        let on = chosen == Some(at);
+        div()
+            .id(("button", at))
+            .px(UNIT * 3.)
+            .py(UNIT)
+            .line_height(LINE)
+            .cursor_pointer()
+            .border(HAIRLINE)
+            .border_color(if on { colors.accent } else { colors.border })
+            .bg(if on { colors.accent } else { colors.raised })
+            .text_color(if on { colors.background } else { colors.foreground })
+            .child(label.into())
+            .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))
+    });
+    div().flex().flex_wrap().gap(UNIT * 2.).children(buttons)
 }
