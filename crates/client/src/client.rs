@@ -11,9 +11,10 @@
 //! library holds. Carrying another read is a field of the area's part, filled where the part is read, and the method
 //! beside it that reads it, or a method that works it out from what the snapshot already holds.
 //!
-//! Everything public here is plain data, an object, or a trait the app implements, so that a binding tool can carry it
-//! to Swift and Kotlin, but for [`crate::thread_list::ThreadList`], which the terminal interface shares and which holds
-//! private fields beside its public ones.
+//! Everything public here is meant to be plain data, an object, or a trait the app implements, so that a binding tool
+//! can carry it to Swift and Kotlin. Some of it does not carry yet: [`crate::thread_list::ThreadList`], shared with the
+//! terminal interface, holds private fields beside its public ones, and tuples, `Result`s, `Box`es, borrowed
+//! arguments, `usize`, `SocketAddr` and `BTreeMap` appear in a few reads, commands and the responses they carry.
 
 mod agent;
 mod drafts;
@@ -95,7 +96,8 @@ pub enum Notice {
     NotStarted {
         reason: String,
     },
-    /// A thread followed when the link dropped that the daemon did not open again.
+    /// A thread followed when the link dropped that the daemon did not open again. The library let go of it, and of
+    /// what was typed or sent on it, which nothing could reach.
     NotReopened {
         at: ThreadAt,
         why: NotReopened,
@@ -117,7 +119,8 @@ pub enum Notice {
         item: ItemId,
         why: NotChanged,
     },
-    /// The daemon no longer has the thread, which was deleted or lost.
+    /// The daemon no longer has the thread, which was deleted or lost. The library let go of it, and of what was typed
+    /// or sent on it, which nothing could reach.
     Gone(ThreadAt),
     /// The machine left the group.
     Went(Machine),
@@ -224,7 +227,7 @@ impl Client {
     }
 
     /// The library follows what the app shows, and what was opened, forked or started for it until it shows that or
-    /// lets it go, and leaves what nothing does.
+    /// releases it, and leaves what nothing does.
     pub fn show(&self, shown: Shown) {
         self.post(move |owner| owner.shown = shown);
     }
@@ -240,6 +243,17 @@ impl Client {
         self.post(move |owner| {
             let went = command(&mut owner.daemons).went();
             owner.went(ticket, went);
+        });
+        ticket
+    }
+
+    /// As [`Client::ask`], of a command that makes a thread whose number the app learns from its answer, which is
+    /// held for the app as [`Client::open`] holds one.
+    fn make<S: Sent>(&self, command: impl FnOnce(&mut Daemons) -> S + Send + 'static) -> Ticket {
+        let ticket = Ticket(self.tickets.fetch_add(1, Ordering::Relaxed));
+        self.post(move |owner| {
+            let went = command(&mut owner.daemons).went();
+            owner.made(ticket, went);
         });
         ticket
     }
