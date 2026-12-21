@@ -94,7 +94,7 @@ enum Startup {
 
 fn ask() -> Result<Option<Startup>, Box<dyn std::error::Error>> {
     let app = App::new(screen::app_options())?;
-    theme::Look::kept_nowhere().colors(&app).apply(&app);
+    theme::colors(&theme::Look::kept_nowhere(), &app).apply(&app);
     let clicks = Clicks::default();
     let layer = dialog::Layer::new(&app, &clicks, dialog::VIEW);
     let named = KeysLine::new(&Rc::new(RefCell::new(Keys::defaults())), &clicks);

@@ -108,8 +108,8 @@ pub fn build(
     inbox: Inbox,
     left: Option<Left>,
 ) {
-    look.colors(app).apply(app);
-    look.follow(app);
+    theme::colors(&look, app).apply(app);
+    theme::follow(&mut look, app);
     crate::highlight::register();
     let (width, height) = app.size();
     let (room, lane) = (Room::new(width, height), Room::new(width, height));
@@ -2787,7 +2787,7 @@ impl Screen {
 
     /// Each view takes the new theme as it next shows.
     fn retheme(&mut self, app: &App) {
-        let colors = self.look.colors(app);
+        let colors = theme::colors(&self.look, app);
         if colors.in_force(app) {
             return;
         }

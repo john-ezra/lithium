@@ -273,7 +273,8 @@ impl Screen {
                 self.say_unless(told);
             }
             Act::Theme(choice) => {
-                self.look.choose(app, choice);
+                self.look.choose(choice);
+                theme::follow(&mut self.look, app);
                 self.retheme(app);
             }
             Act::Visibility(visibility) => {

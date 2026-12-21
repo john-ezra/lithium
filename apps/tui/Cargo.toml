@@ -16,7 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-toml.workspace = true
 tree-sitter-bash.workspace = true
 tree-sitter-c.workspace = true
 tree-sitter-cpp.workspace = true
@@ -33,9 +32,6 @@ tree-sitter-toml-ng.workspace = true
 tree-sitter-yaml.workspace = true
 unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-inotify.workspace = true
 
 [dev-dependencies]
 # The tests play the daemon, in its own words; the interface itself reads the daemons only through the library.

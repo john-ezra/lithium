@@ -8,6 +8,7 @@
 
 mod catch_up;
 pub mod change;
+pub mod columns;
 mod command_lists;
 pub mod commands;
 pub mod comments;
@@ -22,9 +23,14 @@ pub mod local;
 pub mod machine;
 pub mod models;
 pub mod new_thread;
+pub mod palette;
 pub mod response;
 pub mod revision;
 pub mod schedules;
 pub mod skills;
+pub mod theme;
 pub mod thread_list;
 pub mod unsent;
+
+/// Lithium's version, which every app carries: the one the repository's manifest sets for all its parts.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
