@@ -184,9 +184,11 @@ impl Settings {
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => projects::page(cx),
             // Put up in Settings' place as the page opens.
-            Section::Keybindings | Section::Archive | Section::Environments => Vec::new(),
-            Section::ScheduledTasks => not_yet("Scheduled tasks"),
-            Section::SourceControl => not_yet("Linear"),
+            Section::Keybindings
+            | Section::Archive
+            | Section::Environments
+            | Section::ScheduledTasks
+            | Section::SourceControl => Vec::new(),
         }
     }
 
@@ -270,11 +272,11 @@ impl Settings {
         self.scroll.scroll_to_item(0);
         window.focus(&self.focus, cx);
         if let Some(apart) = section.apart() {
-            let kind = match apart {
-                Apart::Keys => Some(DialogKind::Keys),
-                Apart::Schedules => Some(DialogKind::Schedules),
-                Apart::Linear => Some(DialogKind::Issues),
-                Apart::Machines => Some(DialogKind::Machines),
+            let opening = match apart {
+                Apart::Keys => Opening::Plain(DialogKind::Keys),
+                Apart::Schedules => Opening::Plain(DialogKind::Schedules),
+                Apart::Linear => Opening::LinearKey,
+                Apart::Machines => Opening::Plain(DialogKind::Machines),
                 // The projects list shows it, with the keys, as Settings goes.
                 Apart::Archived => {
                     cx.emit(Ask::Close);
@@ -282,10 +284,7 @@ impl Settings {
                     return;
                 }
             };
-            // Put up where the app has that view; where it has none yet, the page says so.
-            if let Some(kind) = kind {
-                cx.emit(Ask::PutUp(Opening::Plain(kind)));
-            }
+            cx.emit(Ask::PutUp(opening));
         }
     }
 
