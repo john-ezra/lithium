@@ -39,6 +39,7 @@ pub mod machine;
 pub mod message_box;
 pub mod models;
 pub mod new_thread;
+pub mod opener;
 pub mod palette;
 pub mod panes;
 pub mod response;
@@ -53,6 +54,7 @@ pub mod theme;
 pub mod thread_list;
 pub mod unsent;
 pub mod usage;
+pub mod viewer;
 
 /// Lithium's version, which every app carries: the one the repository's manifest sets for all its parts.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -81,6 +81,41 @@ pub enum Outage {
     Refused,
 }
 
+/// How a machine's daemon stands while the link to it is down, as a view says it in a word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Down {
+    /// An update asked from here is being installed on it.
+    Updating,
+    /// This machine's daemon is newer, and the app is being replaced to speak with it.
+    Reopening,
+    NeedsUpdate,
+    Reconnecting,
+    Disconnected,
+}
+
+impl Down {
+    /// Of the machine whose link is down, `updating` where an update asked from here is being installed on it.
+    pub fn of(down: &Disconnected, machine: crate::machine::Machine, updating: bool) -> Self {
+        match down.outage {
+            _ if updating => Self::Updating,
+            Outage::Newer if machine == crate::machine::Machine::HERE => Self::Reopening,
+            Outage::Older | Outage::Newer => Self::NeedsUpdate,
+            Outage::Untried | Outage::Retrying => Self::Reconnecting,
+            Outage::Refused => Self::Disconnected,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Updating => "updating",
+            Self::Reopening => "reopening",
+            Self::NeedsUpdate => "needs update",
+            Self::Reconnecting => "reconnecting",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
 impl Outage {
     /// Whether the link, or the one an app that replaces this one makes, is still to come back, so that what the
     /// daemon had yet to show it took waits to be sent again.

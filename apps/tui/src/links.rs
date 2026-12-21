@@ -11,6 +11,9 @@ use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Weak;
 
+pub use lithium_client::opener::local;
+pub use lithium_client::viewer::within;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// By its path spelled whole, as [`named`] spells it from the folder of the thread that names it. Only what reads
@@ -501,22 +504,6 @@ fn file_url(path: &str) -> String {
         }
     }
     url
-}
-
-/// The file at a path [`named`], on this machine, whose home folder `~/` is.
-pub fn local(named: &str) -> PathBuf {
-    let home = || lithium_client::local::home().unwrap_or_default();
-    match named.strip_prefix("~/") {
-        Some(rest) => home().join(rest),
-        None if named == "~" => home(),
-        None => PathBuf::from(named),
-    }
-}
-
-/// How a path [`named`] reads beside its thread: from the thread's folder where it is inside it, and else whole.
-pub fn within<'a>(folder: &str, named: &'a str) -> &'a str {
-    let inside = named.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/'));
-    inside.filter(|_| !folder.is_empty()).unwrap_or(named)
 }
 
 /// One spelling for each file a thread names, whichever way the reply wrote it: absolute where it is from the thread's
