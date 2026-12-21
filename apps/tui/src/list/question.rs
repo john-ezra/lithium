@@ -189,7 +189,7 @@ impl List {
         self.question.refusal.fg(if refusing { theme.error } else { theme.muted }).visible(!refusal.is_empty());
         self.question.refusal.set_text(refusal.join("\n"));
         let Some(ListPrompt::Folder(browser)) = &self.asking else { return };
-        let lines = browser.lines(app, &self.question.input.value());
+        let lines = crate::browse::lines(app, browser.lines(&self.question.input.value()));
         let rows = lines.len().min(left.saturating_sub(1));
         draw_choices(app, &self.question.folders, &lines, &self.question.asked, rows, inside, &theme);
         self.question.folders.visible(rows > 0);

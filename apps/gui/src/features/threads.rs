@@ -5,6 +5,7 @@
 //! in [`actions`].
 
 mod actions;
+mod browse;
 mod prompts;
 mod rename;
 mod rows;
@@ -22,7 +23,7 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
     MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div, px,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
@@ -68,7 +69,9 @@ pub struct Threads {
     /// What it asks the user in place, and the field a name or a folder is typed into.
     asking: Option<Asking>,
     input: Entity<InputState>,
-    _focus: [Subscription; 2],
+    /// The folders of the machine a project is being added on, under the field its path is typed into.
+    browser: Option<browse::Browser>,
+    _focus: [Subscription; 3],
 }
 
 /// What its status line says, at its foot.
@@ -255,6 +258,10 @@ impl View for Threads {
         if self.asking.is_some() {
             return self.prompt_key(keystroke, window, cx);
         }
+        // What it said stays until the next key, whatever that key does, as in the terminal interface.
+        if self.said.take().is_some() {
+            cx.notify();
+        }
         if keystroke.modifiers.modified() {
             return false;
         }
@@ -267,7 +274,6 @@ impl View for Threads {
             _ => None,
         };
         if let Some(by) = taken {
-            self.said = None;
             self.step(by, cx);
             return true;
         }
@@ -284,7 +290,6 @@ impl View for Threads {
                 true
             }
             "enter" => {
-                self.said = None;
                 self.enter(window, cx);
                 true
             }
@@ -294,7 +299,7 @@ impl View for Threads {
 
     /// Enter's own word first, then the list's commands that work on the row chosen, as the terminal names them.
     fn hints(&self, cx: &App) -> Vec<Hint> {
-        if let Some(asking) = self.asking_hints() {
+        if let Some(asking) = self.asking_hints(cx) {
             return asking;
         }
         let enter = self.enter_hint(cx);
@@ -384,6 +389,12 @@ impl Feature for Threads {
             threads.keyed = false;
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let typed = cx.subscribe(&input, |threads, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                threads.typed(cx);
+            }
+        });
         Self {
             focus,
             cursor: None,
@@ -404,8 +415,9 @@ impl Feature for Threads {
             keyed: false,
             confirming: None,
             asking: None,
-            input: cx.new(|cx| InputState::new(window, cx)),
-            _focus: [taken, given],
+            browser: None,
+            input,
+            _focus: [taken, given, typed],
         }
     }
 }

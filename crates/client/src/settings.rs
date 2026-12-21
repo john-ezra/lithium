@@ -8,9 +8,11 @@
 //! which the app's type is made from.
 
 pub mod configuration;
+pub mod environment;
 mod index;
 mod kept;
 mod pages;
+pub mod projects;
 mod updates;
 
 pub use index::NONE_FOUND;
