@@ -154,7 +154,7 @@ impl Accounts {
                 self.removing = Some(account.id.clone());
                 let provider = provider_name(&account.provider);
                 let question = removal_question(provider, &account.name);
-                let confirmation = Confirmation { question, says: String::new(), go_on: "Remove".to_owned() };
+                let confirmation = Confirmation::new(question, "", ["Keep", "Remove"]);
                 return (true, Some(confirmation));
             }
             _ => return (false, None),
