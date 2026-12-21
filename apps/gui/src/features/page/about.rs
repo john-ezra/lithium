@@ -6,6 +6,7 @@
 use super::super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::keys::{self, Command};
+use crate::reopen;
 use crate::shown::Showing;
 use gpui::App;
 use lithium_client::chooser;
@@ -42,7 +43,7 @@ pub fn about(updates_found: usize, cx: &App) -> Vec<(String, Tone)> {
                 reason,
                 updating,
                 updates_key: updates_key.as_deref(),
-                reopens: false,
+                reopens: reopen::reopens(cx),
             };
             Some((down.said(), down.tone()))
         }

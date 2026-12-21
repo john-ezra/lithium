@@ -1,9 +1,12 @@
-//! The window's columns: which show beside the middle, by the rule every app shares, and how wide each is. Each column
+//! The window's columns: which show beside the middle, by the rule every app shares, and how wide each is. Which the
+//! user has shown is kept where every app keeps it, so that a column hidden in one is hidden in another. Each column
 //! starts at the terminal interface's width in pixels and is dragged by its divider.
 
 use gpui::{Pixels, px};
+use lithium_client::columns::kept::Shown;
 use lithium_client::columns::{self, WantedColumns, Widths};
 use lithium_client::keys::Column;
+use std::path::Path;
 
 /// The terminal interface's 36 columns of the projects list, 40 of details and 80 of the page, at about the width of
 /// a monospace character at the reading size.
@@ -19,8 +22,7 @@ pub struct Frame {
     threads: f32,
     details: f32,
     /// The user's choice of whether each column shows, where there is room for it.
-    shows_threads: bool,
-    shows_details: bool,
+    shown: Shown,
     /// The divider held down, while it is.
     pub dragging: Option<Column>,
 }
@@ -32,18 +34,18 @@ pub struct Shared {
     pub details: Pixels,
 }
 
-impl Default for Frame {
-    fn default() -> Self {
-        Self { threads: THREADS, details: DETAILS, shows_threads: true, shows_details: true, dragging: None }
-    }
-}
-
 impl Frame {
+    pub fn new(state: Option<&Path>) -> Self {
+        let shown = state.map_or_else(Shown::kept_nowhere, Shown::in_state);
+        Self { threads: THREADS, details: DETAILS, shown, dragging: None }
+    }
+
     /// The columns of a window that wide, beside panes that keep `panes` pixels side by side where more than one is to
     /// show so. Pixels are counted whole, as the rule counts.
     pub fn share(&self, width: Pixels, panes: Option<u32>) -> Shared {
         let whole = |pixels: f32| pixels.round().max(0.) as u32;
-        let wants = WantedColumns { threads: self.shows_threads, details: self.shows_details, listing: false, panes };
+        let (threads, details) = (self.shows(Column::Threads), self.shows(Column::Details));
+        let wants = WantedColumns { threads, details, listing: false, panes };
         let widths = Widths { threads: whole(self.threads), details: whole(self.details), page: whole(PAGE_LEAST) };
         let shared = columns::share(whole(f32::from(width)), wants, widths);
         Shared { threads: px(shared.threads as f32), details: px(shared.details as f32) }
@@ -61,16 +63,10 @@ impl Frame {
 
     /// Whether the user has the column shown, which it is where there is room.
     pub fn shows(&self, column: Column) -> bool {
-        match column {
-            Column::Threads => self.shows_threads,
-            Column::Details => self.shows_details,
-        }
+        self.shown.shows(column)
     }
 
     pub fn toggle(&mut self, column: Column) {
-        match column {
-            Column::Threads => self.shows_threads = !self.shows_threads,
-            Column::Details => self.shows_details = !self.shows_details,
-        }
+        self.shown.toggle(column);
     }
 }

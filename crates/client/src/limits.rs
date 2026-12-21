@@ -3,6 +3,7 @@
 
 use crate::amounts::tokens;
 use crate::data::{Account, ContextUsage, LimitReading, Limits, Models};
+use crate::measure::Measure;
 use crate::models::provider_name;
 use crate::palette::Tone;
 use std::cmp::Reverse;
@@ -30,6 +31,28 @@ pub struct LimitsText {
 /// Words, each part in its tone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form(pub Vec<(String, Tone)>);
+
+impl Form {
+    /// The room it takes, as `measure` measures it.
+    pub fn width(&self, measure: &impl Measure) -> usize {
+        self.0.iter().map(|(text, _)| measure.width(text)).sum()
+    }
+}
+
+impl LimitsText {
+    /// The fullest form that fits in `room`. The forms are tried in one order at every width, so a narrower row never
+    /// shows what a wider one did not.
+    pub fn fitting(&self, room: usize, measure: &impl Measure) -> Option<&Form> {
+        self.fuller.iter().chain(&self.kept).find(|form| form.width(measure) <= room)
+    }
+
+    /// Beside `name`, which keeps its whole width first: the fullest form that fits in what is left of `room`, the room
+    /// the row has for the two after whatever it puts between them. None where the name leaves too little.
+    pub fn beside(&self, name: &str, room: usize, measure: &impl Measure) -> Option<&Form> {
+        let left = room.checked_sub(measure.width(name))?;
+        self.fitting(left, measure)
+    }
+}
 
 /// `now` is seconds since the Unix epoch.
 pub fn text(limits: &Limits, now: u64) -> LimitsText {

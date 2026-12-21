@@ -5,6 +5,14 @@
 
 use crate::keys::{Hint, KeyCode, Modifiers, Press};
 
+/// What quitting asks where anything typed is not yet sent: what the library holds that no daemon has taken
+/// ([`crate::daemons::Daemons::has_input`]), and what an app's own views hold typed, as a field of a dialog, a name the
+/// projects list asks for, or an answer begun to a request.
+pub const QUIT: &str = "Discard all unsent work and quit?";
+
+/// Its choices, the safe one first.
+pub const QUIT_CHOICES: [&str; 2] = ["Keep working", "Discard and quit"];
+
 /// The keys of a choice among buttons, as the keys line names them.
 pub const KEYS: [Hint; 3] = [Hint::own("←→", "move"), Hint::own("enter", "choose"), Hint::own("esc", "back")];
 

@@ -307,6 +307,9 @@ pub enum Opening {
     Defaults(ProjectAt),
     /// Settings, open at the projects page on the project's row for its new threads.
     Project(ProjectAt),
+    /// Settings as [`Opening::Project`] opens it, choosing the project's defaults there at once, as setting a project's
+    /// defaults from the projects column does.
+    ProjectDefaults(ProjectAt),
     /// Pictures shown large, one at a time.
     Large(Enlarged),
 }
@@ -327,7 +330,7 @@ impl Opening {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::Project(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::Startup => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
@@ -442,6 +445,13 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     fn heard(&mut self, _heard: Heard, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Whether it holds something the user typed and has not sent that only it keeps: a field of a dialog, a name
+    /// asked for, an answer begun. Quitting asks first where any view does, or the library holds anything typed that
+    /// no daemon has taken, as [`lithium_client::confirm::QUIT`] says. A dialog is asked only while it is up.
+    fn has_input(&self, _cx: &App) -> bool {
+        false
+    }
+
     /// Of a view in a pane, what the pane's bar says beyond its name: the one way a pane says more there. The shell
     /// asks each time it draws the pane, so read what is said from what the view holds, and keep it cheap. `None`, the
     /// default, shows the pane's name alone. See [`PaneBar`].
@@ -502,6 +512,7 @@ trait Held {
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
+    fn has_input(&self, cx: &App) -> bool;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn files_named(&self, cx: &App) -> Vec<String>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
@@ -548,6 +559,10 @@ impl<V: View> Held for Entity<V> {
 
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.heard(heard, window, cx));
+    }
+
+    fn has_input(&self, cx: &App) -> bool {
+        self.read(cx).has_input(cx)
     }
 
     fn bar(&self, cx: &App) -> Option<PaneBar> {
@@ -624,6 +639,10 @@ impl Registered {
 
     pub fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
         self.held.heard(heard, window, cx);
+    }
+
+    pub fn has_input(&self, cx: &App) -> bool {
+        self.held.has_input(cx)
     }
 
     pub fn bar(&self, cx: &App) -> Option<PaneBar> {

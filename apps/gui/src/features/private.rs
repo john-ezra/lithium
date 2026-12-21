@@ -128,6 +128,10 @@ impl View for Private {
         cx.notify();
     }
 
+    fn has_input(&self, _cx: &App) -> bool {
+        !self.input.is_empty()
+    }
+
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         self.input.clear();
     }

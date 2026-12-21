@@ -3,6 +3,7 @@
 //! [`Snapshot`] and send through its client, both from [`Daemons::global`], and hear each notice as
 //! [`crate::feature::Heard::Notice`]. The app never touches a socket, a wire message or the library's insides.
 
+use crate::reopen;
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
@@ -101,23 +102,34 @@ impl Daemons {
     }
 
     /// What a view of what the machine's daemon has says of it while the link is down, as a bar says it.
-    pub fn down_word(&self, machine: Machine) -> Option<(&'static str, Tone)> {
+    pub fn down_word(&self, machine: Machine, cx: &App) -> Option<(&'static str, Tone)> {
         let outage = self.down(machine)?.outage;
         let updating = self.snapshot.machines().iter().any(|state| state.machine == machine && state.updating);
-        // The app does not replace itself on an update, as the terminal interface does.
-        Some(down::word(machine, outage, updating, false))
+        Some(down::word(machine, outage, updating, reopen::reopens(cx)))
     }
 
     /// Each machine whose link is down, with what is said of it, in the order of the machines.
-    pub fn down_words(&self) -> Vec<(Machine, &'static str, Tone)> {
+    pub fn down_words(&self, cx: &App) -> Vec<(Machine, &'static str, Tone)> {
         let machines = match self.client {
             None => vec![Machine::HERE],
             Some(_) => self.snapshot.machines().into_iter().map(|state| state.machine).collect(),
         };
         let mut words: Vec<_> =
-            machines.into_iter().filter_map(|machine| Some((machine, self.down_word(machine)?))).collect();
+            machines.into_iter().filter_map(|machine| Some((machine, self.down_word(machine, cx)?))).collect();
         words.sort_unstable_by_key(|(machine, _)| *machine);
         words.into_iter().map(|(machine, (word, tone))| (machine, word, tone)).collect()
+    }
+
+    /// This machine's daemon is given up on, for the reason given, as one that runs a newer Lithium that could not
+    /// take the app's place: the link is refused, which no try brings back.
+    pub fn give_up(reason: String, cx: &mut App) {
+        Self::entity(cx).update(cx, |daemons, cx| match &daemons.client {
+            Some(client) => client.give_up(Machine::HERE, reason),
+            None => {
+                daemons.failed = Some(Disconnected { reason, outage: Outage::Refused });
+                cx.emit(Told::Link);
+            }
+        });
     }
 }
 

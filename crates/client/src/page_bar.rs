@@ -6,6 +6,7 @@
 use crate::data::{IssueLink, Thread, ThreadState, ThreadSummary};
 use crate::family::ActivityKind;
 use crate::machine::Machine;
+use crate::measure::Measure;
 use crate::palette::Tone;
 use crate::standing::{ThreadStanding, running_badge, watch_holds_for};
 use crate::terminal_pane::label as terminal_label;
@@ -25,15 +26,6 @@ const TITLE_LEAST: usize = 2;
 
 /// The most of the bar the status takes from the rest.
 const STATUS_MOST: usize = 20;
-
-/// How an app measures what it draws, in whatever unit it lays out by: a terminal's columns, a window's pixels.
-pub trait Measure {
-    fn width(&self, text: &str) -> usize;
-    /// As much of the start of `text` as fits in `room`, ending in an ellipsis where it was cut.
-    fn cut(&self, text: &str, room: usize) -> String;
-    /// The room `count` characters take.
-    fn chars(&self, count: usize) -> usize;
-}
 
 /// The issues a thread is linked to, as one word.
 pub fn badge(links: &[IssueLink]) -> String {
