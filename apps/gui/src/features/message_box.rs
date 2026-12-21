@@ -121,6 +121,9 @@ impl MessageBox {
         let Some(client) = daemons.client() else { return };
         match (sending, page) {
             (Sending::Nothing, _) => {}
+            (Sending::Start { .. }, Page::New(machine)) if chooser::needs_provider(&ChooserPage::of(None, cx)) => {
+                cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
+            }
             (Sending::Start { then_new }, Page::New(machine)) => {
                 let folder = daemons.snapshot().new_thread().choices.folder;
                 let alone = daemons.snapshot().offer(machine).and_then(|offer| offer.scratch) == Some(folder);

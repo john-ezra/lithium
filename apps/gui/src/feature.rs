@@ -199,6 +199,8 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// Choosing the machine's providers: on a first launch, then what to do first.
+    Welcome { on: Machine, first: bool },
 }
 
 impl Opening {
@@ -207,6 +209,7 @@ impl Opening {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) => DialogKind::Chooser,
             Self::Settings(_) => DialogKind::Settings,
+            Self::Welcome { .. } => DialogKind::Welcome,
         }
     }
 }

@@ -88,6 +88,17 @@ impl Kept {
         Self { kept: KeptFile::default(), state: None }
     }
 
+    /// Written once, with nothing changed, where no app on the machine has written it: so that it says this is the
+    /// first launch of an app here, and from then on that it is not, even where setup was skipped without a change.
+    pub fn initialize(&self) -> std::io::Result<bool> {
+        let Some(state) = &self.state else { return Ok(false) };
+        if state.join(INTERFACE).try_exists()? {
+            return Ok(false);
+        }
+        edit_interface(state, |_: &mut KeptFile| {})?;
+        Ok(true)
+    }
+
     /// Read again, as another app on the machine may have changed it.
     pub fn read_again(&mut self) {
         if let Some(state) = &self.state {

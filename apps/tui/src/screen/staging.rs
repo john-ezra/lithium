@@ -1,6 +1,7 @@
 //! Choosing where a new thread starts, keeping the draft there and waiting for its checkout.
 
 use super::*;
+use lithium_client::welcome::FirstLaunch;
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
 
@@ -203,16 +204,15 @@ impl Screen {
         }
         if self.staging.welcome && self.daemons.thread_list().read().listed.contains(&Machine::HERE) {
             self.staging.welcome = false;
-            let list = self.daemons.thread_list().read();
-            if !self.stack().covered()
-                && !self.daemons.any_project()
-                && list.threads.is_empty()
-                && !self.machines.is_controller(Machine::HERE)
-                && self
-                    .daemons
-                    .offered(Machine::HERE)
-                    .is_some_and(|offer| !offer.accounts.is_empty() && !offer.accounts.iter().any(|a| a.enabled))
-            {
+            let offered = self.daemons.offered(Machine::HERE);
+            let first = FirstLaunch {
+                covered: self.stack().covered(),
+                any_project: self.daemons.any_project(),
+                any_thread: !self.daemons.thread_list().read().threads.is_empty(),
+                controller: self.machines.is_controller(Machine::HERE),
+                accounts: offered.as_ref().map(|offer| &offer.accounts[..]),
+            };
+            if first.offers() {
                 self.providers(app, Machine::HERE, true);
             }
         }

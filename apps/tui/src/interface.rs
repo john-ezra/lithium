@@ -95,12 +95,7 @@ impl Interface {
 
     /// Initialize the ordinary preferences once, even when the user skips setup without changing a setting.
     pub fn initialize(&self) -> std::io::Result<bool> {
-        let Some(state) = &self.state else { return Ok(false) };
-        if state.join(FILE).try_exists()? {
-            return Ok(false);
-        }
-        edit_interface(state, |_: &mut InterfaceFile| {})?;
-        Ok(true)
+        self.preferences.initialize()
     }
 
     pub fn state(&self) -> Option<&Path> {

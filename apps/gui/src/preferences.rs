@@ -42,6 +42,14 @@ pub fn in_force(cx: &App) -> Values {
     )
 }
 
+/// Whether this is the first launch of an app on this machine, which from now on it is not.
+pub fn initialize(cx: &App) -> bool {
+    cx.global::<Preferences>().kept.initialize().unwrap_or_else(|error| {
+        eprintln!("Cannot initialize interface preferences: {error}");
+        false
+    })
+}
+
 /// What this machine keeps, as another app may have changed it since.
 pub fn read_again(cx: &mut App) {
     cx.global_mut::<Preferences>().kept.read_again();
