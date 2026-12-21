@@ -97,7 +97,9 @@ struct InstalledVersion {
 impl Installer {
     /// `program` with every link resolved, so that it lies inside the install that holds it.
     pub fn of(mise: &Path, program: &Path) -> Result<Self, String> {
-        if let Some(version) = program.parent().and_then(Path::parent)
+        // A resolved daemon can be inside the macOS app bundle. Find the version that holds the program
+        // without assuming how deep inside that version the executable lives.
+        if let Some(version) = program.ancestors().find(|p| p.parent().is_some_and(|dir| dir.ends_with("versions")))
             && let Some(versions) = version.parent()
             && versions.join(CURRENT).is_symlink()
         {
@@ -116,8 +118,8 @@ impl Installer {
         match tool {
             Ok(tool) => Ok(Self::Mise { mise: mise.to_owned(), tool }),
             Err(why) => Err(format!(
-                "this Lithium, {}, was installed neither by its install script nor through mise ({why}), so it is \
-                 updated however it was installed",
+                "Use the package manager or installer that provided {} to update Lithium. The Lithium install script \
+                 and mise do not manage this copy ({why}).",
                 program.display()
             )),
         }

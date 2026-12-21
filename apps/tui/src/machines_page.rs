@@ -51,13 +51,14 @@ impl Asking for Asks<'_> {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
             Asked::Allow(name) => daemons.make_pairing_code(name),
-            Asked::Pair { name, address, code } => daemons.pair_machine(name, address, code),
+            Asked::Pair { name, link } => daemons.pair_machine(name, link),
             Asked::PairTailnet(device) => daemons.pair_tailnet_device(device, None, None),
             asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
                 daemons.hub(asked.hub().expect("a command of the hub"))
             }
             Asked::Forget(name) => daemons.forget_machine(name),
             Asked::Switch { name, on } => daemons.switch_machine(name, on),
+            Asked::SetLan(on) => daemons.set_lan(on),
             Asked::SetReachability(by) => daemons.set_reachability(by),
             Asked::SetKind { machine, kind } => daemons.set_kind(machine, kind),
             Asked::Revoke(code) => daemons.revoke_pairing_code(code),
@@ -295,8 +296,12 @@ impl Lines<'_> {
                     self.said_in(text, usize::from(*indent), color);
                 }
                 Line::Gap => self.text(""),
-                Line::Secret { text, code: true } => self.continuation(text),
-                Line::Secret { text, code: false } => self.text(&format!("    {text}")),
+                Line::Secret { text, .. } => {
+                    // Codes and links are ASCII and have no spaces for word wrapping.
+                    for chunk in text.as_bytes().chunks(self.inside.saturating_sub(4).max(1)) {
+                        self.continuation(std::str::from_utf8(chunk).expect("ASCII pairing link"));
+                    }
+                }
             }
         }
     }
@@ -372,10 +377,14 @@ fn pad(app: &App, text: &str, width: usize) -> String {
 
 impl MachinesPage {
     /// What the screen does once the page has gone on.
-    fn chose(&mut self, chosen: Option<Leave>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn chose(&mut self, app: &App, chosen: Option<Leave>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match chosen {
             Some(Leave::Back) if self.model.from_settings() => DialogOutcome::Settings(None),
             Some(Leave::Back) => DialogOutcome::Close,
+            Some(Leave::CopyLink) => {
+                self.model.copy_link(|link| app.copy_to_clipboard(link));
+                DialogOutcome::Took
+            }
             Some(Leave::Updates) => {
                 around.close();
                 around.queue(Ask::Run(Command::Settings));
@@ -452,7 +461,7 @@ impl Dialog for MachinesPage {
 
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let chosen = MachinesPage::key(self, app, key, around);
-        self.chose(chosen, around)
+        self.chose(app, chosen, around)
     }
 
     /// Not while the page asks for something, which enter would answer.
@@ -548,6 +557,7 @@ mod tests {
             needs_kind: false,
             kind: MachineKind::Both,
             by: Some(by),
+            lan: None,
             listening: Vec::new(),
         };
         app.proxy().send(said(ReachableBy::Tailscale)).unwrap();

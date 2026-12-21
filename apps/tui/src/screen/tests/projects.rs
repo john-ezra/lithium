@@ -21,6 +21,7 @@ fn opening_lands_in_the_project_last_used_or_else_the_most_recent_of_every_machi
                 needs_kind: false,
                 kind: MachineKind::Both,
                 by: None,
+                lan: None,
                 listening: Vec::new(),
             })
             .unwrap();
@@ -71,7 +72,7 @@ fn lithium_opens_in_another_machines_project_though_one_on_a_controller_or_a_wor
         let (app, machines, sent) = among_linked(100, 24, start, linked, |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         app.proxy()
-            .send(GroupUpdate::Reachability { needs_kind: false, kind, by: None, listening: Vec::new() })
+            .send(GroupUpdate::Reachability { needs_kind: false, kind, by: None, lan: None, listening: Vec::new() })
             .unwrap();
         app.proxy().send(list(here, 9)).unwrap();
         app.proxy().send(FromMachine { machine: mini, said: list(there, 1) }).unwrap();

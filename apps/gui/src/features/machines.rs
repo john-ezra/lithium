@@ -63,13 +63,14 @@ impl Asking for Asks<'_> {
             Asked::Refresh => client.refresh_machines(),
             Asked::Devices => client.list_tailnet(),
             Asked::Allow(name) => client.make_pairing_code(name),
-            Asked::Pair { name, address, code } => client.pair_machine(name, address, code),
+            Asked::Pair { name, link } => client.pair_machine(name, link),
             Asked::PairTailnet(device) => client.pair_tailnet_device(device, None, None),
             asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
                 client.hub(asked.hub().expect("a command of the hub"))
             }
             Asked::Forget(name) => client.forget_machine(name),
             Asked::Switch { name, on } => client.switch_machine(name, on),
+            Asked::SetLan(on) => client.set_lan(on),
             Asked::SetReachability(by) => client.set_reachability(by),
             Asked::SetKind { machine, kind } => client.set_kind(machine, kind),
             Asked::Revoke(code) => client.revoke_pairing_code(code),
@@ -161,6 +162,10 @@ impl Machines {
                     false => cx.emit(Ask::Close),
                 }
             }
+            Some(Leave::CopyLink) => self.model.copy_link(|link| {
+                cx.write_to_clipboard(ClipboardItem::new_string(link.to_owned()));
+                true
+            }),
             Some(Leave::Updates) => {
                 self.model.hidden();
                 cx.emit(Ask::PutUp(Opening::Settings(Section::Updates)));

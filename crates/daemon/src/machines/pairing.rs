@@ -7,15 +7,22 @@ use super::roster::{MemberName, Shared};
 use super::{Machines, named, said};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::net::TcpStream;
 
+const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
+
 pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
-    TcpStream::connect(address).await.map_err(|error| {
-        format!(
-            "Cannot reach {address} ({error}). On the other machine, open Settings > Environments, \
-             select the first row and check Listening at."
-        )
-    })
+    let why = match tokio::time::timeout(ANSWERED_WITHIN, TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "no answer after five seconds".into(),
+    };
+    Err(format!(
+        "Cannot reach {address} ({why}). Check that Lithium is running on the other machine and both use the same \
+         Tailscale account or local network. Check its firewall allows TCP port {} from this machine.",
+        address.port(),
+    ))
 }
 
 // A peer that speaks an older pairing protocol also closes without a reply.

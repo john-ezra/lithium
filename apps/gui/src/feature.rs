@@ -325,8 +325,6 @@ pub enum Opening {
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },
-    /// Before that, on a first launch that finds no daemon running, how to start one.
-    Startup,
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
@@ -362,7 +360,7 @@ impl Opening {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
             Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
-            Self::Welcome { .. } | Self::Startup => DialogKind::Welcome,
+            Self::Welcome { .. } => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,

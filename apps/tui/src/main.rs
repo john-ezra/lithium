@@ -270,14 +270,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     // readable in the shell.
     let path = local_socket_path();
     let state = Home::of_this_user().ok().map(|home| home.userdata());
-    let mut link = match &on {
-        Some(on) => runtime.block_on(Link::connect_on(&path, on))?,
-        None if matches!(request, Request::Home { agent: None } | Request::Resume(_)) => {
-            let Some(link) = startup::connect(&runtime, &path, state.as_deref())? else { return Ok(()) };
-            link
-        }
-        None => runtime.block_on(Link::connect(&path))?,
-    };
+    let mut link = startup::connect(&runtime, &path, on.as_deref())?;
     let machines = runtime.block_on(Machines::of_group(&path))?;
     let named = match &on {
         Some(name) => machines.member(name)?,

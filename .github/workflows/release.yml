@@ -147,13 +147,22 @@ jobs:
           "$name/bin/lithium" --help
           test "$("$name/bin/lithiumd" --version)" = "lithiumd $VERSION"
 
-      - name: Save the tested archive and checksum
+          headless="lithiumd-$VERSION-$PLATFORM"
+          shasum -a 256 --check "$headless.tar.gz.sha256"
+          tar -xzf "$headless.tar.gz"
+          test "$("$headless/bin/lithiumd" --version)" = "lithiumd $VERSION"
+          test ! -e "$headless/bin/lithium"
+          test ! -e "$headless/lib/opentui"
+
+      - name: Save the tested archives and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ needs.version.outputs.draft }}-${{ matrix.platform }}
           path: |
             target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz
             target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+            target/dist/lithiumd-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz
+            target/dist/lithiumd-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -177,9 +186,11 @@ jobs:
         shell: bash
         run: |
           gh run download "$GITHUB_RUN_ID" --name "$DRAFT-$PLATFORM" --dir files
-          archive="lithium-$VERSION-$PLATFORM.tar.gz"
-          (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
-          gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256"
+          for package in lithium lithiumd; do
+            archive="$package-$VERSION-$PLATFORM.tar.gz"
+            (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
+            gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256"
+          done
 
   sign:
     needs: [version, upload]
@@ -226,7 +237,11 @@ jobs:
       - name: Replace this run's ad hoc archive and checksum
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "v$VERSION" "signed/$NAME.tar.gz" "signed/$NAME.tar.gz.sha256" --clobber
+        run: |
+          for package in lithium lithiumd; do
+            archive="$package-$VERSION-macos-arm64.tar.gz"
+            gh release upload "v$VERSION" "signed/$archive" "signed/$archive.sha256" --clobber
+          done
 
   publish:
     needs: [version, package, upload, sign]
@@ -251,7 +266,7 @@ jobs:
             .target_commitish == $sha and .tag_name == "v\($v)" and
             ([.assets[] | select(.state == "uploaded") | .name] | sort) ==
             ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
-              "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
+              ("lithium", "lithiumd") + "-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
           latest=false
           if [[ "$BRANCH" == main ]]; then latest=true; fi
           gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false -f make_latest="$latest" --jq .html_url

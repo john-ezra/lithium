@@ -4,7 +4,9 @@
 
 use crate::machine::Machine;
 use lithium_local::{LocalUser, Reader, Writer, connect, split};
-use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
+use lithium_protocol::machines::{
+    HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
+};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, PROTOCOL_VERSION, Project, ProjectId,
     Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
@@ -250,6 +252,15 @@ impl Transport for Links {
     }
 }
 
+/// Command-line updates use the same confirmation and version verification as Settings.
+pub async fn local_release(path: &Path, action: ReleaseAction) -> io::Result<crate::data::ReleaseStatus> {
+    match ask_machine(path, &MachinesRequest::Release { machine: None, action }).await? {
+        MachinesAnswer::Release { status } => Ok(status),
+        MachinesAnswer::Refused { reason } => Err(io::Error::other(reason)),
+        _ => Err(answered_otherwise()),
+    }
+}
+
 /// Losing the service connection is expected during a restart. Only a fresh daemon
 /// reporting the selected version confirms it. Never repeat the install request.
 async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<MachinesAnswer> {
@@ -451,6 +462,31 @@ impl Link {
     }
 
     pub(crate) async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+        let mut legacy;
+        let request = if self.supports_machine(PAIRING_LINKS) {
+            request
+        } else {
+            match request {
+                MachinesRequest::SetLan { .. } => {
+                    return Ok(MachinesAnswer::Refused {
+                        reason: "Update this machine’s Lithium daemon to enable local network pairing.".into(),
+                    });
+                }
+                MachinesRequest::Pair { alternates, .. }
+                | MachinesRequest::Hub { action: HubAction::Rejoin { alternates, .. } }
+                    if !alternates.is_empty() =>
+                {
+                    legacy = request.clone();
+                    if let MachinesRequest::Pair { alternates, .. }
+                    | MachinesRequest::Hub { action: HubAction::Rejoin { alternates, .. } } = &mut legacy
+                    {
+                        alternates.clear();
+                    }
+                    &legacy
+                }
+                _ => request,
+            }
+        };
         self.writer.write_all(&encode(request)).await?;
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
@@ -475,8 +511,7 @@ impl Link {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
                 error.kind(),
                 format!(
-                    "no daemon is listening at {}; start it as a service, from every login on, with `lithiumd service \
-                     install`, or once, in a terminal, with `lithiumd`",
+                    "no daemon is listening at {}. Open Lithium on this machine or run `lithiumd` in a terminal",
                     path.display()
                 ),
             )),
