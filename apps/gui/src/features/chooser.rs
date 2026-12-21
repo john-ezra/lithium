@@ -38,14 +38,14 @@ pub struct Chooser {
 }
 
 /// What the chooser reads of the page: the thread named, or else the page's thread or new thread.
-pub(crate) struct Page<'a> {
+pub(super) struct Page<'a> {
     snapshot: &'a Snapshot,
     on: Machine,
     shown: Option<ThreadAt>,
 }
 
 impl<'a> Page<'a> {
-    pub(crate) fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
+    pub(super) fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
         let showing = Showing::global(cx);
         let shown = thread.or(showing.page().thread());
         let on = shown.map_or(showing.machine(), |at| at.machine);
