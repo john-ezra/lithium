@@ -28,7 +28,7 @@ impl Asked for Shell {
             Ask::Close => self.close(by, window, cx),
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
             Ask::Confirm(confirmation) => {
-                self.confirming = Some(super::Confirming::new(by, confirmation));
+                self.confirming = Some(super::Confirming::new(super::confirming::Asker::View(by), confirmation));
                 cx.notify();
             }
             Ask::Run(command) => {
@@ -49,13 +49,14 @@ impl Asked for Shell {
             Ask::Leave { .. } => {}
             Ask::NewHere => self.new_here(window, cx),
             Ask::New { machine, folder, text } => self.new_in(machine, folder, text, window, cx),
+            Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, window, cx),
             Ask::Enter(project) => self.enter(project, window, cx),
             Ask::MoveNew { machine, folder } => {
                 if matches!(Showing::global(cx).page(), Page::New(_)) {
                     self.new_in(machine, folder, None, window, cx);
                 }
             }
-            Ask::Start { alone, then_new } => self.start(alone, then_new, window, cx),
+            Ask::Start { alone, then_new, text } => self.start(alone, then_new, text, window, cx),
             Ask::Note(note) => self.showing(|showing| showing.note(note), window, cx),
             Ask::ClearNotes => self.showing(|showing| showing.clear_notes(), window, cx),
             Ask::Tell(at, said) => self.showing(|showing| showing.tell(at, said), window, cx),
@@ -176,11 +177,21 @@ impl Shell {
         self.turn_to(Page::New(machine), None, window, cx);
     }
 
-    fn start(&mut self, alone: bool, then_new: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn start(
+        &mut self,
+        alone: bool,
+        then_new: bool,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Page::New(machine) = Showing::global(cx).page() else { return };
         match Daemons::global(cx).client() {
             Some(client) => {
-                client.start_new(machine, alone);
+                match text {
+                    Some(text) => client.start_command(machine, alone, text),
+                    None => client.start_new(machine, alone),
+                };
                 crate::preferences::use_page_project(cx);
                 self.then_new = Some(then_new);
             }

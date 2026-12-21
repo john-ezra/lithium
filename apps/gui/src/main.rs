@@ -17,6 +17,7 @@ mod keys;
 mod listing;
 mod look;
 mod panes;
+mod pictures;
 mod preferences;
 mod pull_request;
 mod shell;
