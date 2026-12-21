@@ -33,6 +33,8 @@ pub mod palette;
 pub mod response;
 pub mod revision;
 pub mod schedules;
+pub mod search;
+pub mod slash;
 pub mod skills;
 pub mod theme;
 pub mod thread_list;

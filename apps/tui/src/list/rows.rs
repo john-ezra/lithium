@@ -1,6 +1,6 @@
 use super::{DraftId, List, ListChoice, Page, PageContext, Parked};
 use crate::click::RowClick;
-use crate::group::Group;
+use lithium_client::group::Group;
 use lithium_client::data::{ThreadPlace, ThreadState, ThreadSummary};
 use lithium_client::family::{ActivityKind, Family};
 use lithium_client::group::GroupKey;
@@ -109,17 +109,13 @@ enum Listing {
     Projects { here: Option<ThreadAt>, open: bool },
 }
 
-pub(crate) fn listed_thread(family: &Family, at: ThreadAt, thread: &ThreadSummary) -> bool {
-    thread.place.archived.is_none() && family.parent(at).is_none()
-}
-
 impl Listing {
     /// A thread can count towards the shelf without having a visible row.
     fn members<'a>(self, list: &'a ThreadList, family: &Family) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> {
         list.threads.iter().filter_map(move |(&at, thread)| {
             let member = match self {
                 Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
-                Self::Projects { .. } => listed_thread(family, at, thread),
+                Self::Projects { .. } => family.lists(at, thread),
             };
             (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project))).then_some((at, thread))
         })
@@ -591,7 +587,7 @@ impl List {
         list: &'a ThreadList,
     ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
         let family = self.family();
-        list.threads.iter().filter_map(move |(&at, thread)| listed_thread(&family, at, thread).then_some((at, thread)))
+        list.threads.iter().filter_map(move |(&at, thread)| family.lists(at, thread).then_some((at, thread)))
     }
 
     /// Marks a thread or draft for its actions menu.

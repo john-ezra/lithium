@@ -8,6 +8,7 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::limits;
 use crate::window::Window;
+pub use lithium_client::models::provider_name;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::keys::Hint;
@@ -57,15 +58,6 @@ enum AccountPrompt {
     },
 }
 
-/// `kind` is the id of the provider's first account.
-pub fn provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-}
 
 /// Each provider's together, its first account first, so that the view heads each provider once.
 pub(crate) fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
