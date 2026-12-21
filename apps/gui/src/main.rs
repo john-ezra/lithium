@@ -13,6 +13,7 @@ mod frame;
 mod keys;
 mod listing;
 mod look;
+mod preferences;
 mod shell;
 mod shown;
 mod tabs;
@@ -56,6 +57,7 @@ fn main() -> ExitCode {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         look::start(&places, cx);
+        preferences::start(places.state.as_deref(), cx);
         shell::open(places, cx);
     });
     ExitCode::SUCCESS
