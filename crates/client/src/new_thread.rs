@@ -2,7 +2,9 @@
 //! model, and whether in a worktree of its own. What is typed for it is its draft in [`crate::unsent::Unsent`]. What it
 //! would start on is worked out from these choices, what its machine's daemon offers, and its project's defaults.
 
+use crate::chooser::Facts;
 use crate::daemons::DaemonOffer;
+use crate::machine::Machine;
 use lithium_protocol::{
     BranchList, DefaultModel, Defaults, NewWorktree, RememberedChoice, RuntimeMode, Selection, ThreadId,
 };
@@ -60,15 +62,33 @@ impl NewThread {
         Self::with(None, agent.map(|agent| Carried { agent, selection }), folder)
     }
 
-    /// The agent it would start on, with `offered` its machine's offer and `defaults` its project's.
+    /// Another in `folder` on `machine`, as `page`, the page it is asked from, carries to it: `agent`, where that
+    /// machine runs it or, `listed` false, has yet to say what it runs, and what the page runs on, where that is the
+    /// same agent. Nothing else the page's own new thread chose goes with it.
+    pub fn from_page(page: &impl Facts, agent: Option<String>, machine: Machine, folder: String, listed: bool) -> Self {
+        let offered = |agent: &String| page.offered(machine).is_some_and(|offered| offered.runs(agent));
+        let agent = agent.filter(|agent| machine == page.on() || !listed || offered(agent));
+        let carried = page.selection().filter(|_| agent.is_some() && agent == page.agent());
+        Self::carried(agent, carried, folder)
+    }
+
+    /// The agent the user named for it, or else the one carried from the page it was asked from.
+    pub fn asked_agent(&self) -> Option<String> {
+        self.named.clone().or_else(|| Some(self.carried.as_ref()?.agent.clone()))
+    }
+
+    /// The agent it would start on, with `offered` its machine's offer and `defaults` its project's. A default is one
+    /// of the machine's providers, where the agent carried is any the machine runs: the built-in test agent goes on
+    /// from its own page to the next new thread, and is never a default.
     pub fn agent(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<String> {
         let names = offered.map_or(&[][..], |offered| &offered.agent_names[..]);
         let known = |agent: &String| names.contains(agent);
+        let runs = |agent: &String| offered.is_some_and(|offered| offered.runs(agent));
         let default = defaults.model.as_ref().map(|model| model.agent.clone());
         self.named
             .clone()
             .or_else(|| default.filter(known))
-            .or_else(|| Some(self.carried.as_ref()?.agent.clone()).filter(known))
+            .or_else(|| Some(self.carried.as_ref()?.agent.clone()).filter(runs))
             .or_else(|| offered?.last_agent.clone().filter(known))
             .or_else(|| names.first().cloned())
     }

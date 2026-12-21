@@ -1,6 +1,6 @@
 //! Search resolves commands before covering the current view. Check the target again after uncovering it.
 use super::*;
-use crate::search::KeysOrigin;
+use lithium_client::search::{self as searching, Here, KeysOrigin, Offered, Standing};
 
 pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
     screen.borrow().dialogs.borrow().search.on_typed(crate::find::after_pause(
@@ -81,7 +81,7 @@ impl Screen {
             let search = &mut self.dialogs.borrow_mut().search;
             match from {
                 Some(from) => search.show_keys(from, &self.keys.borrow()),
-                None => search.show(self.shown_id().map(|shown| shown.id), offered, settings),
+                None => search.show(self.shown_id(), offered, settings),
             }
         }
         self.marks.over(app);
@@ -90,19 +90,19 @@ impl Screen {
     fn keys_here(&self) -> KeysOrigin {
         let (heading, hints) = match self.stack().keys() {
             Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
-            Layer::Column(Column::Threads) => ("Here, in the projects list", self.list.named.all()),
-            Layer::Column(Column::Details) => ("Here, in the details", details::HINTS.to_vec()),
+            Layer::Column(Column::Threads) => (Here::List.heading(), self.list.named.all()),
+            Layer::Column(Column::Details) => (Here::Details.heading(), details::HINTS.to_vec()),
             Layer::Pane(Companion::Child(id))
                 if let Some(child) = self.child(id)
                     && child.borrow().holds_keys() =>
             {
-                ("Here, in review", child.borrow().answer_hints())
+                (Here::Review.heading(), child.borrow().answer_hints())
             }
             Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
             Layer::Page(PageLayer::Review) if let Some(page) = self.page_conversation() => {
-                ("Here, in review", page.borrow().answer_hints())
+                (Here::Review.heading(), page.borrow().answer_hints())
             }
-            _ => ("Here, on the page", self.page.named.all()),
+            _ => (Here::Page.heading(), self.page.named.all()),
         };
         KeysOrigin { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
     }
@@ -212,74 +212,40 @@ impl Screen {
 
     fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
         let entry = keys::entry_of(command);
-        if !entry.offered(self.stack().place()) {
-            return Some(if entry.place == CommandPlace::List {
-                "Open the projects list"
-            } else {
-                "Focus the conversation"
-            });
-        }
-        if entry.place != CommandPlace::Anywhere && (self.stack().dialog().is_some() || self.list.asks_the_user()) {
-            return Some("Close the current dialog first");
-        }
-        if let Some(child @ Companion::Child(_)) = self.stack().companion()
-            && entry.page_order.is_some()
-            && !self.companions.get(child).is_some_and(|pane| Reaches::of(pane_keys(pane)).pane(command))
-        {
-            return Some("Focus the main conversation");
-        }
-        if command.sends() && !self.context().composer {
-            return Some("Focus the message box");
-        }
-        if command == Command::Review && !keys::can_review(&self.seen(app)) {
-            return Some("Focus the message box or side chat");
-        }
-        if self.works(app, command) {
-            return None;
-        }
-        if crate::slash::name(command).is_some() {
-            let model = self.model();
-            let target = self.instance(entry.owner, command, Seat::Keys).and_then(|instance| instance.beside());
-            let model = target.map_or(model, |id| model.for_thread(id));
-            if let Some(reason) = crate::slash::reason(command, &model) {
-                return Some(reason);
+        let side_chat_lacks = self
+            .stack()
+            .companion()
+            .and_then(|pane| self.companions.get(pane))
+            .is_some_and(|pane| Reaches::of(pane_keys(pane)).lacks(command));
+        let works = self.works(app, command);
+        let own = match crate::slash::name(command) {
+            Some(_) if !works => {
+                let model = self.model();
+                let target = self.instance(entry.owner, command, Seat::Keys).and_then(|instance| instance.beside());
+                let model = target.map_or(model, |id| model.for_thread(id));
+                crate::slash::reason(command, &model)
             }
-        }
-        Some(match command {
-            Command::Back | Command::Forward => "No further history",
-            Command::PreviousThread | Command::NextThread => "No other thread to open",
-            Command::PreviousProject | Command::NextProject => "No other project to open",
-            Command::Focus(_) => "No pane in that direction",
-            Command::NextPane | Command::PreviousPane | Command::ZoomPane | Command::ResizePane(_) => {
-                "Open another pane"
-            }
-            Command::Jump(_) => "No thread in this position",
-            Command::SendNow => "Needs a waiting message and a running turn",
-            Command::EditQueued => "No waiting message",
-            Command::Queue | Command::SendAndNew | Command::SendInBackground => "Write a message first",
-            Command::OpenImage => "Attach an image first",
-            Command::AddToChat | Command::DeleteSideChat => "Focus a side chat",
-            Command::TerminalNew | Command::TerminalClose | Command::TerminalScroll(_) => "Focus a terminal",
-            Command::PullRequest => "No pull request here",
-            Command::Review => "No approval or question waiting",
-            Command::Stop => "No running turn",
-            Command::PreviousTurn => "No previous turn",
-            Command::NextTurn => "No next turn",
-            Command::Rewind | Command::Fork => "Needs a previous turn",
-            _ if entry.owner == Owner::List => "Choose a suitable row in Projects",
-            _ if entry.owner == Owner::Pane => "Focus the matching pane",
-            _ if self.shown_id().is_none() => "Open a thread first",
-            _ if !self.reachable() => "Reconnect to the machine",
-            Command::ToggleRead => "Needs a completed turn",
-            _ => "Unavailable in this thread",
-        })
+            _ => None,
+        };
+        let standing = Standing {
+            place: self.stack().place(),
+            covered: self.stack().dialog().is_some() || self.list.asks_the_user(),
+            side_chat_lacks,
+            composer: self.context().composer,
+            reviews: keys::can_review(&self.seen(app)),
+            works,
+            own,
+            thread: self.shown_id().is_some(),
+            reachable: self.reachable(),
+        };
+        searching::unavailable(command, &standing)
     }
 
     pub(super) fn action_key(&self, app: &App, command: Command) -> Option<String> {
         keys::key_shown(&self.keys.borrow(), command, &self.seen(app))
     }
 
-    fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<search::OfferedCommand> {
+    fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<Offered> {
         let thread = self
             .model()
             .thread_shown()
@@ -306,10 +272,10 @@ impl Screen {
                     Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
                     _ => None,
                 },
-                _ if entry.place == CommandPlace::Anywhere || matches!(command, Command::Usage | Command::Pair) => None,
+                _ if !searching::acts_on_page(command) => None,
                 _ => Some(thread.clone()),
             };
-            search::OfferedCommand {
+            Offered {
                 command,
                 target,
                 unavailable,

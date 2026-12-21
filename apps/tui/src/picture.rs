@@ -2,7 +2,8 @@
 //! cannot be shown. A [`Picture`] is the widget alone, for whoever has the image in hand; [`Pictures`] are those of
 //! one view that scrolls, and those shown apart from it, whose bytes a daemon gives.
 
-use lithium_client::data::{Attachment, ContentHash, ItemId};
+use lithium_client::pictures::{self, FILLING, Hung, MOST_HELD};
+pub use lithium_client::pictures::{Source, pictured};
 use opentui::app::AnimationTick;
 use opentui::layout::Rect;
 use opentui::native::{Image, ImageFit};
@@ -16,32 +17,6 @@ use std::rc::{Rc, Weak};
 
 /// Sent once a picture that is drawn wants its bytes, so that whoever holds it asks for them.
 pub struct Wanted;
-
-/// Where a picture's bytes are.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Source {
-    /// What a daemon keeps under the hash.
-    Kept(ContentHash),
-    /// The file a reply names, which the thread's daemon reads when asked. It is the reply's own: a later reply that
-    /// names the same file reads it again, since the agent may have made the file anew in between.
-    File { reply: ItemId, path: String },
-}
-
-/// Where the attachment's picture is kept, where it is of a kind OpenTUI decodes.
-pub fn pictured(attachment: &Attachment) -> Option<Source> {
-    let (media_type, sha256) = match attachment {
-        Attachment::Stored { media_type, sha256, .. } | Attachment::File { media_type, sha256, .. } => {
-            (media_type, sha256)
-        }
-        Attachment::Inline { .. } => return None,
-    };
-    decodes(media_type).then_some(Source::Kept(*sha256))
-}
-
-/// Whether OpenTUI decodes images of the kind.
-pub fn decodes(media_type: &str) -> bool {
-    matches!(media_type, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
-}
 
 /// The room a picture takes, in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,10 +262,6 @@ impl Drop for Parts {
     }
 }
 
-/// How much the pictures held decoded may come to, as four bytes for each of their pixels: four screenshots of a 4K
-/// screen, or forty of a window. A picture in sight is held whatever they come to.
-const MOST_HELD: u64 = 128 * 1024 * 1024;
-
 /// A picture that is drawn is noticed within this many times a second.
 const NOTICED: f64 = 20.0;
 
@@ -472,53 +443,24 @@ impl Pictures {
     }
 }
 
-/// How a gallery lays its pictures out.
-#[derive(Clone, Copy)]
-enum Hung {
-    Sent,
-    Returned,
-    Waiting,
-    Said,
+/// The shape in cells of each of `pictures` hung together as `hung` has them, in `room` columns.
+fn shape(hung: Hung, app: &App, pictures: usize, room: usize) -> Shape {
+    let columns = u16::try_from(room).unwrap_or(u16::MAX).max(1);
+    match hung.shape(pictures) {
+        pictures::Shape::Within(rows) => Shape::Within { columns, rows },
+        pictures::Shape::Filling(rows) => {
+            let wide = (f64::from(rows) * app.session().cell_aspect() * FILLING).round() as u16;
+            Shape::Filling { columns: wide.clamp(1, columns), rows }
+        }
+        pictures::Shape::Square(rows) => Shape::square(app, rows),
+    }
 }
 
-/// As T3 Code keeps a lone image of a sent message within 12rem.
-const SENT_ROWS: u16 = 12;
-
-/// As T3 Code keeps an image a tool call returned within 10rem.
-const RETURNED_ROWS: u16 = 10;
-
-/// As T3 Code shows a waiting message's images 2rem square.
-const WAITING_ROWS: u16 = 2;
-
-/// As T3 Code keeps an image in a reply within 30rem.
-const SAID_ROWS: u16 = 30;
-
-impl Hung {
-    /// Several are each half as high as a lone one: a sent message's as T3 Code's grid of them is, and those tool
-    /// calls returned so that a run of calls that returned many stays short. A waiting message's are small squares,
-    /// and a reply's each as large as a lone one, as T3 Code keeps them, whatever their number.
-    fn shape(self, app: &App, pictures: usize, room: usize) -> Shape {
-        let columns = u16::try_from(room).unwrap_or(u16::MAX).max(1);
-        match (self, pictures < 2) {
-            (Hung::Sent, true) => Shape::Within { columns, rows: SENT_ROWS },
-            (Hung::Sent, false) => {
-                let rows = SENT_ROWS / 2;
-                let wide = (f64::from(rows) * app.session().cell_aspect() * 4.0 / 3.0).round() as u16;
-                Shape::Filling { columns: wide.clamp(1, columns), rows }
-            }
-            (Hung::Returned, true) => Shape::Within { columns, rows: RETURNED_ROWS },
-            (Hung::Returned, false) => Shape::Within { columns, rows: RETURNED_ROWS / 2 },
-            (Hung::Waiting, _) => Shape::square(app, WAITING_ROWS),
-            (Hung::Said, _) => Shape::Within { columns, rows: SAID_ROWS },
-        }
-    }
-
-    /// The columns between two side by side.
-    fn gap(self) -> u16 {
-        match self {
-            Hung::Sent | Hung::Returned | Hung::Said => 2,
-            Hung::Waiting => 1,
-        }
+/// The columns between two side by side.
+fn gap(hung: Hung) -> u16 {
+    match hung {
+        Hung::Sent | Hung::Returned | Hung::Said => 2,
+        Hung::Waiting => 1,
     }
 }
 
@@ -551,7 +493,7 @@ impl Gallery {
     }
 
     fn new(app: &App, hung: Hung) -> Self {
-        let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(hung.gap()).row_gap(1);
+        let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(gap(hung)).row_gap(1);
         Self { view, hung, pictures: Vec::new() }
     }
 
@@ -603,13 +545,13 @@ impl Gallery {
     }
 
     fn hang(&mut self, app: &App, pictures: &mut Pictures, source: Source, label: &str, room: usize) {
-        let picture = pictures.add(app, source.clone(), label, self.hung.shape(app, self.pictures.len() + 1, room));
+        let picture = pictures.add(app, source.clone(), label, shape(self.hung, app, self.pictures.len() + 1, room));
         self.view.add(picture.view());
         self.pictures.push((source, picture));
     }
 
     pub fn fit(&self, app: &App, room: usize) {
-        let shape = self.hung.shape(app, self.pictures.len(), room);
+        let shape = shape(self.hung, app, self.pictures.len(), room);
         for (_, picture) in &self.pictures {
             picture.reshape(shape);
         }

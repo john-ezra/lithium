@@ -3,8 +3,8 @@
 //! here by [`Companion`].
 
 use crate::companions::CompanionPane;
-use crate::panes::{Companion, Pane};
 use lithium_client::keys::{self, Column, DialogKind, PaneKeys, ThreadPane};
+use lithium_client::panes::{Companion, Pane};
 use opentui::prelude::AnyWidget;
 
 pub type Stack = keys::Stack<Companion>;
@@ -31,7 +31,7 @@ impl KeyedPane for Stack {
 
 /// What the keys need of a pane.
 pub fn pane_keys(pane: &dyn CompanionPane) -> PaneKeys {
-    PaneKeys { kind: pane.kind(), ending: pane.ending(), holds_keys: pane.holds_keys(), running: pane.running() }
+    PaneKeys { kind: pane.kind(), over: pane.over(), holds_keys: pane.holds_keys(), running: pane.running() }
 }
 
 /// What covers the panes: a column with the keys, and a dialog that may show over that column or over the panes.

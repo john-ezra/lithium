@@ -7,11 +7,21 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+jiff.workspace = true
 lithium-local.workspace = true
 lithium-protocol.workspace = true
+pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
+unicode-normalization.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+inotify.workspace = true
 
 [dev-dependencies]
 lithium-testing.workspace = true

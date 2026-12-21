@@ -1,0 +1,59 @@
+[package]
+name = "lithium-gui"
+description = "The Lithium desktop app, a client of the daemon"
+# The program's version is the client library's, which the repository's one version sets: see `lithium_client::VERSION`.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "FSL-1.1-MIT"
+
+[[bin]]
+name = "lithium-gui"
+path = "src/main.rs"
+
+# A workspace of its own, so that GPUI, which needs a newer Rust than the rest, never enters the main workspace's build,
+# and no dependency of the app can reach the daemon or the terminal interface.
+[workspace]
+resolver = "3"
+
+[dependencies]
+# Carries Omarchy's theme switches from the client library's thread to the app's.
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+gpui = "=0.3.0"
+# The text input, Markdown and diff views GPUI lacks, drawn in Lithium's palette. Nothing in it opens a connection.
+# Its tree-sitter grammars color code in a reply, one for each language the terminal interface colors.
+gpui-component = { version = "=1.1.0", features = [
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-lua",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+    "tree-sitter-zig",
+] }
+# The kit's window text selection, which its text and diff views select through, for a view of rows that draws only
+# those in sight: Source in the file viewer. Already in the build through the kit; nothing in it opens a connection.
+gpui-base = "=1.1.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+lithium-client = { path = "../../crates/client" }
+# Finds the Lithium an update installed, which the app replaces itself with, as the terminal interface does.
+lithium-update = { path = "../../crates/update" }
+# The terminal interface's terminal emulator, used without its drawing: it keeps a terminal's screen and history and
+# encodes keys and pastes, and the app draws the screen. It loads OpenTUI's native library, which bin/fetch-opentui
+# fetches; nothing in it opens a connection. See `src/terminal/emulator.rs`.
+opentui = { version = "=0.9.9", default-features = false }
+# Writes Lithium's code colors in the form the kit reads its highlight theme from.
+serde_json = "1"

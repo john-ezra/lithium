@@ -15,16 +15,18 @@ use crate::find;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::{Lane, Room};
 use crate::keys_line::KeysLine;
-use crate::list::{List, ThreadStanding};
+use crate::list::List;
 use crate::message_box;
 use crate::page;
 use crate::slash::{self, Typed};
 use crate::theme::{self, BAR, RIGHT, Themed};
 use crate::tray::Tray;
+use lithium_client::beside::{self, Pressed};
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
-use lithium_client::keys::{Command, Hint, Reach, entry_of};
+use lithium_client::data::ItemId;
+use lithium_client::keys::{Command, Hint, PageLayer, Reach, ThreadPane, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::pictures;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -32,8 +34,6 @@ use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-
-const OPENING: &str = "Opening…";
 
 pub struct ChildPane {
     pub view: View,
@@ -69,7 +69,7 @@ impl ChildPane {
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
-        let said = Text::new(app, OPENING).padding_x(1).wrap(WrapMode::Word);
+        let said = Text::new(app, beside::OPENING).padding_x(1).wrap(WrapMode::Word);
         let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
         let wheeled = Rc::new(Cell::new(0));
         let across = View::new(app).column().grow(1.0).child(&body);
@@ -125,12 +125,8 @@ impl ChildPane {
 
     /// Closing the pane deletes a side chat that has never run, unless it has a message or draft.
     pub fn unused(&self, model: &Model) -> bool {
-        let unused =
-            |thread: &Thread| thread.side_chat_of().is_some() && thread.items.is_empty() && thread.waiting.is_empty();
-        model.thread(self.id).is_some_and(|thread| unused(&thread))
-            && !model.unsettled(self.id)
-            && self.writing.text().trim().is_empty()
-            && !self.draft(model).carries()
+        let (unsettled, typed, draft) = (model.unsettled(self.id), self.writing.text(), self.draft(model));
+        model.thread(self.id).is_some_and(|thread| beside::unused(&thread, unsettled, &typed, &draft))
     }
 
     /// From then on it shows its message box.
@@ -168,18 +164,23 @@ impl ChildPane {
         self.said.set_text(said);
     }
 
+    /// `asking`: the bar warns that its thread asks the user, as a terminal's does.
     fn draw(
         &self,
         app: &App,
         heading: (&str, &str),
-        lit: bool,
+        (lit, asking): (bool, bool),
         hints: Vec<Hint>,
         draft: &Draft,
         drawing: &PaneDrawFacts,
     ) {
         let (title, status) = heading;
         let theme = app.theme();
-        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
+        let (fill, words) = match (asking, lit) {
+            (true, _) => (theme.warning, theme::painted(&theme).background),
+            (false, true) => (theme.highlight_bg, theme.highlight_fg),
+            (false, false) => (theme.surface, theme.muted),
+        };
         let (width, height) = self.room.size();
         self.lane.fit((width, height), drawing.readable);
         self.lane.paint(&theme);
@@ -252,13 +253,12 @@ impl CompanionPane for ChildPane {
     }
 
     fn kind(&self) -> Reach {
-        if self.side_chat { Reach::SIDE_CHAT } else { Reach::CHILD }
+        Reach::conversation(self.side_chat)
     }
 
-    fn ending(&self) -> Option<Command> {
+    fn over(&self) -> Option<PageLayer> {
         let conversation = self.conversation()?.borrow();
-        // As on the page, only commands that precede Find reach the pane while its input has the keys.
-        if conversation.finding() { Some(Command::Find) } else { conversation.ending() }
+        ThreadPane { finding: conversation.finding(), choosing: conversation.ending(), ..ThreadPane::default() }.over()
     }
 
     fn focus(&self, _app: &App) {
@@ -291,7 +291,6 @@ impl CompanionPane for ChildPane {
 
     /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
-        let theme = app.theme();
         let draft = self.draft(model);
         if self.side_chat
             && let Some(conversation) = self.conversation()
@@ -305,78 +304,45 @@ impl CompanionPane for ChildPane {
         let offer = model.offered(self.id.machine);
         let name = |id: &str| offer.as_ref().map_or(id.to_owned(), |offered| offered.name_of(id).to_owned());
         let next = self.side_chat.then(|| model.for_thread(self.id).agent()).flatten();
-        let agent = match next.as_deref() {
-            Some(next) if next != agent && thread.as_ref().is_some_and(|t| t.running_turn.is_some()) => {
-                format!("{} · next {}", name(agent), name(next))
-            }
-            _ => name(next.as_deref().unwrap_or(agent)),
-        };
-        let named = [one_line(app, title), one_line(app, &agent)].into_iter().filter(|part| !part.is_empty());
-        let named = named.collect::<Vec<_>>().join(" · ");
-        let status = match (model.down(self.id.machine), thread.as_deref()) {
-            (Some(down), _) => down.to_owned(),
-            (None, Some(_)) if !model.follows(self.id) => "refreshing".to_owned(),
-            // As T3 Code's status line says of a settled thread, over how it stands, since a thread beside the page has
-            // no row on the Settled shelf to show it.
-            (None, Some(thread)) if thread.place.settled.is_some() => "settled".to_owned(),
-            (None, Some(thread)) if thread.state() == ThreadState::Waiting => {
-                thread.wait_reason().map(|reason| one_line(app, &reason)).unwrap_or_else(|| "waiting".to_owned())
-            }
-            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0.to_owned(),
-            (None, None) => String::new(),
-        };
+        let running = thread.as_ref().is_some_and(|thread| thread.running_turn.is_some());
+        let named = one_line(app, &beside::named(title, agent, next.as_deref(), running, name));
+        let follows = model.follows(self.id);
+        let down = model.down(self.id.machine);
+        let status = one_line(app, &beside::status(down, thread.as_deref(), follows));
+        let asking = thread.as_ref().is_some_and(|thread| beside::asking(thread, down.is_some()));
         let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());
         let hints = match conversation.as_deref().and_then(choosing) {
             _ if conversation.as_ref().is_some_and(|shown| shown.finding()) => find::hints(),
             Some(choosing) => choosing,
             None => {
-                let named = |command, word| drawing.hint(command, word);
-                let key = |command| drawing.key(command);
                 let (scrolls, away, steps) = conversation.as_ref().map_or((false, false, false), |conversation| {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
-                let side_chat = self.side_chat;
+                let side_chat = model.for_thread(self.id);
+                let writing = self.side_chat.then(|| message_box::stands(&side_chat, &self.writing.text()));
                 let model = model.at(self.id.machine).keyed(true);
-                let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
-                let said = conversation.as_ref().is_some_and(|conversation| {
-                    conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
-                });
-                let running = conversation.as_ref().is_some_and(|shown| shown.thread().running_turn.is_some());
-                let opens = conversation.is_some() && !side_chat;
                 // Review names its own keys.
-                let held = conversation
+                let reviewing = conversation
                     .as_ref()
                     .is_some_and(|conversation| conversation.reviewing_approval() || conversation.holds_keys());
-                let editing = side_chat && draft.edit.is_some();
-                let enter = match () {
-                    () if editing => "save",
-                    () if running => "steer",
-                    () => "send",
+                let doing = beside::Doing {
+                    writing,
+                    held: conversation.is_some(),
+                    reviewing,
+                    unattaches: Tray::unattaches(&draft, &self.writing),
+                    stops: conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model)),
+                    adds: self.added(&model).is_some(),
+                    away,
+                    scrolls,
+                    steps,
                 };
-                let hints = [
-                    opens.then(|| Hint::own("enter", "open thread")),
-                    (side_chat && !held).then(|| Hint::own("enter", enter)),
-                    (side_chat && !held && running && !editing).then(|| key(Command::Queue)).flatten(),
-                    (!held && editing).then(|| Hint::own("ctrl+x", "remove")),
-                    (!held && !editing && Tray::unattaches(&draft, &self.writing))
-                        .then(|| Hint::own("backspace", "unattach")),
-                    (!held).then(|| Hint::own("esc", if editing { "cancel" } else { "close" })),
-                    stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
-                    (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
-                    side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
-                    away.then(|| Hint::own("ctrl+end", "latest")),
-                    scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
-                    steps.then(|| key(Command::Steps)).flatten(),
-                    key(Command::Threads),
-                    key(Command::NextPane),
-                ];
-                hints.into_iter().flatten().collect()
+                beside::hints(doing, |command, does| drawing.hint(command, does))
             }
         };
         // The pane fits it to its rows.
         drop(thread);
         drop(conversation);
-        ChildPane::draw(self, app, (&named, &status), model.has_keys(), hints, &draft, drawing);
+        ChildPane::draw(self, app, (&named, &status), (model.has_keys(), asking), hints, &draft, drawing);
     }
 }
 
@@ -395,7 +361,7 @@ impl Feature for ChildPane {
             Command::Image => self.side_chat && self.writing.is_focused() && self.draft(model).edit.is_none(),
             Command::OpenImage => {
                 let draft = self.draft(model);
-                self.side_chat && self.writing_box.is_visible() && draft.edit.is_none() && Tray::has_images(&draft)
+                self.side_chat && self.writing_box.is_visible() && pictures::opens(&draft)
             }
             Command::DeleteSideChat => self.side_chat && model.up(self.id.machine) && model.follows(self.id),
             Command::AddToChat => self.added(model).is_some(),
@@ -442,11 +408,10 @@ impl Feature for ChildPane {
             // As T3 Code's side chat pane asks before it deletes one, in its words. One never used has nothing to lose,
             // and closing its pane deletes it.
             Command::DeleteSideChat if self.unused(&cx.model()) => cx.close(),
-            Command::DeleteSideChat => cx.confirm(Confirmation {
-                question: "Delete this side chat?".to_owned(),
-                says: "This permanently clears its conversation history.",
-                choice: Confirm::new("Keep", "Delete"),
-            }),
+            Command::DeleteSideChat => {
+                let (question, says, [keep, delete]) = beside::DELETE;
+                cx.confirm(Confirmation { question: question.to_owned(), says, choice: Confirm::new(keep, delete) });
+            }
             // As T3 Code's "Add to chat": the side chat goes on the thread's message box as a reference to read, after
             // what is typed, and once only.
             Command::AddToChat => {
@@ -484,15 +449,13 @@ impl ChildPane {
     /// only then.
     fn added(&self, model: &Model) -> Option<String> {
         let thread = self.conversation()?.borrow().thread().clone();
-        let parent = thread.side_chat_of().map(|parent| ThreadAt::new(self.id.machine, parent));
-        let said = thread.items.iter().any(|item| item.kind == ItemKind::UserMessage);
-        (self.side_chat && said && parent == model.shown()).then(|| thread.title().into_owned())
+        beside::added(self.id, &thread, model.shown()).filter(|_| self.side_chat)
     }
 
     /// Its pane closes once the daemon is asked. Its answer comes to a pane gone, so is heard by none.
     fn delete(&self, cx: &mut dyn Context) {
         let asked = cx.model().up(self.id.machine).then(|| cx.daemons().delete_thread(self.id, false).ok()).flatten();
-        let Some(ticket) = asked else { return cx.note("Not deleted, as the daemon could not be reached.".to_owned()) };
+        let Some(ticket) = asked else { return cx.note(beside::NOT_DELETED.to_owned()) };
         cx.hear(ticket);
         cx.close();
     }
@@ -509,7 +472,7 @@ impl ChildPane {
                 self.writing.set_text(rest);
                 return cx.queue(Ask::Run(command));
             }
-            Typed::Carried(..) => return cx.note("This command needs the main conversation.".to_owned()),
+            Typed::Carried(..) => return cx.note(beside::NEEDS_THREAD.to_owned()),
             Typed::Unavailable(why) => return cx.note(why.to_owned()),
             Typed::Refused(name) => return cx.note(format!("Lithium has no /{name} command")),
         }
@@ -556,7 +519,7 @@ impl ChildPane {
                 cx.daemons().remove_last_attachment(DraftOf::Thread(self.id));
             }
             () if key.matches("enter") => self.send(&text, steer, cx),
-            () if key.matches("escape") => cx.close(),
+            () if self.pressed(key, true) == Some(Pressed::Close) => cx.close(),
             () => return keyed,
         }
         Keyed::Took
@@ -566,16 +529,22 @@ impl ChildPane {
     fn child_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
         let conversation = self.conversation().cloned();
         let read = conversation.as_ref().is_some_and(|conversation| conversation.borrow_mut().read(app, key, cx));
-        match () {
-            () if read => {}
-            () if key.matches("enter") && conversation.is_some() => cx.open(self.id),
-            () if key.matches("escape") => {
+        match self.pressed(key, conversation.is_some()) {
+            _ if read => {}
+            Some(Pressed::Open) => cx.open(self.id),
+            Some(Pressed::Close) => {
                 cx.close();
                 return true;
             }
-            () => {}
+            None => {}
         }
         !key.matches("ctrl+c")
+    }
+
+    /// What Enter or Escape does once nothing on the pane took it, where `held` its thread is.
+    fn pressed(&self, key: &KeyEvent, held: bool) -> Option<Pressed> {
+        let name = ["enter", "escape"].into_iter().find(|name| key.matches(*name))?;
+        beside::pressed(name, self.side_chat, held)
     }
 
     /// How the list names it: by its thread where that has loaded, and else by the list's own; with the agent it runs
@@ -583,11 +552,6 @@ impl ChildPane {
     pub fn named(&self, list: &List, on: Machine) -> (String, String) {
         let conversation = self.conversation().map(|conversation| conversation.borrow());
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
-        let listed = list.read();
-        match (thread.as_deref(), listed.threads.get(&self.id)) {
-            (Some(thread), _) => (list.titled(on, thread), thread.agent.clone()),
-            (None, Some(summary)) => (list.titled_for(on, &summary.title, summary.parent), summary.agent.clone()),
-            (None, None) => (String::new(), String::new()),
-        }
+        beside::titled(&list.read(), on, self.id, thread.as_deref())
     }
 }

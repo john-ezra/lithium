@@ -122,6 +122,11 @@ impl Snapshot {
         self.machines.to_vec()
     }
 
+    /// Whether the link to the machine's daemon is up, as it is taken to be for one not yet heard of.
+    pub fn up(&self, machine: Machine) -> bool {
+        self.machines.iter().find(|state| state.machine == machine).is_none_or(|state| state.down.is_none())
+    }
+
     /// Whether the group has machines besides this one.
     pub fn several_machines(&self) -> bool {
         self.group.roster.several()

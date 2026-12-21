@@ -188,6 +188,11 @@ impl Reach {
         Self(self.0 | other.0)
     }
 
+    /// The kind of a conversation's pane: a side chat's, which takes messages, or a subagent's, there to read.
+    pub fn conversation(side_chat: bool) -> Self {
+        if side_chat { Self::SIDE_CHAT } else { Self::CHILD }
+    }
+
     /// Whether it reaches any of the places `there` names.
     pub fn meets(self, there: Self) -> bool {
         self.0 & there.0 != 0
@@ -208,6 +213,9 @@ pub struct CommandEntry {
     pub hint: &'static str,
     /// As a keybindings file writes them, before the user's rules.
     pub(super) keys: &'static [&'static str],
+    /// The keys in an app with a window of its own, where they differ from a terminal's: a window's text fields copy
+    /// with Ctrl+C and paste with Ctrl+V, which a terminal leaves to the terminal around it.
+    pub(super) window_keys: Option<&'static [&'static str]>,
     pub place: CommandPlace,
     pub listed: bool,
     /// Offered over a page too, where its key is typed as text and runs nothing.
@@ -220,9 +228,27 @@ pub struct CommandEntry {
 }
 
 impl CommandEntry {
+    /// Its keys in an app of the kind, as a keybindings file writes them, before the user's rules.
+    pub(super) fn keys_in(&self, host: Host) -> &'static [&'static str] {
+        match (host, self.window_keys) {
+            (Host::Window, Some(keys)) => keys,
+            _ => self.keys,
+        }
+    }
+
     pub fn offered(&self, place: CommandPlace) -> bool {
         self.listed && (self.place.holds(place) || (self.from_page && place == CommandPlace::Page))
     }
+}
+
+/// The kind of app a key is pressed in, where a few keys mean something else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Host {
+    /// One drawn in a terminal, which keeps Ctrl+C and Ctrl+V for the app.
+    #[default]
+    Terminal,
+    /// One with a window of its own, whose text fields copy, cut and paste with Ctrl.
+    Window,
 }
 
 #[expect(clippy::too_many_arguments, reason = "each is a column of the table")]
@@ -243,6 +269,7 @@ const fn entry(
         keywords,
         hint,
         keys,
+        window_keys: None,
         place,
         listed: true,
         from_page: false,
@@ -251,6 +278,10 @@ const fn entry(
         placed: Placed::Nowhere,
         reach: Reach::NOWHERE,
     }
+}
+
+const fn in_a_window(keys: &'static [&'static str], entry: CommandEntry) -> CommandEntry {
+    CommandEntry { window_keys: Some(keys), ..entry }
 }
 
 const fn unlisted(entry: CommandEntry) -> CommandEntry {
@@ -285,7 +316,7 @@ const fn in_list(entry: CommandEntry) -> CommandEntry {
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
     unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
-    entry(Command::Quit, Owner::Shell, "app.quit", &["ctrl+c"], CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"]),
+    in_a_window(&["ctrl+q"], entry(Command::Quit, Owner::Shell, "app.quit", &["ctrl+c"], CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
     in_list(entry(Command::NewThread, Owner::List, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::NewLocal, Owner::MessageBox, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
@@ -353,7 +384,8 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::CONVERSATIONS, first(entry(Command::NextTurn, Owner::Conversation, "thread.nextTurn", &[], CommandPlace::PageOrList, "next turn", "Next turn", &["next", "message", "scroll"]))),
     first(entry(Command::Git, Owner::Dialog(DialogKind::Actions), "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"])),
     first(entry(Command::Issues, Owner::Dialog(DialogKind::Issues), "issues.open", &["alt+i"], CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
-    reaching(Reach::SIDE_CHAT, after_find(entry(Command::Image, Owner::MessageBox, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]))),
+    // In a window Ctrl+V pastes, and the message box attaches an image pasted.
+    in_a_window(&[], reaching(Reach::SIDE_CHAT, after_find(entry(Command::Image, Owner::MessageBox, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])))),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::OpenImage, Owner::MessageBox, "composer.openImage", &["ctrl+alt+v"], CommandPlace::Page, "open image", "Preview or remove an attached image", &["image", "picture", "attached", "large", "expand", "preview", "view", "remove"]))),
     reaching(Reach::FILE.and(Reach::CONVERSATIONS), first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]))),
     reaching(Reach::SIDE_CHAT, first(entry(Command::SettleCurrent, Owner::Conversation, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"]))),

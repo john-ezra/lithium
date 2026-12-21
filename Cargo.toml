@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
+# The desktop app is a workspace of its own, built with a newer Rust: see apps/gui.
+exclude = ["apps/gui"]
 
 [workspace.package]
 # Release builds set this in the runner checkout using the latest tag and protocol version.
@@ -35,6 +37,7 @@ shlex = "2.0.1"
 snow = { version = "0.10.0", default-features = false, features = ["use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom"] }
 tokio = "1.54"
 # Grammars for highlighting code by its language, beyond those OpenTUI bundles, each compiled into the interface.
+tree-sitter = "0.27.2"
 tree-sitter-bash = "0.25.1"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"

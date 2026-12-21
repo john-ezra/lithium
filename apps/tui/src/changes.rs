@@ -1,17 +1,19 @@
 //! A thread's changes since it started, or a turn's, beside it, and the comments the user writes on their lines for the
-//! thread's next message.
+//! thread's next message. What it shows and what its keys do are the client library's [`ChangesState`]; this draws it.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::diff_view::{DiffView, MarkRequest};
+use crate::diff_view::DiffView;
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
-use crate::fit::{columns, cut_end};
+use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
+use crate::keys::press;
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
+use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Mutations};
 use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Item, ItemId, ItemKind, ItemState, Since, Thread, ThreadId};
+use lithium_client::data::ItemId;
 use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
@@ -20,43 +22,12 @@ use lithium_client::response::git::GitResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::iter;
 
 /// Three to write in, inside its border.
 const WRITING_ROWS: u16 = 5;
 
-/// The turns that have ended, each by the item that opened it, oldest first.
-fn ended_turns(thread: &Thread) -> impl Iterator<Item = ItemId> {
-    thread.turns.iter().copied().filter(|turn| Some(*turn) != thread.running_turn)
-}
-
-/// What may have changed the thread's files, as T3 Code's workspace mutation id tells it: the calls that have ended,
-/// since any call may change files without saying which, and the turns ended, since each end makes a checkpoint and a
-/// rewind takes turns away. The calls are counted, where T3 Code names the latest begun of those ended, which stays the
-/// same as, of two at once, the one begun first ends last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Mutation {
-    calls: usize,
-    turns: usize,
-}
-
-impl Mutation {
-    fn of(thread: &Thread) -> Self {
-        let ended =
-            |item: &&Item| matches!(item.kind, ItemKind::ToolCall | ItemKind::Setup) && item.state != ItemState::Open;
-        Self { calls: thread.items.iter().filter(ended).count(), turns: ended_turns(thread).count() }
-    }
-
-    /// Of the thread, then of each thread at work under it in its folder, a subagent's among them, whose calls change
-    /// the same files. T3 Code waits for a subagent to end, which leaves a long one's edits unseen until then.
-    fn under(model: &Model, at: ThreadAt) -> Option<Vec<(ThreadId, Self)>> {
-        let thread = model.thread(at)?;
-        let under = model.delegated(at).into_iter().filter_map(|child| {
-            let held = model.thread(ThreadAt::new(at.machine, child))?;
-            (held.folder == thread.folder).then(|| (child, Self::of(&held)))
-        });
-        Some(iter::once((at.id, Self::of(&thread))).chain(under).collect())
-    }
+fn mutations(model: &Model, at: ThreadAt) -> Option<Mutations> {
+    Mutation::under(at, |at| model.thread(at), model.delegated(at))
 }
 
 struct Asked {
@@ -65,33 +36,20 @@ struct Asked {
     quietly: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ChangesRequest {
-    Back,
-    Read,
-    Comment(Comment),
-    Uncomment(Comment),
-}
-
 pub struct Changes {
     pub view: View,
     bar: View,
     title: Text,
     status: Text,
+    state: ChangesState,
     diff: DiffView,
     /// Where a comment on the lines marked is written.
     writing: View,
     comment: Textarea,
     keys: Text,
     pub named: KeysLine,
-    thread: Option<ThreadAt>,
-    /// By the item that opened each, the oldest first.
-    turns: Vec<ItemId>,
-    turn: Option<ItemId>,
     /// The latest read.
     asked: Option<Asked>,
-    /// As the thread and those under it stood when its changes were last asked for.
-    read_at: Option<Vec<(ThreadId, Mutation)>>,
     room: Room,
 }
 
@@ -100,7 +58,7 @@ impl Changes {
         let title = Text::new(app, "").bold().wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
-        let diff = DiffView::new(app, room, &named, clicks).marks_lines();
+        let diff = DiffView::new(app, room, &named, clicks);
         // Enter is the pane's, which adds the comment, as Enter sends a message.
         let comment =
             Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
@@ -121,47 +79,25 @@ impl Changes {
             bar,
             title,
             status,
+            state: ChangesState::default(),
             diff,
             writing,
             comment,
             keys,
             named,
-            thread: None,
-            turns: Vec::new(),
-            turn: None,
             asked: None,
-            read_at: None,
             room: room.clone(),
         }
     }
 
-    /// Returns the turn chosen if it is still in the thread, which is then asked for.
-    pub fn reading(&mut self, thread: ThreadAt, turns: Vec<ItemId>) -> Option<ItemId> {
-        let same = self.thread == Some(thread);
-        if !same {
-            self.turn = None;
-        }
-        // What it was written on is marked no longer.
-        self.stop_writing();
-        self.diff.read(same);
-        self.turn = self.turn.filter(|turn| turns.contains(turn));
-        self.turns = turns;
-        self.thread = Some(thread);
-        self.turn
-    }
-
     pub fn unanswered(&mut self, app: &App, why: &str) {
-        self.diff.unanswered(app, why);
+        DiffView::unanswered(app, &mut self.state.diff, why);
     }
 
-    /// While lines are marked or a comment is written the change holds still, so that both stay on their lines.
-    fn holds_still(&self) -> bool {
-        self.writes() || self.diff.marking()
-    }
-
-    /// Whether a comment is written where it can be seen, which a pane not shown is not.
+    /// Whether a comment is being written, which holds the changes still while the pane is hidden behind a zoomed one,
+    /// so that the field still works when it shows again.
     pub fn writes(&self) -> bool {
-        self.writing.is_shown()
+        self.state.writes()
     }
 
     pub fn has_input(&self) -> bool {
@@ -170,6 +106,11 @@ impl Changes {
 
     /// The comment being written, if any, is discarded.
     pub fn stop_writing(&mut self) {
+        self.state.stop_writing();
+        self.close_writing();
+    }
+
+    fn close_writing(&mut self) {
         self.writing.visible(false);
         self.comment.set_text("");
         self.diff.leave_below(0);
@@ -177,69 +118,31 @@ impl Changes {
 
     /// Says whether it took the key: one it does not, while a comment is written, is the comment's to type.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
-        if self.writes() {
-            return self.write_key(key);
+        let (page, top) = self.diff.marking_room(app, &self.state.diff);
+        let wide = self.room.width() >= lithium_client::diff::SIDE_BY_SIDE_LEAST;
+        let room = changes::Room { wide, page, top };
+        let pressed = self.state.key(&press(key), &self.comment.text(), &room);
+        if let Some(scrolled) = pressed.scroll {
+            self.diff.scroll(app, &self.state.diff, scrolled);
         }
-        if key.matches("escape") && self.diff.marking() {
-            self.diff.stop_marking();
-            return (true, None);
-        }
-        if key.matches("escape") {
-            return (true, Some(ChangesRequest::Back));
-        }
-        match self.diff.mark_key(app, key) {
-            Some(Some(MarkRequest::Write)) => {
+        let asks = match pressed.asks {
+            Some(ChangesRequest::Write) => {
                 self.writing.visible(true);
                 self.diff.leave_below(usize::from(WRITING_ROWS));
                 self.comment.focus();
-                return (true, None);
+                None
             }
-            Some(Some(MarkRequest::Remove(comment))) => return (true, Some(ChangesRequest::Uncomment(comment))),
-            Some(None) => return (true, None),
-            None => {}
-        }
-        self.move_key(app, key)
-    }
-
-    fn write_key(&mut self, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
-        if key.matches("escape") {
-            self.stop_writing();
-            return (true, None);
-        }
-        if !key.matches("enter") {
-            return (false, None);
-        }
-        let text = self.comment.text();
-        let Some(comment) =
-            Some(text.trim()).filter(|text| !text.is_empty()).and_then(|text| self.diff.comment(&self.section(), text))
-        else {
-            return (true, None);
+            Some(ChangesRequest::StopWriting) => {
+                self.close_writing();
+                None
+            }
+            Some(ChangesRequest::Comment(comment)) => {
+                self.close_writing();
+                Some(ChangesRequest::Comment(comment))
+            }
+            asks => asks,
         };
-        self.stop_writing();
-        self.diff.stop_marking();
-        (true, Some(ChangesRequest::Comment(comment)))
-    }
-
-    fn move_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
-        if key.matches("r") {
-            return (true, Some(ChangesRequest::Read));
-        }
-        if key.matches("left") || key.matches("right") {
-            let at = self.turn.and_then(|turn| self.turns.iter().position(|opened| *opened == turn));
-            let chosen = match (key.matches("left"), at) {
-                (true, None) => self.turns.last().copied(),
-                (true, Some(at)) => Some(self.turns[at.saturating_sub(1)]),
-                (false, Some(at)) => self.turns.get(at + 1).copied(),
-                (false, None) => None,
-            };
-            if chosen == self.turn {
-                return (true, None);
-            }
-            self.turn = chosen;
-            self.diff.forget();
-            return (true, Some(ChangesRequest::Read));
-        }
-        (self.diff.key(app, key), None)
+        (pressed.took, asks)
     }
 
     /// While a comment is written the change holds still, so that the comment stays on the lines it is written on.
@@ -247,7 +150,7 @@ impl Changes {
         if self.writes() {
             return None;
         }
-        self.diff.point(row)
+        self.diff.point(&mut self.state.diff, row)
     }
 
     /// Those of `comments` on the changes shown show under their lines.
@@ -261,12 +164,11 @@ impl Changes {
         comments: &[Comment],
     ) {
         let theme = app.theme();
-        let section = self.section();
-        self.diff.show_comments(comments.iter().filter(|comment| comment.section == section).cloned().collect());
+        self.state.show_comments(comments);
         self.writing.border_color(theme.border);
         self.comment.in_theme(&theme);
         if self.writes() {
-            let on = self.diff.marked_label().unwrap_or_default();
+            let on = self.state.writing_on();
             // The title's words and the border's corners and spaces either side of it.
             let room = usize::from(self.room.width()).saturating_sub(columns(app, "Comment on ") + 4);
             self.writing.title(format!("Comment on {}", cut_end(app, &on, room)));
@@ -282,65 +184,24 @@ impl Changes {
         self.keys.fg(theme.muted);
         let width = self.room.width();
         let inside = usize::from(width).saturating_sub(2);
-        let title = match self.diff.since() {
-            None => "Changes".to_owned(),
-            Some(Since::Started(commit)) => format!("Changes since the thread started, at {commit}"),
-            Some(Since::Now(commit)) => format!("Changes since {commit}"),
-            Some(Since::Turn(turn)) => format!("Changes in {}", self.turn_name(*turn)),
-            Some(Since::PullRequest) => "The pull request's changes".to_owned(),
-        };
-        let status = down.map_or_else(|| self.diff.status(), str::to_owned);
+        let title = self.state.title();
+        let status = down.map_or_else(|| self.state.diff.status(), str::to_owned);
         let status = cut_end(app, &status, inside);
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.set_text(cut_end(app, &title, room));
         self.status.set_text(status);
         let [threads, terminal, panes] = others;
-        let turns = !self.turns.is_empty();
-        let (writes, marking) = (self.writes(), self.diff.marking());
-        let keys = self.diff.keys_line(app, |own| {
-            if writes {
-                let keys =
-                    [Hint::own("enter", "comment"), Hint::own("shift+enter", "new line"), Hint::own("esc", "cancel")];
-                return keys.into_iter().chain(panes.clone()).collect();
-            }
-            let keys = [
-                Some(Hint::own("esc", if marking { "done" } else { "close" })),
-                own.file,
-                own.way,
-                turns.then_some(Hint::own("←→", "turn")),
-                own.scroll,
-            ];
-            let rest = [
-                reachable.then_some(Hint::own("r", "read again")),
-                threads.clone(),
-                terminal.clone().filter(|_| reachable),
-                panes.clone(),
-            ];
-            keys.into_iter().flatten().chain(own.marking).chain(rest.into_iter().flatten()).collect()
+        let state = &self.state;
+        let keys = self.diff.keys_line(app, &state.diff, |wide, scrolls| {
+            let own = state.hints(wide, scrolls, reachable);
+            let others = match state.writes() {
+                true => vec![panes.clone()],
+                false => vec![threads.clone(), terminal.clone().filter(|_| reachable), panes.clone()],
+            };
+            own.into_iter().chain(others.into_iter().flatten()).collect()
         });
         self.keys.set_text(keys);
-        self.diff.draw(app);
-    }
-
-    /// What the changes are of, for a comment on them: a turn by its number, which stays as turns are added.
-    fn section(&self) -> String {
-        match self.diff.since() {
-            None | Some(Since::PullRequest) => String::new(),
-            Some(Since::Started(commit)) => format!("Changes since the thread started, at {commit}"),
-            Some(Since::Now(commit)) => format!("Changes since {commit}"),
-            Some(Since::Turn(turn)) => match self.turns.iter().position(|opened| opened == turn) {
-                Some(at) => format!("Changes in turn {}", at + 1),
-                None => "Changes in a turn".to_owned(),
-            },
-        }
-    }
-
-    fn turn_name(&self, turn: ItemId) -> String {
-        match self.turns.iter().position(|opened| *opened == turn) {
-            Some(at) if at + 1 == self.turns.len() => "the latest turn".to_owned(),
-            Some(at) => format!("turn {}", at + 1),
-            None => "a turn".to_owned(),
-        }
+        self.diff.draw(app, &self.state.diff);
     }
 }
 
@@ -390,7 +251,7 @@ impl CompanionPane for Changes {
                 let page = around.model().page();
                 around.daemons().remove_comment(page, comment);
             }
-            None => {}
+            Some(ChangesRequest::Write | ChangesRequest::StopWriting) | None => {}
         }
         Keyed::of(took)
     }
@@ -416,19 +277,15 @@ impl CompanionPane for Changes {
 }
 
 impl Feature for Changes {
-    /// As T3 Code reads the changes again once something that may have changed the thread's files has ended. A turn's
-    /// own changes lie between its checkpoints, and so stay as read. One read waits for the last, so that through a run
-    /// of edits each is answered and none overtaken by the next.
+    /// As the client library's [`ChangesState::stale`] says. One read waits for the last, so that through a run of
+    /// edits each is answered and none overtaken by the next.
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let model = cx.model();
-        let Some(thread) = self.thread.filter(|thread| model.shown() == Some(*thread) && model.reachable()) else {
+        let Some(thread) = self.state.thread().filter(|thread| model.shown() == Some(*thread) && model.reachable())
+        else {
             return false;
         };
-        if self.asked.is_some() || self.turn.is_some() || self.holds_still() {
-            return false;
-        }
-        let now = Mutation::under(&model, thread);
-        if now.is_some() && now != self.read_at {
+        if self.asked.is_none() && self.state.stale(&mutations(&model, thread)) {
             self.read(app, thread, true, cx);
         }
         false
@@ -440,23 +297,11 @@ impl Feature for Changes {
         let said = match answer {
             Answer::Response(Response::Git(GitResponse::Diff(said))) => said,
             Answer::Response(_) => return,
-            Answer::Dropped => {
-                // What shows stays, and is read again once the link is back.
-                if asked.quietly {
-                    self.read_at = None;
-                }
-                return self.unanswered(app, DROPPED);
-            }
+            // What shows stays, and is read again once the link is back.
+            Answer::Dropped => return self.state.unanswered(asked.quietly, DROPPED),
         };
-        if asked.quietly {
-            // Lines marked since it was asked stay under their mark, and the changes are read once they are let go.
-            if self.holds_still() {
-                self.read_at = None;
-                return;
-            }
-            self.diff.read(true);
-        }
-        self.diff.answered(app, said.as_ref().map_err(String::as_str));
+        self.state.answered(asked.quietly, said.as_ref().map_err(String::as_str), |text| one_line(app, text));
+        self.diff.laid_again();
     }
 }
 
@@ -464,14 +309,15 @@ impl Changes {
     /// `quietly` for the changes of the thread shown since it started, read again as they show.
     fn read(&mut self, app: &App, thread: ThreadAt, quietly: bool, cx: &mut dyn Context) {
         let model = cx.model();
-        self.read_at = Mutation::under(&model, thread);
-        let turns = model.thread(thread).map(|shown| ended_turns(&shown).collect()).unwrap_or_default();
-        let turn = if quietly {
-            self.turns = turns;
-            None
-        } else {
-            self.reading(thread, turns)
-        };
+        let turns: Vec<ItemId> = model.thread(thread).map(|shown| changes::ended_turns(&shown)).unwrap_or_default();
+        if !quietly {
+            self.close_writing();
+            if self.state.thread() != Some(thread) {
+                self.diff.forget(&mut self.state.diff);
+            }
+        }
+        let turn = self.state.reading(thread, turns, mutations(&model, thread), quietly);
+        self.diff.laid_again();
         // The daemon answers only the latest, so an earlier read is no longer waited on.
         if let Some(replaced) = self.asked.take() {
             cx.stop_hearing(replaced.ticket);
@@ -488,6 +334,7 @@ impl Changes {
 mod tests {
     use super::*;
     use crate::testing::*;
+    use lithium_client::data::Since;
     use lithium_protocol::request;
     use lithium_protocol::{
         Change, ClientMessage, Contents, Cut, DaemonLine, Diff, Failure, FileDiff, Lines, RequestId, ThreadId,

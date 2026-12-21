@@ -3,7 +3,7 @@ use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature};
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{Columns, columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::limits;
@@ -11,8 +11,10 @@ use crate::window::Window;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::keys::Hint;
+pub use lithium_client::limits::by_provider;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+pub use lithium_client::models::provider_name;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -57,27 +59,7 @@ enum AccountPrompt {
     },
 }
 
-/// `kind` is the id of the provider's first account.
-pub fn provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-}
-
-/// Each provider's together, its first account first, so that the view heads each provider once.
-pub(crate) fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
-    let mut providers: Vec<String> = Vec::new();
-    for account in &accounts {
-        if !providers.contains(&account.provider) {
-            providers.push(account.provider.clone());
-        }
-    }
-    accounts.sort_by_key(|account| (providers.iter().position(|kind| *kind == account.provider), !account.is_first()));
-    accounts
-}
+use lithium_client::settings::{LaunchAsk, removal_question};
 
 pub struct Accounts {
     pub view: View,
@@ -305,13 +287,11 @@ impl Accounts {
         let accounts = self.accounts();
         let name = |id: &str| accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
         let question = match asking {
-            AccountPrompt::NewName(provider) => format!("Name of the new {} preset: ", provider_name(provider)),
-            AccountPrompt::Rename(id) => format!("New name for {}: ", name(id)),
-            AccountPrompt::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
+            AccountPrompt::NewName(provider) => LaunchAsk::NewName.question(provider_name(provider)),
+            AccountPrompt::Rename(id) => LaunchAsk::Rename.question(name(id)),
+            AccountPrompt::Arguments(id) => LaunchAsk::Arguments.question(name(id)),
             AccountPrompt::Remove { name: account, provider, .. } => {
-                return Some(format!(
-                    "Remove the {provider} preset {account}? Its threads will be unavailable after restart."
-                ));
+                return Some(removal_question(provider, account));
             }
         };
         let typed = one_line(app, typed);
@@ -383,13 +363,13 @@ impl Accounts {
     fn account_line(&self, app: &App, account: &Account, row: &Row, inside: usize) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
-        let said = limits::text(&account.limits, (self.now)(), &theme);
+        let said = lithium_client::limits::text(&account.limits, (self.now)());
         let name = one_line(app, &account.name);
         let room = inside.saturating_sub(4);
-        let fits =
-            said.fuller.iter().chain(&said.kept).find(|form| columns(app, &name) + 2 + form.columns(app) <= room);
-        let right: Vec<Span<'static>> = fits.map(|form| form.0.clone()).unwrap_or_default();
-        let taken = fits.map_or(0, |form| form.columns(app) + 2);
+        let measure = Columns(app);
+        let fits = said.beside(&name, room.saturating_sub(2), &measure);
+        let right: Vec<Span<'static>> = fits.map(|form| limits::spans(form, &theme)).unwrap_or_default();
+        let taken = fits.map_or(0, |form| form.width(&measure) + 2);
         view.add(&Text::new(app, cut_end(app, &name, room.saturating_sub(taken))).grow(1.0).wrap(WrapMode::None));
         view.add(&Text::new(app, right).wrap(WrapMode::None));
         view

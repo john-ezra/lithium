@@ -3,7 +3,8 @@ use crate::testing::rows;
 use crate::testing::*;
 use lithium_protocol::request;
 use lithium_protocol::{
-    ClientMessage, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts, WorkspaceUpdate,
+    ClientMessage, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, UncommittedCounts,
+    WorkspaceUpdate,
 };
 use opentui::input::KeyEventKind;
 use opentui::testing::TestApp;

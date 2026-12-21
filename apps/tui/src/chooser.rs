@@ -1,3 +1,6 @@
+//! The chooser as the terminal draws it. What it lists, what a choice takes, and when it opens are the client
+//! library's, in [`lithium_client::chooser`]; this draws its rows, takes its keys, and carries out what it took.
+
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
@@ -6,147 +9,20 @@ use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_client::daemons::Ticket;
-use lithium_client::data::{
-    Action, DefaultModel, Defaults, GitStanding, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice,
-    RuntimeMode, Selection,
-};
-use lithium_client::keys::{Command, Hint, entry_of};
+use lithium_client::chooser::{self, Facts, Row, Subject, Taken};
+use lithium_client::daemons::{DaemonOffer, Ticket};
+use lithium_client::data::{BranchList, GitStanding, Selection, Thread};
+use lithium_client::keys::{Command, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::models::Catalog;
+use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::collections::BTreeMap;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ChooserChoice {
-    Back,
-    /// From the thread's next message, on the agent of this name; `part` is the part chosen.
-    Took {
-        agent: String,
-        selection: Selection,
-        part: Part,
-    },
-    /// As [`ChooserChoice::Took`], but the chooser stays shown, on how hard the model picked reasons.
-    Picked {
-        agent: String,
-        selection: Selection,
-    },
-    Defaults(Defaults),
-    Machine(Machine),
-    /// `true` for a new worktree, `false` for the folder's own checkout.
-    Worktree(bool),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part {
-    Model,
-    Mode,
-    Plan,
-}
-
-pub enum ChooserSubject {
-    /// On one agent, or, for a thread that has not started, on any of `agents`.
-    Model {
-        agents: Vec<String>,
-        agent: String,
-        selection: Selection,
-        reported: Option<String>,
-        effort: bool,
-    },
-    Mode {
-        agent: String,
-        selection: Selection,
-    },
-    /// `mode` is the one they start in where the project names none.
-    Defaults {
-        title: String,
-        agents: Vec<String>,
-        defaults: Defaults,
-        mode: RuntimeMode,
-    },
-    /// `worktree` is `None` where the folder offers no workspace.
-    RunOn {
-        machines: Vec<(Machine, String)>,
-        on: Machine,
-        worktree: Option<bool>,
-    },
-}
-
-pub fn mode_name(mode: RuntimeMode) -> &'static str {
-    match mode {
-        RuntimeMode::ApprovalRequired => "Supervised",
-        RuntimeMode::AutoAcceptEdits => "Auto-accept edits",
-        RuntimeMode::Auto => "Auto",
-        RuntimeMode::FullAccess => "Full access",
-    }
-}
-
-pub fn mode_description(mode: RuntimeMode) -> &'static str {
-    match mode {
-        RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
-        RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
-        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
-        RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
-    }
-}
-
-pub const PLAN: &str = "Plan";
-const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything.";
-
-const UNSET: &str = "Not set";
-
-pub const CURRENT_CHECKOUT: &str = "Current checkout";
-pub const NEW_WORKTREE: &str = "New worktree";
-
-enum ChooserList {
-    Model,
-    Effort,
-    Mode,
-    /// `own` is the project's mode, if it names one; `all` is the mode for every project, which they start in where it
-    /// names none.
-    Defaults {
-        title: String,
-        own: Option<RuntimeMode>,
-        all: RuntimeMode,
-    },
-    RunOn {
-        machines: Vec<(Machine, String)>,
-        on: Machine,
-        worktree: Option<bool>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Choice {
-    /// The agent's name.
-    Model(String, Model),
-    /// The option's id.
-    Value(String, OptionValue),
-    Mode(RuntimeMode),
-    Plan,
-    NoModel,
-    NoMode,
-    Machine(Machine),
-    /// `true` for a new worktree, `false` for the folder's own checkout.
-    Worktree(bool),
-}
-
-enum Line {
-    Heading(String),
-    Said(String),
-    Choice(Choice),
-}
-
-const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
-
-pub(crate) fn favorite_hint(starred: bool) -> Hint {
-    Hint::own("f", if starred { "unfavorite" } else { "favorite" })
-}
+use std::sync::Arc;
 
 /// The cursor's mark and the mark of what is chosen.
 const MARKS: usize = 4;
@@ -157,37 +33,14 @@ pub struct Chooser {
     rows: View,
     keys: Text,
     pub named: KeysLine,
-    /// In the daemon's order.
-    agents: Vec<String>,
-    /// `None` where a project's defaults name no model.
-    agent: Option<String>,
-    selection: Selection,
-    /// By id, as the thread's program reports it.
-    reported: Option<String>,
-    shows: ChooserList,
+    choosing: chooser::Chooser,
     models: Catalog,
-    /// Where the catalog stood as the chooser showed, which asks for every agent's models afresh: a list from before
-    /// is not shown.
-    shown_at: Revision,
     /// Where the catalog stood as the chooser last drew.
     drawn: Revision,
-    /// The machine whose models it lists.
-    on: Machine,
-    /// For the options last chosen with each model.
-    remembered: BTreeMap<String, RememberedChoice>,
-    /// By the agent's name.
-    names: BTreeMap<String, String>,
-    cursor: Option<Choice>,
-    /// Until the user acts, follow the first available favorite as providers answer.
-    placed: bool,
     window: Window<usize>,
     room: Room,
-    /// The project whose defaults show.
-    defaults: Option<ProjectAt>,
     /// The tickets that a project's defaults set come back under.
     setting: Vec<Ticket>,
-    /// The message box that opened the chooser. The pane no longer has the keys when a choice is made.
-    thread: Option<ThreadAt>,
 }
 
 impl Chooser {
@@ -204,375 +57,56 @@ impl Chooser {
             rows,
             keys,
             named,
-            agents: Vec::new(),
-            agent: None,
-            selection: Selection::default(),
-            reported: None,
-            shows: ChooserList::Model,
+            choosing: chooser::Chooser::default(),
             models,
-            shown_at: Revision::default(),
             drawn: Revision::default(),
-            on: Machine::HERE,
-            remembered: BTreeMap::new(),
-            names: BTreeMap::new(),
-            cursor: None,
-            placed: false,
             window,
             room: room.clone(),
-            defaults: None,
             setting: Vec::new(),
-            thread: None,
         }
     }
 
-    /// `on` is the machine whose models it lists.
+    /// `on` is the machine whose models it lists, and `defaults` the project whose defaults it chooses.
     pub fn show(
         &mut self,
         app: &App,
         on: Machine,
         defaults: Option<ProjectAt>,
-        choosing: ChooserSubject,
-        remembered: BTreeMap<String, RememberedChoice>,
-        names: BTreeMap<String, String>,
+        choosing: Subject,
+        offered: Option<&DaemonOffer>,
     ) {
-        (self.shown_at, self.drawn) = (self.models.revision(), self.models.revision());
-        (self.on, self.remembered, self.names) = (on, remembered, names);
-        self.defaults = defaults;
+        self.choosing.show(&self.models, on, defaults, choosing, offered);
+        self.shown(app);
+    }
+
+    fn shown(&mut self, app: &App) {
+        self.drawn = self.models.revision();
         self.window.to_first();
-        match choosing {
-            ChooserSubject::Model { agents, agent, selection, reported, effort } => {
-                (self.cursor, self.placed) = (None, false);
-                (self.agents, self.agent, self.selection, self.reported) = (agents, Some(agent), selection, reported);
-                self.shows = if effort { ChooserList::Effort } else { ChooserList::Model };
-            }
-            ChooserSubject::Mode { agent, selection } => {
-                (self.cursor, self.placed) = (Some(Choice::Mode(selection.mode)), true);
-                (self.agents, self.agent, self.selection, self.reported) = (Vec::new(), Some(agent), selection, None);
-                self.shows = ChooserList::Mode;
-            }
-            ChooserSubject::Defaults { title, agents, defaults, mode } => {
-                (self.cursor, self.placed) = (Some(Choice::NoModel), true);
-                let (agent, selection) = match defaults.model {
-                    Some(DefaultModel { agent, model, options }) => {
-                        (Some(agent), Selection { model: Some(model), options, ..Selection::default() })
-                    }
-                    None => (None, Selection::default()),
-                };
-                (self.agents, self.agent, self.selection, self.reported) = (agents, agent, selection, None);
-                self.shows = ChooserList::Defaults { title, own: defaults.mode, all: mode };
-            }
-            ChooserSubject::RunOn { machines, on, worktree } => {
-                let current = machines.iter().find(|(machine, _)| *machine == on).or_else(|| machines.first());
-                (self.cursor, self.placed) = (current.map(|(machine, _)| Choice::Machine(*machine)), true);
-                (self.agents, self.agent, self.selection, self.reported) =
-                    (Vec::new(), None, Selection::default(), None);
-                self.shows = ChooserList::RunOn { machines, on, worktree };
-            }
-        }
         self.view.visible(true);
         self.draw(app);
     }
 
     pub fn agents(&self) -> &[String] {
-        &self.agents
+        self.choosing.agents()
     }
 
-    fn place(&mut self) {
-        if self.placed {
-            return;
-        }
-        if matches!(self.shows, ChooserList::Effort) {
-            self.cursor = self.reasoning();
-            return;
-        }
-        for agent in &self.agents {
-            if let Some(model) = self.listed_models(agent).into_iter().find(|m| self.favorite(agent, m)) {
-                self.cursor = Some(Choice::Model(agent.clone(), model));
-                return;
-            }
-        }
-        if let Some((agent, model)) = self.current()
-            && let Some(listed) = self.listed_models(&agent).into_iter().find(|listed| listed.id == model)
-        {
-            self.cursor = Some(Choice::Model(agent, listed));
-        }
-    }
-
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<ChooserChoice> {
-        let choices = self.choices(app);
-        let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref());
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Taken> {
         let by: isize = match () {
-            () if key.matches("escape") || back => return Some(ChooserChoice::Back),
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
             () if key.matches("enter") => {
-                let chose = self.take(&choices[at?]);
-                self.placed = true;
+                let chose = self.choosing.choose(&self.models);
+                if matches!(chose, Some(Taken::Picked { .. })) {
+                    self.window.to_first();
+                }
                 self.draw(app);
                 return chose;
             }
             () => return None,
         };
-        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(choices.len().saturating_sub(1)));
-        if let Some(choice) = choices.get(to) {
-            (self.cursor, self.placed) = (Some(choice.clone()), true);
-            self.draw(app);
-        }
+        self.choosing.step(&self.models, by);
+        self.draw(app);
         None
-    }
-
-    fn take(&mut self, choice: &Choice) -> Option<ChooserChoice> {
-        let current = self.current();
-        match choice {
-            // The same model keeps its own options; another brings those last chosen with it.
-            Choice::Model(agent, model) if current.as_ref().is_some_and(|(of, on)| of == agent && *on == model.id) => {
-                self.selection.model = Some(model.id.clone());
-            }
-            Choice::Model(agent, model) => {
-                let remembered = self.remembered.get(agent).map(|remembered| remembered.options_of(&model.id));
-                self.selection.options = if self.defaults() { Options::new() } else { remembered.unwrap_or_default() };
-                (self.agent, self.selection.model) = (Some(agent.clone()), Some(model.id.clone()));
-            }
-            Choice::Value(option, value) => {
-                // Pin the model even when it was implicit in the provider default.
-                self.selection.model = current.map(|(_, model)| model);
-                self.selection.options.insert(option.clone(), value.clone());
-            }
-            Choice::Mode(mode) => match &mut self.shows {
-                ChooserList::Defaults { own, .. } => *own = Some(*mode),
-                _ => self.selection.mode = *mode,
-            },
-            Choice::Plan => self.selection.plan = !self.selection.plan,
-            Choice::NoModel => (self.agent, self.selection) = (None, Selection::default()),
-            Choice::NoMode => {
-                let ChooserList::Defaults { own, .. } = &mut self.shows else { return None };
-                *own = None;
-            }
-            Choice::Machine(machine) => return Some(ChooserChoice::Machine(*machine)),
-            Choice::Worktree(worktree) => return Some(ChooserChoice::Worktree(*worktree)),
-        }
-        let ChooserList::Defaults { own, .. } = &self.shows else {
-            let (agent, selection) = (self.agent.clone()?, self.selection.clone());
-            if let (Choice::Model(..), Some(level)) = (choice, self.reasoning()) {
-                self.shows = ChooserList::Effort;
-                self.window.to_first();
-                self.cursor = Some(level);
-                return Some(ChooserChoice::Picked { agent, selection });
-            }
-            let part = match choice {
-                Choice::Mode(_) => Part::Mode,
-                Choice::Plan => Part::Plan,
-                _ => Part::Model,
-            };
-            return Some(ChooserChoice::Took { agent, selection, part });
-        };
-        let model = self.agent.clone().zip(self.selection.model.clone());
-        let model = model.map(|(agent, model)| DefaultModel { agent, model, options: self.selection.options.clone() });
-        Some(ChooserChoice::Defaults(Defaults { model, mode: *own }))
-    }
-
-    fn current(&self) -> Option<(String, String)> {
-        let agent = self.agent.clone()?;
-        if let Some(model) = &self.selection.model {
-            return Some((agent, model.clone()));
-        }
-        let list = self.list(&agent);
-        let Some(ModelList::Listed { models, default, .. }) = list.as_ref() else { return None };
-        let id = |id: Option<&String>| id.filter(|id| models.iter().any(|model| model.id == **id)).cloned();
-        let model = (!self.defaults()).then(|| id(self.reported.as_ref()).or_else(|| id(default.as_ref())));
-        Some((agent, model.flatten()?))
-    }
-
-    fn defaults(&self) -> bool {
-        matches!(self.shows, ChooserList::Defaults { .. })
-    }
-
-    /// `None` until the agent's models are listed since the chooser showed.
-    fn list(&self, agent: &str) -> Option<ModelList> {
-        let listed = self.models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
-        listed.then(|| self.models.list(self.on, agent)).flatten()
-    }
-
-    fn listed_models(&self, agent: &str) -> Vec<Model> {
-        match self.list(agent) {
-            Some(ModelList::Listed { models, .. }) => models,
-            _ => Vec::new(),
-        }
-    }
-
-    fn favorite(&self, agent: &str, model: &Model) -> bool {
-        self.models.favorite(self.on, agent, &model.id)
-    }
-
-    fn offered(&self) -> Vec<ModelOption> {
-        let Some((agent, model)) = self.current() else { return Vec::new() };
-        match self.list(&agent) {
-            Some(ModelList::Listed { mut options, .. }) => options.remove(&model).unwrap_or_default(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// The first option is how hard the model reasons, which its provider lists first.
-    fn reasoning(&self) -> Option<Choice> {
-        let offered = self.offered();
-        let option = offered.first()?;
-        let values: Vec<Choice> =
-            option.values.iter().map(|value| Choice::Value(option.id.clone(), value.clone())).collect();
-        values.iter().find(|choice| self.chosen(choice)).or(values.first()).cloned()
-    }
-
-    fn lines(&self, app: &App, inside: usize) -> Vec<Line> {
-        let mut lines = Vec::new();
-        let modes = |choice: fn(RuntimeMode) -> Choice| RuntimeMode::ALL.map(move |mode| Line::Choice(choice(mode)));
-        let heading = || Line::Heading("Permission mode".to_owned());
-        match &self.shows {
-            ChooserList::Model => self.model_lines(app, inside, &mut lines),
-            ChooserList::Effort => {
-                self.option_lines(app, &mut lines);
-                if lines.is_empty() {
-                    let message = match self.agent.as_ref().and_then(|agent| self.list(agent)) {
-                        None => "Asking the agent for its options.".to_owned(),
-                        Some(ModelList::Unavailable { reason }) => shown_reason(app, &reason),
-                        Some(_) if self.current().is_none() => "Choose a model with /model first.".to_owned(),
-                        Some(_) => "This model has no adjustable options.".to_owned(),
-                    };
-                    lines.extend(wrapped(app, &message, inside).into_iter().map(Line::Said));
-                }
-            }
-            ChooserList::Mode => {
-                lines.push(heading());
-                lines.extend(modes(Choice::Mode));
-                lines.extend([Line::Heading(PLAN.to_owned()), Line::Choice(Choice::Plan)]);
-            }
-            ChooserList::Defaults { .. } => {
-                self.option_lines(app, &mut lines);
-                self.model_lines(app, inside, &mut lines);
-                lines.extend([heading(), Line::Choice(Choice::NoMode)]);
-                lines.extend(modes(Choice::Mode));
-            }
-            ChooserList::RunOn { machines, worktree, .. } => {
-                lines.push(Line::Heading("Run on".to_owned()));
-                lines.extend(machines.iter().map(|(machine, _)| Line::Choice(Choice::Machine(*machine))));
-                if worktree.is_some() {
-                    lines.push(Line::Heading("Workspace".to_owned()));
-                    lines.extend([false, true].map(|worktree| Line::Choice(Choice::Worktree(worktree))));
-                }
-            }
-        }
-        lines
-    }
-
-    fn option_lines(&self, app: &App, lines: &mut Vec<Line>) {
-        for option in self.offered() {
-            lines.push(Line::Heading(one_line(app, &option.label)));
-            lines.extend(
-                option.values.iter().map(|value| Line::Choice(Choice::Value(option.id.clone(), value.clone()))),
-            );
-        }
-    }
-
-    fn model_lines(&self, app: &App, inside: usize, lines: &mut Vec<Line>) {
-        let mut favorites = Vec::new();
-        let mut others = Vec::new();
-        for agent in &self.agents {
-            let list = self.list(agent);
-            let mut rows = Vec::new();
-            let said = match list {
-                None => Some("Asking the agent which models it offers.".to_owned()),
-                Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, &reason)),
-                Some(ModelList::Listed { models, .. }) if models.is_empty() => Some("The agent lists none.".to_owned()),
-                Some(ModelList::Listed { models, .. }) => {
-                    for model in models {
-                        let target = if self.favorite(agent, &model) { &mut favorites } else { &mut rows };
-                        target.push(Line::Choice(Choice::Model(agent.clone(), model)));
-                    }
-                    None
-                }
-            };
-            if self.agents.len() > 1 && (said.is_some() || !rows.is_empty()) {
-                let name = self.names.get(agent).unwrap_or(agent);
-                others.push(Line::Heading(format!("  {}", one_line(app, name))));
-            }
-            others.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Line::Said));
-            others.extend(rows);
-        }
-        if !favorites.is_empty() {
-            lines.push(Line::Heading("Favorites".to_owned()));
-            lines.extend(favorites);
-        }
-        if !others.is_empty() || self.defaults() {
-            if self.defaults() || !lines.is_empty() {
-                lines.push(Line::Heading("Model".to_owned()));
-            }
-            if self.defaults() {
-                lines.push(Line::Choice(Choice::NoModel));
-            }
-            lines.extend(others);
-        }
-    }
-
-    fn choices(&self, app: &App) -> Vec<Choice> {
-        // How the chooser's words wrap changes none of its choices.
-        let lines = self.lines(app, usize::MAX);
-        lines.into_iter().filter_map(|line| if let Line::Choice(choice) = line { Some(choice) } else { None }).collect()
-    }
-
-    fn chosen(&self, choice: &Choice) -> bool {
-        match choice {
-            Choice::Model(agent, model) => self.current().is_some_and(|(of, on)| of == *agent && on == model.id),
-            // An option with no value chosen holds its default.
-            Choice::Value(option, value) => match self.selection.options.get(option) {
-                Some(chosen) => chosen.id == value.id,
-                None => value.default,
-            },
-            Choice::Mode(mode) => match &self.shows {
-                ChooserList::Defaults { own, .. } => *own == Some(*mode),
-                _ => self.selection.mode == *mode,
-            },
-            Choice::Plan => self.selection.plan,
-            Choice::NoModel => self.agent.is_none(),
-            Choice::NoMode => matches!(self.shows, ChooserList::Defaults { own: None, .. }),
-            Choice::Machine(machine) => matches!(self.shows, ChooserList::RunOn { on, .. } if on == *machine),
-            Choice::Worktree(chosen) => {
-                matches!(self.shows, ChooserList::RunOn { worktree: Some(worktree), .. } if worktree == *chosen)
-            }
-        }
-    }
-
-    fn named(&self, app: &App, choice: &Choice) -> (String, String) {
-        match choice {
-            Choice::Model(agent, model) => {
-                let mut name = one_line(app, &model.name);
-                if self.favorite(agent, model) {
-                    name = format!("★ {name}");
-                    if self.agents.len() > 1 {
-                        let account = one_line(app, self.names.get(agent).unwrap_or(agent));
-                        name.push_str(&format!(" · {account}"));
-                    }
-                }
-                (name, one_line(app, &model.description))
-            }
-            Choice::Value(_, value) => (one_line(app, &value.label), one_line(app, &value.description)),
-            Choice::Mode(mode) => (mode_name(*mode).to_owned(), mode_description(*mode).to_owned()),
-            Choice::Plan => (PLAN.to_owned(), PLAN_DESCRIPTION.to_owned()),
-            Choice::NoModel => (UNSET.to_owned(), "Start on the agent and model last used.".to_owned()),
-            Choice::NoMode => {
-                let all = match self.shows {
-                    ChooserList::Defaults { all, .. } => all,
-                    _ => RuntimeMode::default(),
-                };
-                (UNSET.to_owned(), format!("Start in {}, as every project does.", mode_name(all)))
-            }
-            Choice::Machine(machine) => {
-                let ChooserList::RunOn { machines, .. } = &self.shows else { return Default::default() };
-                let name = machines.iter().find(|(listed, _)| listed == machine).map(|(_, name)| name.as_str());
-                (one_line(app, name.unwrap_or_default()), String::new())
-            }
-            Choice::Worktree(false) => (CURRENT_CHECKOUT.to_owned(), "Work in the folder as it is.".to_owned()),
-            Choice::Worktree(true) => {
-                (NEW_WORKTREE.to_owned(), "Start on a new branch, in a worktree of its own.".to_owned())
-            }
-        }
     }
 
     pub fn draw(&mut self, app: &App) {
@@ -580,43 +114,26 @@ impl Chooser {
         dialog::apply_theme(app, &self.title, None, &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        let title = match &self.shows {
-            ChooserList::Model => "Model".to_owned(),
-            ChooserList::Effort => match self.current() {
-                Some((agent, id)) => {
-                    let list = self.list(&agent);
-                    let name = list.as_ref().and_then(|list| list.model(&id)).map_or(&id, |model| &model.name);
-                    format!("Effort · {}", one_line(app, name))
-                }
-                None => "Effort".to_owned(),
-            },
-            ChooserList::Mode => "Permissions".to_owned(),
-            ChooserList::Defaults { title, .. } => format!("New threads in {}", one_line(app, title)),
-            ChooserList::RunOn { machines, on, .. } if !machines.iter().any(|(machine, _)| machine == on) => {
-                "Machine unavailable · Choose a checkout".to_owned()
-            }
-            ChooserList::RunOn { .. } => "Run context".to_owned(),
-        };
-        self.title.set_text(cut_end(app, &title, inside));
-        let mut keys = if matches!(self.shows, ChooserList::Effort) && self.cursor.is_none() {
-            vec![Hint::own("esc", "back")]
-        } else {
-            KEYS.to_vec()
-        };
-        if let Some(Choice::Model(agent, model)) = &self.cursor {
-            keys.insert(1, favorite_hint(self.favorite(agent, model)));
-        }
-        self.keys.set_text(self.named.row(app, keys, usize::from(width)));
+        let models = &self.models;
+        self.title.set_text(cut_end(app, &one_line(app, &self.choosing.title(models)), inside));
+        self.keys.set_text(self.named.row(app, self.choosing.hints(models), usize::from(width)));
+        let said = |said: &str| wrapped(app, &shown_reason(app, said), inside).into_iter().map(ChooserLine::Said);
         let lines: Vec<ChooserLine> = self
-            .lines(app, inside)
+            .choosing
+            .rows(models)
             .into_iter()
-            .map(|line| match line {
-                Line::Heading(heading) => ChooserLine::Heading(heading),
-                Line::Said(said) => ChooserLine::Said(said),
-                Line::Choice(choice) => {
-                    let (name, description) = self.named(app, &choice);
-                    let on_cursor = Some(&choice) == self.cursor.as_ref();
-                    ChooserLine::Choice { name, description, chosen: self.chosen(&choice), on_cursor }
+            .flat_map(|row| -> Vec<ChooserLine> {
+                match row {
+                    Row::Heading(heading) => vec![ChooserLine::Heading(one_line(app, &heading))],
+                    Row::Agent(name) => vec![ChooserLine::Heading(format!("  {}", one_line(app, &name)))],
+                    Row::Said(text) => said(&text).collect(),
+                    Row::Choice(choice) => {
+                        let (name, description) = self.choosing.named(models, &choice);
+                        let (name, description) = (one_line(app, &name), one_line(app, &description));
+                        let chosen = self.choosing.chosen(models, &choice);
+                        let on_cursor = self.choosing.on_cursor(&choice);
+                        vec![ChooserLine::Choice { name, description, chosen, on_cursor }]
+                    }
                 }
             })
             .collect();
@@ -625,23 +142,75 @@ impl Chooser {
     }
 }
 
-fn checkouts(app: &App, model: &feature::Model) -> Vec<(Machine, String)> {
-    model
-        .run_on()
-        .into_iter()
-        .map(|at| {
-            let name = model.machine_name(at.machine);
-            let label = match model.checkout_head(&at) {
-                Some(GitStanding::At(head)) => {
-                    format!("{name} · {}", crate::list::branch_shown(app, Some(&head), false))
-                }
-                Some(GitStanding::Outside) => name,
-                Some(GitStanding::Unsaid) => format!("{name} · branch unknown"),
-                None => format!("{name} · checking branch"),
-            };
-            (at.machine, label)
-        })
-        .collect()
+/// The chooser reads the page as the terminal's model has it.
+impl Facts for feature::Model<'_> {
+    fn on(&self) -> Machine {
+        feature::Model::on(self)
+    }
+
+    fn shown(&self) -> Option<ThreadAt> {
+        feature::Model::shown(self)
+    }
+
+    fn reachable(&self) -> bool {
+        feature::Model::reachable(self)
+    }
+
+    fn starting(&self) -> bool {
+        self.unsent().starting()
+    }
+
+    fn agent(&self) -> Option<String> {
+        feature::Model::agent(self)
+    }
+
+    fn selection(&self) -> Option<Selection> {
+        feature::Model::selection(self)
+    }
+
+    fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
+        feature::Model::offered(self, machine)
+    }
+
+    fn new_thread(&self) -> Arc<NewThread> {
+        self.unsent().new_thread()
+    }
+
+    fn thread_shown(&self) -> Option<Arc<Thread>> {
+        feature::Model::thread_shown(self)
+    }
+
+    fn run_on(&self) -> Vec<FolderAt> {
+        feature::Model::run_on(self)
+    }
+
+    fn offers_worktree(&self) -> bool {
+        feature::Model::offers_worktree(self)
+    }
+
+    fn avoided(&self) -> Vec<Machine> {
+        feature::Model::avoided(self)
+    }
+
+    fn head(&self, at: &FolderAt) -> Option<GitStanding> {
+        self.checkout_head(at)
+    }
+
+    fn machine_name(&self, machine: Machine) -> String {
+        feature::Model::machine_name(self, machine)
+    }
+
+    fn branches(&self, folder: &str) -> Option<BranchList> {
+        feature::Model::branches(self, folder)
+    }
+
+    fn switching(&self, folder: &str) -> Option<String> {
+        feature::Model::switching(self, folder)
+    }
+
+    fn new_base(&self) -> Option<String> {
+        feature::Model::new_base(self)
+    }
 }
 
 impl Chooser {
@@ -654,54 +223,20 @@ impl Chooser {
     ) -> DialogOutcome {
         let model = around.model();
         let model = thread.map_or(model, |id| model.for_thread(id));
-        let (on, offered) = (model.on(), model.offered(model.on()));
-        let subject = match (command, choosing(&model, command)) {
-            (Command::Host, _) => {
-                let machines = checkouts(app, &model);
-                let worktree = (model.reachable() && model.offers_worktree()).then(|| wants_worktree(&model));
-                ChooserSubject::RunOn { machines, on, worktree }
-            }
-            (_, None) => return DialogOutcome::Close,
-            (Command::Mode, Some((selection, agent))) => ChooserSubject::Mode { agent, selection },
-            (_, Some((selection, agent))) => {
-                let effort = command == Command::Effort;
-                let agents = match &offered {
-                    Some(offered) if !effort => offered.offered_to_choose(Some(&agent)),
-                    _ => vec![agent.clone()],
-                };
-                let shown = model.thread_shown().filter(|thread| thread.agent == agent);
-                let reported = shown.and_then(|thread| thread.settings.model.as_deref().map(str::to_owned));
-                ChooserSubject::Model { agents, agent, selection, reported, effort }
-            }
-        };
-        let remembered = offered.as_ref().map(|offered| offered.remembered.clone()).unwrap_or_default();
-        let names = offered.as_ref().map(|offered| offered.names()).unwrap_or_default();
-        if matches!(subject, ChooserSubject::RunOn { .. }) {
+        if !self.choosing.open(&model, &self.models, command, thread) {
+            return DialogOutcome::Close;
+        }
+        if self.choosing.runs_on() {
             for at in around.model().run_on() {
                 around.daemons().ask_head(at.machine, at.folder);
             }
         }
-        self.thread = thread;
-        self.show(app, on, None, subject, remembered, names);
-        for agent in self.agents.clone() {
+        self.shown(app);
+        let on = self.choosing.on();
+        for agent in self.choosing.agents().to_vec() {
             let _ = around.daemons().refresh_models(on, agent);
         }
         DialogOutcome::Took
-    }
-
-    fn apply(&self, cx: &mut dyn DialogSurroundings, agent: String, selection: Selection, part: Part) {
-        let daemons = cx.daemons();
-        if let Some(id) = self.thread {
-            if daemons.thread(id).is_some() {
-                daemons.choose(id, agent, selection);
-            }
-            return;
-        }
-        match part {
-            Part::Mode => daemons.choose_new_mode(selection.mode),
-            Part::Plan => daemons.choose_new_plan(selection.plan),
-            Part::Model => daemons.choose_new_model(agent, selection),
-        }
     }
 }
 
@@ -715,12 +250,7 @@ impl Dialog for Chooser {
     }
 
     fn opened_by(&self) -> Option<Command> {
-        Some(match self.shows {
-            ChooserList::Effort => Command::Effort,
-            ChooserList::Mode => Command::Mode,
-            ChooserList::RunOn { .. } => Command::Host,
-            ChooserList::Model | ChooserList::Defaults { .. } => Command::Model,
-        })
+        Some(self.choosing.opened_by())
     }
 
     fn about_the_thread(&self) -> bool {
@@ -728,57 +258,54 @@ impl Dialog for Chooser {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if key.matches("escape") || back {
+            return match self.choosing.defaults() {
+                Some(_) => DialogOutcome::Settings(None),
+                None => DialogOutcome::Close,
+            };
+        }
         if key.matches("f")
-            && !back
-            && let Some(Choice::Model(agent, model)) = &self.cursor
+            && let Some((on, agent, id)) = self.choosing.starring()
         {
-            self.placed = true;
-            around.daemons().toggle_favorite(self.on, agent, &model.id);
+            around.daemons().toggle_favorite(on, &agent, &id);
             return DialogOutcome::Took;
         }
-        match Chooser::key(self, app, key, back) {
-            Some(ChooserChoice::Took { agent, selection, part }) => {
-                self.apply(around, agent, selection, part);
+        match Chooser::key(self, app, key) {
+            Some(Taken::Took { agent, selection, part }) => {
+                around.daemons().apply_choice(self.choosing.thread(), agent, selection, part);
                 around.close();
-                DialogOutcome::Took
             }
-            Some(ChooserChoice::Picked { agent, selection }) => {
-                self.apply(around, agent, selection, Part::Model);
-                DialogOutcome::Took
+            Some(Taken::Picked { agent, selection }) => {
+                around.daemons().apply_choice(self.choosing.thread(), agent, selection, chooser::Part::Model);
             }
-            Some(ChooserChoice::Machine(machine)) => {
+            Some(Taken::Machine(machine)) => {
                 around.close();
                 let run_on = around.model().run_on();
                 if let Some(FolderAt { machine, folder }) = run_on.into_iter().find(|at| at.machine == machine) {
                     around.queue(Ask::MoveNew { machine, folder });
                 }
-                DialogOutcome::Took
             }
-            Some(ChooserChoice::Worktree(worktree)) => {
+            Some(Taken::Worktree(worktree)) => {
                 around.close();
                 let model = around.model();
-                if wants_worktree(&model) != worktree && self.available(app, Command::Worktree, &model) {
+                if chooser::wants_worktree(&model) != worktree && chooser::available(&model, Command::Worktree) {
                     want_worktree(around, worktree);
                 }
-                DialogOutcome::Took
             }
-            Some(ChooserChoice::Back) if self.defaults.take().is_some() => DialogOutcome::Settings(None),
-            Some(ChooserChoice::Back) => DialogOutcome::Close,
-            Some(ChooserChoice::Defaults(defaults)) => {
-                let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
+            Some(Taken::Defaults(project, defaults)) => {
                 if let Ok(ticket) = around.daemons().set_project_defaults(project, defaults) {
                     around.hear(ticket);
                     self.setting.push(ticket);
                 }
-                DialogOutcome::Took
             }
-            None => DialogOutcome::Took,
+            None => {}
         }
+        DialogOutcome::Took
     }
 
-    fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
-        let choice = self.window.pointed(row).and_then(|at| self.choices(app).into_iter().nth(at))?;
-        (self.cursor, self.placed) = (Some(choice), true);
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
+        let choice = self.window.pointed(row).and_then(|at| self.choosing.choices(&self.models).into_iter().nth(at))?;
+        self.choosing.point(choice);
         Some(PointerAction::enter())
     }
 
@@ -789,31 +316,19 @@ impl Dialog for Chooser {
 
 impl Feature for Chooser {
     fn available(&self, _: &App, command: Command, model: &feature::Model) -> bool {
-        match command {
-            Command::Model | Command::Effort | Command::Mode => can_choose(model, command),
-            Command::Worktree => !model.unsent().starting() && model.offers_worktree(),
-            Command::Host | Command::CycleHost => !model.unsent().starting() && model.can_change_host(),
-            _ => false,
-        }
+        chooser::available(model, command)
     }
 
     fn title(&self, _: &App, command: Command, model: &feature::Model) -> &'static str {
-        match command {
-            Command::Model if model.needs_provider() => "Choose providers",
-            Command::Worktree if wants_worktree(model) => "Start without a worktree",
-            command => entry_of(command).title,
-        }
+        chooser::title(model, command)
     }
 
     fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
         match command {
             Command::Model if cx.model().needs_provider() => cx.queue(Ask::Providers(cx.model().on())),
-            Command::Worktree => want_worktree(cx, !wants_worktree(&cx.model())),
+            Command::Worktree => want_worktree(cx, !chooser::wants_worktree(&cx.model())),
             Command::CycleHost => {
-                let model = cx.model();
-                let machines = model.run_on();
-                let next = machines.iter().position(|at| at.machine == model.on()).map_or(0, |at| at + 1);
-                if let Some(FolderAt { machine, folder }) = machines.into_iter().cycle().nth(next) {
+                if let Some(FolderAt { machine, folder }) = chooser::next_host(&cx.model()) {
                     cx.queue(Ask::MoveNew { machine, folder });
                 }
             }
@@ -826,15 +341,10 @@ impl Feature for Chooser {
 
     /// Drawn again as the agents' models are listed, while it has the keys.
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
-        if let ChooserList::RunOn { machines, .. } = &mut self.shows {
-            if !cx.model().has_keys() {
+        if self.choosing.runs_on() {
+            if !cx.model().has_keys() || !self.choosing.checkouts_moved(chooser::checkouts(&cx.model())) {
                 return false;
             }
-            let latest = checkouts(app, &cx.model());
-            if *machines == latest {
-                return false;
-            }
-            *machines = latest;
             self.draw(app);
             return true;
         }
@@ -843,7 +353,7 @@ impl Feature for Chooser {
             return false;
         }
         self.drawn = catalog;
-        self.place();
+        self.choosing.listed(&self.models);
         self.draw(app);
         true
     }
@@ -861,35 +371,7 @@ impl Feature for Chooser {
 }
 
 pub fn can_choose(model: &feature::Model, command: Command) -> bool {
-    (command == Command::Model && model.needs_provider())
-        || (choosing(model, command).is_some() && (model.shown().is_none() || model.allows(Action::Send)))
-}
-
-/// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.
-fn choosing(model: &feature::Model, command: Command) -> Option<(Selection, String)> {
-    if !model.reachable() || model.unsent().starting() {
-        return None;
-    }
-    let agent = model.agent()?;
-    if let Some(offered) = model.offered(model.on())
-        && offered.accounts.iter().any(|account| account.id == agent && !account.active())
-    {
-        // Let the user redirect an unsent draft or a thread explicitly, without silently switching where it goes.
-        if command != Command::Model || !offered.accounts.iter().any(|account| account.active()) {
-            return None;
-        }
-        let new = model.unsent().new_thread();
-        let (mode, plan) = match model.shown() {
-            Some(_) => model.selection().map(|held| (held.mode, held.plan))?,
-            None => (new.mode.unwrap_or(offered.default_mode), new.plan.unwrap_or(false)),
-        };
-        return Some((Selection { mode, plan, ..Selection::default() }, agent));
-    }
-    Some((model.selection()?, agent))
-}
-
-fn wants_worktree(model: &feature::Model) -> bool {
-    model.shown().is_none() && model.unsent().new_thread().worktree
+    chooser::can_choose(model, command)
 }
 
 fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
@@ -968,12 +450,17 @@ mod tests {
     use crate::screen::StartPage;
     use crate::testing::WholeList;
     use crate::testing::*;
+    use lithium_client::chooser::mode_name;
+    use lithium_client::data::{
+        DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, RememberedChoice, RuntimeMode,
+    };
     use lithium_protocol::request;
     use lithium_protocol::{
         Account, ClientMessage, ItemId, Limits, Options, Project, Setting, Settings, Thread, ThreadEvent,
         WorkspaceUpdate,
     };
     use opentui::testing::TestApp;
+    use std::collections::BTreeMap;
 
     fn model(id: &str) -> Model {
         Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() }

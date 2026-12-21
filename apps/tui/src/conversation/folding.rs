@@ -1,7 +1,7 @@
 //! The last applied layout links each step to its run and each hidden item or card to its fold. Rebuilds
 //! replace those links and their widgets while keeping the user's expansion choices.
 use super::*;
-use crate::steps::{Fold, Run};
+use lithium_client::conversation::steps::{Fold, Run};
 
 #[derive(Default)]
 pub(super) struct Folding {
@@ -64,12 +64,8 @@ impl Folding {
         }
     }
 
-    pub(super) fn thinking(&self, thread: &Thread) -> bool {
-        steps::thinking(thread, &self.left_out)
-    }
-
-    pub(super) fn live_answer(&self, thread: &Thread) -> Option<String> {
-        self.zen.then(|| steps::live_answer(thread)).flatten()
+    pub(super) fn left_out(&self) -> &HashSet<ItemId> {
+        &self.left_out
     }
 
     pub(super) fn card_after(&self, after: Option<ItemId>) -> Option<ItemId> {
@@ -146,7 +142,7 @@ impl Folding {
 
 impl Conversation {
     /// While find is on, Zen gives way to Hide all, so that a match in a reply Zen leaves out can show.
-    fn in_force(&self) -> Visibility {
+    pub(super) fn in_force(&self) -> Visibility {
         match self.folding.visibility {
             Visibility::Zen if self.replies.finding() => Visibility::HideAll,
             visibility => visibility,

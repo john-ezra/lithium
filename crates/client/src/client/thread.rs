@@ -3,10 +3,12 @@
 //! keeps what a view needs to name what changed.
 
 use super::{Client, Snapshot, Ticket};
+use crate::agents::{Lineage, Locates};
+use crate::chooser::Part;
 use crate::daemons::{self, Since, ThreadSnapshot};
-use crate::machine::ThreadAt;
+use crate::machine::{Machine, ThreadAt};
 use crate::revision::Revision;
-use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, SecretValue, Selection, SendId, Thread, ThreadId};
+use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, SecretValue, Selection, SendId, Task, Thread, ThreadId};
 use std::sync::Arc;
 
 /// The commands, each as [`daemons::Daemons`]' own says.
@@ -56,6 +58,11 @@ impl Client {
     /// What the thread's next message runs on.
     pub fn choose(&self, at: ThreadAt, agent: String, selection: Selection) {
         self.change(move |daemons| daemons.choose(at, agent, selection));
+    }
+
+    /// As [`daemons::Daemons::apply_choice`].
+    pub fn apply_choice(&self, thread: Option<ThreadAt>, agent: String, selection: Selection, part: Part) {
+        self.change(move |daemons| daemons.apply_choice(thread, agent, selection, part));
     }
 
     pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Ticket {
@@ -118,6 +125,34 @@ impl Snapshot {
     /// The threads of the unended tasks under the thread, on its machine, as far down as a copy is held of each.
     pub fn delegated(&self, at: ThreadAt) -> Vec<ThreadId> {
         daemons::delegated(at, |at| Some(self.thread(at)?.thread()))
+    }
+
+    /// The agents of a thread a copy is held of, as the agents' view and the details column list them. `now` is in
+    /// seconds since the Unix epoch.
+    pub fn lineage(&self, at: ThreadAt, now: u64) -> Option<Lineage> {
+        let thread = self.thread(at)?.thread();
+        let children = Children { snapshot: self, on: at.machine };
+        Some(Lineage::for_thread(&thread, at.machine, &self.list(), &children, now))
+    }
+}
+
+/// Where the tasks of a thread on `on` delegated to, as the snapshot knows the group.
+struct Children<'a> {
+    snapshot: &'a Snapshot,
+    on: Machine,
+}
+
+impl Locates for Children<'_> {
+    fn of(&self, task: &Task) -> Option<ThreadAt> {
+        self.snapshot.child(self.on, task.clone())
+    }
+
+    fn model(&self, task: &Task) -> Option<String> {
+        self.snapshot.child_model(self.on, task.clone())
+    }
+
+    fn remote_name(&self, task: &Task) -> Option<String> {
+        self.snapshot.child_machine_name(self.on, task.clone())
     }
 }
 

@@ -6,19 +6,23 @@
 //! a mark is on one of those rows, and Enter does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
-use crate::amounts::dollars;
 use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
-use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
+use crate::limits;
 use crate::links;
-use crate::list::{ThreadStanding, standing_word};
-use crate::pull_request::{PullRequestId, line_counts};
+use crate::list::{StandingWord, ThreadStanding, standing_word};
+use crate::pull_request::line_counts;
+use crate::theme::toned;
 use crate::todos;
-use crate::viewer::FileId;
-use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, ModelUsage, Thread, ThreadState, Todo};
-use lithium_client::keys::{Command, Hint};
+use lithium_client::data::Todo;
+use lithium_client::details::{self, AccountLimits, Choice, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn};
+use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal};
+use lithium_client::keys::{Command, Hint, Keys};
+use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
+use lithium_client::palette::Tone;
+use lithium_client::panes::{FileId, PullRequestId};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -26,31 +30,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub struct DetailsContent<'a> {
-    /// None for a thread yet to start.
-    pub thread: Option<&'a Thread>,
-    pub current: bool,
-    /// Each in the message box's words.
-    pub runs_on: Option<(String, String)>,
+    /// What the client library is told of the page, which says what the column shows.
+    pub facts: Facts<'a>,
     pub agents: Lineage,
-    /// The accounts of the provider the new thread would start on. Their limits show only where the page has no thread.
-    pub accounts: Vec<Account>,
-    /// Seconds since the Unix epoch.
-    pub now: u64,
     /// As [`ThreadStanding::mark`] takes it.
     pub turn: usize,
     /// Whether the ended agents list under their row.
     pub previous_open: bool,
-    pub skills: Option<&'a crate::skills::Loaded>,
-    /// What a command opens beside the thread, in the order shown.
-    pub panes: Vec<PaneEntry>,
-}
-
-pub struct PaneEntry {
-    pub name: String,
-    pub command: Command,
-    /// `None` where no key is bound to it.
-    pub key: Option<String>,
-    pub open: bool,
+    /// The keys bound, said beside what each pane's command opens.
+    pub keys: &'a Keys,
 }
 
 /// What a click on a row does.
@@ -86,21 +74,6 @@ pub const HINTS: [Hint; 3] = [Hint::own("enter", "open"), Hint::own("esc", "back
 
 /// As opencode's side panel has them.
 const MARGIN: u16 = 2;
-
-const NEW: &str = "New thread";
-
-const TITLE_ROWS: usize = 2;
-const MODEL_ROWS: usize = 2;
-
-/// More than T3 Code's one, since T3 Code opens the rest by a button, which the column has no key for.
-const LINKS_MOST: usize = 3;
-
-const COMMANDS_MOST: usize = 4;
-
-const MODELS_MOST: usize = 4;
-
-/// The list of prices that comes with the daemon has none for the model.
-const UNPRICED: &str = "no price";
 
 /// The mark and the gap after it.
 const MARK_COLUMNS: usize = 2;
@@ -190,7 +163,7 @@ impl Details {
         let pen = Pen { app, theme: &theme, inside: usize::from(width.saturating_sub(2 * MARGIN)) };
         let rows = usize::from(height.saturating_sub(2));
         let agents = said.agents.related.iter().chain(&said.agents.active);
-        self.spins.set(agents.map(stands).any(ThreadStanding::turns));
+        self.spins.set(agents.map(Agent::stands).any(ThreadStanding::turns));
         let mut sections = pen.sections(said);
         let (mut lines, drawn) = pen.fitted(&sections, rows);
         let in_session = sections[drawn..].iter().all(|section| !section.in_session);
@@ -217,18 +190,17 @@ impl Details {
     }
 }
 
-fn stands(agent: &Agent) -> ThreadStanding {
-    match agent.state {
-        "unknown" => ThreadStanding::Unconfirmed,
-        "waiting" => ThreadStanding::In(ThreadState::Waiting),
-        "terminal blocked" => ThreadStanding::TerminalBlocked,
-        "background" | "terminal running" => ThreadStanding::Running,
-        "asking" => ThreadStanding::In(ThreadState::Asking),
-        "running" | "starting" => ThreadStanding::In(ThreadState::Working),
-        "failed" => ThreadStanding::In(ThreadState::Failed),
-        "finished" => ThreadStanding::Done,
-        _ => ThreadStanding::In(ThreadState::Idle),
-    }
+/// What choosing an entry the library lists does here. An issue whose address the terminal cannot follow does nothing.
+fn action(choice: Choice) -> Option<DetailsAction> {
+    Some(match choice {
+        Choice::Run(command) => DetailsAction::Run(command),
+        Choice::PullRequest(id) => DetailsAction::PullRequest(id),
+        Choice::Issue(address) => DetailsAction::Issue(Rc::new(links::address(&address)?)),
+        Choice::Skill(id) => DetailsAction::Skill(id),
+        Choice::Parent(thread) => DetailsAction::Parent(thread),
+        Choice::Child(thread) => DetailsAction::Child(thread),
+        Choice::MoreAgents(group) => DetailsAction::MoreAgents(group),
+    })
 }
 
 impl Section {
@@ -266,9 +238,9 @@ impl Section {
         for (at, entry) in self.entries[..shown].iter().enumerate() {
             lines.extend(entry.iter().cloned().map(|line| (line, self.presses.get(at).cloned().flatten())));
         }
-        let rest = self.entries.len() - shown;
-        if rest > 0 && fits(&shown) {
-            let more = format!("{:indent$}{rest} more", "", indent = self.indent);
+        let rest = details::more(self.entries.len() - shown);
+        if let Some(rest) = rest.filter(|_| fits(&shown)) {
+            let more = format!("{:indent$}{rest}", "", indent = self.indent);
             lines.push((pen.muted(&more), self.more_press.clone()));
         }
         Some(lines)
@@ -299,62 +271,56 @@ impl Pen<'_> {
     }
 
     fn sections(&self, said: &DetailsContent) -> Vec<Section> {
-        let thread = said.thread;
-        let before = [
-            Some(self.title(thread)),
-            self.panes(&said.panes),
-            thread.and_then(|thread| self.issues(thread)),
-            thread.filter(|_| said.current).and_then(|thread| self.commands(thread)),
-            thread.filter(|_| said.current).and_then(|thread| self.terminals(thread)),
-            said.runs_on.as_ref().and_then(|(model, mode)| self.runs_on(model, mode)),
-            thread.map(|thread| self.context(thread.context)),
-            match thread {
-                Some(thread) => self.limits(&thread.limits, said.now),
-                None => self.accounts_limits(&said.accounts, said.now),
-            },
-            thread.and_then(|thread| self.usage(thread)),
-            thread.and_then(|thread| self.pull_requests(thread)),
-            thread.zip(said.skills).and_then(|(thread, skills)| self.skills(&thread.folder, skills)),
-        ];
-        let agents = self.agents(&said.agents, said.previous_open, said.turn);
-        let after = thread.and_then(|thread| self.todos(thread));
-        before.into_iter().flatten().chain(agents).chain(after).collect()
+        details::sections(&said.facts).into_iter().flat_map(|section| self.section(section, said)).collect()
     }
 
-    fn skills(&self, folder: &str, skills: &crate::skills::Loaded) -> Option<Section> {
-        if skills.files.is_empty() {
-            return None;
+    fn section(&self, section: Said, said: &DetailsContent) -> Vec<Section> {
+        let heading = section.heading().unwrap_or_default();
+        let one = |section: Section| vec![section];
+        match section {
+            Said::Title(title) => one(self.title(&title)),
+            Said::Panes(rows) => self.panes(rows, said.keys).into_iter().collect(),
+            Said::Issues(issues) => one(self.issues(heading, issues)),
+            Said::Commands(commands) => one(self.commands(heading, commands)),
+            Said::Terminals(terminals) => one(self.terminals(heading, terminals)),
+            Said::Model(runs_on) => one(self.runs_on(heading, runs_on)),
+            Said::Context(context) => one(self.context(heading, context)),
+            Said::Limits(limits) => one(self.limits(heading, limits)),
+            Said::AccountLimits(accounts) => one(self.accounts_limits(heading, accounts)),
+            Said::Cost(cost) => one(self.cost(heading, cost)),
+            Said::PullRequests(pull_requests) => one(self.pull_requests(heading, pull_requests)),
+            Said::Skills(skills) => one(self.skills(heading, skills)),
+            Said::Agents => self.agents(&said.agents, said.previous_open, said.turn),
+            Said::Tasks(todos) => one(self.todos(heading, todos)),
         }
-        let count = skills.files.len().to_string().fg(self.theme.muted);
-        let head = vec![self.heading("Skills loaded", Some(count))];
+    }
+
+    fn skills(&self, heading: &'static str, skills: Vec<Skill>) -> Section {
+        let count = skills.len().to_string().fg(self.theme.muted);
+        let head = vec![self.heading(heading, Some(count))];
         let (entries, presses) = skills
-            .files
-            .iter()
-            .map(|(name, path)| {
-                let press = path.as_ref().map(|path| {
-                    let path = crate::links::named(folder, path);
-                    DetailsAction::Skill(FileId::of(&path))
-                });
-                let color = if press.is_some() { self.theme.foreground } else { self.theme.muted };
-                let label = cut_end(self.app, &one_line(self.app, name), self.inside);
-                (vec![vec![label.fg(color)]], press)
+            .into_iter()
+            .map(|Skill { name, choice }| {
+                let color = if choice.is_some() { self.theme.foreground } else { self.theme.muted };
+                let label = cut_end(self.app, &one_line(self.app, &name), self.inside);
+                (vec![vec![label.fg(color)]], choice.and_then(action))
             })
             .unzip();
-        Some(Section { presses, ..Section::listed(head, entries, usize::MAX) })
+        Section { presses, ..Section::listed(head, entries, usize::MAX) }
     }
 
-    fn title(&self, thread: Option<&Thread>) -> Section {
-        let title = thread.map(|thread| one_line(self.app, &thread.title())).filter(|title| !title.is_empty());
-        let rows = wrapped_within(self.app, title.as_deref().unwrap_or(NEW), self.inside, TITLE_ROWS);
+    fn title(&self, title: &str) -> Section {
+        let rows = wrapped_within(self.app, &one_line(self.app, title), self.inside, details::TITLE_ROWS);
         Section::whole(rows.into_iter().map(|row| vec![row.fg(self.theme.foreground).bold()]).collect(), false)
     }
 
     /// One that is open is told by its color, and each names the key that does what a click on it does.
-    fn panes(&self, panes: &[PaneEntry]) -> Option<Section> {
+    fn panes(&self, panes: Vec<PaneRow>, keys: &Keys) -> Option<Section> {
         let theme = self.theme;
-        let entry = |pane: &PaneEntry| {
+        let entry = |pane: &PaneRow| {
             let name = pane.name.clone().fg(if pane.open { theme.accent } else { theme.foreground });
-            vec![self.spread(name, pane.key.clone().map(|key| key.fg(theme.muted)))]
+            let key = keys.key_of(pane.command, |other| other == pane.command);
+            vec![self.spread(name, key.map(|key| key.fg(theme.muted)))]
         };
         let entries: Vec<Vec<Line>> = panes.iter().map(entry).collect();
         let presses = panes.iter().map(|pane| Some(DetailsAction::Run(pane.command))).collect();
@@ -362,106 +328,86 @@ impl Pen<'_> {
         (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, usize::MAX) })
     }
 
-    fn runs_on(&self, model: &str, mode: &str) -> Option<Section> {
-        let mut rows = wrapped_within(self.app, model, self.inside, MODEL_ROWS);
-        rows.push(mode.to_owned());
+    fn runs_on(&self, heading: &'static str, RunsOn { model, mode }: RunsOn) -> Section {
+        let mut rows = wrapped_within(self.app, &model, self.inside, details::MODEL_ROWS);
+        rows.push(mode);
         rows.retain(|row| !row.is_empty());
         let rows = rows.iter().map(|row| self.muted(row));
-        (rows.len() > 0).then(|| Section::whole([self.heading("Model", None)].into_iter().chain(rows).collect(), false))
+        Section::whole([self.heading(heading, None)].into_iter().chain(rows).collect(), false)
     }
 
-    fn context(&self, context: Option<ContextUsage>) -> Section {
-        let head = match context.map(|context| limits::fill(context, self.theme)) {
-            Some(Fill { used, of: Some((size, full, color)) }) => vec![
-                self.heading("Context", Some(format!("{full}%").fg(color))),
-                self.meter(full, color),
-                self.muted(&format!("{used} of {size} tokens")),
-            ],
-            Some(Fill { used, of: None }) => {
-                vec![self.heading("Context", None), self.muted(&format!("{used} tokens"))]
-            }
-            None => vec![self.heading("Context", None), self.muted(NOT_YET_KNOWN)],
-        };
+    fn context(&self, heading: &'static str, context: details::Context) -> Section {
+        let percent = context.percent().map(|(percent, tone)| percent.fg(toned(self.theme, tone)));
+        let mut head = vec![self.heading(heading, percent)];
+        head.extend(context.full.map(|(full, tone)| self.meter(full, tone)));
+        head.push(self.muted(&context.says));
         Section::whole(head, true)
     }
 
-    fn limits(&self, limits: &Limits, now: u64) -> Option<Section> {
-        let muted = self.theme.muted;
-        let head = match limits::gauges(limits, now, self.theme) {
-            LimitGauges::Unknown(why) => vec![self.heading("Limits", None), self.muted(why)],
-            LimitGauges::Heard { windows, .. } if windows.is_empty() => return None,
+    fn limits(&self, heading: &'static str, limits: LimitGauges) -> Section {
+        let head = match limits {
+            LimitGauges::Unknown(why) => vec![self.heading(heading, None), self.muted(why)],
             LimitGauges::Heard { windows, age } => {
-                let mut head = vec![self.heading("Limits", age.map(|age| age.fg(muted)))];
+                let mut head = vec![self.heading(heading, age.map(|age| age.fg(self.theme.muted)))];
                 head.extend(self.gauges(windows));
                 head
             }
         };
-        Some(Section::whole(head, true))
+        Section::whole(head, true)
     }
 
     /// Each model has a row of its own only where there are more than one.
-    fn usage(&self, thread: &Thread) -> Option<Section> {
+    fn cost(&self, heading: &'static str, Cost { total, notes, models }: Cost) -> Section {
         let muted = self.theme.muted;
-        let usage = &thread.usage;
-        let price = |cost: Option<u64>| cost.map_or_else(|| UNPRICED.fg(muted), |cost| dollars(cost).fg(muted));
-        let total = usage.iter().filter_map(|used| used.cost).reduce(|held, more| held + more);
-        let mut head = vec![self.heading("Estimated API cost", Some(price(total)))];
-        if total.is_some() && usage.iter().any(|used| used.cost.is_none()) {
-            head.push(self.muted("part has no price"));
-        }
-        // Antigravity does not say what the subagents it runs by itself use.
-        if thread.agent == "antigravity" && thread.tasks.iter().any(|task| task.is_native()) {
-            head.push(self.muted("subagents not included"));
-        }
-        let entry =
-            |used: &ModelUsage| vec![self.spread(one_line(self.app, &used.model).fg(muted), Some(price(used.cost)))];
-        let entries = if usage.len() > 1 { usage.iter().map(entry).collect() } else { Vec::new() };
-        (!usage.is_empty()).then(|| Section::listed(head, entries, MODELS_MOST))
+        let mut head = vec![self.heading(heading, Some(total.fg(muted)))];
+        head.extend(notes.into_iter().map(|note| self.muted(note)));
+        let most = models.most;
+        let entry = |(model, price): (String, String)| {
+            vec![self.spread(one_line(self.app, &model).fg(muted), Some(price.fg(muted)))]
+        };
+        Section::listed(head, models.entries.into_iter().map(entry).collect(), most)
     }
 
-    fn accounts_limits(&self, accounts: &[Account], now: u64) -> Option<Section> {
+    fn accounts_limits(&self, heading: &'static str, accounts: Vec<AccountLimits>) -> Section {
         let theme = self.theme;
-        let entry = |account: &Account| {
-            let name = one_line(self.app, &account.name).fg(theme.foreground);
-            match (&account.limits, limits::gauges(&account.limits, now, theme)) {
-                (Limits::NotYetKnown, LimitGauges::Unknown(why)) => {
-                    Some(vec![self.spread(name, Some(why.fg(theme.muted)))])
-                }
-                (_, LimitGauges::Heard { windows, age }) if !windows.is_empty() => {
+        let entry = |AccountLimits { name, shows }: AccountLimits| {
+            let name = one_line(self.app, &name).fg(theme.foreground);
+            match shows {
+                Err(why) => vec![self.spread(name, Some(why.fg(theme.muted)))],
+                Ok((windows, age)) => {
                     let mut rows = vec![self.spread(name, age.map(|age| age.fg(theme.muted)))];
                     rows.extend(self.gauges(windows));
-                    Some(rows)
+                    rows
                 }
-                _ => None,
             }
         };
-        let entries: Vec<Vec<Line>> = accounts.iter().filter_map(entry).collect();
-        (!entries.is_empty()).then(|| Section::listed(vec![self.heading("Limits", None)], entries, usize::MAX))
+        let entries: Vec<Vec<Line>> = accounts.into_iter().map(entry).collect();
+        Section::listed(vec![self.heading(heading, None)], entries, usize::MAX)
     }
 
     fn gauges(&self, windows: Vec<Gauge>) -> Vec<Line> {
         let muted = self.theme.muted;
         let mut rows = Vec::new();
         for Gauge { name, used, reset } in windows {
-            rows.push(self.spread(name.fg(muted), used.map(|(used, color)| format!("{used}%").fg(color))));
-            rows.extend(used.map(|(used, color)| self.meter(used, color)));
+            let percent = |(used, tone): (u8, Tone)| format!("{used}%").fg(toned(self.theme, tone));
+            rows.push(self.spread(name.fg(muted), used.map(percent)));
+            rows.extend(used.map(|(used, tone)| self.meter(used, tone)));
             rows.extend(reset.map(|reset| self.muted(&reset)));
         }
         rows
     }
 
-    fn pull_requests(&self, thread: &Thread) -> Option<Section> {
+    fn pull_requests(&self, heading: &'static str, pull_requests: Listed<PullRequest>) -> Section {
         let theme = self.theme;
-        let entry = |link: &lithium_client::data::PullRequestLink| {
-            let stands = link.standing().map(|standing| standing_word(standing, theme));
+        let entry = |PullRequest { name, standing, watched, title, lines, .. }: &PullRequest| {
+            let stands = standing.map(|standing| standing_word(standing, theme));
             let stands = stands.map(|(word, color)| format!(" {word}").fg(color));
-            let watched = link.watching().map(|_| " · watched".fg(theme.muted));
-            let named = [Some(format!("#{}", link.number).fg(theme.foreground)), stands, watched];
+            let watched = watched.then(|| format!(" · {}", details::WATCHED).fg(theme.muted));
+            let named = [Some(name.clone().fg(theme.foreground)), stands, watched];
             let mut first: Line = named.into_iter().flatten().collect();
-            let Some(snapshot) = &link.snapshot else { return vec![first] };
-            let title = one_line(self.app, &snapshot.title);
-            if let Some(lines) = snapshot.lines.filter(|lines| lines.added != 0 || lines.removed != 0) {
-                let counts = line_counts(lines.added, lines.removed, theme);
+            let title = one_line(self.app, title);
+            if let Some((added, removed)) = *lines {
+                let counts = line_counts(added, removed, theme);
                 let used = self.width(&first) + self.width(&counts);
                 if used >= self.inside {
                     return vec![first, self.spread(title.fg(theme.muted), counts)];
@@ -475,35 +421,30 @@ impl Pen<'_> {
             }
             rows
         };
-        let shown = thread.shown_pull_requests();
-        let entries: Vec<Vec<Line>> = shown.iter().map(entry).collect();
-        let presses = shown.iter().map(|link| Some(DetailsAction::PullRequest(PullRequestId::of(link)))).collect();
-        let head = vec![self.heading("Pull requests", None)];
-        (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, LINKS_MOST) })
+        let entries: Vec<Vec<Line>> = pull_requests.entries.iter().map(entry).collect();
+        let presses = pull_requests.entries.into_iter().map(|pull_request| action(pull_request.choice)).collect();
+        let head = vec![self.heading(heading, None)];
+        Section { presses, ..Section::listed(head, entries, pull_requests.most) }
     }
 
-    fn issues(&self, thread: &Thread) -> Option<Section> {
-        if thread.issues.is_empty() {
-            return None;
-        }
-        let head = vec![self.heading("Linear issues", None)];
-        let (entries, presses) = thread
-            .issues
-            .iter()
-            .rev()
-            .map(|link| {
-                let key = one_line(self.app, &link.display_key);
-                let title = one_line(self.app, &link.title);
+    fn issues(&self, heading: &'static str, issues: Listed<Issue>) -> Section {
+        let head = vec![self.heading(heading, None)];
+        let most = issues.most;
+        let (entries, presses) = issues
+            .entries
+            .into_iter()
+            .map(|Issue { key, title, choice }| {
+                let key = one_line(self.app, &key);
+                let title = one_line(self.app, &title);
                 let mut rows = vec![self.spread(key.fg(self.theme.foreground), None)];
                 if !title.is_empty() {
-                    let lines = wrapped_within(self.app, &title, self.inside, TITLE_ROWS);
+                    let lines = wrapped_within(self.app, &title, self.inside, details::TITLE_ROWS);
                     rows.extend(lines.into_iter().map(|line| vec![line.fg(self.theme.muted)]));
                 }
-                let press = links::address(&link.url).map(|target| DetailsAction::Issue(Rc::new(target)));
-                (rows, press)
+                (rows, choice.and_then(action))
             })
             .unzip();
-        Some(Section { presses, ..Section::listed(head, entries, LINKS_MOST) })
+        Section { presses, ..Section::listed(head, entries, most) }
     }
 
     /// The ended agents list under their row only while it is open, as T3 Code's "Previous agents" group does.
@@ -511,51 +452,33 @@ impl Pen<'_> {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |(agent, related): (&Agent, bool)| {
-            let stands = stands(agent);
-            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.word(theme).1);
-            let end = match agent.ran_for() {
-                Some(ran) => ran.fg(theme.muted),
-                None if agent.state == "failed" => agent.state.fg(theme.error),
-                None => "".into(),
-            };
+            let stands = agent.stands();
+            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.drawn(theme).1);
+            let end =
+                agent.ending().map_or_else(|| "".into(), |(said, tone)| said.fg(crate::theme::toned(theme, tone)));
             let beside = columns(self.app, &end.content);
             let title = cut_end(self.app, &one_line(self.app, &agent.title), room.saturating_sub(beside + 1));
             let gap = room.saturating_sub(columns(self.app, &title) + beside);
             let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
-            // The thread delegated or forked from is told from the tasks by the word the agents' view gives it.
-            let word = (related
-                || matches!(
-                    agent.state,
-                    "unknown" | "waiting" | "background" | "asking" | "terminal blocked" | "terminal running"
-                ))
-            .then_some(agent.state);
-            let runs_on = one_line(self.app, &agent.runs_on);
-            let under = word.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
-            let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
+            let under = cut_end(self.app, &one_line(self.app, &agent.beneath(related)), room);
             vec![first, vec![format!("{:MARK_COLUMNS$}{under}", "").fg(theme.muted)]]
         };
-        // An agent on a machine this interface does not reach opens nothing.
-        let press = |(agent, related): (&Agent, bool)| {
-            let press = if related { DetailsAction::Parent } else { DetailsAction::Child };
-            agent.thread.map(press)
-        };
+        let press = |(agent, related): (&Agent, bool)| Choice::agent(agent, related).and_then(action);
         let mut sections = Vec::new();
-        let related = lineage.related.iter().map(|agent| (agent, true));
-        let shown = || related.clone().chain(lineage.active.iter().map(|agent| (agent, false)));
+        let shown = || lineage.listed();
         let entries: Vec<Vec<Line>> = shown().map(entry).collect();
         if !entries.is_empty() {
             let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
-            let most = lineage.related.len() + agents::FIRST_SHOWN;
+            let most = lineage.most_listed();
             let presses = shown().map(press).collect();
             let more_press = Some(DetailsAction::MoreAgents(agents::AgentGroup::Active));
             let listed = Section::listed(head, entries, most);
             sections.push(Section { indent: MARK_COLUMNS, presses, more_press, ..listed });
         }
         if !lineage.previous.is_empty() {
-            let failed = lineage.failed();
-            let failed = (failed > 0).then(|| format!("{failed} failed").fg(theme.error));
-            let count = (!previous_open).then(|| format!("{}", lineage.previous.len()).fg(theme.muted));
-            let right: Line = failed.into_iter().chain(count).flat_map(|part| [" ".into(), part]).skip(1).collect();
+            let said = lineage.previous_said(previous_open).into_iter();
+            let said = said.map(|(said, tone)| said.fg(crate::theme::toned(theme, tone)));
+            let right: Line = said.flat_map(|part| [" ".into(), part]).skip(1).collect();
             let mark = if previous_open { "▾" } else { "▸" };
             let name = format!("{mark} {}", agents::PREVIOUS);
             let head = vec![self.spread(name.fg(theme.muted), right)];
@@ -572,8 +495,8 @@ impl Pen<'_> {
 
     /// Every task, where T3 Code shows only the one at hand until a button opens the rest, which the column has no key
     /// for.
-    fn todos(&self, thread: &Thread) -> Option<Section> {
-        let (theme, todos) = (self.theme, todos::latest(thread)?);
+    fn todos(&self, heading: &'static str, todos: &[Todo]) -> Section {
+        let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |todo: &Todo| {
             let mark = todos::mark(todo.state, theme);
@@ -581,44 +504,31 @@ impl Pen<'_> {
             let text = cut_end(self.app, &one_line(self.app, &todo.text), room).fg(todos::color(todo.state, theme));
             vec![vec![mark, text]]
         };
-        let head = vec![self.heading(todos::HEADING, Some(todos::count(todos, theme)))];
+        let head = vec![self.heading(heading, Some(todos::count(todos, theme)))];
         let listed = Section::listed(head, todos.iter().map(entry).collect(), usize::MAX);
-        Some(Section { indent: MARK_COLUMNS, ..listed })
+        Section { indent: MARK_COLUMNS, ..listed }
     }
 
-    fn terminals(&self, thread: &Thread) -> Option<Section> {
-        let entries: Vec<_> = thread
-            .terminal_hints()
-            .map(|hint| {
-                let color = if hint.blocked() { self.theme.warning } else { self.theme.foreground };
-                let title = format!("{} · {}", hint.number.0, crate::terminal::status(hint));
-                let mut lines = vec![vec![cut_end(self.app, &title, self.inside).fg(color)]];
-                if let Some(text) = crate::terminal::detail(self.app, thread, hint) {
-                    lines.push(self.muted(&text));
-                }
-                lines
-            })
-            .collect();
-        let head = vec![self.heading("Terminals", None)];
-        (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))
-    }
-
-    fn commands(&self, thread: &Thread) -> Option<Section> {
-        let theme = self.theme;
-        let entry = |command: &BackgroundCommand| {
-            let label = if command.awaited { "waiting on " } else { "background " };
-            let room = self.inside.saturating_sub(label.len());
-            vec![vec![
-                label.fg(theme.muted),
-                cut_end(self.app, &one_line(self.app, &command.text), room).fg(theme.foreground),
-            ]]
+    fn terminals(&self, heading: &'static str, terminals: Listed<Terminal>) -> Section {
+        let entry = |Terminal { title, tone, detail }: Terminal| {
+            let mut lines = vec![vec![cut_end(self.app, &title, self.inside).fg(toned(self.theme, tone))]];
+            let detail = detail.map(|detail| one_line(self.app, &detail)).filter(|detail| !detail.is_empty());
+            lines.extend(detail.map(|detail| self.muted(&detail)));
+            lines
         };
-        let mut commands = thread.commands.iter().collect::<Vec<_>>();
-        commands.sort_by_key(|command| !command.awaited);
-        let entries: Vec<Vec<Line>> = commands.into_iter().map(entry).collect();
-        let running = format!("{} running", entries.len()).fg(theme.muted);
-        let head = vec![self.heading("Commands", Some(running))];
-        (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))
+        let entries = terminals.entries.into_iter().map(entry).collect();
+        Section::listed(vec![self.heading(heading, None)], entries, terminals.most)
+    }
+
+    fn commands(&self, heading: &'static str, commands: Listed<Running>) -> Section {
+        let theme = self.theme;
+        let entry = |Running { label, text }: Running| {
+            let room = self.inside.saturating_sub(label.len());
+            vec![vec![label.fg(theme.muted), cut_end(self.app, &one_line(self.app, &text), room).fg(theme.foreground)]]
+        };
+        let head = vec![self.heading(heading, Some(commands.count().fg(theme.muted)))];
+        let most = commands.most;
+        Section::listed(head, commands.entries.into_iter().map(entry).collect(), most)
     }
 
     /// Between the column's margins, and lit across them where the mark is on it, which `first` says the first row of.
@@ -658,7 +568,7 @@ impl Pen<'_> {
         line
     }
 
-    fn meter(&self, percent: u8, color: Color) -> Line {
-        limits::meter(self.inside, percent, color, self.theme)
+    fn meter(&self, percent: u8, tone: Tone) -> Line {
+        limits::meter(self.inside, percent, tone, self.theme)
     }
 }

@@ -34,11 +34,11 @@ mod thread;
 mod usage;
 
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
-use crate::link::Disconnected;
+use crate::link::{Disconnected, Outage};
 use crate::machine::{Machine, ThreadAt};
 use crate::response::Response;
 use crate::unsent::Draft;
-use lithium_protocol::{ItemId, SendId, ThreadId};
+use lithium_protocol::{ItemId, SendId, Thread, ThreadId};
 use owner::{Owner, Post, Published, Sent};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,10 +97,12 @@ pub enum Notice {
         reason: String,
     },
     /// A thread followed when the link dropped that the daemon did not open again. The library let go of it, and of
-    /// what was typed or sent on it, which nothing could reach.
+    /// what was typed or sent on it, which nothing could reach, as [`crate::gone`] says; `last` is its copy as the
+    /// library last held it.
     NotReopened {
         at: ThreadAt,
         why: NotReopened,
+        last: Option<Arc<Thread>>,
     },
     NotStopped {
         at: ThreadAt,
@@ -120,8 +122,12 @@ pub enum Notice {
         why: NotChanged,
     },
     /// The daemon no longer has the thread, which was deleted or lost. The library let go of it, and of what was typed
-    /// or sent on it, which nothing could reach.
-    Gone(ThreadAt),
+    /// or sent on it, which nothing could reach, as [`crate::gone`] says; `last` is its copy as the library last held
+    /// it.
+    Gone {
+        at: ThreadAt,
+        last: Option<Arc<Thread>>,
+    },
     /// The machine left the group.
     Went(Machine),
 }
@@ -174,6 +180,12 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartFailed {
     pub reason: String,
+    /// Whether trying again can bring the link, as a drop says it: a daemon that is not running yet can be started,
+    /// and one whose Lithium is older can be updated, while one whose Lithium is newer waits for a newer app.
+    pub outage: Outage,
+    /// Nothing listens at the socket, as where no daemon runs: what a first launch offers to start one on, as
+    /// [`crate::startup`] says.
+    pub absent: bool,
 }
 
 impl std::fmt::Display for StartFailed {
@@ -215,8 +227,16 @@ impl Client {
                 Err(failed) => _ = started.send(Err(failed)),
             }
         });
-        let owner = owner.map_err(|error| StartFailed { reason: error.to_string() })?;
-        let ended = || StartFailed { reason: "the client's thread ended as it started".to_owned() };
+        let owner = owner.map_err(|error| StartFailed {
+            reason: error.to_string(),
+            outage: Outage::Retrying,
+            absent: false,
+        })?;
+        let ended = || StartFailed {
+            reason: "the client's thread ended as it started".to_owned(),
+            outage: Outage::Retrying,
+            absent: false,
+        };
         starting.recv().map_err(|_| ended())??;
         Ok(Self { posts, published, tickets: AtomicU64::new(0), owner: Some(owner) })
     }

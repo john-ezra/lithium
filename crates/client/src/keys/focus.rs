@@ -2,7 +2,7 @@
 //! key is offered down them once each, the table's commands a layer lets through running before it hears the key. The
 //! order of the layers is known here and nowhere else. `P` is how an app names the panes beside the thread's.
 
-use super::table::{Command, CommandEntry, CommandPlace, DialogKind, PageOrder, Reach, entry_of};
+use super::table::{Command, CommandEntry, CommandPlace, DialogKind, Owner, PageOrder, Reach, entry_of};
 
 /// The columns either side of the panes, which take the keys over them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +104,30 @@ pub struct ThreadPane {
     pub reviewing: bool,
 }
 
+impl ThreadPane {
+    /// Its layers, top down: the message box over the conversation, its menu and a choosing over the box while they
+    /// are open, a request while the user reviews it, and find over all of them while it is open. A side chat's pane
+    /// offers its keys down these too, as the thread's pane does.
+    pub fn layers(self) -> impl Iterator<Item = PageLayer> {
+        [
+            self.finding.then_some(PageLayer::Find),
+            self.menu.then_some(PageLayer::Menu),
+            self.choosing.map(PageLayer::Choosing),
+            self.reviewing.then_some(PageLayer::Review),
+            Some(PageLayer::MessageBox),
+            Some(PageLayer::Shown),
+            Some(PageLayer::Typing),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// What is open over the message box and the conversation, the top of it: find, the menu, or a choosing.
+    pub fn over(self) -> Option<PageLayer> {
+        self.layers().next().filter(|layer| matches!(layer, PageLayer::Find | PageLayer::Menu | PageLayer::Choosing(_)))
+    }
+}
+
 /// What can have the keys, as it stands: the dialog over everything, the column given the keys, which a dialog may show
 /// over, and the pane the panes give the keys to, with what is open on the thread's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,24 +140,13 @@ pub struct Stack<P> {
 }
 
 impl<P: Copy + PartialEq> Stack<P> {
-    /// Top down. The thread's pane is the message box over the page, its menu and a choosing over the box while they
-    /// are open, a request while the user reviews it, and find over all of them while it is open.
+    /// Top down: the dialog, the column, the pane beside the thread's with the keys, and else the thread's pane's own.
     pub fn layers(self) -> impl Iterator<Item = Layer<P>> {
         let thread = self.pane.is_none();
-        [
-            self.dialog.map(Layer::Dialog),
-            self.column.map(Layer::Column),
-            self.pane.map(Layer::Pane),
-            (thread && self.thread.finding).then_some(Layer::Page(PageLayer::Find)),
-            (thread && self.thread.menu).then_some(Layer::Page(PageLayer::Menu)),
-            self.thread.choosing.filter(|_| thread).map(|ending| Layer::Page(PageLayer::Choosing(ending))),
-            (thread && self.thread.reviewing).then_some(Layer::Page(PageLayer::Review)),
-            thread.then_some(Layer::Page(PageLayer::MessageBox)),
-            thread.then_some(Layer::Page(PageLayer::Shown)),
-            thread.then_some(Layer::Page(PageLayer::Typing)),
-        ]
-        .into_iter()
-        .flatten()
+        [self.dialog.map(Layer::Dialog), self.column.map(Layer::Column), self.pane.map(Layer::Pane)]
+            .into_iter()
+            .flatten()
+            .chain(self.thread.layers().filter(move |_| thread).map(Layer::Page))
     }
 
     /// The layers top down, each with the table's commands to run before it hears the key: each kind at the first layer
@@ -235,29 +248,40 @@ pub fn takes_keys_in_panes(entry: &CommandEntry) -> bool {
 pub struct PaneKeys {
     /// Which of the kinds of pane the table's rows name it is.
     pub kind: Reach,
-    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing.
-    pub ending: Option<Command>,
+    /// Of a conversation's pane, what is open over it that takes keys ahead of the pane's commands, as it does on the
+    /// page: its find, its message box's menu, or a choosing, as among its steps.
+    pub over: Option<PageLayer>,
     /// An input or confirmation keeps even the keys it leaves to its widget.
     pub holds_keys: bool,
     /// A terminal whose program may be running, which then has the keys that quit.
     pub running: bool,
 }
 
-/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while it is
-/// choosing, as on the page, only the one that ends the choosing and those the page runs before it.
+impl PaneKeys {
+    /// A conversation's pane, a side chat's or a subagent's, with what is open on it. A review is not over it: the pane's
+    /// own commands reach it while one is open.
+    pub fn conversation(side_chat: bool, open: ThreadPane) -> Self {
+        Self { kind: Reach::conversation(side_chat), over: open.over(), holds_keys: false, running: false }
+    }
+}
+
+/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while
+/// something is open over it, only those the page lets through what is open: the one that ends a choosing and those the
+/// page runs before it, and, over a menu, none of the pane's own.
 pub struct Reaches {
     kind: Reach,
-    ending: Option<Command>,
+    over: Option<PageLayer>,
 }
 
 impl Reaches {
     pub fn of(pane: PaneKeys) -> Self {
-        Self { kind: pane.kind, ending: pane.ending }
+        Self { kind: pane.kind, over: pane.over }
     }
 
     pub fn pane(&self, command: Command) -> bool {
         let entry = entry_of(command);
-        let held = self.ending.is_some_and(|ending| command != ending && entry.page_order != Some(PageOrder::First));
+        let through = |layer| Layer::<()>::Page(layer).lets_through().into_iter().any(|ahead| ahead.holds(entry));
+        let held = self.over.is_some_and(|layer| !through(layer));
         !held && entry.reach.holds(self.kind)
     }
 
@@ -269,5 +293,85 @@ impl Reaches {
             && entry.page_order.is_some()
             && !entry.reach.holds(self.kind)
             && !command.sends()
+    }
+
+    /// Of a conversation's pane, whether the command is one of the page's that its kind does not take: search says to
+    /// focus the main conversation for it.
+    pub fn lacks(&self, command: Command) -> bool {
+        let entry = entry_of(command);
+        matches!(self.kind, Reach::CHILD | Reach::SIDE_CHAT)
+            && entry.page_order.is_some()
+            && !entry.reach.holds(self.kind)
+    }
+}
+
+/// Which view answers a command that one of an app's views owns, as the keys stand: whether it can run, and running it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answers<P> {
+    /// The view the table names by the command's owner, of the page's thread: its conversation, its message box, the
+    /// projects list, or the dialog.
+    Owner,
+    /// The pane beside the thread's with the keys, whose kind the command's key reaches: a file's find, or a
+    /// subagent's choosing among its steps.
+    Pane(P),
+}
+
+impl<P> Answers<P> {
+    /// `keyed` is the pane beside the thread's that has the keys, or has them again once the projects list goes
+    /// ([`Stack::keyed_companion`]), with what the keys need of it. `None` where no view answers: the pane keeps the
+    /// command from the page and does not do it itself, as a terminal keeps a conversation's keys for its shell.
+    pub fn of(command: Command, keyed: Option<(P, PaneKeys)>) -> Option<Self> {
+        let entry = entry_of(command);
+        let Some((pane, keys)) = keyed else { return (entry.owner != Owner::Pane).then_some(Self::Owner) };
+        let reaches = Reaches::of(keys);
+        let in_pane = reaches.pane(command).then_some(Self::Pane(pane));
+        match entry.owner {
+            Owner::Pane => in_pane,
+            Owner::Conversation if reaches.thread(command) => Some(Self::Owner),
+            Owner::Conversation => in_pane,
+            // A conversation beside the thread's has a message box and choosers of its own, for all but the commands
+            // of the workspace as a whole.
+            Owner::MessageBox | Owner::Dialog(DialogKind::Chooser)
+                if keys.kind.meets(Reach::CONVERSATIONS) && !entry.reach.holds(Reach::BUT_TERMINAL) =>
+            {
+                in_pane
+            }
+            _ => Some(Self::Owner),
+        }
+    }
+}
+
+/// Whether running the command, from its key or from search, first gives the keys back to the thread's pane: one of
+/// the thread's commands that the pane with the keys lets through to it. `keyed` is that pane's, as [`Answers::of`]
+/// takes it.
+pub fn returns_to_thread(command: Command, keyed: Option<PaneKeys>) -> bool {
+    keyed.is_some_and(|keys| Reaches::of(keys).thread(command))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keyed(kind: Reach) -> Option<((), PaneKeys)> {
+        Some(((), PaneKeys { kind, over: None, holds_keys: false, running: false }))
+    }
+
+    fn returns(command: Command, kind: Reach) -> bool {
+        returns_to_thread(command, keyed(kind).map(|(_, keys)| keys))
+    }
+
+    /// A command run on the wrong view, or with the keys left where they were, leaves the user unable to use or leave
+    /// what it opened.
+    #[test]
+    fn a_command_goes_to_the_view_that_does_it_and_the_thread_takes_back_the_keys_for_its_own() {
+        assert_eq!(Answers::of(Command::Steps, keyed(Reach::CHANGES)), Some(Answers::Owner));
+        assert!(returns(Command::Steps, Reach::CHANGES));
+        assert_eq!(Answers::of(Command::Steps, keyed(Reach::CHILD)), Some(Answers::Pane(())));
+        assert_eq!(Answers::of(Command::Find, keyed(Reach::FILE)), Some(Answers::Pane(())));
+        assert_eq!(Answers::of(Command::Model, keyed(Reach::SIDE_CHAT)), Some(Answers::Pane(())));
+        assert!(!returns(Command::Find, Reach::FILE));
+        // A terminal keeps the conversation's keys for its shell.
+        assert_eq!(Answers::of(Command::Steps, keyed(Reach::TERMINAL)), None);
+        assert!(!returns(Command::Steps, Reach::TERMINAL));
     }
 }

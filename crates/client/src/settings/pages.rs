@@ -1,0 +1,249 @@
+//! The pages every app draws alike, made from what Settings holds as it draws: their settings, in order, with the
+//! words of each and its choices, the one in force marked chosen.
+
+use super::{Choice, Line, Mark};
+use crate::chooser::{mode_description, mode_name};
+use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values, Writer};
+use crate::machine::Machine;
+use crate::models::provider_name;
+use crate::theme::ThemeChoice;
+use std::collections::HashMap;
+
+/// How the app sets text it did not write in a row: a name, on one line, or a reason, over as many as it takes.
+pub trait Fit {
+    fn one_line(&self, text: &str) -> String;
+    fn wrapped(&self, text: &str) -> Vec<String>;
+
+    /// As [`Fit::wrapped`], with every space kept, as a path or a file's line reads.
+    fn pre_wrapped(&self, text: &str) -> Vec<String> {
+        self.wrapped(text)
+    }
+
+    /// A row's name where what is said beside it must keep its room, cut where the app's rows do not cut it.
+    fn cut_name(&self, name: &str) -> String {
+        name.to_owned()
+    }
+}
+
+/// What the app calls the colors of where it runs, [`ThemeChoice::Terminal`]: a terminal's own, or the desktop's.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnColors {
+    pub label: &'static str,
+    pub said: &'static str,
+}
+
+/// What the general page shows.
+pub struct General<'a, A> {
+    pub theme: ThemeChoice,
+    /// The themes offered, as [`crate::theme::Look::offered`] says.
+    pub themes: &'a [ThemeChoice],
+    pub own_colors: OwnColors,
+    /// What the app says of a readable line length, the default thread width.
+    pub lane: &'a str,
+    /// The app's own setting of how it tells of a thread, under the theme.
+    pub notifications: Vec<Line<A>>,
+    /// The group's preferences as this machine's daemon lists them, where it does.
+    pub profile: Option<&'a Profile>,
+    /// The group's presets, by name.
+    pub presets: &'a [String],
+    /// Whether the shared preferences show the group's defaults, rather than this machine's.
+    pub group_defaults: bool,
+    /// The value of each shared preference in force here, as [`super::in_force`] says.
+    pub in_force: Values,
+}
+
+fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<String>, chosen: bool) -> Line<A> {
+    Line::Choice { mark: Mark::Act(act.into()), name: name.to_owned(), said: said.into(), chosen }
+}
+
+pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line<A>> {
+    let mut lines = vec![Line::Setting("Theme".to_owned())];
+    lines.extend(page.themes.iter().map(|look| {
+        let (name, said) = match look {
+            ThemeChoice::Terminal => (page.own_colors.label, page.own_colors.said),
+            ThemeChoice::Omarchy => (look.label(), "Omarchy's current theme, as it switches"),
+        };
+        choice(Choice::Theme(*look), name, said, page.theme == *look)
+    }));
+    lines.extend(page.notifications);
+    let profile = page.profile;
+    let group_defaults = page.group_defaults;
+    if let Some(profile) = profile {
+        lines.push(Line::Setting("Shared preferences".into()));
+        let preset = profile.preset.as_ref().map(|(name, _)| format!("Follows {}", fit.one_line(name)));
+        lines.push(choice(
+            Choice::EditGroup(false),
+            "This machine",
+            preset.unwrap_or_else(|| "Overrides".into()),
+            !group_defaults,
+        ));
+        lines.push(choice(Choice::EditGroup(true), "Group defaults", "Applies wherever inherited", group_defaults));
+        if !group_defaults && !page.presets.is_empty() {
+            lines.push(Line::Setting("Preset for this machine".into()));
+            lines.push(Line::Said("Follow preset changes and keep this machine's overrides.".into()));
+            lines.push(choice(Choice::FollowPreset(None), "No preset", "Use group defaults", profile.preset.is_none()));
+            lines.extend(page.presets.iter().enumerate().map(|(index, name)| {
+                let chosen = profile.preset.as_ref().is_some_and(|(current, _)| current == name);
+                choice(Choice::FollowPreset(Some(index)), &fit.one_line(name), String::new(), chosen)
+            }));
+        }
+        lines.push(Line::Said("Manage presets with lithium preferences --help".into()));
+    }
+    // Editing the group's defaults shows them, and else what is in force here.
+    let shown = match profile.filter(|_| group_defaults) {
+        Some(profile) => profile.group.over(page.in_force),
+        None => page.in_force,
+    };
+    let heading = |lines: &mut Vec<Line<A>>, title: &str, key| {
+        let Some(profile) = profile.filter(|_| !group_defaults) else {
+            lines.push(Line::Setting(title.into()));
+            return;
+        };
+        lines.push(Line::Setting(format!("{title} · {}", fit.one_line(&profile.source(key)))));
+        if profile.overrides.get(key).is_some() {
+            lines.push(choice(Choice::ResetPreference(key), "Use inherited value", "Remove override", false));
+        }
+    };
+    heading(&mut lines, "Tool calls in chat", Preference::ToolCalls);
+    lines.push(Line::Said("Hide the commands, edits, and searches agents run.".to_owned()));
+    lines.push(Line::Said("Approvals, questions, and errors always show.".to_owned()));
+    lines.extend(ToolCalls::ALL.into_iter().map(|shown_as| {
+        let (name, said) = match shown_as {
+            ToolCalls::ShowAll => ("Show all", "The default"),
+            ToolCalls::HideSuccessful => ("Hide successful", "Keeps failures"),
+            ToolCalls::HideAll => ("Hide all", ""),
+            ToolCalls::Zen => ("Zen", "Shows only final answers"),
+        };
+        choice(Choice::ToolCalls(shown_as), name, said, shown.tool_calls == Some(shown_as))
+    }));
+    heading(&mut lines, "Skills in thread details", Preference::LoadedSkills);
+    lines.push(Line::Said("Lists skills the agent opened through tool calls.".to_owned()));
+    let skills = [(true, "Show loaded skills", "The default"), (false, "Hide loaded skills", "")];
+    lines.extend(
+        skills.map(|(show, name, said)| {
+            choice(Choice::LoadedSkills(show), name, said, shown.loaded_skills == Some(show))
+        }),
+    );
+    heading(&mut lines, "Thread width", Preference::ThreadWidth);
+    let widths = [(true, "Readable line length", page.lane), (false, "Full width", "The whole pane")];
+    lines.extend(widths.map(|(readable, name, said)| {
+        choice(Choice::Readable(readable), name, said, shown.readable_line_length == Some(readable))
+    }));
+    heading(&mut lines, "Projects in the list", Preference::Projects);
+    let listings = [(false, "With active threads", "The default"), (true, "Every project", "")];
+    lines.extend(listings.map(|(every, name, said)| {
+        choice(Choice::EveryProject(every), name, said, shown.every_project == Some(every))
+    }));
+    lines
+}
+
+/// The machine's defaults for new threads: `mode` and whether agents may start others in fast mode.
+pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool) -> Vec<Line<A>> {
+    let mut lines = vec![
+        Line::Setting("Permissions".to_owned()),
+        Line::Said("Default permissions for new threads. Projects can override them.".to_owned()),
+    ];
+    lines.extend(
+        RuntimeMode::ALL
+            .into_iter()
+            .map(|each| choice(Choice::Mode(each), mode_name(each), mode_description(each), mode == each)),
+    );
+    lines.push(Line::Setting("Fast mode for subagents".to_owned()));
+    lines.push(Line::Said("Whether agents can start others in fast mode.".to_owned()));
+    let speeds = [(false, "Off", "The default"), (true, "On", "Uses your limits sooner")];
+    lines.extend(speeds.map(|(allowed, name, said)| {
+        choice(Choice::AgentsStartFast(allowed), name, said, agents_start_fast == allowed)
+    }));
+    lines
+}
+
+/// A machine of the group, and what it offers of providers.
+pub struct Host {
+    pub machine: Machine,
+    /// "This machine" for this one.
+    pub name: String,
+    /// A controller runs no agents.
+    pub controller: bool,
+    /// Whether nothing has asked its daemon for what it offers yet.
+    pub dormant: bool,
+    pub up: bool,
+    /// Its accounts, once its daemon has offered them and while it is up.
+    pub accounts: Option<Vec<Account>>,
+}
+
+/// What the providers page shows.
+pub struct Providers<'a> {
+    pub hosts: &'a [Host],
+    /// The machine Settings is on, whose launch options and writer show.
+    pub on: Machine,
+    /// The model that writes titles and commit messages on `on`, once its daemon has said.
+    pub writer: Option<&'a Writer>,
+    /// What the last refresh of each machine's providers came to: done, or why not all of it.
+    pub refreshed: &'a HashMap<Machine, Result<(), String>>,
+    /// Whether the daemon is yet to answer the choice.
+    pub pending: &'a dyn Fn(Choice) -> bool,
+    /// The model's name, as the agent on `on` lists it.
+    pub model_name: &'a dyn Fn(&str, &str) -> String,
+}
+
+pub fn providers<A: From<Choice>>(page: &Providers<'_>, fit: &dyn Fit) -> Vec<Line<A>> {
+    let mut lines = Vec::new();
+    for host in page.hosts {
+        lines.push(Line::Heading(host.name.clone()));
+        if host.controller {
+            lines.push(Line::Said("Controllers run no agents.".to_owned()));
+            continue;
+        }
+        let Some(accounts) = &host.accounts else {
+            lines.push(if host.dormant {
+                choice(Choice::Connect(host.machine), "Load providers", String::new(), false)
+            } else {
+                Line::Said(if host.up { "Connecting…" } else { "Machine unavailable" }.to_owned())
+            });
+            continue;
+        };
+        for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
+            let act = Choice::Provider(host.machine, index);
+            let said = if (page.pending)(act) {
+                "Saving…".to_owned()
+            } else {
+                let state = if account.enabled { "On" } else { "Off" };
+                match account.missing_programs.is_empty() {
+                    true => format!("{state} · Detected"),
+                    false => format!("{state} · Missing {}", fit.one_line(&account.missing_programs.join(", "))),
+                }
+            };
+            lines.push(choice(act, provider_name(&account.provider), said, account.enabled));
+        }
+        let refresh = Choice::RefreshProviders(host.machine);
+        let result = page.refreshed.get(&host.machine);
+        let status = match result {
+            Some(Ok(())) => "Refreshed",
+            Some(Err(_)) => "Incomplete",
+            None if (page.pending)(refresh) => "Refreshing…",
+            None => "Detection, models and usage",
+        };
+        lines.push(choice(refresh, "Refresh providers", status, false));
+        if let Some(Err(reason)) = result {
+            lines.extend(fit.wrapped(reason).into_iter().map(Line::Said));
+        }
+        if host.machine == page.on {
+            lines.push(choice(Choice::Accounts, "Launch options", "Names and arguments", false));
+            lines.push(choice(Choice::Writer, "Text generation model", writes(page, accounts, fit), false));
+        }
+    }
+    lines
+}
+
+fn writes(page: &Providers<'_>, accounts: &[Account], fit: &dyn Fit) -> String {
+    let Some(writer) = page.writer else { return "Asking the daemon".to_owned() };
+    let account = accounts.iter().find(|account| account.id == writer.agent);
+    if account.is_some_and(|account| !account.active()) {
+        return "Choose an enabled provider".to_owned();
+    }
+    let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| fit.one_line(&account.name));
+    match &writer.model {
+        Some(model) => format!("{name} · {}", fit.one_line(&(page.model_name)(&writer.agent, model))),
+        None => name,
+    }
+}

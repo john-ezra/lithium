@@ -12,58 +12,26 @@
 use crate::confirm::Confirm;
 use crate::dialogs::DialogOpen;
 use crate::links::Target;
-use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
 use lithium_client::data::{
-    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId,
-    Thread, ThreadId,
+    BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
+    ThreadId,
 };
+use lithium_client::down;
 use lithium_client::group::GroupKey;
+use lithium_client::home;
 use lithium_client::keys::{Command, DialogKind, entry_of};
-use lithium_client::link::Outage;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
+pub use lithium_client::palette::Tone;
+use lithium_client::panes::Companion;
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
-use opentui::prelude::{App, Color, Theme};
+use opentui::prelude::App;
 use std::sync::Arc;
 
 /// What a view of what the machine's daemon has says of it while the link is down.
 pub fn down_word(daemons: &Daemons, machine: Machine) -> Option<(&'static str, Tone)> {
-    Some(match daemons.down(machine)?.outage {
-        _ if daemons.updating(machine) => ("updating", Tone::News),
-        Outage::Newer if machine == Machine::HERE => ("reopening", Tone::News),
-        Outage::Older | Outage::Newer => ("needs update", Tone::Wanting),
-        Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Fault),
-        Outage::Refused => ("disconnected", Tone::Fault),
-    })
-}
-
-/// How what is said is meant, which its color shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    News,
-    /// Something is the user's to do.
-    Wanting,
-    Fault,
-}
-
-impl Tone {
-    pub fn color(self, theme: &Theme) -> Color {
-        match self {
-            Self::News => theme.muted,
-            Self::Wanting => theme.warning,
-            Self::Fault => theme.error,
-        }
-    }
-}
-
-/// What parts this machine from one whose Lithium speaks another protocol, and what brings the two level.
-pub fn apart_said(name: &str, outage: Outage) -> Option<String> {
-    match outage {
-        Outage::Older => Some(format!("{name} is on an older Lithium. Update it to continue")),
-        Outage::Newer => Some(format!("{name} is on a newer Lithium. Update this machine to continue")),
-        Outage::Untried | Outage::Retrying | Outage::Refused => None,
-    }
+    Some(down::word(machine, daemons.down(machine)?.outage, daemons.updating(machine), true))
 }
 
 pub trait Feature {
@@ -257,11 +225,6 @@ impl<'a> Model<'a> {
         self.thread(self.shown?)
     }
 
-    /// As the copy of the thread shown says; nothing where no thread shows.
-    pub fn allows(&self, action: Action) -> bool {
-        self.thread_shown().is_some_and(|thread| thread.allows(action))
-    }
-
     /// What is typed and kept that no daemon has taken.
     pub fn unsent(&self) -> &'a Unsent {
         self.daemons.unsent()
@@ -283,14 +246,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn needs_provider(&self) -> bool {
-        if self.shown.is_some() || self.starting() || !self.reachable() || self.avoided().contains(&self.on) {
-            return false;
-        }
-        let Some(offer) = self.offered(self.on) else { return false };
-        // The built-in test agent has no provider. Leave an unknown explicit name to the daemon to explain.
-        offer.agent_names.is_empty()
-            && !offer.accounts.is_empty()
-            && self.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
+        lithium_client::chooser::needs_provider(self)
     }
 
     /// The agent the next message of the thread shown would run on, or the one the new thread would start on.
@@ -335,9 +291,7 @@ impl<'a> Model<'a> {
 
     /// A controller with no peers needs a machine before it can offer a project.
     pub fn controller_setup(&self) -> Option<&MachinesListed> {
-        self.daemons
-            .machines_listed()
-            .filter(|group| group.members.is_empty() && self.daemons.machines().is_controller(Machine::HERE))
+        home::controller_setup(self.daemons.machines_listed(), &self.daemons.machines().read())
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.
@@ -361,11 +315,6 @@ impl<'a> Model<'a> {
     /// Whether the page shows a new thread that can start in a new worktree.
     pub fn offers_worktree(&self) -> bool {
         self.shown.is_none() && self.daemons.offers_worktree(self.on)
-    }
-
-    /// Where the folder on the page's machine stands in Git, as its daemon last said.
-    pub fn head(&self, folder: &str) -> Option<GitStanding> {
-        self.daemons.head(self.on, folder)
     }
 
     pub fn checkout_head(&self, at: &FolderAt) -> Option<GitStanding> {

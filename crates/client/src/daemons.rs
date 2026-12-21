@@ -7,11 +7,13 @@
 //! never told before the copy shows it.
 
 use crate::change::ThreadChange;
+use crate::chooser;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
 use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Outage, Transport, next_request};
+use crate::listing::DraftId;
 use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
@@ -19,7 +21,7 @@ use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
-use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Start, StartChoice, Unsent, above};
+use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
@@ -491,6 +493,12 @@ pub struct WriterOffer {
 }
 
 impl DaemonOffer {
+    /// Whether its daemon runs `agent`: one of its providers or, as the built-in test agent, one that takes the user's
+    /// choice.
+    pub fn runs(&self, agent: &str) -> bool {
+        self.agent_names.iter().chain(&self.choosing).any(|name| name == agent)
+    }
+
     pub fn name_of(&self, agent: &str) -> String {
         let account = self.accounts.iter().find(|account| account.id == agent);
         account.map_or(agent, |account| account.name.as_str()).to_owned()
@@ -1408,8 +1416,7 @@ impl Daemons {
         // A cached folder says nothing about installed providers. Never discard a chosen model
         // because the destination's first listing is still in flight.
         let known = self.list.read().listed.contains(&machine);
-        let runs =
-            |agent: &String| !known || offered.as_ref().is_some_and(|offered| offered.agent_names.contains(agent));
+        let runs = |agent: &String| !known || offered.as_ref().is_some_and(|offered| offered.runs(agent));
         self.unsent.change_new(|new| new.moved(folder, runs));
     }
 
@@ -1657,6 +1664,31 @@ impl Daemons {
         self.unsent.open_new(new);
     }
 
+    /// The page leaves its new thread, which shows on `machine`, for a thread or another new thread: its box empties,
+    /// and it is put aside under its place where it holds anything or, `asked`, the user asked for it. Its row in the
+    /// list, where it was put aside.
+    pub fn leave_new(&mut self, machine: Machine, asked: bool) -> Option<DraftId> {
+        self.refused_actions.remove(&DraftOf::New);
+        self.unsent.leave_new(machine, asked)
+    }
+
+    /// A new thread put aside under its place, as a handoff's briefing is or as the app kept one across its restart.
+    pub fn park(&mut self, parked: Parked) -> DraftId {
+        self.unsent.park(parked)
+    }
+
+    /// The new thread put aside, which is no longer.
+    pub fn take_parked(&mut self, id: DraftId) -> Option<Parked> {
+        self.unsent.take_parked(id)
+    }
+
+    /// The new thread put aside becomes the page's own, once the page has left the one it showed; the machine it would
+    /// start on, which the page shows.
+    pub fn take_up_parked(&mut self, id: DraftId) -> Option<Machine> {
+        self.refused_actions.remove(&DraftOf::New);
+        self.unsent.take_up(id)
+    }
+
     pub fn choose_new_model(&mut self, agent: String, selection: Selection) {
         self.unsent.choose_model(agent, selection);
     }
@@ -1804,6 +1836,22 @@ impl Daemons {
     /// The thread's next message runs on `agent` as `selection` says, and the thread goes on with it from there.
     pub fn choose(&mut self, id: ThreadAt, agent: String, selection: Selection) {
         self.daemon(id.machine).chosen.insert(id.id, Choice { agent: Some(agent), selection });
+    }
+
+    /// What the chooser took goes to the thread it chose for, while a copy of it is held, or else, of `part`, to the
+    /// new thread.
+    pub fn apply_choice(&mut self, thread: Option<ThreadAt>, agent: String, selection: Selection, part: chooser::Part) {
+        if let Some(id) = thread {
+            if self.thread(id).is_some() {
+                self.choose(id, agent, selection);
+            }
+            return;
+        }
+        match part {
+            chooser::Part::Mode => self.choose_new_mode(selection.mode),
+            chooser::Part::Plan => self.choose_new_plan(selection.plan),
+            chooser::Part::Model => self.choose_new_model(agent, selection),
+        }
     }
 
     /// The ticket the rewind is answered under, once handed to the daemon: [`ThreadResponse::Rewound`] once the thread

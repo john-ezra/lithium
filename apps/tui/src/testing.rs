@@ -1,8 +1,9 @@
-use crate::interface::{Interface, LastProject};
+use crate::interface::Interface;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
 use crate::waker::AppWaker;
+use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::Keys;
 /// Sent by a test where a link would tell the app its connection is back.
@@ -377,7 +378,7 @@ fn built(
         home,
         machines,
         notifications,
-        crate::visibility::StoredVisibility::kept_nowhere(),
+        lithium_client::settings::StoredToolCalls::kept_nowhere(),
         Look::kept_nowhere(),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         NEXT_INTERFACE.take().unwrap_or_else(Interface::kept_nowhere),

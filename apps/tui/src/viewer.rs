@@ -1,6 +1,5 @@
-//! A thread's daemon reads the whole file. Source draws only the rows that fit, so even a large file costs a
-//! screenful to draw. Find searches the original text once per key without keeping a list of matches. Markdown
-//! opens in Preview unless the link names a line, which belongs to Source.
+//! The file viewer drawn in a terminal. What it shows and what its keys do are the client library's, in
+//! [`lithium_client::viewer`]. Source draws only the rows that fit, so even a large file costs a screenful to draw.
 
 mod preview;
 
@@ -9,114 +8,29 @@ use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
-use crate::fit::{broken, columns, cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{broken, columns, cut_end, one_line, wrapped};
 use crate::frame::{Lane, Room};
 use crate::highlight;
 use crate::keys_line::KeysLine;
 use crate::links::{self, Target};
 use lithium_client::daemons::Ticket;
-use lithium_client::data::folded;
 use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::panes::FileId;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
+use lithium_client::viewer::{self, Does, FileText, Finding, Read, Scroll, Standing, shown};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};
 use opentui::syntax::Capture;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-
-/// A file by its path, as [`crate::links::named`] spells it, since T3 Code keeps one view of each path. On the machine
-/// of the thread shown the path alone says which file, whichever thread there names it, and that thread reads it. A
-/// file named by a thread beside the one shown that is on another machine is that machine's, so it is known by that
-/// thread too, and read through it. It is passed as cheaply as the other panes' names, by a handle to the path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FileId<Child = ThreadAt> {
-    path: usize,
-    by: Option<Child>,
-}
-
-thread_local! {
-    /// Each path met, once, at its handle's place.
-    static PATHS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-impl<Child> FileId<Child> {
-    /// The file at `path` on the machine of the thread shown.
-    pub fn of(path: &str) -> Self {
-        Self::named_by(path, None)
-    }
-
-    /// The file at `path` on the machine of `by`, a thread beside the one shown, where one is given.
-    pub fn named_by(path: &str, by: Option<Child>) -> Self {
-        let path = PATHS.with_borrow_mut(|paths| match paths.iter().position(|met| met == path) {
-            Some(at) => at,
-            None => {
-                paths.push(path.to_owned());
-                paths.len() - 1
-            }
-        });
-        Self { path, by }
-    }
-
-    pub fn path(&self) -> String {
-        PATHS.with_borrow(|paths| paths[self.path].clone())
-    }
-
-    pub fn map_child<Other>(self, name: impl FnOnce(Child) -> Option<Other>) -> Option<FileId<Other>> {
-        let by = match self.by {
-            Some(by) => Some(name(by)?),
-            None => None,
-        };
-        Some(FileId { path: self.path, by })
-    }
-}
-
-impl FileId {
-    /// The thread beside the one shown that it is read through, where it is on that thread's machine.
-    pub fn by(self) -> Option<ThreadAt> {
-        self.by
-    }
-
-    /// Whose file it is, `shown` being the machine of the thread shown.
-    pub fn machine(self, shown: Machine) -> Machine {
-        self.by.map_or(shown, |by| by.machine)
-    }
-}
-
-/// The thread's own file is kept as its path alone, as every file pane was before one could be another thread's.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Kept<Child> {
-    Own(String),
-    Named { path: String, by: Child },
-}
-
-impl<Child: Serialize> Serialize for FileId<Child> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let kept = match &self.by {
-            Some(by) => Kept::Named { path: self.path(), by },
-            None => Kept::Own(self.path()),
-        };
-        kept.serialize(serializer)
-    }
-}
-
-impl<'de, Child: Deserialize<'de>> Deserialize<'de> for FileId<Child> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Kept::deserialize(deserializer).map(|kept| match kept {
-            Kept::Own(path) => Self::of(&path),
-            Kept::Named { path, by } => Self::named_by(&path, Some(by)),
-        })
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ViewerRequest {
@@ -132,13 +46,6 @@ enum State {
     Refused(String),
 }
 
-/// As T3 Code searches at most: past it, its plain viewer for large files has no find.
-const SEARCHED_MOST: usize = 64 * 1024 * 1024;
-
-/// As far as a diff is colored. Preview and syntax highlighting both hold a whole document in memory. Past this
-/// size only the windowed source view runs.
-const FORMATTED_MOST: usize = 4 * 1024 * 1024;
-
 /// What colors the lines of the file a read brought, found apart from the interface. Taken by the pane that asked.
 pub struct FileHighlight {
     read: Ticket,
@@ -146,90 +53,33 @@ pub struct FileHighlight {
 }
 
 struct LoadedFile {
-    text: Arc<str>,
-    /// Where each line starts in `text`.
-    starts: Vec<usize>,
-    /// `text` with each character folded as find compares them, where that keeps its length, so that what is found in
-    /// it is at the same bytes in `text`. Made when the file is first searched.
-    folded: OnceCell<String>,
+    file: FileText,
     /// Each line's, once found; until then the file shows in one color.
     colors: Vec<Vec<Capture>>,
 }
 
 impl LoadedFile {
     fn new(text: &str) -> Self {
-        let breaks = text.match_indices('\n').map(|(at, _)| at + 1).filter(|at| *at < text.len());
-        let starts = std::iter::once(0).chain(breaks).collect();
-        Self { text: text.into(), starts, folded: OnceCell::new(), colors: Vec::new() }
+        Self { file: FileText::new(text), colors: Vec::new() }
     }
 
     fn count(&self) -> usize {
-        self.starts.len()
+        self.file.count()
     }
 
-    /// The bytes of a line in `text`, without its line break.
-    fn bytes(&self, number: usize) -> Range<usize> {
-        let last = || self.text.strip_suffix('\n').unwrap_or(&self.text).len();
-        self.starts[number]..self.starts.get(number + 1).map_or_else(last, |next| next - 1)
-    }
-
-    /// As it shows.
     fn line(&self, number: usize) -> String {
-        shown(&self.text[self.bytes(number)])
+        self.file.line(number)
     }
 
     /// As it shows, in the colors of its language.
     fn colored(&self, number: usize) -> Vec<Span<'static>> {
         let captures = self.colors.get(number).map_or(&[][..], Vec::as_slice);
-        let mut spans = highlight::colored(&self.text[self.bytes(number)], captures);
+        let mut spans = highlight::colored(&self.file.text()[self.file.bytes(number)], captures);
         for span in &mut spans {
             span.content = Cow::Owned(shown(&span.content));
         }
         spans
     }
-
-    fn line_of(&self, byte: usize) -> usize {
-        self.starts.partition_point(|start| *start <= byte).saturating_sub(1)
-    }
-
-    fn searchable(&self) -> bool {
-        self.text.len() <= SEARCHED_MOST
-    }
-
-    fn folded(&self) -> &str {
-        self.folded.get_or_init(|| {
-            let kept = |character: char| Some(folded(character)).filter(|to| to.len_utf8() == character.len_utf8());
-            self.text.chars().map(|character| kept(character).unwrap_or(character)).collect()
-        })
-    }
-}
-
-/// A tab as four spaces, as Lithium shows one elsewhere; a carriage return, which ends a Windows line, as nothing; and
-/// any other control character, which would reach the terminal as a command, as a `•`, as T3 Code's editor marks one.
-fn shows_as(character: char) -> Option<&'static str> {
-    match character {
-        '\t' => Some("    "),
-        '\r' => Some(""),
-        '\n' => None,
-        character if character.is_control() => Some("•"),
-        _ => None,
-    }
-}
-
-fn shown(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for character in text.chars() {
-        match shows_as(character) {
-            Some(written) => shown.push_str(written),
-            None => shown.push(character),
-        }
-    }
-    shown
-}
-
-/// Where byte `at` of a line as read is in the line as it shows.
-fn shown_at(line: &str, at: usize) -> usize {
-    line[..at].chars().map(|character| shows_as(character).map_or(character.len_utf8(), str::len)).sum()
 }
 
 /// The first row shown: a line, and how many of its rows are above.
@@ -266,16 +116,6 @@ impl SourceWindow {
             .add(&View::new(app).row().padding_x(1).height(area.rows).child(&mark).child(&gutter).child(&text));
         Self { area, gutter, text, mark }
     }
-}
-
-/// Matches never overlap, each found after the one before it ends, as find finds them in a conversation.
-struct Finding {
-    query: String,
-    /// `query` folded, as it is sought in [`LoadedFile::folded`].
-    sought: String,
-    total: usize,
-    /// The match stepped to: the byte it starts at in the file, and how many come before it.
-    at: Option<(usize, usize)>,
 }
 
 pub struct FilePane {
@@ -377,12 +217,12 @@ impl FilePane {
         self.state = match said {
             Ok(text) => {
                 let read = LoadedFile::new(text);
-                if text.len() <= FORMATTED_MOST {
-                    color(app, ticket, Arc::clone(&read.text), named.to_owned());
+                if read.file.formatted() {
+                    color(app, ticket, Arc::clone(read.file.text()), named.to_owned());
                 }
                 State::Read(read)
             }
-            Err(why) => State::Refused(format!("Cannot show it: {}", shown_reason(app, why))),
+            Err(why) => State::Refused(viewer::refused(&one_line(app, why))),
         };
         self.search(app);
     }
@@ -404,12 +244,12 @@ impl FilePane {
     }
 
     fn not_read(&mut self, app: &App, why: &str) {
-        self.state = State::Refused(format!("Cannot show it: {}", shown_reason(app, why)));
+        self.state = State::Refused(viewer::refused(&one_line(app, why)));
     }
 
     pub fn find(&mut self, app: &App) {
         if let State::Read(read) = &self.state
-            && !read.searchable()
+            && !read.file.searchable()
         {
             return;
         }
@@ -419,14 +259,14 @@ impl FilePane {
         }
         self.source = true;
         if self.finding.is_none() {
-            self.finding = Some(Finding { query: String::new(), sought: String::new(), total: 0, at: None });
+            self.finding = Some(Finding::default());
         }
         self.search(app);
     }
 
     fn available_preview(&self) -> Option<&Preview> {
         let State::Read(read) = &self.state else { return None };
-        self.preview.as_ref().filter(|_| read.text.len() <= FORMATTED_MOST)
+        self.preview.as_ref().filter(|_| read.file.formatted())
     }
 
     fn active_preview(&self) -> Option<&Preview> {
@@ -440,9 +280,27 @@ impl FilePane {
         self.search(app);
     }
 
+    /// How it stands, for what its keys do and the words it says. `edits` says whether the editor's key works.
+    fn standing(&self, edits: bool) -> Standing {
+        let read = match &self.state {
+            State::Read(read) => Some(read),
+            _ => None,
+        };
+        Standing {
+            finding: self.finding.is_some(),
+            read: read.is_some(),
+            searchable: read.is_some_and(|read| read.file.searchable()),
+            previews: self.available_preview().is_some(),
+            source: self.source,
+            readable: self.readable.unwrap_or(false),
+            edits,
+        }
+    }
+
     /// Its own keys: the rest, the screen's.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ViewerRequest>) {
-        if self.finding.is_some() {
+        let does = viewer::does(&crate::keys::press(key), &self.standing(false));
+        if let Some(finding) = self.finding.as_mut().filter(|_| does.is_none()) {
             let typed = match key.code {
                 KeyCode::Char(character)
                     if ![Modifiers::CTRL, Modifiers::ALT, Modifiers::SUPER]
@@ -453,41 +311,41 @@ impl FilePane {
                 }
                 _ => None,
             };
-            let query = self.finding.as_mut().map(|finding| &mut finding.query);
-            match (query, typed) {
-                _ if key.matches("escape") => self.finding = None,
-                _ if key.matches("enter") => self.step(app, true),
-                _ if key.matches("shift+enter") => self.step(app, false),
-                (Some(query), _) if key.matches("backspace") => {
-                    query.pop();
-                    self.search(app);
-                }
-                (Some(query), Some(typed)) => {
-                    query.push(typed);
-                    self.search(app);
-                }
-                _ => return (self.scroll_key(app, key), None),
+            match typed {
+                _ if key.matches("backspace") => drop(finding.query.pop()),
+                Some(typed) => finding.query.push(typed),
+                None => return (false, None),
             }
+            self.search(app);
             return (true, None);
         }
-        if key.matches("w")
-            && self.active_preview().is_some()
-            && let Some(readable) = &mut self.readable
-        {
-            *readable = !*readable;
-            return (true, None);
-        }
-        match () {
-            () if key.matches("escape") => (true, Some(ViewerRequest::Close)),
-            () if key.matches("r") => (true, Some(ViewerRequest::Read)),
-            () if key.matches("p") && self.available_preview().is_some() => {
+        let asked = match does {
+            None => return (false, None),
+            Some(Does::EndFind) => {
+                self.finding = None;
+                None
+            }
+            Some(Does::Step(forward)) => {
+                self.step(app, forward);
+                None
+            }
+            Some(Does::Width) => {
+                self.readable = self.readable.map(|readable| !readable);
+                None
+            }
+            Some(Does::Close) => Some(ViewerRequest::Close),
+            Some(Does::ReadAgain) => Some(ViewerRequest::Read),
+            Some(Does::Switch) => {
                 self.source = !self.source;
-                (true, None)
+                None
             }
-            // As T3 Code opens any file in the editor, those its viewer will not show included.
-            () if key.matches("e") => (true, Some(ViewerRequest::Edit(self.line_in_sight()))),
-            () => (self.scroll_key(app, key), None),
-        }
+            Some(Does::Edit) => Some(ViewerRequest::Edit(self.line_in_sight())),
+            Some(Does::Scroll(scroll)) => {
+                self.scroll_key(app, scroll);
+                None
+            }
+        };
+        (true, asked)
     }
 
     /// The line named where it shows, else the first shown.
@@ -500,25 +358,21 @@ impl FilePane {
         named.unwrap_or(u32::try_from(self.shown.start + 1).unwrap_or(u32::MAX))
     }
 
-    fn scroll_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+    fn scroll_key(&mut self, app: &App, scroll: Scroll) {
         let page = isize::try_from(self.body_rows()).unwrap_or(1).max(1);
-        let by = match () {
-            () if key.matches("up") => Some(-1),
-            () if key.matches("down") => Some(1),
-            () if key.matches("pageup") => Some(-page),
-            () if key.matches("pagedown") || key.matches("space") => Some(page),
-            () => None,
+        let by = match scroll {
+            Scroll::Row(down) => Some(if down { 1 } else { -1 }),
+            Scroll::Page(down) => Some(if down { page } else { -page }),
+            Scroll::Start | Scroll::End => None,
         };
         match (self.active_preview(), by) {
             (Some(preview), Some(rows)) => drop(preview.scroll.scroll_by(0.0, rows as f64)),
             (None, Some(rows)) => self.scroll(app, rows),
-            (Some(preview), _) if key.matches("home") => drop(preview.scroll.scroll_to(0.0, 0.0)),
-            (Some(preview), _) if key.matches("end") => drop(preview.scroll.scroll_to_bottom()),
-            (None, _) if key.matches("home") => self.top = Top::default(),
-            (None, _) if key.matches("end") => self.top = self.last_top(app),
-            _ => return false,
+            (Some(preview), None) if scroll == Scroll::Start => drop(preview.scroll.scroll_to(0.0, 0.0)),
+            (Some(preview), None) => drop(preview.scroll.scroll_to_bottom()),
+            (None, None) if scroll == Scroll::Start => self.top = Top::default(),
+            (None, None) => self.top = self.last_top(app),
         }
-        true
     }
 
     fn width(&self) -> usize {
@@ -591,45 +445,21 @@ impl FilePane {
     /// From the first match at or after the top line shown.
     fn search(&mut self, app: &App) {
         let (Some(finding), State::Read(read)) = (&mut self.finding, &self.state) else { return };
-        finding.sought = find::sought(&finding.query).into_iter().collect();
-        (finding.total, finding.at) = (0, None);
-        if finding.sought.is_empty() || !read.searchable() {
-            return;
-        }
-        let from = read.starts[self.top.line.min(read.count() - 1)];
-        let mut first = None;
-        for (byte, _) in read.folded().match_indices(&finding.sought) {
-            first = first.or(Some((byte, 0)));
-            if finding.at.is_none() && byte >= from {
-                finding.at = Some((byte, finding.total));
-            }
-            finding.total += 1;
-        }
-        finding.at = finding.at.or(first);
+        finding.search(&read.file, self.top.line);
         self.bring_match(app);
     }
 
     /// Round to the first from the last, and to the last from the first.
     fn step(&mut self, app: &App, forward: bool) {
         let (Some(finding), State::Read(read)) = (&mut self.finding, &self.state) else { return };
-        let Some((byte, before)) = finding.at else { return };
-        let (folded, sought, total) = (read.folded(), finding.sought.as_str(), finding.total);
-        finding.at = if forward {
-            let after = byte + sought.len();
-            let next = folded[after..].find(sought).map(|found| (after + found, before + 1));
-            next.or_else(|| Some((folded.find(sought)?, 0)))
-        } else {
-            let previous = folded[..byte].rfind(sought).map(|found| (found, before.saturating_sub(1)));
-            previous.or_else(|| Some((folded.rfind(sought)?, total - 1)))
-        };
+        finding.step(&read.file, forward);
         self.bring_match(app);
     }
 
     /// Unless it shows already.
     fn bring_match(&mut self, app: &App) {
         let (Some(finding), State::Read(read)) = (&self.finding, &self.state) else { return };
-        let Some((byte, _)) = finding.at else { return };
-        let line = read.line_of(byte);
+        let Some(line) = finding.line(&read.file) else { return };
         // Wholly drawn: neither the first line, where its first rows are scrolled away, nor the last, which may be cut.
         let whole = (line > self.shown.start || self.top.row == 0) && line + 1 < self.shown.end;
         if !(self.shown.contains(&line) && whole) {
@@ -655,43 +485,24 @@ impl FilePane {
         let width = usize::from(self.room.width());
         let inside = width.saturating_sub(2);
         self.bar.bg(fill);
-        let status = status.map_or_else(|| self.status_word(), str::to_owned);
-        let status = match on {
-            Some(on) if status.is_empty() => format!("on {on}"),
-            Some(on) => format!("on {on} · {status}"),
-            None => status,
+        let read = match &self.state {
+            State::Reading => Read::Reading,
+            State::Refused(_) => Read::Refused,
+            State::Read(read) => Read::Lines(read.count()),
         };
-        let status = cut_end(app, &status, inside);
+        let previewing = self.active_preview().is_some();
+        let readable = previewing && *self.readable.get_or_insert(drawing.readable);
+        let standing = self.standing(edits);
+        let status = cut_end(app, &viewer::status(read, &standing, on, status), inside);
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.fg(words).set_text(crate::fit::cut_start(app, title, room));
         self.status.fg(words).set_text(status);
         let [threads, find, next] =
             [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
-        let previewing = self.active_preview().is_some();
-        let readable = previewing && *self.readable.get_or_insert(drawing.readable);
         self.lane.fit(self.room.size(), readable);
         self.lane.paint(&theme);
-        let read = matches!(self.state, State::Read(_));
-        let hints = match &self.finding {
-            Some(_) => vec![
-                Some(Hint::own("esc", "end find")),
-                Some(Hint::own("enter", "next")),
-                Some(Hint::own("shift+enter", "previous")),
-                read.then(|| Hint::own("↑↓", "scroll")),
-            ],
-            None => vec![
-                Some(Hint::own("esc", "close")),
-                self.available_preview().map(|_| Hint::own("p", if self.source { "preview" } else { "source" })),
-                previewing.then(|| Hint::own("w", if readable { "full width" } else { "readable width" })),
-                read.then(|| Hint::own("↑↓", "scroll")),
-                find.filter(|_| matches!(&self.state, State::Read(read) if read.searchable())),
-                edits.then(|| Hint::own("e", "editor")),
-                Some(Hint::own("r", "read again")),
-                threads,
-                next,
-            ],
-        };
-        let keys = self.named.row(app, hints.into_iter().flatten().collect(), usize::from(self.lane.room.width()));
+        let hints = viewer::hints(&standing, find, threads, next);
+        let keys = self.named.row(app, hints, usize::from(self.lane.room.width()));
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
         self.draw_finding(app, &theme, inside);
@@ -710,31 +521,14 @@ impl FilePane {
         self.draw_rows(app, &theme);
     }
 
-    fn status_word(&self) -> String {
-        match &self.state {
-            State::Reading => "reading".to_owned(),
-            State::Refused(_) => String::new(),
-            State::Read(_) if self.available_preview().is_some() => {
-                if self.source { "Source" } else { "Preview" }.to_owned()
-            }
-            State::Read(read) if read.count() == 1 => "1 line".to_owned(),
-            State::Read(read) => format!("{} lines", read.count()),
-        }
-    }
-
     fn draw_finding(&self, app: &App, theme: &Theme, inside: usize) {
         let Some(finding) = &self.finding else {
             self.finding_line.visible(false);
             return;
         };
-        let count = match (finding.at, finding.total) {
-            (_, 0) if finding.sought.is_empty() => String::new(),
-            (_, 0) => " 0/0".to_owned(),
-            (at, total) => format!(" {}/{total}", at.map_or(0, |(_, before)| before) + 1),
-        };
+        let (count, none) = finding.count().map_or((String::new(), false), |(count, none)| (format!(" {count}"), none));
         let room = inside.saturating_sub(columns(app, "Find ") + columns(app, &count) + 1);
         let query = crate::fit::cut_start(app, &crate::fit::one_line(app, &finding.query), room);
-        let none = finding.total == 0 && !finding.sought.is_empty();
         let spans = vec![
             Span::styled("Find ", Style::new().fg(theme.muted)),
             Span::styled(format!("{query}▏"), Style::new().fg(theme.foreground)),
@@ -818,17 +612,11 @@ impl FilePane {
 
     fn marked_spans(&self, look: &FindStyles, read: &LoadedFile, number: usize) -> Vec<Span<'static>> {
         let spans = read.colored(number);
-        let Some(finding) = self.finding.as_ref().filter(|finding| finding.total > 0) else { return spans };
-        let bytes = read.bytes(number);
-        let (raw, length) = (&read.text[bytes.clone()], finding.sought.len());
-        let starts: Vec<usize> =
-            read.folded()[bytes.clone()].match_indices(&finding.sought).map(|(at, _)| at).collect();
-        if starts.is_empty() {
+        let Some(finding) = &self.finding else { return spans };
+        let (ranges, active) = finding.in_line(&read.file, number);
+        if ranges.is_empty() {
             return spans;
         }
-        let active = finding.at.and_then(|(byte, _)| starts.iter().position(|start| bytes.start + start == byte));
-        let ranges: Vec<Range<usize>> =
-            starts.into_iter().map(|start| shown_at(raw, start)..shown_at(raw, start + length)).collect();
         find::marked(spans, |span| span, &ranges, active, look)
     }
 }
