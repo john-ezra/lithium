@@ -372,13 +372,14 @@ impl Screen {
         }
     }
 
+    /// As T3 Code numbers a new one: the least that neither runs nor shows.
     fn next_terminal(&self) -> TerminalNumber {
         let running = match &*self.page.shown {
             PageContents::Thread(conversation) => conversation.borrow().thread().terminals.clone(),
             PageContents::New(_) => Vec::new(),
         };
         let open = self.companions.terminals().keys().copied();
-        lithium_client::terminal_pane::next_number(running.into_iter().chain(open))
+        panes::new_terminal(running.into_iter().chain(open))
     }
 
     /// As T3 Code opens the one its panel is asked for: beside the thread, or given the keys where it shows.

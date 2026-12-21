@@ -52,10 +52,8 @@ impl Shell {
     /// The user chose: the view that asked hears which, unless it was the first, which backs out.
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
-        // A pane's view asks too, as a terminal before it ends a live shell, and panes are held apart from features.
-        let asker = self.features.get(by).or_else(|| self.workspace.views().find(|view| view.id == by));
         if choice > 0
-            && let Some(asker) = asker
+            && let Some(asker) = self.held(by)
         {
             asker.heard(Heard::Confirmed(choice), window, cx);
         }

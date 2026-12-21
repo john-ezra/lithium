@@ -17,9 +17,9 @@
 //! page for the page's thread or a pane beside it, makes it, renders it as a child view, and hands it the shell's
 //! questions about the commands it owns. Panes are views of this kind kept by the shell, each found by what it shows,
 //! a [`crate::shown::PaneOf`], opened with [`Ask::OpenPane`], and made by the one line for its kind in
-//! [`crate::panes`], which says how to add one. So a view written for the page goes into a pane unchanged. The shell
-//! asks a view only through [`View`], and holds each by its own entity, never by its type, so that two of one kind can
-//! be held.
+//! [`crate::panes`], which says how to add one and what a pane's view answers that a view held by the page does not.
+//! The shell asks a view only through [`View`], and holds each by its own entity, never by its type, so that two of
+//! one kind can be held.
 //!
 //! # Reading
 //!
@@ -109,25 +109,41 @@ pub struct KeyState {
     pub pane: Option<PaneKeys>,
 }
 
-/// What a pane's bar says beyond the pane's name, as the terminal interface's panes say it in their bars. The shell
-/// draws it along the pane's top: the title, then the detail cut at its start where room runs short, and at the right
-/// each part in turn, in full where all of them fit and else in short.
+/// What a pane's bar says beyond the pane's name, as the terminal interface's panes say it in their bars, given by
+/// [`View::bar`]. The shell draws it along the pane's top, in one line: on the left the title and, after a `·`, the
+/// detail, cut at its start where room runs short so that its end, as a file's name, still shows; on the right the
+/// parts in turn, a `·` between two, each in full where all of them fit beside the title and else each in its short
+/// form. The shell picks the colors, which follow whether the pane has the keys, as the terminal interface's do: the
+/// title in the bar's ink, the parts' words quieter and their keys lit.
+///
+/// ```ignore
+/// fn bar(&self, cx: &App) -> Option<PaneBar> {
+///     // The key the user's bindings give the command now, where the pane can run it.
+///     let close = keys::bindings(cx).key_of(Command::ClosePane, |command| command == Command::ClosePane);
+///     let part = |key| BarPart { key: Some((key, Command::ClosePane)), words: "close".into(), short: "close".into() };
+///     let parts = close.map(part).into_iter().collect();
+///     Some(PaneBar { title: None, detail: Some(self.path_as_shown.clone()), parts, asking: false })
+/// }
+/// ```
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaneBar {
-    /// In place of the pane's name.
+    /// In place of the pane's name, where the view names itself, as "terminal 2". `None` keeps the pane's name.
     pub title: Option<String>,
+    /// What the pane shows, as a folder or a file's path, already shortened as the app shows paths.
     pub detail: Option<String>,
     pub parts: Vec<BarPart>,
     /// Something waits on the user, as the thread's question, which fills the bar in the warning's color.
     pub asking: bool,
 }
 
-/// One part of a pane's bar: what is said, or a key and what it does, which a click on it does as the key would.
+/// One part on the right of a pane's bar: words alone, as a status, or a key and what it does. A click on a part with a
+/// key runs its command as the key would, where the command can run. Give the key as the user's bindings name it now,
+/// so that it follows a rule in `keybindings.json`, and leave the part out where no key runs the command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarPart {
     pub key: Option<(String, Command)>,
     pub words: String,
-    /// Said where the parts in full do not fit.
+    /// Said where the parts in full do not fit; the same as `words` where there is nothing shorter to say.
     pub short: String,
 }
 
@@ -370,7 +386,9 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     fn heard(&mut self, _heard: Heard, _window: &mut Window, _cx: &mut Context<Self>) {}
 
-    /// Of a view in a pane, what the pane's bar says beyond its name.
+    /// Of a view in a pane, what the pane's bar says beyond its name: the one way a pane says more there. The shell
+    /// asks each time it draws the pane, so read what is said from what the view holds, and keep it cheap. `None`, the
+    /// default, shows the pane's name alone. See [`PaneBar`].
     fn bar(&self, _cx: &App) -> Option<PaneBar> {
         None
     }

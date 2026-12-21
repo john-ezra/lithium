@@ -7,7 +7,6 @@ use crate::data::{
     Foreground, ProgramKind, ProgramState, TerminalHint, TerminalId, TerminalNumber, TerminalSize, ThreadId,
 };
 use crate::keys::{Command, Scroll};
-use std::collections::BTreeSet;
 
 /// A paste counts a key per character. Once something does not fit, everything after it is dropped too, so a key meant
 /// to follow it, such as enter, never acts on what came before it alone.
@@ -61,14 +60,6 @@ pub fn status(hint: TerminalHint) -> String {
 
 pub fn label(hint: TerminalHint) -> String {
     format!("terminal {} · {}", hint.number.0, status(hint))
-}
-
-/// As T3 Code numbers a new one: the least that neither runs nor shows.
-pub fn next_number(taken: impl IntoIterator<Item = TerminalNumber>) -> TerminalNumber {
-    let taken: BTreeSet<TerminalNumber> = taken.into_iter().collect();
-    taken
-        .into_iter()
-        .fold(TerminalNumber(1), |next, number| if number == next { TerminalNumber(next.0 + 1) } else { next })
 }
 
 /// Whether one of the commands the table gives a terminal's pane can run in it. Where there is no history to scroll
