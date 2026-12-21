@@ -11,6 +11,7 @@ mod dialog;
 mod diff_view;
 mod feature;
 mod features;
+mod find_line;
 mod fonts;
 mod frame;
 mod home;

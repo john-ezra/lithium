@@ -319,9 +319,9 @@ impl Owner {
             }
             daemons::Notice::NotReopened(at) => match self.daemons.not_reopened(at) {
                 Some(why) => {
-                    let why = why.clone();
+                    let (why, last) = (why.clone(), self.daemons.thread(at));
                     self.discard(at);
-                    Notice::NotReopened { at, why }
+                    Notice::NotReopened { at, why, last }
                 }
                 None => return,
             },
@@ -338,8 +338,9 @@ impl Owner {
                 None => return,
             },
             daemons::Notice::Gone(at) => {
+                let last = self.daemons.thread(at);
                 self.discard(at);
-                Notice::Gone(at)
+                Notice::Gone { at, last }
             }
             daemons::Notice::Went(machine) => Notice::Went(machine),
         };

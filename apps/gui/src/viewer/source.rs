@@ -3,6 +3,7 @@
 //! The rows are a list that lays out only those in sight, so even a large file costs a screenful to draw.
 
 use super::Viewer;
+use crate::find_line::marked;
 use crate::look::{LINE, Look, MARGIN, UNIT};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -135,12 +136,12 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
             let (ranges, active) = find.finding.in_line(file, number);
             let stepped = active.and_then(|at| ranges.get(at).cloned());
             let styles = ranges.into_iter().enumerate();
-            (styles.map(|(at, range)| (range, super::finding::marked(active == Some(at), cx))).collect(), stepped)
+            (styles.map(|(at, range)| (range, marked(active == Some(at), cx))).collect(), stepped)
         }
         None => (Vec::new(), None),
     };
     // GPUI merges overlapping styles in no set order, so the match stepped to takes its ink over the code's colors here.
-    let ink = super::finding::marked(true, cx).color;
+    let ink = marked(true, cx).color;
     let highlights: Vec<_> = combine_highlights(syntax, found)
         .filter(|(range, _)| !range.is_empty())
         .map(|(range, mut style)| {

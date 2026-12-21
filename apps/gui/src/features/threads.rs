@@ -34,9 +34,6 @@ use prompts::Asking;
 pub use rename::Rename;
 use std::collections::{HashMap, HashSet};
 
-/// The new thread the page shows, the one draft the app keeps.
-const DRAFT: DraftId = DraftId::FIRST;
-
 pub struct Threads {
     focus: FocusHandle,
     /// The row chosen, which the keys act on.
@@ -47,8 +44,6 @@ pub struct Threads {
     chosen_place: Option<(ThreadAt, ThreadPlace)>,
     archive: bool,
     settled_open: bool,
-    /// Whether the list started the page's new thread, which then has a row even with nothing typed.
-    drafted: bool,
     said: Option<Said>,
     awaiting: HashMap<Ticket, Awaiting>,
     /// The threads asked to be deleted, until their daemon answers.
@@ -85,6 +80,11 @@ const WORDS_FROM: Pixels = px(360.);
 
 impl EventEmitter<Ask> for Threads {}
 
+/// The row of the page's own new thread.
+fn current_draft(read: &Listed) -> DraftId {
+    read.snapshot().new_thread().aside.current
+}
+
 impl Threads {
     /// The project the page's new thread is in, where the page shows one, which the list shows though it has no
     /// thread.
@@ -94,10 +94,11 @@ impl Threads {
         Some(ProjectAt::new(machine, project.id))
     }
 
-    /// The page's new thread's own row, as the list started it or something is typed in it.
+    /// The project of the page's new thread's own row, which shows as the user asked for it or something is typed in
+    /// it.
     fn drafted(&self, read: &Listed, cx: &App) -> Option<ProjectAt> {
         let typed = !read.snapshot().draft(DraftOf::New).is_empty();
-        self.drafting(read, cx).filter(|_| self.drafted || typed)
+        self.drafting(read, cx).filter(|_| Showing::global(cx).asked() || typed)
     }
 
     fn listing(&self, read: &Listed, cx: &App) -> Listing {
@@ -115,7 +116,7 @@ impl Threads {
 
     fn ordered<'a>(&self, read: &'a Listed, listing: Listing, cx: &App) -> Vec<Row<'a>> {
         let drafting = self.drafting(read, cx);
-        let drafts: Vec<_> = self.drafted(read, cx).map(|at| (at, DRAFT)).into_iter().collect();
+        let drafts = read.snapshot().new_thread().aside.rows(read.list(), self.drafted(read, cx));
         let every_project = preferences::in_force(cx).every_project.unwrap_or(false);
         let beside = Beside { drafts: &drafts, drafting, every_project };
         listing::ordered(read.list(), read.family(), read.groups(), listing, beside)
@@ -210,9 +211,17 @@ impl Threads {
                 }
             }
             Spot::Project(_) => {}
-            Spot::Draft(_) => cx.emit(Ask::Close),
+            Spot::Draft(id) => self.open_draft(id, cx),
         }
         _ = window;
+    }
+
+    /// The page's own new thread's row puts the column away, and another's shows that one.
+    fn open_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        match id == current_draft(&Listed::of(cx)) {
+            true => cx.emit(Ask::Close),
+            false => self.open(Ask::OpenDraft(id), cx),
+        }
     }
 
     fn open(&mut self, ask: Ask, cx: &mut Context<Self>) {
@@ -350,9 +359,6 @@ impl View for Threads {
                 }
             }
             Heard::Shown => {
-                if !matches!(Showing::global(cx).page(), Page::New(_)) {
-                    self.drafted = false;
-                }
                 self.rows_moved(cx);
                 cx.notify();
             }
@@ -407,7 +413,6 @@ impl Feature for Threads {
             chosen_place: None,
             archive: false,
             settled_open: false,
-            drafted: false,
             said: None,
             awaiting: HashMap::new(),
             deleting: HashSet::new(),

@@ -1,6 +1,7 @@
 //! Choosing where a new thread starts, keeping the draft there and waiting for its checkout.
 
 use super::*;
+use lithium_client::unsent::Opens;
 use lithium_client::welcome::FirstLaunch;
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
@@ -97,10 +98,7 @@ impl Screen {
     }
 
     pub(super) fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> NewThread {
-        let offered = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
-        let agent = agent.filter(|agent| machine == self.on || !self.list.has_listed(machine) || offered(agent));
-        let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
-        NewThread::carried(agent, carried, folder)
+        NewThread::from_page(&self.model(), agent, machine, folder, self.list.has_listed(machine))
     }
 
     pub(super) fn new_with(&mut self, app: &App, machine: Machine, folder: String, text: Option<String>) {
@@ -112,21 +110,22 @@ impl Screen {
             Some(_) => (machine, folder),
         };
         self.staging.offered_checkout = None;
-        if self.on == machine
-            && self.new_shown().is_some_and(|new| new.handoff.is_none() && new.folder == folder)
-            && self.daemons.unsent().draft(DraftOf::New).is_empty()
-        {
-            self.staging.explicit_draft = true;
-            self.reveal(app);
-        } else if let Some(id) = self.list.empty_in(machine, &folder) {
-            self.open_draft(app, id);
-        } else {
-            let (_, agent, _) = self.here();
-            let new = self.new_from_here(machine, agent, folder);
-            if !self.show_page(app, machine, Showing::New(Box::new(new))) {
-                return;
+        let (new, input) = (self.new_shown(), self.daemons.unsent().draft(DraftOf::New));
+        let shown = new.as_deref().map(|new| (self.on, new, &*input));
+        match self.daemons.unsent().aside().opens(shown, machine, &folder) {
+            Opens::Shown => {
+                self.staging.explicit_draft = true;
+                self.reveal(app);
             }
-            self.staging.explicit_draft = true;
+            Opens::Parked(id) => self.open_draft(app, id),
+            Opens::Fresh => {
+                let (_, agent, _) = self.here();
+                let new = self.new_from_here(machine, agent, folder);
+                if !self.show_page(app, machine, Showing::New(Box::new(new))) {
+                    return;
+                }
+                self.staging.explicit_draft = true;
+            }
         }
         if let Some(text) = text {
             self.daemons.type_into(DraftOf::New, text);
@@ -451,13 +450,13 @@ impl Screen {
         self.marks.page(app);
     }
 
-    /// The library put the new thread's first message back in its box.
+    /// The library put the new thread's first message back in its box, which `note` says.
     pub(super) fn start_refused(&mut self, app: &App, note: String) {
         if self.page.shown.end_start().is_none() {
             return;
         }
         self.show_page_draft(app);
-        self.note(self.send_notice(DraftOf::New, &note));
+        self.note(note);
         self.marks.page(app);
     }
 }
