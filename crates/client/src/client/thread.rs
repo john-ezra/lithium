@@ -11,16 +11,18 @@ use std::sync::Arc;
 
 /// The commands, each as [`daemons::Daemons`]' own says.
 impl Client {
-    /// The thread is followed until the app shows it or lets it go, however long after the answer the app does so.
-    /// So is one forked or started for the app, or a side chat opened.
+    /// The thread is followed from now until the app shows it or releases it, however long after the answer the app
+    /// does so. So is one forked or started for the app, or a side chat opened, from the answer that names it.
     pub fn open(&self, at: ThreadAt) -> Ticket {
+        self.post(move |owner| owner.hold(at));
         self.ask(move |daemons| daemons.open(at))
     }
 
-    /// Of a thread that went or was not opened again, or one opened, forked or started for the app that it will not
-    /// show, once the app is done with it.
-    pub fn let_go(&self, at: ThreadAt) {
-        self.post(move |owner| owner.let_go(at));
+    /// Of a thread opened, forked or started for the app that it will not show. Nothing typed or sent on it is lost:
+    /// the library follows it while that needs it, and leaves it once nothing does. A thread the daemon no longer has
+    /// the library lets go of itself, as [`super::Notice::Gone`] and [`super::Notice::NotReopened`] say.
+    pub fn release(&self, at: ThreadAt) {
+        self.post(move |owner| owner.release(at));
     }
 
     pub fn resume_thread(&self, at: ThreadAt) -> Ticket {
@@ -61,7 +63,7 @@ impl Client {
     }
 
     pub fn fork_thread(&self, at: ThreadAt, reply: ItemId) -> Ticket {
-        self.ask(move |daemons| daemons.fork_thread(at, reply))
+        self.make(move |daemons| daemons.fork_thread(at, reply))
     }
 
     pub fn delete_thread(&self, at: ThreadAt, remove_worktree: bool) -> Ticket {
@@ -94,11 +96,11 @@ impl Client {
     }
 
     pub fn open_side_chat(&self, parent: ThreadAt) -> Ticket {
-        self.ask(move |daemons| daemons.open_side_chat(parent))
+        self.make(move |daemons| daemons.open_side_chat(parent))
     }
 
     pub fn side_chat(&self, parent: ThreadAt, text: String) -> Ticket {
-        self.ask(move |daemons| daemons.side_chat(parent, &text))
+        self.make(move |daemons| daemons.side_chat(parent, &text))
     }
 }
 

@@ -247,3 +247,30 @@ fn a_thread_the_app_started_or_forked_stays_held_until_the_app_shows_it_however_
     drop(app);
     daemon.stop();
 }
+
+#[test]
+fn a_thread_released_unshown_keeps_what_was_typed_and_sent_on_it() {
+    let places = Places::new("client-released");
+    let daemon = Daemon::start(&places);
+    let mut app = App::start(&places);
+    let added = app.client.add_project(Machine::HERE, places.work("alpha"));
+    app.answer(added);
+    app.client.open_new_thread(NewThread::named(Some("test".to_owned()), places.work("alpha")));
+    app.client.type_into(DraftOf::New, "first".to_owned());
+    app.client.start_new(Machine::HERE, false);
+    app.client.type_into(DraftOf::New, "typed while it started".to_owned());
+    // The user moved on before it started, so the app will not show it.
+    let Notice::Started(at) = app.until(|notice, _| matches!(notice, Notice::Started(_))) else { unreachable!() };
+    app.client.release(at);
+    app.replied(at, 2);
+    assert_eq!(app.client.snapshot().draft(DraftOf::Thread(at)).text, "typed while it started");
+
+    // Opened from elsewhere, and the user switched away before it showed.
+    let opened = app.client.open(at);
+    app.client.release(at);
+    app.answer(opened);
+    assert_eq!(app.client.snapshot().draft(DraftOf::Thread(at)).text, "typed while it started");
+    assert_eq!(app.faults(), Vec::<String>::new());
+    drop(app);
+    daemon.stop();
+}
