@@ -7,18 +7,16 @@ use crate::dialogs::DialogOpen;
 use crate::feature::{Ask, Context};
 use crate::fit::{columns, cut_start};
 use crate::large;
-use crate::picture::{self, Picture, Shape};
+use crate::picture::{Picture, Shape};
 use lithium_client::comments::MessageContext;
 use lithium_client::data::Upload;
+use lithium_client::pictures::{self, THUMBNAIL_ROWS, thumbnailed};
 use lithium_client::unsent::{Draft, DraftOf};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::{Image, WrapMode};
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-
-/// As T3 Code shows each 4rem square, which is three of its lines of text.
-const THUMBNAIL_ROWS: u16 = 3;
 
 const GAP: u16 = 1;
 
@@ -37,7 +35,7 @@ impl DraftImages {
     }
 
     fn images(&self) -> impl Iterator<Item = (usize, &Upload)> {
-        self.draft.files.iter().enumerate().filter(|(_, file)| file.is_image())
+        pictures::drafted(&self.draft)
     }
 
     fn file_index(self, at: usize, current: &Draft) -> Option<usize> {
@@ -101,10 +99,6 @@ impl Tray {
         let cells = Cell::new(app.session().cell_aspect());
         let (clicks, among, made) = (clicks.clone(), clicks.rows(), Cell::new(0));
         Self { view, strip, earlier, thumbnails, clicks, among, made, removals, chips, chips_mark, chips_row, cells }
-    }
-
-    pub fn has_images(draft: &Draft) -> bool {
-        draft.files.iter().any(Upload::is_image)
     }
 
     pub fn unattaches(draft: &Draft, message: &Textarea) -> bool {
@@ -190,12 +184,8 @@ impl Tray {
         let shape = Shape::square(app, THUMBNAIL_ROWS);
         let each = usize::from(shape.columns() + GAP) + columns(app, REMOVE);
         let room = room + usize::from(GAP);
-        let fits = |room: usize| (room / each).clamp(1, pictured.len().max(1));
-        let mut shown = fits(room);
-        if shown < pictured.len() {
-            let count = columns(app, &format!("+{}", pictured.len())) + usize::from(GAP);
-            shown = fits(room.saturating_sub(count));
-        }
+        let counted = |count| (columns(app, &pictures::earlier(count)) + usize::from(GAP)) as f64;
+        let shown = pictures::strip(pictured.len(), room as f64, each as f64, counted);
         let earlier = pictured.len() - shown.min(pictured.len());
         let mut kept = self.thumbnails.take();
         let mut moved = false;
@@ -218,7 +208,7 @@ impl Tray {
                 self.strip.add(thumbnail.picture.view()).add(&thumbnail.remove);
             }
         }
-        self.earlier.set_text(format!("+{earlier}")).visible(earlier > 0);
+        self.earlier.set_text(pictures::earlier(earlier)).visible(earlier > 0);
         self.strip.visible(!thumbnails.is_empty());
         *self.thumbnails.borrow_mut() = thumbnails;
     }
@@ -251,9 +241,4 @@ fn pictured(app: &App, file: &Upload, label: &str, shape: Shape, held: Option<Im
         Err(_) => picture.fail(),
     }
     picture
-}
-
-/// Whether the file shows as a thumbnail: an image of a kind OpenTUI decodes.
-fn thumbnailed(file: &Upload) -> bool {
-    picture::decodes(&file.media_type)
 }

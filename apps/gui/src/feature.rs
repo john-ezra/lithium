@@ -80,15 +80,17 @@
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Keystroke, Render, Subscription,
-    Window,
+    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Image, Keystroke, Render,
+    Subscription, Window,
 };
 use lithium_client::client::Notice;
-use lithium_client::data::{ItemId, OrganizeAction, SendId};
+use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
+use lithium_client::unsent::DraftOf;
+use std::sync::Arc;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
 /// [`KeyState::default`] has it.
@@ -282,6 +284,19 @@ pub enum Opening {
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
+    /// Pictures shown large, one at a time.
+    Large(Enlarged),
+}
+
+/// Pictures shown large, as [`lithium_client::pictures::Large`] looks through them: each with its line of words, and
+/// what it shows where it has come. Of a draft, each is one of the draft's files, which can be taken off it from there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Enlarged {
+    pub pictures: Vec<(String, Option<Arc<Image>>)>,
+    /// Which shows first.
+    pub at: usize,
+    /// Whose draft they are of, and the draft's file each one is.
+    pub draft: Option<(DraftOf, Vec<Upload>)>,
 }
 
 impl Opening {
@@ -293,6 +308,7 @@ impl Opening {
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
+            Self::Large(_) => DialogKind::Large,
         }
     }
 }
