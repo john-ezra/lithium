@@ -6,7 +6,7 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
 use crate::keys::{DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, SMALL, UNIT, hsla};
+use crate::look::{self, LINE, Look, MARGIN, SMALL, UNIT, hsla};
 use crate::shown::Showing;
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -23,8 +23,6 @@ use lithium_client::usage::{Asked, Breakdown, Came, Chart, Chosen, Measure, Past
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// About the terminal dialog's eighty columns.
-const WIDE: Pixels = px(680.);
 /// The chart's height, the terminal's eight rows.
 const PLOT: Pixels = px(160.);
 /// The axis's labels, beside the chart.
@@ -184,7 +182,7 @@ impl Usage {
             );
         }
         parts.push(self.broken_down(spent, measure, cx).into_any_element());
-        parts.into_iter().map(|part| div().pb(LINE).child(part).into_any_element()).collect()
+        parts
     }
 
     fn broken_down(&self, spent: &Spent, measure: Measure, cx: &mut Context<Self>) -> Div {
@@ -198,7 +196,12 @@ impl Usage {
                 },
             ))
         });
-        let heading = dialog::header(look::heading("Breakdown"), div().flex().gap(UNIT * 3.).children(choices)).pb_0();
+        let heading = div()
+            .flex()
+            .justify_between()
+            .items_center()
+            .child(look::heading("Breakdown"))
+            .child(div().flex().gap(UNIT * 3.).children(choices));
         let chosen = usize::from(broken.chosen == Breakdown::Bar);
         let named = row(
             div().text_color(colors.muted).child(broken.names[chosen]),
@@ -294,7 +297,7 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
     let across = |at: Pixels| div().absolute().left_0().right_0().top(at).h(look::HAIRLINE).bg(colors.track);
     let count = chart.bars.len();
     // A quarter of each bar's room parts it from the next, as in the terminal.
-    let gap = ((WIDE - AXIS) / count as f32 / 4.).max(px(1.));
+    let gap = ((dialog::WIDE - MARGIN * 2. - AXIS) / count as f32 / 4.).max(px(1.));
     let bars = chart.bars.iter().map(|bar| {
         let mut held = 0;
         let mut parts: Vec<Div> = bar
@@ -349,7 +352,7 @@ fn limits(cx: &App) -> Vec<AnyElement> {
             AccountShows::Gauges(windows) => windows.into_iter().map(|gauge| gauge_row(gauge, cx)).collect(),
             AccountShows::Said(why) => vec![look::note(why, cx).into_any_element()],
         };
-        div().pb(LINE).child(look::heading(heading)).children(under).into_any_element()
+        div().child(look::heading(heading)).children(under).into_any_element()
     });
     shown.collect()
 }
@@ -471,12 +474,20 @@ impl Feature for Usage {
 
 impl Render for Usage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let size = window.viewport_size();
-        let header = dialog::header(self.title(cx), self.beside(cx));
-        let body = div().id("usage").min_h_0().overflow_y_scroll().track_scroll(&self.scroll).children(self.body(cx));
-        dialog::panel(WIDE.min(size.width - look::MARGIN * 2.), size.height, cx)
-            .track_focus(&self.focus)
-            .child(header)
-            .child(body)
+        // As much of the window as the palette's list takes, where what is longer scrolls.
+        let room = window.viewport_size().height * 0.6;
+        let body = div()
+            .id("usage")
+            .max_h(room)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap(LINE)
+            .px(MARGIN)
+            .pt(UNIT * 2.)
+            .pb(MARGIN)
+            .children(self.body(cx));
+        dialog::frame(self.title(cx), Some(self.beside(cx)), cx).track_focus(&self.focus).child(body)
     }
 }
