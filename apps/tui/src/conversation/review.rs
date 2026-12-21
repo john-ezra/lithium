@@ -6,7 +6,9 @@ mod panel;
 use super::*;
 use crate::confirm;
 use lithium_client::daemons::Daemons;
-use lithium_client::review::{self as asked, Answering, Approval, Decision, Open, Reviewed};
+use lithium_client::review::{
+    self as asked, Answering, Approval, Decision, LOADING, Open, PREVIEW_ONLY, Reviewed, load_failed, paging_hints,
+};
 pub(crate) use lithium_client::review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget, asking};
 use opentui::input::KeyEventKind;
 use panel::Panel;
@@ -20,7 +22,7 @@ impl Did {
     fn of(reviewed: Reviewed) -> Self {
         match reviewed {
             Reviewed::Passed => Did::Passed,
-            Reviewed::Taken | Reviewed::Writes(_) => Did::Taken,
+            Reviewed::Taken | Reviewed::Writes(_) | Reviewed::Pages { .. } => Did::Taken,
             Reviewed::Answers { thread, item, answer } => Did::Answers { thread, item, answer },
             Reviewed::Replies { thread, item, first, replies } => Did::Replies { thread, item, first, replies },
             Reviewed::Interrupts { thread, turn } => Did::Interrupts { thread, turn },
@@ -38,7 +40,7 @@ impl Conversation {
     }
 
     pub(super) fn can_review(&self) -> bool {
-        self.reachable && self.pending().is_some() && !self.review.core.reviewing() && self.ending().is_none()
+        self.reachable && self.pending().is_some() && !self.review.core.reviewing()
     }
 
     pub(super) fn start_review(&mut self, app: &App, cx: &mut dyn Context) {
@@ -261,12 +263,10 @@ impl Review {
                 Did::Passed
             };
         }
-        let paging = key.kind == KeyEventKind::Press && (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"));
-        if paging && self.approval().is_some() && self.core.validated(&requests.thread).is_some() {
-            return self.turn_page(app, requests, key.matches("ctrl+pagedown"), contents);
+        match self.core.key(&requests.thread, &crate::keys::press(key), &self.panel.own_line.value()) {
+            Reviewed::Pages { on } => self.turn_page(app, requests, on, contents),
+            reviewed => self.carry(app, requests, reviewed),
         }
-        let reviewed = self.core.key(&requests.thread, &crate::keys::press(key), &self.panel.own_line.value());
-        self.carry(app, requests, reviewed)
     }
 
     /// What the review did, drawn: the words of the user's own answer put in its line, which takes the keyboard while
@@ -342,11 +342,9 @@ impl Glance {
                     Some(FetchState::Read(text)) => printable(text),
                     state => {
                         let status = match state {
-                            Some(FetchState::Reading) => "Loading details…".to_owned(),
-                            Some(FetchState::Failed(why)) => {
-                                cut_end(app, &format!("Load failed: {}", printable_line(why)), room)
-                            }
-                            _ => "… preview".to_owned(),
+                            Some(FetchState::Reading) => LOADING.to_owned(),
+                            Some(FetchState::Failed(why)) => cut_end(app, &load_failed(&printable_line(why)), room),
+                            _ => PREVIEW_ONLY.to_owned(),
                         };
                         details.preview = Some((*sha256, status));
                         printable(preview)
@@ -391,11 +389,7 @@ impl Glance {
     /// The approval's keys, and those that page its details.
     fn hints(&self, approval: &Approval) -> Vec<Hint> {
         let mut hints = approval.hints();
-        if self.preview.is_some() {
-            hints.push(Hint::own("ctrl+pagedown", "load"));
-        } else if self.more() {
-            hints.extend([Hint::own("ctrl+pageup", "back"), Hint::own("ctrl+pagedown", "more")]);
-        }
+        hints.extend(paging_hints(self.preview.is_some(), self.more()));
         hints
     }
 }
