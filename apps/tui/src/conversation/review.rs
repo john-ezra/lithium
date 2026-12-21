@@ -38,7 +38,7 @@ impl Conversation {
     }
 
     pub(super) fn can_review(&self) -> bool {
-        self.reachable && self.pending().is_some() && !self.review.core.reviewing() && self.ending().is_none()
+        self.reachable && self.pending().is_some() && !self.review.core.reviewing()
     }
 
     pub(super) fn start_review(&mut self, app: &App, cx: &mut dyn Context) {
