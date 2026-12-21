@@ -17,8 +17,8 @@ use crate::feature::{Features, Heard, Opening, Place, Registered};
 use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
-    self, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner, PageLayer,
-    Routed, Shown, Stack, ThreadPane, entry_of,
+    self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
+    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of,
 };
 use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
@@ -31,7 +31,7 @@ use gpui::{
     deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
-use lithium_client::keys::{Press, Reaches};
+use lithium_client::keys::{PaneKeys, Press};
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 use navigation::Navigation;
@@ -194,6 +194,11 @@ impl Shell {
         }
     }
 
+    /// The view of this id, a feature's or a pane's.
+    fn held(&self, id: EntityId) -> Option<&Registered> {
+        self.features.get(id).or_else(|| self.workspace.view(self.workspace.pane_of(id)?))
+    }
+
     fn dialog_view(&self, kind: DialogKind) -> Option<&Registered> {
         self.features.owning(Owner::Dialog(kind))
     }
@@ -210,12 +215,12 @@ impl Shell {
             Some(Place::Details) => Some(Column::Details),
             Some(Place::Dialog) => return,
             Some(_) => {
-                self.pane_focused(Pane::Thread, cx);
+                self.give_pane(Pane::Thread, cx);
                 None
             }
             None => {
                 let Some(pane) = self.workspace.pane_of(id) else { return };
-                self.pane_focused(Pane::Companion(pane), cx);
+                self.give_pane(Pane::Companion(pane), cx);
                 None
             }
         };
@@ -313,26 +318,36 @@ impl Shell {
     fn does(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
         match entry_of(command).owner {
             Owner::Shell => self.shell_can(command, window, cx),
-            owner => self.owning(owner, command, cx).map(|view| view.available(command, cx)),
+            owner => match self.answering(command, cx) {
+                Some(view) => Some(view.available(command, cx)),
+                // The pane with the keys keeps it from the view that does it, or is not of a kind that does it.
+                None => match owner {
+                    Owner::Pane => self.keyed_pane(cx).map(|_| false),
+                    owner => self.features.owning(owner).map(|_| false),
+                },
+            },
         }
     }
 
-    /// The view the table names by this owner for the command: of a pane's commands, the pane that has the keys, or
-    /// has them again once the projects list goes; of the conversation's, that pane where the command's keys reach it
-    /// and not the thread, as the terminal's screen asks a pane; else, of the views it owns, the first that can run it.
-    /// A command of the shell's goes to the shell, so none is found here.
-    fn owning(&self, owner: Owner, command: Command, cx: &App) -> Option<&Registered> {
-        let keyed = self.stack(cx).keyed_companion().and_then(|pane| self.workspace.view(pane));
-        match owner {
-            Owner::Pane => keyed,
-            Owner::Conversation if let Some(pane) = keyed.and_then(|view| view.key_state(cx).pane) => {
-                let reaches = Reaches::of(pane);
-                match reaches.thread(command) {
-                    true => self.features.doing(owner, command, cx),
-                    false => keyed.filter(|_| reaches.pane(command)),
-                }
-            }
-            owner => self.features.doing(owner, command, cx),
+    /// The pane beside the thread's that has the keys, or has them again once the projects list goes, as the keys see
+    /// it.
+    fn keyed_pane(&self, cx: &App) -> Option<(PaneOf, PaneKeys)> {
+        let pane = self.stack(cx).keyed_companion()?;
+        Some((pane, self.workspace.view(pane)?.key_state(cx).pane?))
+    }
+
+    /// The view that answers the command where the keys are now, as the client library says: the pane with the keys
+    /// for those its kind reaches, and else the view the table names by the command's owner. A command of the shell's
+    /// goes to the shell, so none is found here.
+    fn answering(&self, command: Command, cx: &App) -> Option<&Registered> {
+        self.answered(Answers::of(command, self.keyed_pane(cx))?, command, cx)
+    }
+
+    /// Of the views the owner names, the first that can run it, where several do.
+    fn answered(&self, answers: Answers<PaneOf>, command: Command, cx: &App) -> Option<&Registered> {
+        match answers {
+            Answers::Pane(pane) => self.workspace.view(pane),
+            Answers::Owner => self.features.doing(entry_of(command).owner, command, cx),
         }
     }
 
@@ -366,12 +381,26 @@ impl Shell {
         keys::works(command, &Seen { shell: self, window, cx, under_dialog: false })
     }
 
-    /// In the view the table says owns the command, or the shell's own.
+    /// In the view that answers the command, found where it was found to work, or the shell's own. As in the terminal,
+    /// a command of the page run from the projects list gives the page the keys first, and one of the thread's run from
+    /// a pane that lets it through gives the thread's pane the keys.
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let keyed = self.keyed_pane(cx);
+        let answers = Answers::of(command, keyed);
+        let before = self.stack(cx);
+        if before.leaves_the_list(command) {
+            self.column = None;
+        }
+        if keys::returns_to_thread(command, keyed.map(|(_, keys)| keys)) {
+            self.give_pane(Pane::Thread, cx);
+        }
+        if self.stack(cx) != before {
+            self.give_keys(window, cx);
+        }
         match entry_of(command).owner {
             Owner::Shell => self.run_own(command, window, cx),
-            owner => {
-                if let Some(view) = self.owning(owner, command, cx) {
+            _ => {
+                if let Some(view) = answers.and_then(|answers| self.answered(answers, command, cx)) {
                     view.run(command, window, cx);
                 }
             }
@@ -455,7 +484,7 @@ impl Shell {
                 let unavailable = search::unavailable(command, &standing(command));
                 Offered {
                     command,
-                    title: match self.owning(entry.owner, command, cx) {
+                    title: match self.answering(command, cx) {
                         Some(owner) => owner.title(command, cx),
                         None => entry.title,
                     },
