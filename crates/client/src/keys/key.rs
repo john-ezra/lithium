@@ -257,6 +257,11 @@ impl Press {
         Self { code: key.code, modifiers: key.modifiers, base_layout: None, repeat: false }
     }
 
+    /// Whether it is the key a keybindings file writes as `name`, as `shift+tab`.
+    pub fn matches(&self, name: &str) -> bool {
+        Key::parse(name).is_some_and(|key| self.is(key))
+    }
+
     pub fn is(&self, key: Key) -> bool {
         if Key::new(self.code, self.modifiers) == key {
             return true;

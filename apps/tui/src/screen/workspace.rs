@@ -99,39 +99,6 @@ impl Screen {
         }
     }
 
-    /// Whatever has the keys, so that the rows stay as they are under a view that takes them.
-    pub(super) fn panes_said(&self) -> Vec<details::PaneEntry> {
-        let hidden = match &*self.page.shown {
-            PageContents::Thread(conversation) => conversation
-                .borrow()
-                .thread()
-                .terminals
-                .iter()
-                .filter(|n| !self.panes.shows(Companion::Terminal(**n)))
-                .count(),
-            _ => 0,
-        };
-        let views = self.has_views();
-        let rows = [
-            (Command::PaneMenu, "Pane menu", false, views),
-            (Command::SplitRight, "New pane", self.panes.vacant().is_some(), views),
-            (Command::Changes, "Changes", self.panes.shows(Companion::Changes), self.has_changes()),
-            (Command::Terminal, "Terminal", !self.companions.terminals().is_empty(), views),
-        ];
-        let bindings = self.keys.borrow();
-        let said = rows.into_iter().filter(|row| row.3).map(|(command, name, open, _)| details::PaneEntry {
-            name: if command == Command::Terminal && hidden > 0 {
-                format!("Terminal · {hidden} hidden")
-            } else {
-                name.to_owned()
-            },
-            command,
-            key: bindings.key_of(command, |other| other == command),
-            open,
-        });
-        said.collect()
-    }
-
     /// Whether the thread shown has views to show beside it, whatever has the keys.
     pub(super) fn has_views(&self) -> bool {
         self.reachable() && matches!(*self.page.shown, PageContents::Thread(_))

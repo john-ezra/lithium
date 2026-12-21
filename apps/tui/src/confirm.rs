@@ -1,21 +1,20 @@
-//! Local choices start on the safe way out. Moving the mark and acting on it use different keys,
-//! including on terminals that send a held key as a series of ordinary presses.
-//!
-//! Each choice is a button, and the fill of the one Enter takes sets it apart from the rest.
+//! Choices drawn as buttons, the fill of the one Enter takes setting it apart from the rest. Which is marked, and what
+//! a key or a click chooses, is the client library's [`lithium_client::confirm`], as every app chooses: local choices
+//! start on the safe way out, and moving the mark and acting on it use different keys, including on terminals that
+//! send a held key as a series of ordinary presses.
 
 use crate::click::Click;
 use crate::fit::columns;
-use crate::keys::key_named;
+use crate::keys::{key_named, press};
 use crate::keys_line::{self, KeysLine, Line};
 use crate::theme::{mixed, painted};
-use lithium_client::keys::Hint;
+use lithium_client::confirm::Choosing;
+pub use lithium_client::confirm::KEYS;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::prelude::{App, Style, Theme};
 use opentui::style::Span;
 use std::cell::Cell;
 use std::ops::Range;
-
-pub const KEYS: [Hint; 3] = [Hint::own("←→", "move"), Hint::own("enter", "choose"), Hint::own("esc", "back")];
 
 /// Either side of a button's label, within its fill, as the page's own button has.
 const PADDING: usize = 1;
@@ -32,7 +31,7 @@ const FILL: f32 = 0.24;
 #[derive(Clone, Debug)]
 pub struct Confirm {
     labels: [&'static str; 3],
-    at: usize,
+    choosing: Choosing,
     visible: Cell<bool>,
 }
 
@@ -103,34 +102,19 @@ pub fn buttons(
     rows
 }
 
-/// A review has no selection until the first move.
-pub fn moved(key: &KeyEvent, at: Option<usize>, count: usize) -> Option<usize> {
-    let last = count.checked_sub(1)?;
-    if key.matches("left") || key.matches("up") {
-        Some(at.map_or(last, |at| at.saturating_sub(1)))
-    } else if key.matches("right") || key.matches("down") {
-        Some(at.map_or(0, |at| (at + 1).min(last)))
-    } else if key.matches("home") {
-        Some(0)
-    } else if key.matches("end") {
-        Some(last)
-    } else {
-        None
-    }
-}
-
 impl Confirm {
     pub fn new(cancel: &'static str, action: &'static str) -> Self {
-        Self { labels: [cancel, action, ""], at: 0, visible: Cell::new(false) }
+        Self { labels: [cancel, action, ""], choosing: Choosing::new(2), visible: Cell::new(false) }
     }
 
     pub fn also(mut self, action: &'static str) -> Self {
         self.labels[2] = action;
+        self.choosing = Choosing::new(3);
         self
     }
 
     pub fn reset(&mut self) {
-        self.at = 0;
+        self.choosing.reset();
         self.visible.set(false);
     }
 
@@ -144,7 +128,7 @@ impl Confirm {
 
     /// A click on the marked button takes it, and a click on another only moves the mark there.
     fn click(&self, index: usize) -> KeyEvent {
-        let key = match index.cmp(&self.at) {
+        let key = match index.cmp(&self.choosing.at()) {
             std::cmp::Ordering::Equal => "enter",
             std::cmp::Ordering::Less if index == 0 => "home",
             std::cmp::Ordering::Greater if index == 2 => "end",
@@ -155,7 +139,7 @@ impl Confirm {
     }
 
     fn above_keys(&self, app: &App, width: usize, apart: bool) -> Vec<Row> {
-        buttons(app, self.labels().iter().copied(), Some(self.at), width, MARGIN, apart)
+        buttons(app, self.labels().iter().copied(), Some(self.choosing.at()), width, MARGIN, apart)
     }
 
     fn needs(&self, app: &App, width: usize, apart: bool) -> Option<usize> {
@@ -191,18 +175,6 @@ impl Confirm {
         if key.kind != KeyEventKind::Press {
             return None;
         }
-        if key.matches("escape") {
-            return Some(0);
-        }
-        if !self.visible.get() {
-            return None;
-        }
-        if key.matches("enter") {
-            return Some(self.at);
-        }
-        if let Some(at) = moved(key, Some(self.at), self.labels().len()) {
-            self.at = at;
-        }
-        None
+        self.choosing.key(&press(key), self.visible.get())
     }
 }
