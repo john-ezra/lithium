@@ -18,12 +18,13 @@ use crate::window::Window;
 use crate::{attach, page};
 use lithium_client::change::ThreadChange;
 use lithium_client::comments;
+use lithium_client::conversation::commands::{self, ReadChange};
 use lithium_client::conversation::words;
-use lithium_client::conversation::{Visibility, activity, steps};
+use lithium_client::conversation::{Visibility, activity, steps, waiting};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
     Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadId, WaitingMessage,
+    TaskStatus, Thread, ThreadId,
 };
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
@@ -536,50 +537,27 @@ impl Conversation {
         self.add_items(app, &thread);
     }
 
-    fn starting<'a>(&self, thread: &'a Thread) -> Option<&'a WaitingMessage> {
-        activity::starting(thread, self.reachable)
-    }
-
     fn draw_waiting(&mut self, app: &App) {
         let thread = self.thread.read();
-        let waiting = &thread.waiting;
         let theme = self.theme(app);
         let muted = theme.muted;
-        let editing = self.editing;
-        let starting = self.starting(&thread).map(|message| message.id);
-        let mut visible = false;
-        for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let compact = message.requests_compaction();
-            if compact && starting == Some(message.id) {
+        let shown = waiting::shown(&thread, self.reachable, self.editing, |text| one_line(app, text));
+        for row in &mut self.waiting_messages {
+            let Some(waiting) = shown.iter().find(|waiting| waiting.message.id == row.id) else {
                 row.view.visible(false);
                 continue;
-            }
+            };
             row.view.visible(true);
-            visible = true;
-            let text = if compact {
-                words::COMPACTION.to_owned()
-            } else {
-                words::wake(&thread, message.id, |text| one_line(app, text))
-                    .unwrap_or_else(|| comments::shown(&message.text))
-            };
-            let edited = editing == Some(row.id);
-            let label = match (edited, message.held) {
-                (true, ..) => "editing",
-                (false, true) => "queue paused",
-                (false, false) if message.steering => "waiting to be read",
-                (false, false) if starting == Some(message.id) => "",
-                (false, false) => "queued",
-            };
-            let shown = (text, edited, label.to_owned());
-            if row.shown.as_ref() != Some(&shown) {
-                let color = if edited { theme.accent } else { muted };
-                row.text.set_text(shown.0.clone());
-                row.label.set_text(label).visible(!label.is_empty());
+            let drawn = (waiting.said.clone(), waiting.edited, waiting.word.to_owned());
+            if row.shown.as_ref() != Some(&drawn) {
+                let color = if waiting.edited { theme.accent } else { muted };
+                row.text.set_text(drawn.0.clone());
+                row.label.set_text(waiting.word).visible(!waiting.word.is_empty());
                 row.block.border_color(color);
-                row.shown = Some(shown);
+                row.shown = Some(drawn);
             }
         }
-        self.waiting.visible(visible);
+        self.waiting.visible(!shown.is_empty());
     }
 
     /// Milliseconds since the Unix epoch.
@@ -1024,30 +1002,25 @@ impl Conversation {
 
     fn copy_reference(&self, app: &App, cx: &mut dyn Context) {
         let thread = self.thread.read();
-        let (reference, copied) = if let Some(link) = thread.current_pull_request() {
-            (link.url.clone(), "Copied pull request link.")
+        let on = cx.model().on();
+        let machine = if on == Machine::HERE {
+            cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
         } else {
-            let on = cx.model().on();
-            let machine = if on == Machine::HERE {
-                cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
-            } else {
-                Some(cx.model().machine_name(on))
-            };
-            let reference = match machine.filter(|name| !name.is_empty()) {
-                Some(name) => format!("threadId {} on {name}", thread.id.0),
-                None => format!("threadId {}", thread.id.0),
-            };
-            (reference, "Copied thread reference.")
+            Some(cx.model().machine_name(on))
         };
+        let (reference, copied) = commands::reference(&thread, machine.as_deref());
         let note = if (self.clipboard)(app, &reference) { copied } else { "Could not copy to the clipboard." };
         cx.note(note.to_owned());
     }
 
     fn toggle_read(&self, cx: &mut dyn Context) {
         let thread = self.thread.read();
-        let Some(turn) = thread.ended else { return };
+        let Some(change) = commands::read_change(&thread) else { return };
         let at = ThreadAt::new(cx.model().on(), thread.id);
-        let sent = if thread.unseen() { cx.daemons().mark_seen(at, turn) } else { cx.daemons().mark_unread(at) };
+        let sent = match change {
+            ReadChange::Seen(turn) => cx.daemons().mark_seen(at, turn),
+            ReadChange::Unread => cx.daemons().mark_unread(at),
+        };
         if sent.is_err() {
             cx.note("Could not reach the daemon.".to_owned());
         }
@@ -1104,11 +1077,7 @@ impl Feature for Conversation {
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find | Command::Links | Command::CopyReference => true,
-            Command::ToggleRead => {
-                let thread = self.thread.read();
-                let interrupted = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
-                self.reachable && !interrupted && (thread.unseen() || thread.allows(Action::MarkUnread))
-            }
+            Command::ToggleRead => commands::toggles_read(&self.thread.read(), self.reachable),
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             Command::SettleCurrent => {
                 let thread = self.thread.read();
@@ -1119,13 +1088,7 @@ impl Feature for Conversation {
     }
 
     fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
-        match command {
-            Command::CopyReference if self.thread.read().current_pull_request().is_some() => "Copy pull request link",
-            Command::ToggleRead if self.thread.read().unseen() => "Mark thread read",
-            Command::ToggleRead => "Mark thread unread",
-            Command::SettleCurrent if self.thread.read().place.settled.is_some() => "Un-settle thread",
-            _ => entry_of(command).title,
-        }
+        commands::title(command, &self.thread.read()).unwrap_or(entry_of(command).title)
     }
 
     /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn can be interrupted.
