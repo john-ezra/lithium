@@ -36,7 +36,6 @@ use std::path::Path;
 
 pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
-    crate::conversation::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
     daemons::start(cx);
     let state = places.state.clone();
@@ -567,6 +566,7 @@ impl Shell {
             .bg(colors.background.opacity(0.45))
             .flex()
             .justify_center()
+            .items_start()
             .pt(px(96.))
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())
