@@ -80,6 +80,56 @@ pub enum ReviewTarget {
     Private(ThreadAt, SendId),
 }
 
+/// How a request reads in the conversation, before and after its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSaid {
+    pub mark: &'static str,
+    /// Empty where nothing follows.
+    pub after: &'static str,
+    /// It asks now, so its mark stands out; every other state is muted.
+    pub asks: bool,
+}
+
+impl RowSaid {
+    const ASKS: Self = Self { mark: "?", after: "asking", asks: true };
+    const WAITS: Self = Self { mark: "?", after: "waits its turn", asks: false };
+
+    fn ended(mark: &'static str) -> Self {
+        Self { mark, after: "", asks: false }
+    }
+}
+
+/// An approval's row: asking where it is the request reviewed now, waiting its turn while it is open, and else how it
+/// was answered.
+pub fn approval_row(item: &Item, asking: bool) -> RowSaid {
+    match item.state {
+        ItemState::Open if asking => RowSaid::ASKS,
+        ItemState::Open => RowSaid::WAITS,
+        ItemState::Complete | ItemState::Failed => RowSaid::ended(
+            match item.request.as_ref().and_then(|request| request.answer.as_ref()) {
+                Some(Answer::Allow) => "Allowed:",
+                Some(Answer::AllowForSession) => "Allowed for the session:",
+                Some(Answer::Deny | Answer::DenyWith(_)) => "Denied:",
+                None => "Not answered:",
+            },
+        ),
+    }
+}
+
+/// The row of the question at `at` of a call, with its reply where it has one. Questions that ended without a reply to
+/// each say each was not answered, since the agent then had none of the replies.
+pub fn question_row(item: &Item, at: usize, asking: bool) -> (RowSaid, Option<&Reply>) {
+    let reply = item.questions.as_ref().and_then(|questions| questions.replies.get(at));
+    let reply = reply.filter(|_| item.state != ItemState::Failed);
+    let said = match (item.state, reply) {
+        (_, Some(_)) => RowSaid::ended("Answered:"),
+        (ItemState::Open, None) if asking => RowSaid::ASKS,
+        (ItemState::Open, None) => RowSaid::WAITS,
+        (_, None) => RowSaid::ended("Not answered:"),
+    };
+    (said, reply)
+}
+
 /// A response an approval can take, each a button of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
