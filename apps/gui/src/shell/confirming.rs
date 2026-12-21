@@ -5,7 +5,7 @@
 
 use super::Shell;
 use crate::dialog;
-use crate::feature::{Confirmation, Heard};
+use crate::feature::{Confirmation, Heard, Question};
 use crate::keys;
 use crate::look::{self, HAIRLINE, Look, MARGIN, UNIT};
 use crate::shown::PaneOf;
@@ -111,6 +111,15 @@ impl Shell {
         let buttons = dialog::buttons(confirmation.choices.clone(), Some(choosing.at()), clicked, cx);
         let says = (!confirmation.says.is_empty()).then(|| look::note(confirmation.says.clone(), cx));
         let warns = confirmation.warns.clone().map(|warns| div().text_color(colors.warning).child(warns));
+        let Question { before, named, after } = confirmation.question.clone();
+        let question = match named.is_empty() {
+            true => look::heading(before),
+            false => div()
+                .flex()
+                .child(look::heading(before).flex_none())
+                .child(look::heading(named).min_w_0().truncate())
+                .child(look::heading(after).flex_none()),
+        };
         Some(
             div()
                 .w(px(480.))
@@ -121,7 +130,7 @@ impl Shell {
                 .bg(colors.surface)
                 .border(HAIRLINE)
                 .border_color(colors.border)
-                .child(look::heading(confirmation.question.clone()))
+                .child(question)
                 .children(says)
                 .children(warns)
                 .child(div().pt(UNIT * 2.).child(buttons)),
