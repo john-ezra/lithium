@@ -10,8 +10,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 pub use lithium_client::keys::{
-    COMMANDS, Column, Command, CommandPlace, DialogKind, Hears, Hint, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, PaneDirection, Routed, Shown, Stack, ThreadPane, can_review, entry_of, key_shown, route, works,
+    Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, Hears, Hint, KeyContext, KeyResolution, Layer, Owner,
+    PageLayer, PaneDirection, Routed, Shown, Stack, ThreadPane, can_review, entry_of, key_shown, returns_to_thread,
+    route, works,
 };
 
 /// Shared, so that a key can be routed through them while the views it reaches change the app.

@@ -1,17 +1,22 @@
 //! The names of what a pane shows that are longer than a number: a pull request and a file. Each is passed as cheaply as
 //! the other panes' names, by a handle to the name, and saved as the name. The handles are the thread's that made them,
-//! so an app makes and reads them on its own thread.
+//! so an app makes and reads them on its own thread: neither is `Send` or `Sync`, so that one read on another thread,
+//! which would find another name or none, does not compile. To hand one to work on another thread, hand it the name.
 
 use crate::commands::pull_request::PullRequestAt;
 use crate::data::{PullRequestLink, Thread};
 use crate::machine::{Machine, ThreadAt};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
+use std::marker::PhantomData;
+
+/// Keeps a handle on the thread whose table it indexes.
+type Here = PhantomData<*const ()>;
 
 /// A pull request by what names it: its host, repository, and number, since two repositories may each have one of the
 /// same number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PullRequestId(usize);
+pub struct PullRequestId(usize, Here);
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Name {
@@ -38,10 +43,10 @@ impl PullRequestId {
 
     fn of_name(name: Name) -> Self {
         NAMES.with_borrow_mut(|names| match names.iter().position(|met| *met == name) {
-            Some(at) => Self(at),
+            Some(at) => Self(at, PhantomData),
             None => {
                 names.push(name);
-                Self(names.len() - 1)
+                Self(names.len() - 1, PhantomData)
             }
         })
     }
@@ -94,6 +99,7 @@ impl<'de> Deserialize<'de> for PullRequestId {
 pub struct FileId<Child = ThreadAt> {
     path: usize,
     by: Option<Child>,
+    here: Here,
 }
 
 impl<Child> FileId<Child> {
@@ -111,7 +117,7 @@ impl<Child> FileId<Child> {
                 paths.len() - 1
             }
         });
-        Self { path, by }
+        Self { path, by, here: PhantomData }
     }
 
     pub fn path(&self) -> String {
@@ -123,7 +129,7 @@ impl<Child> FileId<Child> {
             Some(by) => Some(name(by)?),
             None => None,
         };
-        Some(FileId { path: self.path, by })
+        Some(FileId { path: self.path, by, here: PhantomData })
     }
 }
 
