@@ -156,11 +156,10 @@ impl Settings {
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => not_yet("Projects, with each project's defaults, setup and environment,"),
             // Put up in Settings' place as the page opens.
-            Section::Keybindings => Vec::new(),
+            Section::Keybindings | Section::Archive => Vec::new(),
             Section::ScheduledTasks => not_yet("Scheduled tasks"),
             Section::SourceControl => not_yet("Linear"),
             Section::Environments => not_yet("The machines page"),
-            Section::Archive => not_yet("The archive"),
         }
     }
 
@@ -244,7 +243,12 @@ impl Settings {
                 Apart::Schedules => Some(DialogKind::Schedules),
                 Apart::Linear => Some(DialogKind::Issues),
                 Apart::Machines => Some(DialogKind::Machines),
-                Apart::Archived => None,
+                // The projects list shows it, with the keys, as Settings goes.
+                Apart::Archived => {
+                    cx.emit(Ask::Close);
+                    cx.emit(Ask::Say(Word::Archive));
+                    return;
+                }
             };
             // Put up where the app has that view; where it has none yet, the page says so.
             if let Some(kind) = kind {

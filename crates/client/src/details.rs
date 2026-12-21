@@ -3,9 +3,8 @@
 //! an entry does. Both apps draw from this, so that their columns cannot say different things; how the sections fit
 //! the room they have is each app's.
 //!
-//! A few sections are still each app's own to fill, as [`Section::Panes`], [`Section::Terminals`] and
-//! [`Section::Agents`] say: the list holds them where they show, and an app that has none of them yet draws nothing
-//! there.
+//! Two sections are still each app's own to fill, as [`Section::Terminals`] and [`Section::Agents`] say: the list holds
+//! them where they show, and an app that has none of them yet draws nothing there.
 
 use crate::addresses;
 use crate::amounts::dollars;
@@ -16,6 +15,7 @@ use crate::data::{Thread, Todo};
 use crate::keys::Command;
 use crate::limits::{Fill, Gauge, LimitGauges, NOT_YET_KNOWN, fill, gauges};
 use crate::palette::Tone;
+use crate::panes::{Companion, FileId, Panes, PullRequestId};
 
 /// Named in place of the title of a thread yet to start.
 pub const NEW: &str = "New thread";
@@ -55,6 +55,22 @@ pub struct Facts<'a> {
     pub now: u64,
     /// The skills the thread's calls show the agent loaded, where the column is to show them.
     pub skills: Option<&'a Loaded>,
+    /// The page's panes, where it can show views beside the thread.
+    pub workspace: Option<Workspace<'a>>,
+}
+
+/// The page's panes, where it shows a thread whose daemon can be reached.
+pub struct Workspace<'a> {
+    pub panes: &'a Panes,
+    /// The thread's changes can show, which takes a project.
+    pub changes: bool,
+}
+
+/// A command that opens something beside the thread, lit where what it opens shows. Choosing it runs the command.
+pub struct PaneRow {
+    pub name: String,
+    pub command: Command,
+    pub open: bool,
 }
 
 /// The model with the options chosen for it, and the mode.
@@ -67,8 +83,8 @@ pub struct RunsOn {
 pub enum Section<'a> {
     /// The thread's title, or [`NEW`], in up to [`TITLE_ROWS`].
     Title(String),
-    /// What a command opens beside the thread, each with its key: the app's own.
-    Panes,
+    /// What a command opens beside the thread; each app says its key beside it.
+    Panes(Vec<PaneRow>),
     /// Newest first.
     Issues(Listed<Issue>),
     Commands(Listed<Running>),
@@ -95,7 +111,7 @@ impl Section<'_> {
     pub fn heading(&self) -> Option<&'static str> {
         Some(match self {
             Section::Title(_) | Section::Agents => return None,
-            Section::Panes => "Panes",
+            Section::Panes(_) => "Panes",
             Section::Issues(_) => "Linear issues",
             Section::Commands(_) => "Commands",
             Section::Terminals => "Terminals",
@@ -130,12 +146,12 @@ pub enum Choice {
     /// The command runs, as its key would.
     Run(Command),
     /// The pull request opens beside the thread.
-    PullRequest { host: String, repository: String, number: u64 },
+    PullRequest(PullRequestId),
     /// The issue opens in the browser, at its address.
     Issue(String),
     /// The skill's file opens beside the thread, by its path on the thread's machine, spelled as
     /// [`addresses::file`] spells it.
-    Skill(String),
+    Skill(FileId),
 }
 
 pub struct Issue {
@@ -221,7 +237,7 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
     };
     [
         Some(Section::Title(title(thread))),
-        Some(Section::Panes),
+        facts.workspace.as_ref().map(|workspace| panes(workspace, thread)),
         thread.and_then(issues),
         current.and_then(commands),
         current.map(|_| Section::Terminals),
@@ -237,6 +253,27 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+fn panes(Workspace { panes, changes }: &Workspace, thread: Option<&Thread>) -> Section<'static> {
+    let terminals = thread.map_or(&[][..], |thread| &thread.terminals[..]);
+    let hidden = terminals.iter().filter(|number| !panes.shows(Companion::Terminal(**number))).count();
+    let terminal_open = panes.companions().into_iter().any(|pane| matches!(pane, Companion::Terminal(_)));
+    let rows = [
+        (Command::PaneMenu, "Pane menu", false, true),
+        (Command::SplitRight, "New pane", panes.vacant().is_some(), true),
+        (Command::Changes, "Changes", panes.shows(Companion::Changes), *changes),
+        (Command::Terminal, "Terminal", terminal_open, true),
+    ];
+    let row = |(command, name, open, _): (Command, &str, bool, bool)| PaneRow {
+        name: match command {
+            Command::Terminal if hidden > 0 => format!("{name} · {hidden} hidden"),
+            _ => name.to_owned(),
+        },
+        command,
+        open,
+    };
+    Section::Panes(rows.into_iter().filter(|row| row.3).map(row).collect())
 }
 
 fn title(thread: Option<&Thread>) -> String {
@@ -337,11 +374,7 @@ fn pull_requests(thread: &Thread) -> Option<Section<'static>> {
             watched: link.watching().is_some(),
             title: snapshot.map(|snapshot| snapshot.title.clone()).unwrap_or_default(),
             lines: changed.map(|changed| (changed.added, changed.removed)),
-            choice: Choice::PullRequest {
-                host: link.host.clone(),
-                repository: link.repository.clone(),
-                number: link.number,
-            },
+            choice: Choice::PullRequest(PullRequestId::of(link)),
         }
     };
     let entries: Vec<PullRequest> = thread.shown_pull_requests().iter().map(pull_request).collect();
@@ -351,7 +384,7 @@ fn pull_requests(thread: &Thread) -> Option<Section<'static>> {
 fn loaded(folder: &str, skills: &Loaded) -> Option<Section<'static>> {
     let skill = |(name, path): (&String, &Option<String>)| Skill {
         name: name.clone(),
-        choice: path.as_ref().map(|path| Choice::Skill(addresses::file(folder, path))),
+        choice: path.as_ref().map(|path| Choice::Skill(FileId::of(&addresses::file(folder, path)))),
     };
     let entries: Vec<Skill> = skills.files.iter().map(skill).collect();
     (!entries.is_empty()).then_some(Section::Skills(entries))

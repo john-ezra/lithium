@@ -12,17 +12,17 @@ use crate::frame::Room;
 use crate::limits;
 use crate::links;
 use crate::list::{StandingWord, ThreadStanding, standing_word};
-use crate::pull_request::{PullRequestId, line_counts};
+use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
-use crate::viewer::FileId;
 use lithium_client::data::{Thread, ThreadState, Todo};
 use lithium_client::details::{self, AccountLimits, Choice, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn};
-use lithium_client::details::{Section as Said, Skill};
-use lithium_client::keys::{Command, Hint};
+use lithium_client::details::{PaneRow, Section as Said, Skill};
+use lithium_client::keys::{Command, Hint, Keys};
 use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
+use lithium_client::panes::{FileId, PullRequestId};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -37,16 +37,8 @@ pub struct DetailsContent<'a> {
     pub turn: usize,
     /// Whether the ended agents list under their row.
     pub previous_open: bool,
-    /// What a command opens beside the thread, in the order shown.
-    pub panes: Vec<PaneEntry>,
-}
-
-pub struct PaneEntry {
-    pub name: String,
-    pub command: Command,
-    /// `None` where no key is bound to it.
-    pub key: Option<String>,
-    pub open: bool,
+    /// The keys bound, said beside what each pane's command opens.
+    pub keys: &'a Keys,
 }
 
 /// What a click on a row does.
@@ -216,11 +208,9 @@ fn stands(agent: &Agent) -> ThreadStanding {
 fn action(choice: Choice) -> Option<DetailsAction> {
     Some(match choice {
         Choice::Run(command) => DetailsAction::Run(command),
-        Choice::PullRequest { host, repository, number } => {
-            DetailsAction::PullRequest(PullRequestId::named(&host, &repository, number))
-        }
+        Choice::PullRequest(id) => DetailsAction::PullRequest(id),
         Choice::Issue(address) => DetailsAction::Issue(Rc::new(links::address(&address)?)),
-        Choice::Skill(path) => DetailsAction::Skill(FileId::of(&path)),
+        Choice::Skill(id) => DetailsAction::Skill(id),
     })
 }
 
@@ -300,7 +290,7 @@ impl Pen<'_> {
         let one = |section: Section| vec![section];
         match section {
             Said::Title(title) => one(self.title(&title)),
-            Said::Panes => self.panes(&said.panes).into_iter().collect(),
+            Said::Panes(rows) => self.panes(rows, said.keys).into_iter().collect(),
             Said::Issues(issues) => one(self.issues(heading, issues)),
             Said::Commands(commands) => one(self.commands(heading, commands)),
             Said::Terminals => {
@@ -338,11 +328,12 @@ impl Pen<'_> {
     }
 
     /// One that is open is told by its color, and each names the key that does what a click on it does.
-    fn panes(&self, panes: &[PaneEntry]) -> Option<Section> {
+    fn panes(&self, panes: Vec<PaneRow>, keys: &Keys) -> Option<Section> {
         let theme = self.theme;
-        let entry = |pane: &PaneEntry| {
+        let entry = |pane: &PaneRow| {
             let name = pane.name.clone().fg(if pane.open { theme.accent } else { theme.foreground });
-            vec![self.spread(name, pane.key.clone().map(|key| key.fg(theme.muted)))]
+            let key = keys.key_of(pane.command, |other| other == pane.command);
+            vec![self.spread(name, key.map(|key| key.fg(theme.muted)))]
         };
         let entries: Vec<Vec<Line>> = panes.iter().map(entry).collect();
         let presses = panes.iter().map(|pane| Some(DetailsAction::Run(pane.command))).collect();

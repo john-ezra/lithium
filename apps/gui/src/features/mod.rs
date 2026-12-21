@@ -26,4 +26,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
     features.add::<palette::Palette, S>(window, cx);
+    features.add::<threads::Rename, S>(window, cx);
 }

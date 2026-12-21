@@ -12,7 +12,7 @@ use opentui::input::KeyEvent;
 use opentui::prelude::App;
 use unicode_normalization::UnicodeNormalization;
 
-pub const NEEDS_PROJECT: &str = "Relative paths require an open project.";
+pub use lithium_client::asking::NEEDS_PROJECT;
 
 const LOADING: &str = "Loading folders...";
 const CREATES: &str = "Press Enter to create this folder and add it as a project.";

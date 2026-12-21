@@ -154,6 +154,7 @@ pub fn toned(theme: &Theme, tone: Tone) -> Color {
         Tone::Accent => theme.accent,
         Tone::Border => theme.border,
         Tone::Track => theme.track,
+        Tone::Success => theme.success,
         Tone::Warning => theme.warning,
         Tone::Error => theme.error,
         Tone::Shade(hundredths) => mixed(theme.surface, theme.foreground, f32::from(hundredths) / 100.0),

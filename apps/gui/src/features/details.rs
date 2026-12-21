@@ -1,6 +1,6 @@
-//! The details column on the right, as the terminal interface's: what the thread on the page is, what its next message
-//! runs on, how full its context is, its provider's limits, what it has cost, the issues and pull requests linked to
-//! it, and the skills its agent loaded. What it says, and in what order, is the client library's, in
+//! The details column on the right, as the terminal interface's: what the thread on the page is, what opens beside it,
+//! what its next message runs on, how full its context is, its provider's limits, what it has cost, the issues and pull
+//! requests linked to it, the skills its agent loaded, and the agent's tasks. What it says, and in what order, is the client library's, in
 //! [`lithium_client::details`]; this draws it, and scrolls where it is taller than the window.
 //!
 //! A click on a row that does something does it, wherever the keys are. While the column has the keys a mark is on one
@@ -9,8 +9,8 @@
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
-use crate::keys::Hint;
-use crate::look::{self, LINE, Look, MARGIN, UNIT};
+use crate::keys::{self, Hint};
+use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
 use crate::preferences;
 use crate::shown::{PaneOf, Showing};
 use gpui::prelude::FluentBuilder as _;
@@ -20,16 +20,18 @@ use gpui::{
 };
 use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::conversation::skills::Loaded;
+use lithium_client::conversation::todos;
 use lithium_client::daemons::Page;
-use lithium_client::data::Thread;
+use lithium_client::data::{Thread, Todo};
 use lithium_client::details::{
-    self, AccountLimits, Choice, Context as ContextSaid, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn,
-    Section, Skill,
+    self, AccountLimits, Choice, Context as ContextSaid, Cost, Facts, Issue, Listed, PaneRow, PullRequest, Running,
+    RunsOn, Section, Skill, Workspace,
 };
 use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
+use lithium_client::standing;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -87,20 +89,21 @@ impl Details {
         match choice {
             Choice::Run(command) => cx.emit(Ask::Run(command)),
             Choice::Issue(address) => cx.open_url(&address),
-            Choice::PullRequest { number, .. } => {
-                if let Some(thread) = Showing::global(cx).page().thread() {
-                    cx.emit(Ask::OpenPane(PaneOf::PullRequest { thread, number }));
-                }
-            }
-            // A file opens in a pane of its own, which the app has yet to have.
-            Choice::Skill(_) => {}
+            Choice::PullRequest(id) => cx.emit(Ask::OpenPane(PaneOf::PullRequest(id))),
+            Choice::Skill(id) => cx.emit(Ask::OpenPane(PaneOf::File(id))),
         }
     }
 
     /// What the library is told of the page.
-    fn said<'a>(of: Option<&OfThread>, thread: Option<&'a Thread>, skills: Option<&'a Loaded>, cx: &App) -> Facts<'a> {
+    fn said<'a>(
+        of: Option<&OfThread>,
+        thread: Option<&'a Thread>,
+        skills: Option<&'a Loaded>,
+        cx: &'a App,
+    ) -> Facts<'a> {
         let snapshot = Daemons::global(cx).snapshot();
-        let page = Showing::global(cx).page();
+        let showing = Showing::global(cx);
+        let page = showing.page();
         let current = of.is_some_and(|of| of.follows());
         let runs_on = super::message_box::runs_on(page, cx)
             .map(|runs| RunsOn { model: runs.model_and_options(), mode: runs.mode });
@@ -114,7 +117,8 @@ impl Details {
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
         };
-        Facts { thread, current, runs_on, accounts, now: now(), skills }
+        let workspace = showing.views(cx).then(|| Workspace { panes: showing.panes(), changes: showing.changes(cx) });
+        Facts { thread, current, runs_on, accounts, now: now(), skills, workspace }
     }
 }
 
@@ -273,8 +277,17 @@ impl Pen<'_, '_> {
                 let title = clamped(title, details::TITLE_ROWS).font_weight(FontWeight::SEMIBOLD);
                 self.row(true, title, None);
             }
+            Section::Panes(rows) => {
+                self.head(head(None));
+                let keys = keys::bindings(self.cx);
+                for pane in rows {
+                    let key = keys.key_of(pane.command, |other| other == pane.command);
+                    let (drawn, choice) = self.pane(pane, key);
+                    self.row(false, drawn, choice);
+                }
+            }
             // The app has none of these yet.
-            Section::Panes | Section::Terminals | Section::Agents | Section::Tasks(_) => {}
+            Section::Terminals | Section::Agents => {}
             Section::Issues(issues) => {
                 self.head(head(None));
                 self.listed(issues, Self::issue);
@@ -321,6 +334,12 @@ impl Pen<'_, '_> {
             Section::PullRequests(pull_requests) => {
                 self.head(head(None));
                 self.listed(pull_requests, Self::pull_request);
+            }
+            Section::Tasks(list) => {
+                self.head(head(Some(todos::count(list))));
+                for todo in list {
+                    self.row(false, self.todo(todo), None);
+                }
             }
             Section::Skills(skills) => {
                 self.head(head(Some((skills.len().to_string(), Tone::Muted))));
@@ -427,12 +446,32 @@ impl Pen<'_, '_> {
         div().child(spread(name, beside)).children(windows.map(|windows| self.gauges(windows)))
     }
 
+    /// Lit where what it opens shows, with its key at the right.
+    fn pane(&self, PaneRow { name, command, open }: PaneRow, key: Option<String>) -> (Div, Option<Choice>) {
+        let colors = self.colors();
+        let name = div().text_color(if open { colors.accent } else { colors.foreground }).child(name);
+        let key = key.map(|key| div().text_color(colors.muted).child(key));
+        (spread(name, key), Some(Choice::Run(command)))
+    }
+
+    /// Its mark, then its text on one line.
+    fn todo(&self, todo: &Todo) -> Div {
+        let (mark, mark_tone) = todos::mark(todo.state);
+        let mark = div().flex_none().w(UNIT * 4.).text_color(look::tone(mark_tone, self.cx)).child(mark);
+        let text = div().min_w_0().truncate().text_color(look::tone(todos::tone(todo.state), self.cx));
+        div().flex().line_height(LINE).child(mark).child(text.child(one_line(&todo.text)))
+    }
+
     /// Its number, how it stands and whether it is watched, with the lines it changes at the right, then its title.
     fn pull_request(&self, pull_request: PullRequest) -> (Div, Option<Choice>) {
         let colors = self.colors();
-        let PullRequest { name, standing: _, watched, title, lines, choice } = pull_request;
+        let PullRequest { name, standing, watched, title, lines, choice } = pull_request;
+        let standing = standing.map(|standing| {
+            let (word, tone) = standing::pull_request_word(standing);
+            div().text_color(look::tone(tone, self.cx)).child(format!(" {word}"))
+        });
         let watched = watched.then(|| div().text_color(colors.muted).child(format!(" · {}", details::WATCHED)));
-        let named = div().flex().child(name).children(watched);
+        let named = div().flex().child(name).children(standing).children(watched);
         let lines = lines.map(|(added, removed)| {
             let (added, removed) = details::lines(added, removed);
             let added = div().text_color(colors.success).child(added);

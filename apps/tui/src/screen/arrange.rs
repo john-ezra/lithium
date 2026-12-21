@@ -1,7 +1,7 @@
 //! Temporary controls for the focused pane. A layout change never reopens a
 //! running terminal or a conversation. Undo only restores geometry.
 use super::*;
-use crate::panes::Divider;
+use lithium_client::panes::Divider;
 use opentui::input::KeyCode;
 use std::time::Instant;
 use workspace::Adjustment;
@@ -128,20 +128,6 @@ impl Controls {
     }
 }
 
-pub(super) fn name(pane: Pane) -> String {
-    match pane {
-        Pane::Thread => "Conversation".into(),
-        Pane::Companion(companion) => match companion {
-            Companion::Changes => "Changes".into(),
-            Companion::Terminal(n) => format!("Terminal {}", n.0),
-            Companion::Launcher(_) => "Empty pane".into(),
-            Companion::File(id) => id.path(),
-            Companion::Child(id) => format!("Chat {}", id.id.0),
-            Companion::PullRequest(id) => format!("Pull request #{}", id.number()),
-        },
-    }
-}
-
 impl Screen {
     pub(super) fn pane_menu(&mut self, app: &App) {
         use Action::*;
@@ -235,7 +221,7 @@ impl Screen {
                             (Choose, Pane::Companion(old)) => Destination(old),
                             _ => return None,
                         };
-                        Some((format!("{}   {}", index + 1, one_line(app, &name(pane))), act))
+                        Some((format!("{}   {}", index + 1, one_line(app, &pane.name())), act))
                     })
                     .collect();
                 if matches!(action, Choose) {
@@ -383,7 +369,7 @@ impl Screen {
                     return false;
                 }
                 let size = (self.columns.middle, app.size().1);
-                self.controls.drag = Divider::at(&self.panes, pos, size);
+                self.controls.drag = Divider::at(&self.panes, pos, frame::space(size.0, size.1));
                 if self.controls.drag.is_some() {
                     self.pressed = None;
                     self.controls.popup.view.visible(true);

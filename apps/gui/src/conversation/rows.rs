@@ -7,7 +7,7 @@ use super::Conversation;
 use super::cards;
 use super::choosing::Mark;
 use super::folding::Folding;
-use crate::look::{LINE, Look, SMALL, UNIT};
+use crate::look::{self, LINE, Look, SMALL, UNIT, one_line};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -18,7 +18,7 @@ use lithium_client::comments;
 use lithium_client::conversation::steps::{self, Fold, Run};
 use lithium_client::conversation::words::{self, size_in_words};
 use lithium_client::conversation::{input, todos};
-use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread, TodoState};
+use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
 use lithium_client::machine::ThreadAt;
 use std::collections::HashMap;
 
@@ -370,12 +370,8 @@ fn todo_list(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> 
     let line = step_line(item.id, ("≡", colors.muted), &said, colors.muted, drawing, cx);
     let every = drawing.folding.opened(item.id).then(|| {
         div().pl(UNIT * 4.).line_height(LINE).children(list.iter().map(|todo| {
-            let (mark, mark_color) = match todo.state {
-                TodoState::Done => ("✓", colors.success),
-                TodoState::InProgress => ("●", colors.accent),
-                TodoState::Pending => ("○", colors.muted),
-            };
-            let color = if todo.state == TodoState::InProgress { colors.foreground } else { colors.muted };
+            let (mark, mark_tone) = todos::mark(todo.state);
+            let (mark_color, color) = (look::tone(mark_tone, cx), look::tone(todos::tone(todo.state), cx));
             div()
                 .flex()
                 .gap(UNIT * 2.)
@@ -437,11 +433,6 @@ fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyE
 
 /// As many as T3 Code's setup card shows.
 const SETUP_LINES: usize = 4;
-
-/// Outside text on one line, its runs of white space each a space.
-pub(super) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 
 pub(super) fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
     // Searched from the end: almost always one of the newest.

@@ -243,8 +243,8 @@ impl Palette {
     }
 }
 
-/// A color named by its job, where the library says which a figure is drawn in and each app turns it into its own: a
-/// limit near its end in the warning color, a provider's bars in its own.
+/// A color named by its job, where the library says which a figure or a word is drawn in and each app turns it into its
+/// own: a limit near its end in the warning color, a provider's bars in its own, a thread done in the success color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tone {
     Foreground,
@@ -252,6 +252,7 @@ pub enum Tone {
     Accent,
     Border,
     Track,
+    Success,
     Warning,
     Error,
     /// This many hundredths of the way from the surface to the text, as the parts of one whole are told apart.
@@ -266,6 +267,7 @@ impl Palette {
             Tone::Accent => self.accent,
             Tone::Border => self.border,
             Tone::Track => self.track,
+            Tone::Success => self.success,
             Tone::Warning => self.warning,
             Tone::Error => self.error,
             Tone::Shade(hundredths) => self.surface.mixed(self.foreground, f32::from(hundredths) / 100.0),

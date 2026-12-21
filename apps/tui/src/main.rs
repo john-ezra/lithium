@@ -45,7 +45,6 @@ mod not_loaded;
 mod notify;
 mod opener;
 mod page;
-mod panes;
 mod picture;
 mod preferences;
 mod private_prompt;
