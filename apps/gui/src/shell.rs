@@ -362,6 +362,7 @@ impl Shell {
             // The list knows its rows, which these step among.
             Command::Jump(_) => self.list_can(command, cx).map(|can| !starting && can),
             command if command.cycles() => self.list_can(command, cx).map(|can| !starting && can),
+            Command::ThreadActionsCurrent => self.list_can(command, cx),
             Command::Palette | Command::Keys => {
                 let kind = Self::shows(command)?;
                 self.dialog_view(kind).map(|_| self.dialog != Some(kind))
@@ -415,6 +416,13 @@ impl Shell {
             Command::Back | Command::Forward => self.step(command, window, cx),
             command @ Command::Jump(_) => self.list_runs(command, window, cx),
             command if command.cycles() => self.list_runs(command, window, cx),
+            // As the terminal's screen has it: the list takes the keys, and opens the menu on the page's thread.
+            Command::ThreadActionsCurrent => {
+                if self.column != Some(Column::Threads) {
+                    self.show_threads(window, cx);
+                }
+                self.list_runs(command, window, cx);
+            }
             Command::DetailsColumn => self.toggle(Column::Details, window, cx),
             Command::Palette | Command::Keys => {
                 if let Some(kind) = Self::shows(command) {
