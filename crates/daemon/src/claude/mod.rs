@@ -1437,12 +1437,14 @@ impl Agent for ClaudeAgent {
 const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before that message, as there is none for a \
                          turn before the daemon started";
 
-/// Until Claude has the turn's message, an interrupt is all the user can send, and there is nothing of Claude's to stop.
+/// Until Claude has the turn's message, an interrupt is all the user can send, and Claude Code is not told of it.
 async fn unless_stopped<T>(turn: Option<&mut Turn>, readying: impl Future<Output = T>) -> Result<T, TurnFailed> {
     let Some(turn) = turn else { return Ok(readying.await) };
     tokio::select! {
-        _ = turn.from_user() => Err(TurnFailed(INTERRUPTED.to_owned())),
+        // A Claude ready at once is kept, since the message is refused as it is handed over.
+        biased;
         ready = readying => Ok(ready),
+        _ = turn.from_user() => Err(TurnFailed(INTERRUPTED.to_owned())),
     }
 }
 
