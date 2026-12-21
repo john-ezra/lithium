@@ -351,7 +351,7 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Word(Word::Organize(at, change)) => self.organize_one(*at, change.clone(), cx),
-            Heard::Confirmed(_) => self.confirmed(cx),
+            Heard::Confirmed(choice) => self.confirmed(choice, cx),
             _ => {}
         }
     }

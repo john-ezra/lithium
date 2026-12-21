@@ -11,7 +11,7 @@ use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::client::{Outcome, Ticket};
-use lithium_client::data::OrganizeAction;
+use lithium_client::data::{OrganizeAction, RemovableWorktree};
 use lithium_client::group::GroupKey;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::listing::{self, Chosen, Shelving, Spot};
@@ -35,8 +35,10 @@ pub(super) enum Awaiting {
     NoProject(Machine),
     Retitle,
     Unread,
-    /// With the thread's name, which the list tells of once it is gone.
-    Delete(ThreadAt, String),
+    /// The worktree deleting the thread could remove, which the deletion's question offers.
+    Worktree(ThreadAt),
+    /// With the thread's name, which the list tells of once it is gone, and whether its worktree goes too.
+    Delete(ThreadAt, String, bool),
     /// With the project's name, as the list tells of it once it is gone.
     Remove(String),
     RenameProject,
@@ -46,7 +48,13 @@ pub(super) enum Awaiting {
 
 /// What the list asked to confirm, with its name as the list tells of it once it is gone.
 pub(super) enum Removal {
-    Thread(ThreadAt, String),
+    /// With whether its question is asked: not while its machine is yet to say what deleting it would remove of its
+    /// worktree.
+    Thread {
+        at: ThreadAt,
+        named: String,
+        asked: bool,
+    },
     Project(ProjectAt, String),
 }
 
@@ -280,14 +288,46 @@ impl Threads {
         if self.deleting.contains(&at) {
             return self.say("It is being deleted already: the daemon has yet to answer.".to_owned(), true);
         }
+        if matches!(self.confirming, Some(Removal::Thread { at: asking, asked: false, .. }) if asking == at) {
+            return;
+        }
+        if !thread.worktree {
+            return self.ask_deletion(read, at, None, cx);
+        }
+        // As the terminal's list does, the question waits for the thread's machine to say what deleting it would
+        // remove of its worktree, since the list can be behind it.
+        let Some(client) = Daemons::global(cx).client() else {
+            return self.say("Not deleted, as the daemon could not be reached.".to_owned(), true);
+        };
+        let named = listing::named(&one_line(&thread.title));
+        self.confirming = Some(Removal::Thread { at, named, asked: false });
+        self.awaiting.insert(client.find_removable_worktree(at), Awaiting::Worktree(at));
+    }
+
+    /// The deletion's question, with the worktree its machine said it could remove, if any.
+    fn ask_deletion(
+        &mut self,
+        read: &Listed,
+        at: ThreadAt,
+        removable: Option<&RemovableWorktree>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = read.list().threads.get(&at) else {
+            self.confirming = None;
+            return self.say("That thread has been deleted.".to_owned(), true);
+        };
         let title = one_line(&thread.title);
         let question = match title.as_str() {
             "" => "Delete this new thread?".to_owned(),
             title => format!("Delete “{title}”?"),
         };
-        let says = listing::deletion_says(read.list(), read.family(), at).join("\n\n");
-        self.confirming = Some(Removal::Thread(at, listing::named(&title)));
-        cx.emit(Ask::Confirm(Confirmation::new(question, says, ["Keep", "Delete"])));
+        let mut says = listing::deletion_says(read.list(), read.family(), at);
+        let (offer, losing) = removable.map(listing::worktree_offer).unzip();
+        says.extend(offer);
+        let choices = listing::deletion_choices(removable.is_some()).iter().copied();
+        let asked = Confirmation::new(question, says.join("\n\n"), choices).warning(losing.flatten());
+        self.confirming = Some(Removal::Thread { at, named: listing::named(&title), asked: true });
+        cx.emit(Ask::Confirm(asked));
     }
 
     /// Of the project the page's machine acts on in the group chosen.
@@ -309,17 +349,21 @@ impl Threads {
         cx.emit(Ask::Confirm(Confirmation::new(question, says, ["Keep", "Remove"])));
     }
 
-    /// The user went on with the deletion or removal asked.
-    pub(super) fn confirmed(&mut self, cx: &mut Context<Self>) {
+    /// The user went on with the deletion or removal asked, by its choice at `choice`: of a thread's, the third
+    /// removes its worktree too.
+    pub(super) fn confirmed(&mut self, choice: usize, cx: &mut Context<Self>) {
         let Some(removal) = self.confirming.take() else { return };
         let Some(client) = Daemons::global(cx).client() else {
             let not = if matches!(removal, Removal::Project(..)) { "Not removed" } else { "Not deleted" };
             return self.say(format!("{not}, as the daemon could not be reached."), true);
         };
         match removal {
-            Removal::Thread(at, named) => {
+            Removal::Thread { asked: false, .. } => {}
+            Removal::Thread { at, named, asked: true } => {
+                let remove_worktree = choice == 2;
                 self.deleting.insert(at);
-                self.awaiting.insert(client.delete_thread(at, false), Awaiting::Delete(at, named));
+                let ticket = client.delete_thread(at, remove_worktree);
+                self.awaiting.insert(ticket, Awaiting::Delete(at, named, remove_worktree));
             }
             Removal::Project(at, named) => {
                 self.awaiting.insert(client.remove_project(at), Awaiting::Remove(named));
@@ -444,11 +488,32 @@ impl Threads {
                     self.not_added(machine, &folder, &reason, window, cx);
                 }
             }
-            (Awaiting::Delete(at, named), outcome) => {
+            (Awaiting::Worktree(at), outcome) => {
+                if !matches!(self.confirming, Some(Removal::Thread { at: asking, asked: false, .. }) if asking == at) {
+                    return true;
+                }
+                match outcome {
+                    Outcome::Response(Response::Thread(ThreadResponse::Worktree(removable))) => {
+                        self.ask_deletion(&Listed::of(cx), at, removable.as_ref(), cx);
+                    }
+                    outcome => {
+                        self.confirming = None;
+                        if let Some(reason) = refused(outcome) {
+                            self.say(format!("Cannot delete it: {}", one_line(&reason)), true);
+                        }
+                    }
+                }
+            }
+            (Awaiting::Delete(at, named, remove_worktree), outcome) => {
                 self.deleting.remove(&at);
-                match refused(outcome) {
-                    Some(reason) => self.say(format!("Cannot delete it: {reason}"), true),
-                    None => self.say(format!("Deleted {named}."), false),
+                match (outcome, refused(outcome)) {
+                    (Outcome::Response(Response::Thread(ThreadResponse::Deleted(not_removed))), _) => {
+                        let not_removed = not_removed.as_deref().map(one_line);
+                        let said = listing::deleted_said(&named, remove_worktree, not_removed.as_deref());
+                        self.say(said, not_removed.is_some());
+                    }
+                    (_, Some(reason)) => self.say(format!("Cannot delete it: {reason}"), true),
+                    _ => {}
                 }
             }
         }
