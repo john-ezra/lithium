@@ -89,7 +89,7 @@ On Linux, `| sh -s -- app` installs the desktop app and daemon and adds Lithium 
 
 Adding an interface to the installation keeps the current version, including a Dev build. The installer checks every archive against its own SHA-256 and runs each new program before switching versions. An upgrade carries forward the interfaces you have. If a required archive is missing or fails verification, the previous version stays selected.
 
-To start Lithium at login on an unattended machine, end the first install command with `| sh -s -- --service`. This starts the service immediately and enables user lingering on Linux. With `| sh -s -- --no-service`, the daemon starts when you open Lithium. Reinstalling or upgrading leaves existing service settings alone.
+To start Lithium at login on an unattended machine, end the first install command with `| sh -s -- --service`. This starts the service immediately and enables user lingering on Linux. Leave login startup off with `--no-service`, the default. Opening either app starts a missing daemon. On a headless installation, run `lithiumd` yourself or set up the login service. Reinstalling or upgrading leaves existing service settings alone.
 
 | Variable | What it sets |
 | --- | --- |
@@ -714,7 +714,7 @@ lithiumd service uninstall
 
 Open **Connect a machine** on a new computer or **Add machine** on an existing member. Both are available in **Settings > Environments** and through `Alt+K`. You can also press Enter on an unpaired controller’s home screen. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals.
 
-**With Tailscale**, choose **Allow my Tailscale devices** on the machine that will accept connections. On the second machine, choose the first in the device list and confirm. Both must be signed in as the same Tailscale user. On a machine without an interactive display, installing the service with `lithiumd service install --kind both` enables Tailscale on a fresh installation if Tailscale is installed. For an existing service, run `lithium pair --reachable-by tailscale` to allow devices on your account.
+**With Tailscale**, choose **Allow my Tailscale devices** on the machine that will accept connections. On the second machine, select that computer by name and confirm. Both must be signed in as the same Tailscale user. On a machine without an interactive display, installing the service with `lithiumd service install --kind both` enables Tailscale on a fresh installation if Tailscale is installed. For an existing service, run `lithium pair --reachable-by tailscale` to allow devices on your account.
 
 **If pairing fails**, confirm Lithium is running on the other machine. Check **Settings > Environments > This machine > Listening at** and that the other machine’s firewall allows TCP from this machine on the listed port, normally 7300. Both machines need a route to one another over Tailscale or a shared network. Press `U` in Machines to open [Updates](#upgrading) and compare the running versions. If the group runs Dev and the new machine runs Stable, switch the new machine to Dev, check for updates and install the offered build. Changing the channel alone leaves the old version running.
 
