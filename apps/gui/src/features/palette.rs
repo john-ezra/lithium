@@ -8,7 +8,7 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{Look, MARGIN, TEXT, UNIT};
+use crate::look::{Look, TEXT, UNIT};
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -337,12 +337,7 @@ impl Render for Palette {
         let nothing = rows.is_empty().then(|| self.palette.nothing()).flatten().map(|said| dialog::said(said, cx));
         let said = self.palette.said().map(|said| dialog::said(said.to_owned(), cx).text_color(colors.error));
         let room = window.viewport_size().height * 0.6;
-        let field = div()
-            .px(MARGIN)
-            .pb(UNIT * 2.)
-            .border_b_1()
-            .border_color(colors.border)
-            .child(Input::new(&self.input).appearance(false));
+        let field = dialog::field(Input::new(&self.input).appearance(false), cx);
         let list = div()
             .id("palette-rows")
             .max_h(room)

@@ -44,6 +44,8 @@ pub(super) enum Awaiting {
     RenameProject,
     /// With the folder as typed, to ask for again if the daemon does not add it.
     AddProject(Machine, String),
+    /// The folders of the path typed, which the browser tells apart by their tickets.
+    Browse(Machine),
 }
 
 /// What the list asked to confirm, with its name as the list tells of it once it is gone.
@@ -86,7 +88,8 @@ impl Threads {
         let read = Listed::of(cx);
         match command {
             Command::NewWithoutProject => self.starts_alone(&read).is_some(),
-            // Offered from the page too, as the first launch's "Open a project" is: it acts on no row.
+            // Offered from the page too, as the first launch's "Open a project" is: it acts on no row. The shell then
+            // shows the list, with the keys, first.
             Command::AddProject => listing::offers(command, &self.chosen(&read)),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
             command if command.cycles() => self.destination(&read, command, cx).is_some(),
@@ -355,20 +358,13 @@ impl Threads {
     /// Of the project the page's machine acts on in the group chosen.
     fn ask_removal(&mut self, read: &Listed, key: GroupKey, cx: &mut Context<Self>) {
         let Some(group) = read.group(key) else { return };
-        let (at, project) = group.acts_on(Showing::global(cx).machine());
+        let (at, _) = group.acts_on(Showing::global(cx).machine());
         if read.snapshot().removing(at) {
             return self.say("It is being removed already: the daemon has yet to answer.".to_owned(), true);
         }
-        let roster = read.snapshot().roster();
-        let name = |machine| one_line(&roster.name(machine));
-        let Some((title, on)) = listing::project_named(read.list(), read.key_of(), at, name) else { return };
-        let title = one_line(&title);
-        let Some(asked) = listing::removal_asked(read.list(), at, &on) else { return };
-        let question = format!("{}{title}{}", asked.before, asked.after);
-        let path = format!("Path: {}", one_line(&project.folder));
-        let says = [path.as_str()].into_iter().chain(asked.says).collect::<Vec<_>>().join("\n\n");
-        self.confirming = Some(Removal::Project(at, listing::removed_named(read.list(), at, &title, &on)));
-        cx.emit(Ask::Confirm(Confirmation::new(question, says, ["Keep", "Remove"])));
+        let Some(removal) = read.removal(at) else { return };
+        self.confirming = Some(Removal::Project(at, removal.named));
+        cx.emit(Ask::Confirm(Confirmation::new(removal.question, removal.says, ["Keep", "Remove"])));
     }
 
     /// The user went on with the deletion or removal asked, by its choice at `choice`: of a thread's, the third
@@ -416,6 +412,10 @@ impl Threads {
             _ => None,
         };
         match (awaited, outcome) {
+            (Awaiting::Browse(machine), Outcome::Response(Response::Project(ProjectResponse::Browsed(listed)))) => {
+                self.browsed(machine, ticket, listed.clone());
+            }
+            (Awaiting::Browse(_), _) => {}
             (
                 Awaiting::Organize { thread, change, leaving },
                 Outcome::Response(Response::Thread(ThreadResponse::Organized)),

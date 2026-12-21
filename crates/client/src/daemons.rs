@@ -1410,8 +1410,13 @@ impl Daemons {
         // A cached folder says nothing about installed providers. Never discard a chosen model
         // because the destination's first listing is still in flight.
         let known = self.list.read().listed.contains(&machine);
-        let runs =
-            |agent: &String| !known || offered.as_ref().is_some_and(|offered| offered.agent_names.contains(agent));
+        // An agent it runs is one of its providers or, as the built-in test agent, one that takes the user's choice.
+        let runs = |agent: &String| {
+            !known
+                || offered
+                    .as_ref()
+                    .is_some_and(|offered| offered.agent_names.contains(agent) || offered.choosing.contains(agent))
+        };
         self.unsent.change_new(|new| new.moved(folder, runs));
     }
 

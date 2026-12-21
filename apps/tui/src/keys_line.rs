@@ -4,7 +4,7 @@
 use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys;
-use lithium_client::keys::{Command, Hint, Keys, entry_of};
+use lithium_client::keys::{Hint, Keys, line};
 use opentui::input::KeyEvent;
 use opentui::prelude::{App, Color, Theme, Widget};
 use opentui::style::{Span, Stylize};
@@ -87,14 +87,7 @@ impl KeysLine {
     }
 
     pub fn row(&self, app: &App, hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {
-        let more = match hints.is_empty() {
-            true => None,
-            false => {
-                let shows = |command| command == Command::Keys;
-                self.bindings.borrow().hint(Command::Keys, entry_of(Command::Keys).hint, shows)
-            }
-        };
-        let named: Vec<Hint> = hints.iter().cloned().chain(more).collect();
+        let named = line::row(&hints, &self.bindings.borrow());
         let lines = self.wrapped(app, &named, room);
         *self.named.borrow_mut() = hints;
         lines
@@ -145,13 +138,8 @@ impl KeysLine {
         self.shown.clicked_in(widget);
     }
 
-    /// Broken as narrow as takes no more lines, so the lines hold about as many keys each and the last is not left with
-    /// one or two.
     fn wrapped(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        let rows = broken(app, hints, room, usize::MAX).len();
-        let fits = |narrower: &usize| broken(app, hints, *narrower, usize::MAX).len() == rows;
-        let narrowest = (1..room).rev().take_while(fits).last().unwrap_or(room);
-        let broken = broken(app, hints, narrowest, usize::MAX);
+        let broken = line::wrapped(hints, room, |named| columns(app, &joined(named)));
         let lines: Vec<String> = broken.iter().map(|named| cut(app, named, room)).collect();
         self.show(app, &lines.iter().zip(broken.iter().cloned()).collect::<Vec<_>>());
         let theme = app.theme();
@@ -234,31 +222,10 @@ fn cut(app: &App, named: &[&Hint], room: usize) -> String {
 }
 
 fn fitting<'a>(app: &App, hints: &'a [Hint], room: usize) -> Vec<&'a Hint> {
-    let mut kept: Vec<&Hint> = hints.iter().collect();
-    while columns(app, &joined(&kept)) > room {
-        kept.pop();
-    }
-    kept
-}
-
-fn broken<'a>(app: &App, hints: &'a [Hint], room: usize, rows: usize) -> Vec<Vec<&'a Hint>> {
-    let mut lines: Vec<Vec<&Hint>> = Vec::new();
-    for hint in hints {
-        if let Some(last) = lines.last_mut() {
-            last.push(hint);
-            if columns(app, &cut(app, last, usize::MAX)) < room {
-                continue;
-            }
-            last.pop();
-        }
-        if lines.len() == rows {
-            break;
-        }
-        lines.push(vec![hint]);
-    }
-    lines
+    line::fitting(hints, room, |named| columns(app, &joined(named)))
 }
 
 pub fn lines(app: &App, hints: &[Hint], room: usize, rows: usize) -> Vec<String> {
-    broken(app, hints, room, rows).iter().map(|named| cut(app, named, room)).collect()
+    let broken = line::broken(hints, room, rows, |named| columns(app, &joined(named)));
+    broken.iter().map(|named| cut(app, named, room)).collect()
 }

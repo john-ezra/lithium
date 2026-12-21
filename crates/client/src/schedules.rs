@@ -1,4 +1,12 @@
-//! Each machine's scheduled tasks, as its daemon last told them, of the machines whose tasks were asked to be followed.
+//! Each machine's scheduled tasks, as its daemon last told them, of the machines whose tasks were asked to be followed,
+//! and how every app lists them and makes a new one: [`Tasks`] and [`Form`].
+
+mod form;
+mod tasks;
+
+pub use form::{ALL_FIELDS, Field, Form, FormKey, Repeats, Typed, WEEKDAYS};
+use tasks::WHEN_FORMAT;
+pub use tasks::{Chosen, DELETE_CHOICES, Tasks, delete_question, last_run, not_done, under, when};
 
 use crate::machine::Machine;
 use crate::revision::Revision;

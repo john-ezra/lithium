@@ -35,12 +35,13 @@ use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
 pub use lithium_client::standing::ThreadStanding;
+pub use lithium_client::thread_list::projects_in_order;
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use lithium_client::unsent::Aside;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-pub use projects::{NO_START_ON_MACHINE, OnMachine, projects_in_order};
+pub use projects::{NO_START_ON_MACHINE, OnMachine};
 use prompts::ListPrompt;
 use question::Question;
 use removal::Removal;
@@ -671,11 +672,6 @@ fn named(app: &App, title: &str) -> String {
 
 fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
     listing::organized_words(change)
-}
-
-pub(crate) fn capitalized(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 pub(crate) use lithium_client::listing::{settle_change, settling};

@@ -152,7 +152,7 @@ pub fn can_choose(facts: &impl Facts, command: Command) -> bool {
             && (facts.shown().is_none() || facts.thread_shown().is_some_and(|thread| thread.allows(Action::Send))))
 }
 
-fn can_change_host(facts: &impl Facts) -> bool {
+pub(crate) fn can_change_host(facts: &impl Facts) -> bool {
     facts.run_on().iter().any(|at| at.machine != facts.on())
 }
 

@@ -49,10 +49,10 @@ impl Threads {
             .child(div().flex().children(status))
     }
 
-    /// The status line, where it says something.
-    pub(super) fn foot(&self, _keyed: bool, cx: &App) -> Option<impl IntoElement> {
+    /// The status line, where it says something, while the list has the keys, as the terminal interface shows it.
+    pub(super) fn foot(&self, keyed: bool, cx: &App) -> Option<impl IntoElement> {
         // While it asks, the question says it.
-        let said = self.said.as_ref().filter(|_| !self.questioning())?;
+        let said = self.said.as_ref().filter(|_| keyed && !self.questioning())?;
         let colors = Look::global(cx).colors;
         Some(
             div()

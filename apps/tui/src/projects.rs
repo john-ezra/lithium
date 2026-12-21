@@ -10,34 +10,11 @@ use crate::keys_line::KeysLine;
 use crate::list::PickableProject;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_client::group::GroupKey;
 use lithium_client::keys::{Command, DialogKind, Hint};
-use lithium_client::machine::ProjectAt;
+use lithium_client::project_picker::{self, Chosen, Key, NONE_FOUND, Row};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-
-const ASKS: &str = "Search projects...";
-
-/// T3 Code's picker leaves out the folder of threads without a project.
-fn choosable(project: &PickableProject) -> bool {
-    project.key != GroupKey::NoProject
-}
-
-const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ProjectChoice {
-    Back,
-    Project(ProjectAt),
-    Add,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Row {
-    Project(ProjectAt),
-    Add,
-}
 
 pub struct ProjectPicker {
     pub view: View,
@@ -46,7 +23,7 @@ pub struct ProjectPicker {
     rows: View,
     keys: Text,
     pub named: KeysLine,
-    cursor: Option<Row>,
+    picking: project_picker::ProjectPicker,
     window: Window<Row>,
     room: Room,
 }
@@ -54,7 +31,7 @@ pub struct ProjectPicker {
 impl ProjectPicker {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
-        let input = Input::new(app).placeholder(ASKS).grow(1.0);
+        let input = Input::new(app).placeholder(project_picker::ASKS).grow(1.0);
         let typing = View::new(app).row().padding_x(1).child(&input);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
@@ -62,11 +39,11 @@ impl ProjectPicker {
         let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
-        Self { view, title, input, rows, keys, named, cursor: None, window, room: room.clone() }
+        Self { view, title, input, rows, keys, named, picking: Default::default(), window, room: room.clone() }
     }
 
     pub fn show(&mut self) {
-        self.cursor = None;
+        self.picking.afresh();
         self.input.set_value("");
         self.window.to_first();
         self.view.visible(true);
@@ -78,47 +55,16 @@ impl ProjectPicker {
     }
 
     pub fn typed(&mut self) {
-        self.cursor = None;
+        self.picking.afresh();
         self.window.to_first();
     }
 
-    pub fn key(&mut self, key: &KeyEvent, offered: &[PickableProject], back: bool) -> Option<Option<ProjectChoice>> {
-        let rows = self.rows_of(offered);
-        let at = self.at(&rows);
-        let chose = match () {
-            () if key.matches("escape") || back => Some(ProjectChoice::Back),
-            () if key.matches("up") => {
-                self.cursor = at.map_or(rows.first(), |at| rows.get(at.saturating_sub(1))).copied();
-                None
-            }
-            () if key.matches("down") => {
-                self.cursor = rows.get(at.map_or(0, |at| (at + 1).min(rows.len().saturating_sub(1)))).copied();
-                None
-            }
-            () if key.matches("enter") => at.map(|at| match rows[at] {
-                Row::Project(project) => ProjectChoice::Project(project),
-                Row::Add => ProjectChoice::Add,
-            }),
-            () => return None,
-        };
-        Some(chose)
-    }
-
-    /// T3 Code's picker offers adding a project only while nothing is typed.
-    fn rows_of(&self, offered: &[PickableProject]) -> Vec<Row> {
-        let query = self.input.value().trim().to_lowercase();
-        let found = offered.iter().filter(|project| choosable(project));
-        let found = found.filter(|project| project.title.to_lowercase().contains(&query));
-        let mut rows: Vec<Row> = found.map(|project| Row::Project(project.at)).collect();
-        if query.is_empty() {
-            rows.push(Row::Add);
-        }
-        rows
-    }
-
-    fn at(&self, rows: &[Row]) -> Option<usize> {
-        let on = self.cursor.and_then(|cursor| rows.iter().position(|row| *row == cursor));
-        on.or((!rows.is_empty()).then_some(0))
+    pub fn key(&mut self, key: &KeyEvent, offered: &[PickableProject], back: bool) -> Option<Option<Chosen>> {
+        let rows = project_picker::rows(&self.input.value(), offered);
+        let keys = [("escape", Key::Escape), ("up", Key::Up), ("down", Key::Down), ("enter", Key::Enter)];
+        let taken = keys.into_iter().find_map(|(named, taken)| key.matches(named).then_some(taken));
+        let taken = if back { Some(Key::Escape) } else { taken };
+        Some(self.picking.key(taken?, &rows))
     }
 
     pub fn draw(&mut self, app: &App, offered: &[PickableProject]) {
@@ -127,16 +73,15 @@ impl ProjectPicker {
         self.input.in_theme(&theme);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text(cut_end(app, "Project", inside));
-        self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
-        let rows = self.rows_of(offered);
-        let at = self.at(&rows);
-        self.cursor = at.map(|at| rows[at]);
+        self.title.set_text(cut_end(app, project_picker::TITLE, inside));
+        self.keys.set_text(self.named.row(app, project_picker::KEYS.to_vec(), usize::from(width)));
+        let rows = project_picker::rows(&self.input.value(), offered);
+        let at = self.picking.at(&rows);
         self.rows.clear();
         // A blank row apart from the row typed in.
         self.rows.add(&View::new(app).height(1));
         if rows.is_empty() {
-            let said = Text::new(app, cut_end(app, "No matching projects.", inside)).fg(theme.muted).padding_x(1);
+            let said = Text::new(app, cut_end(app, NONE_FOUND, inside)).fg(theme.muted).padding_x(1);
             self.rows.add(&said.wrap(WrapMode::None));
             return;
         }
@@ -144,21 +89,14 @@ impl ProjectPicker {
         let room = usize::from(height).saturating_sub(2 + self.named.rows());
         let shown = self.window.show(rows.len(), room, at.map(|at| (rows[at], at..at + 1)));
         for row in &rows[shown] {
-            let on_cursor = Some(*row) == self.cursor;
+            let on_cursor = Some(*row) == at.map(|at| rows[at]);
             let view = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).overflow(Overflow::Hidden);
             if on_cursor {
                 view.bg(theme.highlight_bg);
             }
             let mark = if on_cursor { "› " } else { "  " };
-            let (name, badge) = match row {
-                Row::Project(at) => match offered.iter().find(|project| project.at == *at) {
-                    Some(project) => {
-                        (one_line(app, &project.title), cut_end(app, &one_line(app, &project.on), inside / 2))
-                    }
-                    None => continue,
-                },
-                Row::Add => ("Add project".to_owned(), String::new()),
-            };
+            let Some((name, on)) = project_picker::named(*row, offered) else { continue };
+            let (name, badge) = (one_line(app, &name), cut_end(app, &one_line(app, &on), inside / 2));
             let beside = if badge.is_empty() { 0 } else { columns(app, &badge) + 2 };
             let name = cut_end(app, &name, inside.saturating_sub(columns(app, mark) + beside));
             view.add(&Text::new(app, format!("{mark}{name}")).wrap(WrapMode::None));
@@ -197,20 +135,20 @@ impl Dialog for ProjectPicker {
         let Some(chose) = ProjectPicker::key(self, key, &offered, back) else { return DialogOutcome::Passed };
         match chose {
             None => DialogOutcome::Took,
-            Some(ProjectChoice::Back) => DialogOutcome::Close,
-            Some(ProjectChoice::Project(project)) => {
+            Some(Chosen::Back) => DialogOutcome::Close,
+            Some(Chosen::Project(project)) => {
                 around.close();
                 if let Some(found) = around.model().project(project) {
                     around.queue(Ask::MoveNew { machine: project.machine, folder: found.folder });
                 }
                 DialogOutcome::Took
             }
-            Some(ProjectChoice::Add) => DialogOutcome::Run(Command::AddProject),
+            Some(Chosen::Add) => DialogOutcome::Run(Command::AddProject),
         }
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        self.cursor = Some(self.window.pointed(row)?);
+        self.picking.point(self.window.pointed(row)?);
         Some(PointerAction::enter())
     }
 
@@ -222,7 +160,7 @@ impl Dialog for ProjectPicker {
 
 impl Feature for ProjectPicker {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
-        model.shown().is_none() && !model.unsent().starting()
+        project_picker::available(model.shown().is_some(), model.unsent().starting())
     }
 
     /// With no project to choose, the headline adds one, as T3 Code's does.

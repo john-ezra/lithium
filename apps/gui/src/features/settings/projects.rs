@@ -1,0 +1,408 @@
+//! The projects page, whose rows and rules are the client library's ([`lithium_client::settings::projects`]): each
+//! project with what its new threads start on, its setup command, its environment, its preferred machine and its
+//! checkouts. Its defaults are chosen in the chooser, which comes back here; its setup command, its environment and
+//! its preferred machine each show in the page's place until Escape; a removal or a new preferred machine is confirmed
+//! first.
+
+use super::environment::Page as EnvironmentPage;
+use super::setup::{Setup, SetupKey};
+use super::{Act, DesktopFit, Line, Settings};
+use crate::daemons::Daemons;
+use crate::feature::{Ask, Confirmation, Opening, SaidIn, Word};
+use crate::keys::Hint;
+use crate::listing::Listed;
+use crate::look::one_line;
+use gpui::{AnyElement, App, Context, FocusHandle, Keystroke, Window};
+use lithium_client::client::{Outcome, Ticket};
+use lithium_client::data::Defaults;
+use lithium_client::link::DROPPED;
+use lithium_client::listing::{self, REMOVE_DROPPED};
+use lithium_client::local::home;
+use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::response::Response;
+use lithium_client::response::project::ProjectResponse;
+use lithium_client::settings::environment::Edit;
+use lithium_client::settings::projects::{self, ProjectHeld, ProjectRow};
+
+/// What waits on a machine's daemon to list its projects before it can go on.
+#[derive(Clone, Copy)]
+enum Waiting {
+    Defaults(ProjectAt),
+    Removal(ProjectAt),
+}
+
+#[derive(Default)]
+pub struct Projects {
+    /// The project whose preferred checkout is being chosen, by what it is named by.
+    homing: Option<ProjectAt>,
+    environment: Option<EnvironmentPage>,
+    setup: Option<Setup>,
+    /// What the confirmation shown asks.
+    asking: Option<ProjectRow>,
+    waiting: Option<(Waiting, Machine)>,
+    /// The removals asked, with the name each project shows by once removed.
+    removals: Vec<(Ticket, String)>,
+    preferring: Vec<Ticket>,
+    /// The setup commands saved.
+    saving: Vec<Ticket>,
+}
+
+/// Every project, as the page shows it.
+fn held(cx: &App) -> Vec<ProjectHeld> {
+    let read = Listed::of(cx);
+    let snapshot = read.snapshot();
+    let home = home().map(|home| home.to_string_lossy().into_owned());
+    let up = |machine| snapshot.up(machine);
+    projects::held(&read.groups(), &snapshot.roster(), home.as_deref(), &up, &DesktopFit)
+}
+
+/// The page with nothing open on it, which search also reads.
+pub fn page(cx: &App) -> Vec<Line> {
+    let snapshot = Daemons::global(cx).snapshot();
+    let starts_on = |machine, defaults: &Defaults| {
+        projects::starts_on(defaults, |model| {
+            one_line(&snapshot.model_name(machine, model.agent.clone(), model.model.clone()))
+        })
+    };
+    projects::projects(&held(cx), &starts_on, &DesktopFit)
+}
+
+/// What a reason the daemon gave reads as.
+fn refused(outcome: &Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Response(Response::Refused(reason)) => Some(one_line(reason)),
+        Outcome::Dropped | Outcome::NotSent(_) => Some(DROPPED.to_owned()),
+        _ => None,
+    }
+}
+
+impl Projects {
+    /// The page is entered afresh: the models its defaults name are asked for, so that they show by name.
+    pub fn entered(&mut self, cx: &App) {
+        *self = Self { removals: std::mem::take(&mut self.removals), ..Self::default() };
+        self.ask_models(cx);
+    }
+
+    fn ask_models(&self, cx: &App) {
+        let daemons = Daemons::global(cx);
+        let Some(client) = daemons.client() else { return };
+        let list = daemons.snapshot().list();
+        for (at, project) in &list.projects {
+            if list.listed.contains(&at.machine)
+                && let Some(model) = &project.defaults.model
+            {
+                client.ask_models(at.machine, model.agent.clone());
+            }
+        }
+    }
+
+    /// What it lets go of as Settings goes: the environment, with anything typed in it.
+    pub fn put_away(&mut self, cx: &App) {
+        if let Some(environment) = self.environment.take() {
+            environment.put_away(cx);
+        }
+        (self.setup, self.homing, self.asking, self.waiting) = (None, None, None, None);
+    }
+
+    pub fn setup_mut(&mut self) -> Option<&mut Setup> {
+        self.setup.as_mut()
+    }
+
+    pub fn lines(&self, cx: &App) -> Vec<Line> {
+        if let Some(environment) = &self.environment {
+            return environment.lines(&held(cx));
+        }
+        if let Some(homing) = self.homing {
+            let held = held(cx);
+            return projects::homing(&held, homing).map(projects::homes).unwrap_or_default();
+        }
+        page(cx)
+    }
+
+    pub fn title(&self, cx: &App) -> Option<String> {
+        if let Some(environment) = &self.environment {
+            return Some(environment.title(&held(cx)));
+        }
+        if let Some(setup) = &self.setup {
+            return Some(setup.title());
+        }
+        let held = held(cx);
+        self.homing.and_then(|homing| projects::homing(&held, homing)).map(projects::homes_title)
+    }
+
+    /// What shows in place of the rows, where something is typed.
+    pub fn body(&self, cx: &mut Context<Settings>) -> Option<AnyElement> {
+        if let Some(setup) = &self.setup {
+            return Some(setup.body(cx));
+        }
+        self.environment.as_ref().and_then(|environment| environment.body(cx))
+    }
+
+    /// The keys of what is open, where it names its own.
+    pub fn hints(&self, cursor: Option<Act>) -> Option<Vec<Hint>> {
+        if let Some(setup) = &self.setup {
+            return Some(setup.hints());
+        }
+        self.environment.as_ref().map(|environment| environment.hints(cursor))
+    }
+
+    pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
+        if let Some(setup) = &self.setup {
+            return setup.field_focus(cx);
+        }
+        self.environment.as_ref().and_then(|environment| environment.field_focus(cx))
+    }
+
+    /// A key, while the page shows: what is open takes it first, and Escape closes it. Says whether it took the key,
+    /// with what to say; `None` leaves it to Settings, and a field types what is not taken.
+    pub fn key(
+        &mut self,
+        keystroke: &Keystroke,
+        cursor: &mut Option<Act>,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Settings>,
+    ) -> Option<(bool, Option<String>)> {
+        if let Some(setup) = &mut self.setup {
+            return match setup.key(keystroke, focus, window, cx)? {
+                SetupKey::Took => Some((true, None)),
+                SetupKey::Passed => Some((false, None)),
+                SetupKey::Back => {
+                    *cursor = Some(Act::Project(ProjectRow::Setup(setup.project())));
+                    self.setup = None;
+                    window.focus(focus, cx);
+                    Some((true, None))
+                }
+                SetupKey::Save(project, actions) => {
+                    *cursor = Some(Act::Project(ProjectRow::Setup(project)));
+                    self.setup = None;
+                    window.focus(focus, cx);
+                    let said = match Daemons::global(cx).client() {
+                        Some(client) => {
+                            self.saving.push(client.set_project_actions(project, actions));
+                            None
+                        }
+                        None => Some("Not saved, as the daemon could not be reached.".to_owned()),
+                    };
+                    Some((true, said))
+                }
+            };
+        }
+        if let Some(environment) = &mut self.environment {
+            let (taken, closed, said) = environment.key(keystroke, cursor, focus, window, cx)?;
+            if closed {
+                self.close_environment(cursor, cx);
+            }
+            return Some((taken, said));
+        }
+        if let Some(of) = self.homing
+            && keystroke.key == "escape"
+            && !keystroke.modifiers.modified()
+        {
+            self.homing = None;
+            *cursor = Some(Act::Project(ProjectRow::Home(of)));
+            return Some((true, None));
+        }
+        None
+    }
+
+    fn close_environment(&mut self, cursor: &mut Option<Act>, cx: &App) {
+        if let Some(environment) = self.environment.take() {
+            *cursor = Some(Act::Project(ProjectRow::Environment(environment.opened())));
+            environment.put_away(cx);
+        }
+    }
+
+    /// An edit of the environment, chosen by its row.
+    pub fn edit(
+        &mut self,
+        edit: Edit,
+        cursor: &mut Option<Act>,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Settings>,
+    ) -> Option<String> {
+        let environment = self.environment.as_mut()?;
+        let (closed, said) = environment.step(edit, cursor, focus, window, cx);
+        if closed {
+            self.close_environment(cursor, cx);
+        }
+        said
+    }
+
+    /// A row of the page is chosen. Says what to say, where something stands in the way.
+    pub fn chose(
+        &mut self,
+        row: ProjectRow,
+        cursor: &mut Option<Act>,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Settings>,
+    ) -> Option<String> {
+        match row {
+            ProjectRow::Defaults(at) => self.defaults(at, cx),
+            ProjectRow::Setup(at) => {
+                let read = Listed::of(cx);
+                let Some(project) = read.list().projects.get(&at) else {
+                    return Some("Not opened, as the daemon could not be reached.".to_owned());
+                };
+                let roster = read.snapshot().roster();
+                let name = |machine| one_line(&roster.name(machine));
+                let (title, on) = listing::project_named(read.list(), read.key_of(), at, name).unwrap_or_default();
+                self.setup = Some(Setup::new(at, project, format!("{}{on}", one_line(&title)), window, cx));
+                None
+            }
+            ProjectRow::Environment(at) => {
+                let mut environment = EnvironmentPage::new(at, window, cx);
+                let (_, said) = environment.step(Edit::Open(at), cursor, focus, window, cx);
+                self.environment = Some(environment);
+                said
+            }
+            ProjectRow::Home(of) => {
+                (self.homing, *cursor) = (Some(of), None);
+                None
+            }
+            ProjectRow::Remove(at) => self.ask_removal(at, cx),
+            ProjectRow::MakeHome { of, to } => {
+                let held = held(cx);
+                let refused = projects::refused(&held).into_iter().find(|(refused, _)| *refused == row);
+                if let Some((_, why)) = refused {
+                    return Some(why);
+                }
+                let read = Listed::of(cx);
+                let roster = read.snapshot().roster();
+                let name = |machine| one_line(&roster.name(machine));
+                let (title, _) = listing::project_named(read.list(), read.key_of(), of, name)?;
+                let question = projects::prefer_question(&one_line(&roster.name(to.machine)), &one_line(&title));
+                self.asking = Some(row);
+                cx.emit(Ask::Confirm(Confirmation::new(question, "", ["Cancel", "Prefer"])));
+                None
+            }
+        }
+    }
+
+    /// The chooser, on the defaults of a checkout of the project that is up, once its machine has listed its projects.
+    fn defaults(&mut self, at: ProjectAt, cx: &mut Context<Settings>) -> Option<String> {
+        let read = Listed::of(cx);
+        let snapshot = read.snapshot();
+        let roster = snapshot.roster();
+        let up = |machine| snapshot.up(machine);
+        let group = read.group(read.group_of(at));
+        let at = projects::available(group.as_ref(), &roster, at, &up);
+        let machine = at.machine;
+        if machine != Machine::HERE && roster.has(machine) && up(machine) && !read.list().listed.contains(&machine) {
+            if let Some(client) = Daemons::global(cx).client() {
+                client.connect(machine);
+            }
+            self.waiting = Some((Waiting::Defaults(at), machine));
+            return Some("Connecting…".to_owned());
+        }
+        cx.emit(Ask::PutUp(Opening::Defaults(at)));
+        None
+    }
+
+    /// Asked of the checkout's own daemon, which must have listed it so that the threads it names are its own.
+    fn ask_removal(&mut self, at: ProjectAt, cx: &mut Context<Settings>) -> Option<String> {
+        let read = Listed::of(cx);
+        if !read.list().listed.contains(&at.machine) {
+            if let Some(client) = Daemons::global(cx).client() {
+                client.connect(at.machine);
+            }
+            self.waiting = Some((Waiting::Removal(at), at.machine));
+            return Some("Checking with the machine…".to_owned());
+        }
+        let removal = read.removal(at)?;
+        self.asking = Some(ProjectRow::Remove(at));
+        cx.emit(Ask::Confirm(Confirmation::new(removal.question, removal.says, ["Cancel", "Remove"])));
+        None
+    }
+
+    /// The user went on with what was asked.
+    pub fn confirmed(&mut self, cx: &mut Context<Settings>) -> Option<String> {
+        let asked = self.asking.take()?;
+        let Some(client) = Daemons::global(cx).client() else {
+            return Some("Not changed, as the daemon could not be reached.".to_owned());
+        };
+        match asked {
+            ProjectRow::Remove(at) => {
+                let named = Listed::of(cx).removal(at).map(|removal| removal.named).unwrap_or_default();
+                self.removals.push((client.remove_project(at), named));
+            }
+            ProjectRow::MakeHome { of, to } => {
+                let read = Listed::of(cx);
+                let can = read.snapshot().roster().hosts_projects(to.machine)
+                    && read.snapshot().group_of(of).is_some_and(|key| read.snapshot().group_of(to) == Some(key));
+                if !can {
+                    return Some("This checkout is no longer available.".to_owned());
+                }
+                self.preferring.push(client.prefer_checkout(to));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// What the list or the links moved, which what waits on a machine, and what is typed, follow.
+    pub fn moved(&mut self, cx: &mut Context<Settings>) -> Option<String> {
+        if let Some(environment) = &mut self.environment
+            && environment.lost(cx)
+        {
+            return Some("Connection lost. Reopen this checkout after reconnecting.".to_owned());
+        }
+        let (waiting, machine) = self.waiting?;
+        let read = Listed::of(cx);
+        let listed = read.list().listed.contains(&machine);
+        let snapshot = read.snapshot();
+        if !listed && snapshot.up(machine) && snapshot.roster().has(machine) {
+            return None;
+        }
+        self.waiting = None;
+        match waiting {
+            Waiting::Defaults(at) => {
+                cx.emit(Ask::PutUp(Opening::Defaults(at)));
+                None
+            }
+            Waiting::Removal(at) if listed => self.ask_removal(at, cx),
+            Waiting::Removal(_) => Some("Machine unavailable. Nothing was removed.".to_owned()),
+        }
+    }
+
+    /// What came of something the page asked, where it asked it. Says what to say.
+    pub fn answered(&mut self, ticket: Ticket, outcome: &Outcome, cx: &mut Context<Settings>) -> Option<String> {
+        if let Some(environment) = &mut self.environment
+            && let Some(said) = environment.answered(ticket, outcome)
+        {
+            return said;
+        }
+        if let Some(at) = self.saving.iter().position(|asked| *asked == ticket) {
+            self.saving.remove(at);
+            return refused(outcome).map(|reason| format!("Cannot keep its setup command: {reason}"));
+        }
+        if let Some(at) = self.preferring.iter().position(|asked| *asked == ticket) {
+            self.preferring.remove(at);
+            return match outcome {
+                Outcome::Response(Response::Refused(reason)) => Some(one_line(reason)),
+                Outcome::Dropped | Outcome::NotSent(_) => {
+                    Some("Connection lost. Check the preferred machine when the hub reconnects.".to_owned())
+                }
+                _ => None,
+            };
+        }
+        let at = self.removals.iter().position(|(asked, _)| *asked == ticket)?;
+        let (_, named) = self.removals.remove(at);
+        let said = match outcome {
+            Outcome::Response(Response::Project(ProjectResponse::Removed)) => {
+                cx.emit(Ask::Say(Word::Say(SaidIn::List, format!("Removed {named}."))));
+                return None;
+            }
+            Outcome::Dropped | Outcome::NotSent(_) => {
+                cx.emit(Ask::Say(Word::Say(SaidIn::List, REMOVE_DROPPED.to_owned())));
+                return None;
+            }
+            Outcome::Response(Response::Refused(reason)) => format!("Cannot remove it: {}", one_line(reason)),
+            _ => return None,
+        };
+        cx.emit(Ask::Say(Word::Say(SaidIn::List, said.clone())));
+        Some(said)
+    }
+}

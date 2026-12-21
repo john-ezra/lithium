@@ -113,7 +113,7 @@ impl Hears<PaneOf> for Hearing<'_, '_> {
         match layer {
             // The key that put the dialog up puts it away.
             Layer::Dialog(_) if runs.is_some() => {
-                shell.dialog = None;
+                shell.put_away_dialog(window, cx);
                 shell.give_keys(window, cx);
                 true
             }
