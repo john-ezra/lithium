@@ -17,6 +17,7 @@ mod home;
 mod keys;
 mod listing;
 mod look;
+mod measure;
 mod notify;
 mod opener;
 mod panes;

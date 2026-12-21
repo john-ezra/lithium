@@ -1,9 +1,27 @@
 //! Columns are measured as the app's terminal draws the text.
 
 pub use lithium_client::local::folder_as_shown;
+use lithium_client::measure::Measure;
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
 use unicode_segmentation::UnicodeSegmentation;
+
+/// A terminal measures in columns, for what the client library fits.
+pub struct Columns<'a>(pub &'a App);
+
+impl Measure for Columns<'_> {
+    fn width(&self, text: &str) -> usize {
+        columns(self.0, text)
+    }
+
+    fn cut(&self, text: &str, room: usize) -> String {
+        cut_end(self.0, text, room)
+    }
+
+    fn chars(&self, count: usize) -> usize {
+        count
+    }
+}
 
 pub fn columns(app: &App, text: &str) -> usize {
     let measured = app.session().context().text_width(text, app.width_method());
