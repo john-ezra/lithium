@@ -29,7 +29,9 @@ Open the desktop app or run `lithium` in a terminal. Both apps connect to the sa
 
 A controller needs the local daemon and terminal interface. It can use the agents, repositories and pull requests on other machines without installing their tools locally.
 
-You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Claude Code (`claude`), Codex (`codex`) and Antigravity (`agy`) directly. Choose [Claude Code’s native installer](https://code.claude.com/docs/en/setup) to run it without Node.js.
+You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Claude Code (`claude`), Codex (`codex`) and Antigravity (`agy`) directly.
+
+Lithium no longer bundles or requires the Claude Agent SDK. Choose [Claude Code’s native installer](https://code.claude.com/docs/en/setup) to run Claude Code without Node.js or npm.
 
 Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
 
@@ -138,7 +140,7 @@ Known gaps:
 
 ### Homebrew on Apple silicon
 
-Starting with the first Stable release that includes Homebrew formulae, you can install from a local tap. The terminal formula includes the daemon. To install just the daemon, set `package=lithiumd` instead. Choose one because both supply the same daemon command.
+Starting with Stable 0.28.0, you can install from a local tap. The terminal formula includes the daemon. To install just the daemon, set `package=lithiumd` instead. Choose one because both supply the same daemon command.
 
 ```sh
 brew tap-new --no-git local/lithium
@@ -151,11 +153,14 @@ The tap stays on your computer. For a later Stable release, repeat the download 
 
 ### mise
 
-Each line of the mise settings in the README's steps answers to something:
+**Upgrading an existing installation.** Remove the `postinstall` option that runs `npm ci` from the Lithium entry in `~/.config/mise/config.toml`. It tries to enter `lib/claude`, which no longer exists. That step can fail after the download and leave mise pointing at the old version.
+
+If this happened, retry the update after removing the option. For Stable, run `mise install github:john-ezra/lithium@latest`. For Dev, use the full version from the release tag without its leading `v`, as in `mise install github:john-ezra/lithium@0.28.0-build.706`. Check the selected version with `lithiumd --version`. A running daemon keeps its previous version until you [restart it](#upgrading).
+
+The [README's mise settings](../README.md#installing) control how mise finds and installs releases.
 
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
-- No `postinstall`. Before upgrading, remove any old Lithium `postinstall` that runs `npm ci` in `lib/claude`. That folder is gone, so the command would fail.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
 - `platforms.linux-x64.additional_asset_patterns` and its `linux-arm64` twin, for the desktop app on Linux. mise downloads the app's archive from the same release, checks its SHA-256, and lays it over the Lithium it installs, in every version it installs from then on, those `lithium update` asks for included. Kept under `platforms`, the option applies on Linux alone, so a config a Mac also reads still installs Lithium there, where no app's archive exists. mise records the patterns it installed a version with, and adds the app to an installed version only when that version is installed again. A plain `mise install` would resolve `latest` without Dev builds and, on a Dev build, add the app to an older Stable version instead. So the README's step names the exact version `lithiumd --version` prints, as `lithium update` names the version it asks for, which adds the app to the version in use and moves nothing. mise adds no entry to the app launcher: run `lithium-gui launcher install` once, from a terminal where mise puts Lithium on `PATH`, so the entry starts the app through mise's `latest` folder and follows each upgrade. The app's files are named `lithium-gui-<version>-<platform>.tar.gz`, which mise never takes for Lithium's own archive on a line without this option.
 
