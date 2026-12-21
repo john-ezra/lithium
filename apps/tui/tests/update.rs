@@ -49,8 +49,7 @@ esac
     }
 }
 
-/// Writes a release of `version` as the install script downloads one: Lithium's archive and the desktop app's, each
-/// with its checksum. Each program only answers.
+/// Serve all three archives locally. Each program only answers.
 #[cfg(target_os = "linux")]
 fn publish(release: &Path, version: &str) {
     let platform = if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" };
@@ -66,9 +65,15 @@ fn publish(release: &Path, version: &str) {
     fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"), made.join(&lithium).join("install.sh")).unwrap();
     fs::create_dir_all(app.join("lib/lithium-gui")).unwrap();
     fs::write(app.join("lib/lithium-gui/LICENSE.md"), "").unwrap();
+    let daemon = format!("lithiumd-{version}-{platform}");
+    fs::create_dir_all(made.join(&daemon).join("bin")).unwrap();
+    for file in ["bin/lithiumd", "install.sh"] {
+        fs::copy(made.join(&lithium).join(file), made.join(&daemon).join(file)).unwrap();
+    }
     // The app's archive holds no folder of its own name.
     for (name, from, parts) in [
         (lithium.clone(), made.clone(), vec![lithium]),
+        (daemon.clone(), made.clone(), vec![daemon]),
         (format!("lithium-gui-{version}-{platform}"), app, vec!["lib".into(), "bin".into()]),
     ] {
         let archive = made.join(format!("{name}.tar.gz"));
@@ -84,7 +89,7 @@ fn publish(release: &Path, version: &str) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn an_update_by_the_install_script_brings_the_desktop_app_only_where_it_was() {
+fn an_update_preserves_the_installed_interfaces() {
     let folder = TestFolder::new("app", 16);
     let release = folder.path().join("release");
     publish(&release, "0.30.0");
@@ -98,8 +103,8 @@ fn an_update_by_the_install_script_brings_the_desktop_app_only_where_it_was() {
     fs::write(folder.path().join("curl"), format!("#!/bin/sh\n{asked}")).unwrap();
     fs::set_permissions(folder.path().join("curl"), fs::Permissions::from_mode(0o755)).unwrap();
 
-    for app in [true, false] {
-        let home = folder.path().join(if app { "with" } else { "without" });
+    for mode in ["app", "install", "headless", "both"] {
+        let home = folder.path().join(mode);
         let run = |program: &Path| {
             let mut command = Command::new(program);
             command
@@ -112,19 +117,41 @@ fn an_update_by_the_install_script_brings_the_desktop_app_only_where_it_was() {
                 .env("LITHIUM_RELEASE_BASE_URL", format!("file://{}", release.display()));
             command
         };
-        let installed = run(Path::new("sh"))
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"))
-            .arg(if app { "app" } else { "install" })
-            .env("LITHIUM_VERSION", "0.30.0")
-            .output()
-            .unwrap();
-        assert!(installed.status.success(), "{}", String::from_utf8_lossy(&installed.stderr));
+        let install = |option| {
+            let installed = run(Path::new("sh"))
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"))
+                .arg(option)
+                .env("LITHIUM_VERSION", "0.30.0")
+                .output()
+                .unwrap();
+            assert!(installed.status.success(), "{}", String::from_utf8_lossy(&installed.stderr));
+        };
+        let terminal = matches!(mode, "install" | "both");
+        let desktop = matches!(mode, "app" | "both");
+        if mode == "both" {
+            install("install");
+            install("app");
+        } else {
+            install(mode);
+        }
         let versions = home.join("versions");
-        let lithium = versions.join("0.30.0/bin/lithium");
-        fs::copy(env!("CARGO_BIN_EXE_lithium"), &lithium).unwrap();
-
-        assert!(run(&lithium).arg("update").status().unwrap().success());
+        let check = || {
+            assert!(home.join("bin/lithiumd").exists());
+            for (program, expected) in [("lithium", terminal), ("lithium-gui", desktop)] {
+                assert_eq!(home.join("bin").join(program).exists(), expected, "{mode} command {program}");
+                assert_eq!(versions.join("current/bin").join(program).exists(), expected, "{mode} program {program}");
+            }
+        };
+        check();
+        let current = versions.join("current");
+        if terminal {
+            let lithium = current.join("bin/lithium");
+            fs::copy(env!("CARGO_BIN_EXE_lithium"), &lithium).unwrap();
+            assert!(run(&lithium).arg("update").status().unwrap().success());
+        } else {
+            assert!(run(Path::new("sh")).arg(current.join("install.sh")).arg("upgrade").status().unwrap().success());
+        }
         assert_eq!(fs::read_link(versions.join("current")).unwrap(), Path::new("0.31.0"));
-        assert_eq!(versions.join("0.31.0/bin/lithium-gui").exists(), app, "the update did not carry the app as it was");
+        check();
     }
 }
