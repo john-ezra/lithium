@@ -126,7 +126,7 @@ impl Shell {
         }
         let mut shell = Self {
             features,
-            frame: Frame::default(),
+            frame: Frame::new(state),
             dialog: None,
             column: None,
             down: None,
