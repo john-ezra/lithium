@@ -7,6 +7,7 @@
 //! never told before the copy shows it.
 
 use crate::change::ThreadChange;
+use crate::chooser;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
 use crate::group::{GroupKey, Grouping};
@@ -1804,6 +1805,22 @@ impl Daemons {
     /// The thread's next message runs on `agent` as `selection` says, and the thread goes on with it from there.
     pub fn choose(&mut self, id: ThreadAt, agent: String, selection: Selection) {
         self.daemon(id.machine).chosen.insert(id.id, Choice { agent: Some(agent), selection });
+    }
+
+    /// What the chooser took goes to the thread it chose for, while a copy of it is held, or else, of `part`, to the
+    /// new thread.
+    pub fn apply_choice(&mut self, thread: Option<ThreadAt>, agent: String, selection: Selection, part: chooser::Part) {
+        if let Some(id) = thread {
+            if self.thread(id).is_some() {
+                self.choose(id, agent, selection);
+            }
+            return;
+        }
+        match part {
+            chooser::Part::Mode => self.choose_new_mode(selection.mode),
+            chooser::Part::Plan => self.choose_new_plan(selection.plan),
+            chooser::Part::Model => self.choose_new_model(agent, selection),
+        }
     }
 
     /// The ticket the rewind is answered under, once handed to the daemon: [`ThreadResponse::Rewound`] once the thread

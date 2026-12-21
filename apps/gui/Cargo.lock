@@ -3161,6 +3161,7 @@ name = "lithium-client"
 version = "0.0.0"
 dependencies = [
  "inotify",
+ "jiff 1.1.1",
  "lithium-local",
  "lithium-protocol",
  "serde",

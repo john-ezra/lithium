@@ -14,7 +14,6 @@ use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::key_named;
 use crate::keys_line::KeysLine;
-use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
@@ -25,6 +24,7 @@ use lithium_client::data::{
     PullRequestStanding, PullRequestState, Remark, Reviewer, Verdict, checks_standing,
 };
 use lithium_client::keys::{Command, Hint, Reach};
+use lithium_client::limits::duration;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::panes::PullRequestId;

@@ -2,6 +2,7 @@
 //! ([`shell`]) holds the frame, who has the keys, and the features that fill it ([`features`]); the client library holds
 //! everything the app knows of the daemons apart from drawing.
 
+mod choices;
 mod daemons;
 mod dialog;
 mod feature;
@@ -13,6 +14,7 @@ mod listing;
 mod look;
 mod shell;
 mod shown;
+mod tabs;
 
 use gpui::App;
 use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};
