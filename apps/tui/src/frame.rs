@@ -1,8 +1,9 @@
 //! A view draws in the [`Room`] it is given and never by the terminal's size, so it need not know what shows beside it.
 
 use crate::page;
-use crate::panes::{Axis, Node, Pane, PaneDirection, Panes};
+use crate::panes::{Axis, Node, Pane, Panes};
 use lithium_client::columns;
+use lithium_client::keys::PaneDirection;
 use opentui::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;

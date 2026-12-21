@@ -2,16 +2,16 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::list::PickableProject;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::group::GroupKey;
+use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::ProjectAt;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;

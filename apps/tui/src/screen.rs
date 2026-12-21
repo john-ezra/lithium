@@ -20,13 +20,12 @@ use crate::companions::Companions;
 use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog;
-use crate::dialogs::{DialogKind, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, SaidIn, Standing};
+use crate::dialogs::Dialogs;
+use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, Standing};
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{Ahead, Cover, Layer, PageLayer, Reaches, Stack, ThreadPane, keeps_the_list, runs_over_the_list};
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::interface::{Interface, LastProject};
-use crate::keys::{self, Command, CommandPlace, KeyResolution, Keys, Placed, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
 use crate::links::{self, Target};
@@ -36,7 +35,7 @@ use crate::message_box::{MessageBox, SendMode};
 use crate::notify::Notifications;
 use crate::opener;
 use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
-use crate::panes::{Companion, Pane, PaneDirection};
+use crate::panes::{Companion, Pane};
 use crate::picture;
 use crate::pull_request::{self, PullRequestId};
 use crate::reopen::{Found, Left};
@@ -55,6 +54,9 @@ use lithium_client::data::{
 };
 use lithium_client::group::GroupKey;
 use lithium_client::inbox::Inbox;
+use lithium_client::keys::{
+    self, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PaneDirection, Placed, Reach,
+};
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
@@ -1094,8 +1096,7 @@ impl Screen {
     }
 
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> KeyResolution {
-        let context = self.context();
-        self.keys.borrow().pressed(key, self.stack().place(), works, |name| context.holds(name))
+        self.keys.borrow().pressed(&crate::keys::press(key), self.stack().place(), works, &self.context())
     }
 
     /// Whether the key is bound to a move, wherever the move would go.

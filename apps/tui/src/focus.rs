@@ -3,10 +3,9 @@
 //! layers is known here and nowhere else.
 
 use crate::companions::CompanionPane;
-use crate::dialogs::DialogKind;
 use crate::frame::Column;
-use crate::keys::{self, Command, CommandEntry, CommandPlace, PageOrder, Reach};
 use crate::panes::{Companion, Pane};
+use lithium_client::keys::{self, Command, CommandEntry, CommandPlace, DialogKind, PageOrder, Reach};
 use opentui::prelude::AnyWidget;
 
 /// One of the things that can have the keys.

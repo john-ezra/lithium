@@ -12,7 +12,6 @@ use crate::dialog::Layer;
 use crate::feature::{Context, Feature};
 use crate::fork::Fork;
 use crate::issues::Issues;
-use crate::keys::{Command, Hint, Keys};
 use crate::keys_line::KeysLine;
 use crate::large::{self, Large};
 use crate::list::List;
@@ -31,6 +30,7 @@ use crate::welcome::Welcome;
 use crate::writer::WriterPage;
 use lithium_client::daemons::{Daemons, WriterOffer};
 use lithium_client::data::{ItemId, SendId, Thread};
+use lithium_client::keys::{Command, DialogKind, Hint, Keys};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use opentui::input::KeyEvent;
@@ -38,64 +38,6 @@ use opentui::prelude::*;
 use std::cell::Ref;
 use std::rc::Rc;
 use std::sync::Arc;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DialogKind {
-    Chooser,
-    Branches,
-    Projects,
-    Agents,
-    Actions,
-    Rewind,
-    Fork,
-    Issues,
-    /// The palette.
-    Search,
-    /// Shown in the palette's dialog.
-    Keys,
-    Accounts,
-    Welcome,
-    Usage,
-    Goal,
-    Rename,
-    Schedules,
-    Writer,
-    Setup,
-    Machines,
-    Settings,
-    Private,
-    /// An image opened large.
-    Large,
-}
-
-impl DialogKind {
-    /// Each dialog once, the palette's keys view being the palette.
-    pub fn every() -> impl Iterator<Item = DialogKind> {
-        std::iter::successors(Some(Self::Chooser), |kind| match kind {
-            Self::Chooser => Some(Self::Branches),
-            Self::Branches => Some(Self::Projects),
-            Self::Projects => Some(Self::Agents),
-            Self::Agents => Some(Self::Actions),
-            Self::Actions => Some(Self::Rewind),
-            Self::Rewind => Some(Self::Fork),
-            Self::Fork => Some(Self::Issues),
-            Self::Issues => Some(Self::Search),
-            Self::Search | Self::Keys => Some(Self::Accounts),
-            Self::Accounts => Some(Self::Welcome),
-            Self::Welcome => Some(Self::Usage),
-            Self::Usage => Some(Self::Goal),
-            Self::Goal => Some(Self::Rename),
-            Self::Rename => Some(Self::Schedules),
-            Self::Schedules => Some(Self::Writer),
-            Self::Writer => Some(Self::Setup),
-            Self::Setup => Some(Self::Machines),
-            Self::Machines => Some(Self::Settings),
-            Self::Settings => Some(Self::Private),
-            Self::Private => Some(Self::Large),
-            Self::Large => None,
-        })
-    }
-}
 
 /// A dialog opened with something to show, as another feature asks: read only by the dialog it names.
 pub enum DialogOpen {

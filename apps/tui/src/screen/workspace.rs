@@ -4,10 +4,10 @@
 use super::*;
 use crate::companions::{self, PaneDrawFacts};
 use crate::focus::takes_keys_in_panes;
-use crate::keys::Hint;
 use crate::launcher::Offer;
 use crate::panes::{Axis, Panes, StoredChild};
 use lithium_client::data::TerminalNumber;
+use lithium_client::keys::Hint;
 use std::collections::BTreeSet;
 
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.

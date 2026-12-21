@@ -3,9 +3,10 @@ use crate::browse::{Browser, NEEDS_PROJECT, Step};
 use crate::click::{PointerAction, RowClick};
 use crate::feature::{Answer, Ask, Context, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
-use crate::keys::{Command, CommandPlace, KeyResolution};
+use crate::keys;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{FolderListing, OrganizeAction};
+use lithium_client::keys::{Command, CommandPlace, KeyContext, KeyResolution};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
@@ -138,7 +139,9 @@ impl List {
         let offered = self.actions(app);
         let bindings = self.bindings.clone();
         let entry = |command| offered.contains(&command).then_some(true);
-        if let KeyResolution::Runs(command) = bindings.borrow().pressed(key, CommandPlace::List, entry, |_| false) {
+        if let KeyResolution::Runs(command) =
+            bindings.borrow().pressed(&keys::press(key), CommandPlace::List, entry, &KeyContext::default())
+        {
             return Some(ListChoice::Run(command));
         }
         let at = offered.iter().position(|command| *command == actions.on).unwrap_or(0);
