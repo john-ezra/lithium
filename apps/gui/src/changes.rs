@@ -54,6 +54,8 @@ pub struct Changes {
     /// The room under the shell's bar, and how wide a column of the monospace face is, as the pane last drew.
     room: Bounds<Pixels>,
     column: Pixels,
+    /// Whether the chosen file's change ran past its room as the pane last drew.
+    scrolls: bool,
 }
 
 impl EventEmitter<Ask> for Changes {}
@@ -95,6 +97,7 @@ impl Changes {
             laid: None,
             room: Bounds::default(),
             column: px(8.),
+            scrolls: false,
         };
         // It reads as it opens, as the terminal's does.
         if let Some(thread) = shown(cx) {
@@ -176,7 +179,8 @@ impl Changes {
     fn lay_out(&mut self, cx: &App) {
         let diff = &self.state.diff;
         let Some(file) = diff.chosen_file() else {
-            if self.laid.take().is_some() {
+            self.laid = None;
+            if self.change.item_count() > 0 {
                 self.change.reset(0);
             }
             return;
@@ -312,8 +316,7 @@ impl View for Changes {
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let reachable = down(cx).is_none();
-        let scrolls = self.change.max_offset_for_scrollbar().y > px(0.);
-        let own = self.state.hints(self.wide(), scrolls, reachable);
+        let own = self.state.hints(self.wide(), self.scrolls, reachable);
         let bindings = keys::bindings(cx);
         let hint = |command: Command| bindings.hint(command, entry_of(command).hint, |_| true);
         let others = match self.state.writes() {
@@ -351,28 +354,34 @@ impl Render for Changes {
         self.follow_comments(cx);
         self.lay_out(cx);
         let look = Look::global(cx);
-        let (colors, mono) = (look.colors, look.mono.clone());
+        let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
         let column = window
             .text_system()
             .advance(window.text_system().resolve_font(&font(mono.clone())), TEXT, 'm')
             .map_or(self.column, |size| size.width);
         let this = cx.entity();
-        // Where it is laid out, which says whether two sides fit and how many files are listed.
+        // Where it is laid out, which says whether two sides fit and how many files are listed, and whether the change
+        // runs past its room, which the keys line names. Both are known only as it paints, when the change's list has
+        // been laid out, and GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
         let measure = canvas(
-            move |bounds, _, cx| {
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
                 this.update(cx, |changes, cx| {
-                    if (changes.room, changes.column) != (bounds, column) {
-                        (changes.room, changes.column) = (bounds, column);
-                        cx.notify();
+                    let scrolls = changes.laid.is_some() && changes.change.max_offset_for_scrollbar().y > px(0.);
+                    let measured = (bounds, column, scrolls);
+                    if (changes.room, changes.column, changes.scrolls) != measured {
+                        (changes.room, changes.column, changes.scrolls) = measured;
+                        cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 })
             },
-            |_, _, _, _| {},
         )
         .absolute()
         .size_full();
         let status = down(cx).unwrap_or_else(|| self.state.diff.status());
+        // What is said is read as prose, in the face the rest of the app is read in; paths and code are monospace.
         let bar = div()
+            .font_family(sans.clone())
             .h(LINE + UNIT * 2.)
             .flex_none()
             .flex()
@@ -386,7 +395,7 @@ impl Render for Changes {
         let notes: Vec<String> = self.state.diff.partial().into_iter().chain(self.state.diff.narrow(wide)).collect();
         let notes = (!notes.is_empty()).then(|| {
             let notes = notes.into_iter().map(|said| div().child(said));
-            div().flex_none().px(UNIT * 2.).pb(UNIT).text_color(colors.warning).children(notes)
+            div().flex_none().px(UNIT * 2.).pb(UNIT).font_family(sans.clone()).text_color(colors.warning).children(notes)
         });
         let body = match self.state.diff.instead() {
             Some((said, tone)) => {
@@ -394,7 +403,7 @@ impl Render for Changes {
                     Tone::Quiet => colors.muted,
                     Tone::Fault => colors.error,
                 };
-                div().px(UNIT * 2.).text_color(color).child(said).into_any_element()
+                div().px(UNIT * 2.).font_family(sans).text_color(color).child(said).into_any_element()
             }
             None => self.files_and_change(window, cx).into_any_element(),
         };
@@ -465,14 +474,15 @@ impl Changes {
 
     /// The comment's field, titled with the lines it is on.
     fn writing(&self, cx: &App) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
+        let look = Look::global(cx);
         let on: SharedString = format!("Comment on {}", self.state.writing_on()).into();
         div()
+            .font_family(look.sans.clone())
             .flex_none()
             .m(UNIT * 2.)
             .p(UNIT * 2.)
             .border_1()
-            .border_color(colors.border)
+            .border_color(look.colors.border)
             .flex()
             .flex_col()
             .gap(UNIT)

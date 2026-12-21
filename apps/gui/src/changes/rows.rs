@@ -79,11 +79,12 @@ impl Laid {
         let look = Look::global(cx);
         let colors = look.colors;
         let whole = |text: &str, color: Hsla| {
-            div().px(UNIT * 2.).text_color(color).child(SharedString::from(clean(text))).into_any_element()
+            div().px(UNIT * 2.).text_color(color).child(SharedString::from(clean(text)))
         };
         match row {
-            Row::Hunk(text) => whole(text, colors.accent),
-            Row::Said(text) => whole(text, colors.muted),
+            Row::Hunk(text) => whole(text, colors.accent).into_any_element(),
+            // Said as prose, in the face the app is read in.
+            Row::Said(text) => whole(text, colors.muted).font_family(look.sans.clone()).into_any_element(),
             Row::Comment(comment) => {
                 // The numbers, and the sign, of each side shown.
                 let indent = if self.side_by_side { self.digits + 3 } else { 2 * self.digits + 4 };
@@ -114,6 +115,7 @@ impl Laid {
                 }
             }
             Row::Pair(left, right) => div()
+                .w_full()
                 .px(UNIT * 2.)
                 .flex()
                 .child(self.half(left.as_ref(), true, marked, click, cx))
@@ -204,6 +206,7 @@ pub fn file_row(file: &FileDiff, chosen: bool, cx: &App) -> Div {
     };
     let counted = diff::counts(file);
     div()
+        .w_full()
         .h(LINE)
         .px(UNIT * 2.)
         .flex()
