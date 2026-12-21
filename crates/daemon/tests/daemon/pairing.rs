@@ -430,7 +430,12 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
     assert_eq!(caller.ask(&pair), MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });
 
     assert_eq!(caller.members(), [member("framework", &[target_at])]);
-    until("learned where the caller listens", || target.members() == [member("mac-mini", &[caller_at])]);
+    // A listener at every address publishes the caller's own addresses after the one the target found it at.
+    let MachinesAnswer::Reachability { listening: published, .. } = caller.ask(&MachinesRequest::Reachability) else {
+        panic!("no reachability")
+    };
+    let heard: Vec<_> = std::iter::once(caller_at).chain(published.into_iter().filter(|at| *at != caller_at)).collect();
+    until("learned where the caller listens", || target.members() == [member("mac-mini", &heard)]);
     for (from, to) in [(&caller_path, "framework"), (&target_path, "mac-mini")] {
         let (_, linked) = Client::link(&from.0, to).await;
         assert_eq!(linked, MachinesAnswer::Done, "no link to {to}");
@@ -543,12 +548,11 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
 fn a_lan_listener_tells_the_group_real_addresses_at_its_port() {
     let path = SocketPath::new();
     let daemon = Daemon::start(&path, "lan:0");
-    let answer = daemon.ask(&MachinesRequest::Reachability);
-    let MachinesAnswer::Reachability { listening, .. } = &answer else { panic!("{answer:?}") };
-    assert!(
-        !listening.is_empty() && listening.iter().all(|at| !at.ip().is_unspecified() && at.port() != 0),
-        "{answer:?}"
-    );
+    // The local socket can answer before the network listener has bound its address.
+    until("the lan listener published real addresses", || {
+        matches!(daemon.ask(&MachinesRequest::Reachability), MachinesAnswer::Reachability { listening, .. }
+            if !listening.is_empty() && listening.iter().all(|at| !at.ip().is_unspecified() && at.port() != 0))
+    });
 }
 
 #[tokio::test]
