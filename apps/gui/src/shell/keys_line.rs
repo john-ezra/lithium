@@ -1,8 +1,7 @@
 //! The keys line: the keys of what has the keys, each as its view names it, laid where that view is, as the terminal
 //! interface lays them. The projects column names its keys inside itself, at its foot, over as many lines as they take;
 //! a dialog, or the confirmation, in a footer of its panel, the same; and the page, the details column and a pane on
-//! the line under the panes, from the left edge of the lane of the pane they are for, on one line, the least useful
-//! giving way. How hints are broken over lines or fitted to one is the client library's, [`line`]; a click on the hint
+//! the line under the panes, under the pane they are for, on one line, the least useful giving way. How hints are broken over lines or fitted to one is the client library's, [`line`]; a click on the hint
 //! of a command runs it, as its key would.
 
 use super::{Shell, confirming};
@@ -11,7 +10,7 @@ use crate::keys::{self, Column, DialogKind, Hint, Layer};
 use crate::look::{HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, UNIT};
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
-    Styled, TextRun, Window, canvas, div, font, px,
+    Styled, TextRun, Window, canvas, div, font, prelude::FluentBuilder as _, px,
 };
 use lithium_client::keys::line;
 use lithium_client::panes::Pane;
@@ -47,30 +46,27 @@ impl Shell {
         }
     }
 
-    /// The line under the panes, the height the panes leave it whether or not it names anything.
+    /// The line under the panes, the height the panes leave it whether or not it names anything: under the thread's
+    /// pane from the left edge of its lane, where the message box is, and under a pane beside it from the edge its bar
+    /// names it from.
     pub(super) fn keys_line(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let foot = div().relative().w_full().h(LINE).mb(MARGIN).flex_none();
         let Named::Under(pane) = self.named(cx) else { return foot };
         let laid = self.laid(window, cx);
         // Where the pane is not shown, as the thread's is not while another shows alone, under what is.
-        let Some(area) = laid.area(pane).or_else(|| laid.panes.first().map(|(_, area)| *area)) else { return foot };
+        let shown = laid.panes.iter().find(|(shown, _)| *shown == pane).or(laid.panes.first());
+        let Some(&(shown, area)) = shown else { return foot };
         let wide = px(f32::from(area.width));
-        let room = (wide - MARGIN * 4.).min(LANE);
+        let (inset, room) = match shown {
+            Pane::Thread => (MARGIN * 2., (wide - MARGIN * 4.).min(LANE)),
+            Pane::Companion(_) => (UNIT * 2., wide - UNIT * 4.),
+        };
         let hints = self.hints_now(cx);
         let kept: Vec<Hint> =
             line::fitting(&hints, whole(room), measure(&hints, window, cx)).into_iter().cloned().collect();
-        let lane = div().w_full().max_w(LANE).child(self.drawn(&[kept.iter().collect()], cx));
-        foot.child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(f32::from(area.x)))
-                .w(wide)
-                .flex()
-                .justify_center()
-                .px(MARGIN * 2.)
-                .child(lane),
-        )
+        let line = div().w_full().max_w(room).child(self.drawn(&[kept.iter().collect()], cx));
+        let under = div().absolute().top_0().left(px(f32::from(area.x))).w(wide).flex().px(inset);
+        foot.child(under.when(shown == Pane::Thread, |under| under.justify_center()).child(line))
     }
 
     /// The projects column's keys, under what it shows, while it has them.
