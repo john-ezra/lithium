@@ -87,7 +87,7 @@ pub fn bar(wide: Pixels, window: &Window, cx: &App) -> Div {
     let daemons = Daemons::global(cx);
     let machine = Showing::global(cx).machine();
     let Said { title, project, branch, agent, state, commands, standing, catching_up } = said(cx);
-    let down = daemons.down_word(machine).map(|(word, _)| word);
+    let down = daemons.down_word(machine, cx).map(|(word, _)| word);
     let down = down.or_else(|| daemons.client().is_none().then_some(LINKING));
     let snapshot = daemons.snapshot();
     let name = snapshot.several_machines().then(|| look::one_line(&snapshot.roster().name(machine)));

@@ -57,7 +57,7 @@ fn shown(cx: &App) -> Option<ThreadAt> {
 /// Whether the daemon of the page's thread can be reached, and what is said of it where it cannot, as a bar says it.
 fn down(cx: &App) -> Option<String> {
     let daemons = Daemons::global(cx);
-    let word = daemons.down_word(Showing::global(cx).machine()).map(|(word, _)| word);
+    let word = daemons.down_word(Showing::global(cx).machine(), cx).map(|(word, _)| word);
     // With no link at all nothing can be read, whatever was last heard of the machine.
     let word = word.or_else(|| matches!(daemons.link(), Link::Down(_)).then_some("disconnected"));
     word.map(str::to_owned)

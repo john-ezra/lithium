@@ -294,7 +294,7 @@ impl View for Viewer {
         let title = folder.as_deref().map_or(path.as_str(), |folder| within(folder, &path)).to_owned();
         let on = self.id.by().and_then(|by| snapshot.machines().into_iter().find(|state| state.machine == by.machine));
         let on = on.map(|state| state.name);
-        let down = Daemons::global(cx).down_word(Showing::global(cx).machine()).map(|(word, _)| word);
+        let down = Daemons::global(cx).down_word(Showing::global(cx).machine(), cx).map(|(word, _)| word);
         let read = match &self.state {
             State::Reading => Read::Reading,
             State::Refused(_) => Read::Refused,
