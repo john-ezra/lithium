@@ -11,19 +11,19 @@ impl Shell {
     /// Has the window's close, as the compositor or the window manager asks it, ask first too.
     pub(super) fn ask_before_closing(window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| shell.update(cx, |shell, cx| shell.quit(cx)).unwrap_or(true));
+        window.on_window_should_close(cx, move |window, cx| {
+            shell.update(cx, |shell, cx| shell.quit(window, cx)).unwrap_or(true)
+        });
     }
 
     /// Ends the app, or asks first where something unsent would go with it. Says whether it ends now.
-    pub(super) fn quit(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.unsent(cx) {
             cx.quit();
             return true;
         }
         if !self.confirming.as_ref().is_some_and(Confirming::quits) {
-            let asked = Confirmation::new(QUIT, "", QUIT_CHOICES);
-            self.confirming = Some(Confirming::new(Asker::Quit, asked));
-            cx.notify();
+            self.confirm(Asker::Quit, Confirmation::new(QUIT, "", QUIT_CHOICES), window, cx);
         }
         false
     }

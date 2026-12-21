@@ -1,35 +1,32 @@
-use super::{
-    Action, AgentSettings, Answer, Configuration, Configure, Context, Line, MachinesResponse, Response, Ticket, choice,
-    status,
-};
-use crate::accounts::provider_name;
-use crate::fit::{one_line, shown_reason, wrapped};
-use lithium_client::data::{Availability, DistributionChange, MemberId, SkillDistribution};
-use lithium_client::local::home;
-use lithium_client::machine::Machine;
-use lithium_client::revision::Revision;
-use lithium_client::skills::Destination;
-use opentui::prelude::App;
+use super::{Action, AgentSettings, Configures, Fit, Line, Question, choice, shown_reason, status};
+use crate::data::{Availability, Configuration, Configure, DistributionChange, MemberId, SkillDistribution};
+use crate::local::{folder_as_shown, home};
+use crate::machine::Machine;
+use crate::models::provider_name;
+use crate::response::Response;
+use crate::response::machines::MachinesResponse;
+use crate::revision::Revision;
+use crate::skills::Destination;
 
 #[derive(Default)]
-pub(super) enum Target {
+pub(super) enum Target<T> {
     #[default]
     Local,
-    Group(Box<Group>),
+    Group(Box<Group<T>>),
     Selected(Destination),
 }
 
-pub(super) struct Group {
+pub(super) struct Group<T> {
     revision: Revision,
     configuration: Revision,
-    rows: Vec<Row>,
+    rows: Vec<Row<T>>,
     page: Page,
-    saving: Option<Ticket>,
+    saving: Option<T>,
 }
 
-struct Row {
+struct Row<T> {
     target: Destination,
-    pending: Option<Ticket>,
+    pending: Option<T>,
     status: Option<Box<Configuration>>,
     error: Option<String>,
 }
@@ -53,15 +50,15 @@ pub enum Edit {
     Back,
 }
 
-fn row(edit: Edit, name: &str, detail: &str, chosen: bool) -> Line {
+fn row<A: From<Action>>(edit: Edit, name: &str, detail: &str, chosen: bool) -> Line<A> {
     choice(Action::Group(edit), name, detail, chosen)
 }
 
-impl Target {
+impl<T> Target<T> {
     pub(super) fn path(&self, path: &str) -> String {
         match self.remote() {
             Some(_) => path.to_owned(),
-            None => crate::fit::folder_as_shown(path, home().as_deref().and_then(|home| home.to_str())),
+            None => folder_as_shown(path, home().as_deref().and_then(|home| home.to_str())),
         }
     }
 
@@ -80,15 +77,16 @@ impl Target {
     }
 }
 
-impl AgentSettings {
-    pub(in crate::settings) fn machine(&self) -> Machine {
+impl<T: Copy + Eq> AgentSettings<T> {
+    /// The machine whose library the page shows.
+    pub fn machine(&self) -> Machine {
         match &self.target {
             Target::Selected(destination) => destination.machine.unwrap_or(Machine::HERE),
             _ => Machine::HERE,
         }
     }
 
-    pub(in crate::settings) fn title(&self, app: &App) -> String {
+    pub fn title(&self, fit: &dyn Fit) -> String {
         let name = match &self.target {
             Target::Group(group) if let Page::Status(machine) = group.page => {
                 group.find(machine).map(|r| r.target.name.as_str())
@@ -96,7 +94,7 @@ impl AgentSettings {
             _ => self.target.name(),
         };
         match name {
-            Some(name) => format!("{} · Skills & Instructions", one_line(app, name)),
+            Some(name) => format!("{} · Skills & Instructions", fit.one_line(name)),
             None => "Skills & Instructions".into(),
         }
     }
@@ -105,11 +103,12 @@ impl AgentSettings {
         self.previous.as_ref().is_some_and(|group| matches!(group.page, Page::Folders))
     }
 
-    pub(in crate::settings) fn selected(&self) -> bool {
+    /// Whether the page shows the library of a machine chosen among the group's.
+    pub fn selected(&self) -> bool {
         matches!(self.target, Target::Selected(..))
     }
 
-    pub(in crate::settings) fn group_back(&mut self) -> Option<Action> {
+    pub(super) fn group_back(&mut self) -> Option<Action> {
         let Target::Group(group) = &mut self.target else { return None };
         let focus = match &group.page {
             Page::Overview => return None,
@@ -122,13 +121,13 @@ impl AgentSettings {
         Some(Action::Group(focus))
     }
 
-    pub(in crate::settings) fn reading_status(&self) -> bool {
+    pub(super) fn reading_status(&self) -> bool {
         matches!(&self.target, Target::Group(g) if matches!(g.page, Page::Status(_)))
     }
 
-    /// The library page can also open this question. Review the group's selection there too, so a change of
+    /// The library page can also open this question. Review the group’s selection there too, so a change of
     /// membership withdraws the question and a later edit cannot replace the selection under review.
-    pub(in crate::settings) fn review_stop(&mut self) {
+    pub(super) fn review_stop(&mut self) {
         if self.selected()
             && let Some(group) = self.edit_group()
         {
@@ -136,32 +135,35 @@ impl AgentSettings {
         }
     }
 
-    pub(in crate::settings) fn stop_question(&self, app: &App, width: usize) -> Option<Vec<String>> {
+    pub(super) fn stop_question(&self, fit: &dyn Fit) -> Option<Question> {
         let Target::Group(group) = &self.target else { return None };
         let Page::Review(change) = &group.page else { return None };
         let source = group.source(change.expected.source.as_ref())?;
-        let name = one_line(app, &source.target.name);
-        let mut lines = wrapped(app, &format!("Stop sharing skills from {name}?"), width);
-        lines.extend(wrapped(app, "Every machine keeps its files and links. Automatic updates stop.", width));
-        Some(lines)
+        let name = fit.one_line(&source.target.name);
+        Some(Question {
+            question: format!("Stop sharing skills from {name}?"),
+            says: "Every machine keeps its files and links. Automatic updates stop.".to_owned(),
+        })
     }
 
-    pub(in crate::settings) fn follow_group(&mut self, cx: &mut dyn Context) {
+    /// Follows the group while the page shows: each machine is read again as the configuration moves, and the rows
+    /// again as the machines do.
+    pub fn follow_group(&mut self, cx: &mut dyn Configures<Ticket = T>) {
         if let Target::Group(group) = &mut self.target {
-            let revision = cx.daemons().group_told().0;
+            let revision = cx.group_told();
             if group.saving.is_none()
                 && !matches!(group.page, Page::Review(_))
-                && group.configuration != cx.daemons().configuration_revision()
+                && group.configuration != cx.configuration_revision()
                 && !group.rows.iter().any(|r| r.pending.is_some())
             {
-                group.configuration = cx.daemons().configuration_revision();
+                group.configuration = cx.configuration_revision();
                 for row in &mut group.rows {
                     row.inspect(cx);
                 }
             }
             if group.revision != revision && group.saving.is_none() {
                 group.revision = revision;
-                let current = cx.daemons().skill_destinations();
+                let current = cx.skill_destinations();
                 if !group.rows.iter().map(|r| &r.target).eq(&current) {
                     let reviewing = matches!(group.page, Page::Review(_));
                     **group = Group::open(cx);
@@ -173,10 +175,10 @@ impl AgentSettings {
         }
     }
 
-    pub(super) fn enter(&mut self, machine: Machine, cx: &mut dyn Context) -> bool {
+    pub(super) fn enter(&mut self, machine: Machine, cx: &mut dyn Configures<Ticket = T>) -> bool {
         let Target::Group(group) = &self.target else { return false };
         let Some(row) = group.find(machine) else { return false };
-        if !cx.daemons().skill_destinations().contains(&row.target) {
+        if !cx.skill_destinations().contains(&row.target) {
             self.error = Some("Machine changed. Refresh and try again.".into());
             return false;
         }
@@ -186,7 +188,7 @@ impl AgentSettings {
         true
     }
 
-    fn edit_group(&mut self) -> Option<&mut Group> {
+    fn edit_group(&mut self) -> Option<&mut Group<T>> {
         if self.selected() {
             let machine = self.machine();
             let status = self.status.take()?;
@@ -201,7 +203,7 @@ impl AgentSettings {
         Some(group)
     }
 
-    pub(super) fn group_action(&mut self, edit: Edit, cx: &mut dyn Context) {
+    pub(super) fn group_action(&mut self, edit: Edit, cx: &mut dyn Configures<Ticket = T>) {
         let Some(group) = self.edit_group() else { return };
         if group.saving.is_some() {
             return;
@@ -234,14 +236,19 @@ impl AgentSettings {
                 if change.desired == change.expected {
                     return;
                 }
-                let ticket = cx.daemons().configure_agents(None, Configure::Distribute(Box::new(change.clone())));
-                cx.hear(ticket);
+                let ticket = cx.configure_agents(None, Configure::Distribute(Box::new(change.clone())));
                 group.saving = Some(ticket);
             }
         }
     }
 
-    pub(super) fn group_answer(&mut self, app: &App, ticket: Ticket, answer: &Answer, cx: &mut dyn Context) -> bool {
+    pub(super) fn group_answer(
+        &mut self,
+        fit: &dyn Fit,
+        ticket: T,
+        answer: Option<&Response>,
+        cx: &mut dyn Configures<Ticket = T>,
+    ) -> bool {
         let group = match &mut self.target {
             Target::Group(group) => group,
             _ => match &mut self.previous {
@@ -250,9 +257,9 @@ impl AgentSettings {
             },
         };
         let result = match answer {
-            Answer::Response(Response::Machines(MachinesResponse::Configuration(status))) => Ok(status),
-            Answer::Response(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
-                Err(shown_reason(app, why))
+            Some(Response::Machines(MachinesResponse::Configuration(status))) => Ok(status),
+            Some(Response::Refused(why) | Response::Machines(MachinesResponse::Unanswered(why))) => {
+                Err(shown_reason(fit, why))
             }
             _ => Err("Connection lost. Refresh to check.".to_owned()),
         };
@@ -274,10 +281,9 @@ impl AgentSettings {
     }
 }
 
-impl Group {
-    pub(super) fn open(cx: &mut dyn Context) -> Self {
+impl<T: Copy + Eq> Group<T> {
+    pub(super) fn open(cx: &mut dyn Configures<Ticket = T>) -> Self {
         let rows = cx
-            .daemons()
             .skill_destinations()
             .into_iter()
             .map(|target| {
@@ -287,15 +293,15 @@ impl Group {
             })
             .collect();
         Self {
-            revision: cx.daemons().group_told().0,
-            configuration: cx.daemons().configuration_revision(),
+            revision: cx.group_told(),
+            configuration: cx.configuration_revision(),
             rows,
             page: Page::Overview,
             saving: None,
         }
     }
 
-    fn find(&self, machine: Machine) -> Option<&Row> {
+    fn find(&self, machine: Machine) -> Option<&Row<T>> {
         self.rows.iter().find(|r| r.target.machine == Some(machine))
     }
 
@@ -332,11 +338,11 @@ impl Group {
         true
     }
 
-    fn source(&self, id: Option<&MemberId>) -> Option<&Row> {
+    fn source(&self, id: Option<&MemberId>) -> Option<&Row<T>> {
         self.rows.iter().find(|r| id.is_some() && r.target.id.as_ref() == id)
     }
 
-    pub(super) fn lines(&self, app: &App, lines: &mut Vec<Line>, width: usize) {
+    pub(super) fn lines<A: From<Action>>(&self, fit: &dyn Fit, lines: &mut Vec<Line<A>>) {
         let plan = self.plan();
         let source = self.source(plan.and_then(|p| p.source.as_ref()));
         let catalogue = source
@@ -347,20 +353,20 @@ impl Group {
             Page::Overview => {
                 lines.push(Line::Heading("Library".into()));
                 if plan.is_none() && self.find(Machine::HERE).is_some_and(|r| r.pending.is_some()) {
-                    say(app, lines, width, "Checking group settings…");
+                    say(fit, lines, "Checking group settings…");
                     return;
                 }
                 if let Some(source) = source {
-                    let name = one_line(app, &source.target.name);
+                    let name = fit.one_line(&source.target.name);
                     if source.folder().is_some()
                         && let Some(machine) = source.target.machine
                     {
                         lines.push(choice(Action::Select(machine), "Open library", &name, false));
                     } else {
-                        say(app, lines, width, &name);
+                        say(fit, lines, &name);
                     }
                     if let Some(folder) = source.folder() {
-                        say(app, lines, width, &folder.path);
+                        say(fit, lines, &folder.path);
                     }
                     lines.push(row(
                         Edit::Enabled,
@@ -373,7 +379,7 @@ impl Group {
                     ));
                     lines.push(row(Edit::Folders, "Change source", "Choose a folder", false));
                 } else if plan.is_none() {
-                    say(app, lines, width, "Group settings unavailable. Refresh to try again.");
+                    say(fit, lines, "Group settings unavailable. Refresh to try again.");
                 } else {
                     lines.push(row(Edit::Folders, "Set skill directory", "Choose a folder", false));
                     for r in &self.rows {
@@ -381,20 +387,20 @@ impl Group {
                             && r.folder().is_some()
                             && let Some(machine) = r.target.machine
                         {
-                            let title = format!("Use {}’s library", one_line(app, &r.target.name));
+                            let title = format!("Use {}’s library", fit.one_line(&r.target.name));
                             lines.push(row(Edit::Review(machine), &title, "Review setup", false));
                         }
                     }
                 }
                 lines.push(Line::Heading("Machines".into()));
                 for r in &self.rows {
-                    let name = one_line(app, &r.target.name);
+                    let name = fit.one_line(&r.target.name);
                     let enabled = plan.is_some_and(|p| r.target.enabled(p));
                     let description = r.description(catalogue, enabled);
                     if let Some(machine) = r.configurable() {
-                        lines.push(row(Edit::Status(machine), &name, &one_line(app, &description), false));
+                        lines.push(row(Edit::Status(machine), &name, &fit.one_line(&description), false));
                     } else {
-                        say(app, lines, width, &format!("{name} · {description}"));
+                        say(fit, lines, &format!("{name} · {description}"));
                     }
                 }
                 lines.push(choice(Action::Open, "Refresh", "Check all machines", false));
@@ -405,7 +411,7 @@ impl Group {
                     if r.target.worker {
                         continue;
                     }
-                    let name = one_line(app, &r.target.name);
+                    let name = fit.one_line(&r.target.name);
                     if let Some(machine) = r.configurable() {
                         lines.push(choice(
                             Action::Select(machine),
@@ -414,7 +420,7 @@ impl Group {
                             false,
                         ));
                     } else {
-                        say(app, lines, width, &format!("{name} · {}", r.description(catalogue, false)));
+                        say(fit, lines, &format!("{name} · {}", r.description(catalogue, false)));
                     }
                 }
                 lines.push(row(Edit::Back, "Back", "", false));
@@ -424,14 +430,14 @@ impl Group {
                     && let Some(status) = &r.status
                 {
                     lines.push(choice(Action::Select(*machine), "Open library", "Settings and imports", false));
-                    status::lines(app, lines, width, status, catalogue);
+                    status::lines(fit, lines, status, catalogue);
                 }
             }
-            Page::Review(change) => self.review_lines(app, lines, width, change),
+            Page::Review(change) => self.review_lines(fit, lines, change),
         }
     }
 
-    fn review_lines(&self, app: &App, lines: &mut Vec<Line>, width: usize, change: &DistributionChange) {
+    fn review_lines<A: From<Action>>(&self, fit: &dyn Fit, lines: &mut Vec<Line<A>>, change: &DistributionChange) {
         if self.saving.is_some() {
             lines.push(Line::Said("Saving with the hub…".into()));
             return;
@@ -439,27 +445,27 @@ impl Group {
         let plan = &change.desired;
         if let Some(source) = self.source(plan.source.as_ref()) {
             lines.push(Line::Heading("Skills enabled".into()));
-            let name = one_line(app, &source.target.name);
-            say(app, lines, width, &format!("Library on {name}"));
+            let name = fit.one_line(&source.target.name);
+            say(fit, lines, &format!("Library on {name}"));
             if let Some(folder) = source.folder() {
-                say(app, lines, width, &folder.path);
+                say(fit, lines, &folder.path);
                 let global = folder.instructions.as_deref().unwrap_or("No global file");
-                say(app, lines, width, &format!("{} skills · {global} · docs/", folder.skills.len()));
+                say(fit, lines, &format!("{} skills · {global} · docs/", folder.skills.len()));
             }
             if let Some(providers) = source.providers() {
-                say(app, lines, width, &providers);
+                say(fit, lines, &providers);
             }
             for (index, r) in self.rows.iter().enumerate() {
-                let name = one_line(app, &r.target.name);
+                let name = fit.one_line(&r.target.name);
                 if r.target.id.is_none() || r.target.source(plan) {
                     continue;
                 }
                 if !r.target.enabled(plan)
                     && let Some(reason) = r.unsupported()
                 {
-                    say(app, lines, width, &format!("{name} · {reason}"));
+                    say(fit, lines, &format!("{name} · {reason}"));
                 } else if !r.target.enabled(plan) && r.target.switched_off {
-                    say(app, lines, width, &format!("{name} · Switched off here"));
+                    say(fit, lines, &format!("{name} · Switched off here"));
                 } else {
                     lines.push(row(
                         Edit::Toggle(index),
@@ -473,16 +479,15 @@ impl Group {
                         && let Some(providers) = r.providers()
                     {
                         let path = r.folder().map_or(&s.default_folder, |f| &f.path);
-                        say(app, lines, width, &format!("{providers} · {path}"));
+                        say(fit, lines, &format!("{providers} · {path}"));
                     } else {
-                        say(app, lines, width, "Applies when connected");
+                        say(fit, lines, "Applies when connected");
                     }
                 }
             }
             say(
-                app,
+                fit,
                 lines,
-                width,
                 "Edit skills, instructions and docs on the library machine. Lithium sends current and future skills to enabled machines and adds missing links. Existing files stay in place.",
             );
         }
@@ -495,11 +500,11 @@ impl Group {
     }
 }
 
-fn say(app: &App, lines: &mut Vec<Line>, width: usize, text: &str) {
-    lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
+fn say<A>(fit: &dyn Fit, lines: &mut Vec<Line<A>>, text: &str) {
+    lines.extend(fit.wrapped(&fit.one_line(text)).into_iter().map(Line::Said));
 }
 
-impl Row {
+impl<T: Copy + Eq> Row<T> {
     fn unsupported(&self) -> Option<&str> {
         self.status.as_deref()?.unsupported()
     }
@@ -509,16 +514,14 @@ impl Row {
         self.target.machine
     }
 
-    fn inspect(&mut self, cx: &mut dyn Context) {
+    fn inspect(&mut self, cx: &mut dyn Configures<Ticket = T>) {
         if self.target.can_inspect() {
             let remote = self.target.machine.filter(|m| *m != Machine::HERE).map(|_| self.target.name.clone());
-            let ticket = cx.daemons().configure_agents(remote, Configure::Inspect);
-            cx.hear(ticket);
-            self.pending = Some(ticket);
+            self.pending = Some(cx.configure_agents(remote, Configure::Inspect));
         }
     }
 
-    fn folder(&self) -> Option<&lithium_client::data::AgentFolder> {
+    fn folder(&self) -> Option<&crate::data::AgentFolder> {
         self.status.as_ref()?.source.as_ref().filter(|f| !f.unavailable)
     }
 

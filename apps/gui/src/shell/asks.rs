@@ -29,10 +29,7 @@ impl Asked for Shell {
         match ask {
             Ask::Close => self.close(by, window, cx),
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
-            Ask::Confirm(confirmation) => {
-                self.confirming = Some(super::Confirming::new(super::Asker::View(by), confirmation));
-                cx.notify();
-            }
+            Ask::Confirm(confirmation) => self.confirm(super::confirming::Asker::View(by), confirmation, window, cx),
             Ask::Run(command) => {
                 if self.shows_dialog(by) {
                     self.put_away_dialog(window, cx);

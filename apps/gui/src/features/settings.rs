@@ -6,6 +6,7 @@
 
 mod accounts;
 mod asked;
+mod configuration;
 mod environment;
 mod projects;
 mod setup;
@@ -28,6 +29,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use lithium_client::client::{Notice, Part};
 use lithium_client::data::MachineKind;
 use lithium_client::machine::Machine;
+use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
@@ -44,9 +46,16 @@ pub enum Act {
     Updates(updates::Act),
     /// How a thread that wants attention is told of.
     Notify(lithium_client::notify::Mode),
+    Configure(ConfigAction),
     Project(ProjectRow),
     /// A row of a checkout's environment.
     Environment(Edit),
+}
+
+impl From<ConfigAction> for Act {
+    fn from(action: ConfigAction) -> Self {
+        Act::Configure(action)
+    }
 }
 
 impl From<ProjectRow> for Act {
@@ -74,7 +83,7 @@ impl Act {
             Act::Account(accounts::Row::Arguments(_)) => "edit",
             Act::Account(accounts::Row::Account(_)) => "",
             Act::Updates(act) => act.does(),
-            Act::Notify(_) => "choose",
+            Act::Notify(_) | Act::Configure(_) => "choose",
             Act::Project(row) => row.does(),
             Act::Environment(_) => "open",
         }
@@ -105,6 +114,7 @@ pub struct Settings {
     /// The page and row that put up a dialog in Settings' place, marked again when that dialog goes back to the page.
     left_from: Option<(Section, Act)>,
     updates: updates::Updates,
+    configuration: configuration::Configuration,
     projects: projects::Projects,
     scroll: ScrollHandle,
     _typed: Subscription,
@@ -139,7 +149,6 @@ impl Settings {
 
     fn page_lines(&self, page: Section, cx: &App) -> Vec<Line> {
         let snapshot = Daemons::global(cx).snapshot();
-        let not_yet = |what: &str| vec![Line::Said(format!("{what} is not in the desktop app yet."))];
         match page {
             Section::General => {
                 let (theme, themes) = Look::global(cx).theme();
@@ -190,7 +199,7 @@ impl Settings {
                 settings::providers(&page, &DesktopFit)
             }
             Section::Updates => self.updates.lines(cx),
-            Section::Configuration => not_yet("Skills & Instructions"),
+            Section::Configuration => self.configuration.lines(&hosts(cx)),
             Section::Projects => projects::page(cx),
             // Put up in Settings' place as the page opens.
             Section::Keybindings
@@ -205,6 +214,7 @@ impl Settings {
         match self.page {
             None => "Settings".to_owned(),
             Some(Section::Providers) if self.accounts.is_some() => "Launch options".to_owned(),
+            Some(Section::Configuration) => self.configuration.title(),
             Some(Section::Projects) if let Some(title) = self.projects.title(cx) => title,
             Some(section) => section.name().to_owned(),
         }
@@ -235,6 +245,9 @@ impl Settings {
             let found = self.at.and_then(|found| settings::opens_at(found, lines)).map(Mark::Act);
             let chosen = lines.iter().find_map(|line| match line {
                 Line::Choice { mark: mark @ Mark::Act(Act::Chose(Choice::Provider(..))), .. } => Some(*mark),
+                Line::Choice { mark: mark @ Mark::Act(Act::Configure(action)), .. } if action.marked_first() => {
+                    Some(*mark)
+                }
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
                 _ => None,
             });
@@ -280,6 +293,9 @@ impl Settings {
         }
         self.scroll.scroll_to_item(0);
         window.focus(&self.focus, cx);
+        if section == Section::Configuration {
+            self.configuration.open(cx);
+        }
         if let Some(apart) = section.apart() {
             let opening = match apart {
                 Apart::Keys => Opening::Plain(DialogKind::Keys),
@@ -364,6 +380,14 @@ impl Settings {
                 }
             }
             Act::Notify(mode) => self.said = notify::choose(mode, cx).map(str::to_owned),
+            Act::Configure(action) => {
+                for ask in self.configuration.chose(action, window, cx) {
+                    cx.emit(ask);
+                }
+                if action.turns_page() {
+                    self.scroll.scroll_to_item(0);
+                }
+            }
             Act::Project(row) => {
                 let focus = self.focus.clone();
                 self.said = self.projects.chose(row, &mut self.cursor, &focus, window, cx);
@@ -513,6 +537,12 @@ impl View for Settings {
                 return false;
             }
         }
+        if self.page == Some(Section::Configuration)
+            && let Some(taken) = self.configuration_key(keystroke, window, cx)
+        {
+            cx.notify();
+            return taken;
+        }
         if keystroke.modifiers.modified() && !keystroke.modifiers.shift {
             return false;
         }
@@ -562,6 +592,11 @@ impl View for Settings {
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
+        if self.page == Some(Section::Configuration)
+            && let Some(hints) = self.configuration.hints()
+        {
+            return hints;
+        }
         let lines = self.lines(cx);
         let marked = self.marked(&lines);
         let row = match marked {
@@ -597,6 +632,9 @@ impl View for Settings {
         if let Some(field) = self.accounts.as_ref().and_then(|accounts| accounts.field_focus(cx)) {
             return Some(field);
         }
+        if let Some(field) = self.configuration.field_focus(cx).filter(|_| self.page == Some(Section::Configuration)) {
+            return Some(field);
+        }
         if let Some(field) = self.projects.field_focus(cx) {
             return Some(field);
         }
@@ -625,6 +663,7 @@ impl View for Settings {
                     self.said = Some(said);
                 } else {
                     self.updates.answered(*ticket, outcome, cx);
+                    self.configuration.answered(*ticket, outcome, cx);
                 }
                 cx.notify();
             }
@@ -632,12 +671,18 @@ impl View for Settings {
             | Heard::Link
             | Heard::Word(Word::Preferences) => {
                 self.updates.followed(self.page == Some(Section::Updates), cx);
+                if self.page == Some(Section::Configuration) {
+                    self.configuration.followed(cx);
+                }
                 if let Some(said) = self.projects.moved(cx) {
                     self.said = Some(said);
                 }
                 cx.notify();
             }
             Heard::Confirmed(_) => {
+                for ask in self.configuration.confirmed(cx) {
+                    cx.emit(ask);
+                }
                 if let Some(said) = self.projects.confirmed(cx) {
                     self.said = Some(said);
                 }
@@ -691,6 +736,7 @@ impl Feature for Settings {
             accounts: None,
             left_from: None,
             updates: updates::Updates::default(),
+            configuration: configuration::Configuration::new(window, cx),
             projects: projects::Projects::default(),
             scroll: ScrollHandle::new(),
             _typed: typed,
@@ -732,13 +778,17 @@ impl Render for Settings {
             .pb(UNIT * 2.)
             .children(body.is_none().then_some(rows).into_iter().flatten())
             .children(body);
-        let said = self.said.clone().map(|said| dialog::said(said, cx).text_color(colors.warning));
+        let configuring = self.page == Some(Section::Configuration);
+        let folder = self.configuration.field().filter(|_| configuring).map(|input| field(None, input));
+        let error = self.configuration.error().filter(|_| configuring);
+        let said = self.said.as_ref().or(error).map(|said| dialog::said(said.clone(), cx).text_color(colors.warning));
         dialog::frame(self.title(cx), None::<gpui::SharedString>, cx)
             .track_focus(&self.focus)
             .text_size(TEXT)
             .children(search)
             .children(prompt)
             .child(list)
+            .children(folder)
             .children(said)
     }
 }

@@ -444,7 +444,7 @@ impl Shell {
 
     fn run_own(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::Quit => _ = self.quit(cx),
+            Command::Quit => _ = self.quit(window, cx),
             Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
             Command::Threads => self.show_threads(window, cx),
             Command::Back | Command::Forward => self.step(command, window, cx),
