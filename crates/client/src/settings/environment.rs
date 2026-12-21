@@ -14,13 +14,11 @@ use super::{Fit, Line, Mark};
 use crate::data::{EnvironmentAction, EnvironmentChoices, ProjectEnvironment};
 use crate::keys::{Hint, Press};
 use crate::machine::{Machine, ProjectAt};
+use crate::pairing::THIS_MACHINE;
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::review::secret::SecretInput;
 use std::collections::BTreeSet;
-
-/// What this machine is called where it has no name of its own.
-pub const THIS_MACHINE: &str = "This machine";
 
 /// What choosing a row of the environment, or a key on it, does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

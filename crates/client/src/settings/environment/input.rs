@@ -1,9 +1,9 @@
 //! What the environment asks to be typed: a file's path, or a secret's name, its file, and then its value, which only
 //! [`SecretInput`] holds.
 
-use super::THIS_MACHINE;
 use crate::data::ProjectEnvironment;
 use crate::keys::{Key, KeyCode, Modifiers, Press};
+use crate::pairing::THIS_MACHINE;
 use crate::review::secret::SecretInput;
 
 pub enum Input {

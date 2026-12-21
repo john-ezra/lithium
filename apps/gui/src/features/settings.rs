@@ -110,7 +110,7 @@ struct DesktopFit;
 
 impl Fit for DesktopFit {
     fn one_line(&self, text: &str) -> String {
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
+        crate::look::one_line(text)
     }
 
     fn wrapped(&self, text: &str) -> Vec<String> {
@@ -180,10 +180,9 @@ impl Settings {
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => projects::page(cx),
             // Put up in Settings' place as the page opens.
-            Section::Keybindings | Section::Archive => Vec::new(),
+            Section::Keybindings | Section::Archive | Section::Environments => Vec::new(),
             Section::ScheduledTasks => not_yet("Scheduled tasks"),
             Section::SourceControl => not_yet("Linear"),
-            Section::Environments => not_yet("The machines page"),
         }
     }
 
@@ -424,6 +423,14 @@ impl View for Settings {
     }
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
+        if *opening == Opening::Plain(DialogKind::Settings) {
+            // Back from a view a section put up in Settings' place: the first page again, as it was left.
+            self.page = None;
+            let focus = self.search.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
         preferences::read_again(cx);
         (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);
         self.projects.put_away(cx);

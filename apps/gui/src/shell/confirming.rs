@@ -8,19 +8,29 @@ use crate::dialog;
 use crate::feature::{Confirmation, Heard};
 use crate::keys;
 use crate::look::{self, HAIRLINE, Look, MARGIN, UNIT};
+use crate::shown::PaneOf;
 use gpui::{Context, EntityId, IntoElement, Keystroke, ParentElement, Styled, Window, div, px};
 use lithium_client::confirm::{Choosing, KEYS};
 use lithium_client::keys::Hint;
 
-/// A confirmation asked by the view `by`, and the choice the user is on.
+/// Who asked the confirmation shown, and so hears what the user chose.
+#[derive(Clone, Copy)]
+pub(super) enum Asker {
+    /// A view, a feature's or a pane's.
+    View(EntityId),
+    /// The pane menu, replacing a running terminal: the first, ended, by the second.
+    EndTerminal(PaneOf, PaneOf),
+}
+
+/// A confirmation asked by `by`, and the choice the user is on.
 pub(super) struct Confirming {
-    by: EntityId,
+    by: Asker,
     confirmation: Confirmation,
     choosing: Choosing,
 }
 
 impl Confirming {
-    pub(super) fn new(by: EntityId, confirmation: Confirmation) -> Self {
+    pub(super) fn new(by: Asker, confirmation: Confirmation) -> Self {
         let choosing = Choosing::new(confirmation.choices.len());
         Self { by, confirmation, choosing }
     }
@@ -49,13 +59,17 @@ impl Shell {
         }
     }
 
-    /// The user chose: the view that asked hears which, unless it was the first, which backs out.
+    /// The user chose: what asked hears which, unless it was the first, which backs out.
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
-        if choice > 0
-            && let Some(asker) = self.held(by)
-        {
-            asker.heard(Heard::Confirmed(choice), window, cx);
+        match by {
+            _ if choice == 0 => {}
+            Asker::View(by) => {
+                if let Some(asker) = self.held(by) {
+                    asker.heard(Heard::Confirmed(choice), window, cx);
+                }
+            }
+            Asker::EndTerminal(old, new) => self.replace_view(old, new, true, window, cx),
         }
         cx.notify();
     }
