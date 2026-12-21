@@ -8,6 +8,7 @@
 //! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
 //! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
 
+use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
@@ -21,6 +22,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::{CommandList, OrganizeAction, Upload};
@@ -216,20 +218,19 @@ impl MessageBox {
             FolderAt { machine: Showing::global(cx).machine(), folder: folder_of(thread.as_deref(), &new.choices) };
         let listed = agent.clone().and_then(|agent| snapshot.agent_commands(at, agent));
         let stands = self.stands(cx);
+        let page = ChooserPage::of(None, cx);
         with(&Here {
             reachable: stands.reachable,
             starting: stands.starting,
             shown: !stands.new_thread,
             thread: thread.as_deref(),
             placed: !stands.unplaced,
-            // Asked only of the goal, which the desktop app does not carry yet.
-            needs_provider: false,
+            needs_provider: chooser::needs_provider(&page),
             rewinding: stands.rewinding,
             unsettled: of.as_ref().is_some_and(|of| of.unsettled()),
             agent: agent.as_deref(),
             listed: listed.as_ref(),
-            // The model, effort and permissions are chosen in the chooser, which says where they can be.
-            chooses: &|_| false,
+            chooses: &|command| chooser::can_choose(&page, command),
         })
     }
 
