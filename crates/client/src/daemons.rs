@@ -13,6 +13,7 @@ use crate::comments::{self, Comment, MessageContext};
 use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Outage, Transport, next_request};
+use crate::listing::DraftId;
 use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
@@ -20,7 +21,7 @@ use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
-use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Start, StartChoice, Unsent, above};
+use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
@@ -1656,6 +1657,31 @@ impl Daemons {
     pub fn open_new_thread(&mut self, new: NewThread) {
         self.refused_actions.remove(&DraftOf::New);
         self.unsent.open_new(new);
+    }
+
+    /// The page leaves its new thread, which shows on `machine`, for a thread or another new thread: its box empties,
+    /// and it is put aside under its place where it holds anything or, `asked`, the user asked for it. Its row in the
+    /// list, where it was put aside.
+    pub fn leave_new(&mut self, machine: Machine, asked: bool) -> Option<DraftId> {
+        self.refused_actions.remove(&DraftOf::New);
+        self.unsent.leave_new(machine, asked)
+    }
+
+    /// A new thread put aside under its place, as a handoff's briefing is or as the app kept one across its restart.
+    pub fn park(&mut self, parked: Parked) -> DraftId {
+        self.unsent.park(parked)
+    }
+
+    /// The new thread put aside, which is no longer.
+    pub fn take_parked(&mut self, id: DraftId) -> Option<Parked> {
+        self.unsent.take_parked(id)
+    }
+
+    /// The new thread put aside becomes the page's own, once the page has left the one it showed; the machine it would
+    /// start on, which the page shows.
+    pub fn take_up_parked(&mut self, id: DraftId) -> Option<Machine> {
+        self.refused_actions.remove(&DraftOf::New);
+        self.unsent.take_up(id)
     }
 
     pub fn choose_new_model(&mut self, agent: String, selection: Selection) {

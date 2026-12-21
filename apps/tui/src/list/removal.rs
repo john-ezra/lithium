@@ -231,7 +231,9 @@ impl List {
         match target {
             Target::Draft(id) if id == self.current_draft() => cx.queue(Ask::DiscardDraft),
             Target::Draft(id) => {
-                self.take_draft(id);
+                let daemons = cx.daemons();
+                daemons.take_parked(id);
+                self.see_aside(daemons.unsent().aside());
             }
             Target::Thread(thread) => self.ask_deletion(thread, answer == 2, cx),
             Target::Project(project) => self.ask_removal(app, project, cx),

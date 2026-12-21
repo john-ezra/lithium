@@ -26,6 +26,9 @@ pub struct Showing {
     find: Option<(String, ItemId)>,
     /// Said of a thread that does not show, kept until it does.
     kept: HashMap<ThreadAt, Vec<String>>,
+    /// Whether the user asked for the page's new thread, whose row then shows and which is put aside as the page leaves
+    /// it, even holding nothing.
+    asked: bool,
 }
 
 impl Global for Showing {}
@@ -38,6 +41,7 @@ impl Default for Showing {
             notes: Vec::new(),
             find: None,
             kept: HashMap::new(),
+            asked: false,
         }
     }
 }
@@ -57,6 +61,11 @@ impl Showing {
             Page::Thread(at) => at.machine,
             Page::New(machine) => machine,
         }
+    }
+
+    /// Whether the page shows a new thread the user asked for.
+    pub fn asked(&self) -> bool {
+        self.asked && matches!(self.page, Page::New(_))
     }
 
     pub fn panes(&self) -> &Panes {
@@ -93,7 +102,11 @@ impl Showing {
 
     /// The page shows something else, with its thread's panes as `panes` arranges them, and what was said on it goes,
     /// but for what was kept for its thread.
-    pub(crate) fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>, panes: Panes) {
+    /// With `asked`, the page turns to a new thread the user asked for.
+    pub(crate) fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>, panes: Panes, asked: bool) {
+        if asked || page.thread().is_some() {
+            self.asked = asked;
+        }
         if self.page != page {
             self.notes = page.thread().and_then(|at| self.kept.remove(&at)).unwrap_or_default();
             self.panes = panes;

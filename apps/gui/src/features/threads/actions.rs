@@ -2,7 +2,7 @@
 //! answer, in the terminal's words. Which command works on which row is the client library's
 //! ([`lithium_client::listing::offers`]); so is the order the cycling keys and the numbers go by.
 
-use super::{DRAFT, Threads};
+use super::{Threads, current_draft};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Confirmation};
 use crate::keys::Command;
@@ -116,8 +116,8 @@ impl Threads {
         let previous = matches!(command, Command::PreviousThread | Command::PreviousProject);
         match command {
             Command::NextThread | Command::PreviousThread => {
-                let open =
-                    listing::row_shown(read.list(), read.family(), shown).map_or(Spot::Draft(DRAFT), Spot::Thread);
+                let open = listing::row_shown(read.list(), read.family(), shown)
+                    .map_or(Spot::Draft(current_draft(read)), Spot::Thread);
                 listing::adjacent_thread(&self.jump_rows(read, cx), open, previous).map(Spot::Thread)
             }
             Command::NextProject | Command::PreviousProject => {
@@ -169,7 +169,7 @@ impl Threads {
             }
             Command::Jump(row) => match Spot::jump(&self.jump_rows(&read, cx), row) {
                 Some(Spot::Thread(at)) => cx.emit(Ask::Open(at)),
-                Some(Spot::Draft(_)) => cx.emit(Ask::Close),
+                Some(Spot::Draft(id)) => self.open_draft(id, cx),
                 _ => {}
             },
             command if command.cycles() => match self.destination(&read, command, cx) {
@@ -224,12 +224,15 @@ impl Threads {
                 }
             }
             Some(Spot::Settled) => return,
+            Some(Spot::Draft(id)) if id != current_draft(read) => {
+                let Some(parked) = read.snapshot().new_thread().aside.get(id).cloned() else { return };
+                (parked.machine, parked.new.folder.clone())
+            }
             Some(Spot::Draft(_)) | None => {
                 let new = read.snapshot().new_thread();
                 (Showing::global(cx).machine(), new.choices.folder)
             }
         };
-        self.drafted = true;
         cx.emit(Ask::New { machine, folder, text: None });
         cx.emit(Ask::Close);
     }
@@ -384,7 +387,6 @@ impl Threads {
                 if !read.snapshot().new_thread().starting {
                     self.cursor = read.snapshot().group_of(at).map(Spot::Project);
                 }
-                self.drafted = true;
                 cx.emit(Ask::New { machine, folder, text: None });
             }
             (Awaiting::NoProject(_), outcome) => {

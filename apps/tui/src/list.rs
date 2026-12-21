@@ -30,14 +30,13 @@ pub use lithium_client::listing::REMOVE_DROPPED;
 use lithium_client::listing::{self, Chosen, Shelving};
 pub(crate) use lithium_client::listing::{DraftId, Spot};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
-use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
 pub(crate) use lithium_client::standing::running_badge;
 pub use lithium_client::standing::{ThreadStanding, watch_holds_for};
 use lithium_client::thread_list::{ListCopy, ThreadList};
-use lithium_client::unsent::Draft;
+use lithium_client::unsent::Aside;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -87,11 +86,7 @@ struct Page {
     folder: String,
 }
 
-pub struct Parked {
-    pub machine: Machine,
-    pub new: Arc<NewThread>,
-    pub input: Arc<Draft>,
-}
+pub use lithium_client::unsent::Parked;
 
 pub struct List {
     pub view: View,
@@ -170,6 +165,8 @@ const TITLE_LEAST: usize = 12;
 
 pub struct PageContext<'a> {
     pub draft: bool,
+    /// The new threads put aside, which the list shows under their projects.
+    pub aside: Arc<Aside>,
     pub machine: Machine,
     pub thread: Option<ThreadAt>,
     pub folder: &'a str,
@@ -321,7 +318,7 @@ impl List {
     pub fn forget(&mut self, app: &App, machine: Machine, shown: Option<ThreadAt>) {
         self.removal.forget(machine);
         self.forget_prompt(app, machine);
-        self.forget_rows(machine, shown);
+        self.forget_rows(shown);
     }
 
     /// A line for each machine whose daemon has threads on disk that it does not list.

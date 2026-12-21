@@ -77,7 +77,14 @@ impl Screen {
             machine: self.machines.paired_name(self.on),
             thread: self.shown_id().map(|id| id.id),
             explicit_draft: self.staging.explicit_draft,
-            parked: self.list.parked().map(|parked| LeftDraft::of(parked, &self.machines)).collect(),
+            parked: self
+                .daemons
+                .unsent()
+                .aside()
+                .parked
+                .iter()
+                .map(|(_, parked)| LeftDraft::of(parked, &self.machines))
+                .collect(),
             notes: self.dialogs.borrow().settings.updates.not_updated(),
             untaken: self.daemons.untaken(),
             file: None,
@@ -92,7 +99,7 @@ impl Screen {
         });
         self.daemons.take_up(untaken);
         for parked in parked.into_iter().filter_map(|draft| draft.parked(&self.machines)) {
-            self.list.park(parked);
+            self.daemons.park(parked);
         }
         match self.shown_id() {
             Some(id) => self.take_up_edit(app, id),
