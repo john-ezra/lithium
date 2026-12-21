@@ -5,8 +5,8 @@ use crate::fit::printable_line;
 use lithium_client::data::{HubAction, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Link;
 use lithium_client::pairing::{
-    ADDRESS_FAULT, NOT_ASKED, a_kind, answered, availability, connections, forgot, kind_set, lasting, paired,
-    pairing_link, read_pairing_link, revoked, switched,
+    ADDRESS_FAULT, NOT_ASKED, PairingLink, a_kind, answered, availability, connections, forgot, kind_set, lasting,
+    paired, pairing_link, read_pairing_link, revoked, switched,
 };
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
@@ -55,8 +55,7 @@ pub enum PairCommand {
     Allow(String),
     Pair {
         name: String,
-        addresses: Vec<SocketAddr>,
-        code: PairingCode,
+        link: PairingLink,
     },
     List,
     Forget(String),
@@ -89,7 +88,7 @@ impl PairCommand {
         match self {
             Self::Hub(action) => link.hub(action).await,
             Self::Allow(name) => link.make_pairing_code(name).await,
-            Self::Pair { name, addresses, code } => link.pair_machine(name, addresses, code).await,
+            Self::Pair { name, link: invitation } => link.pair_machine(name, invitation).await,
             Self::List => link.list_machines().await,
             Self::Forget(name) => link.forget_machine(name).await,
             Self::Switch { name, on } => link.switch_machine(name, on).await,
@@ -145,8 +144,8 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         ["--move-hub", name] => Ok(PairCommand::Hub(HubAction::Move { name: name.into() })),
         ["--recover-hub", "--confirm"] => Ok(PairCommand::Hub(HubAction::Recover)),
         ["--join-replacement", name, link] => {
-            let (addresses, code) = read_pairing_link(link)?;
-            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), addresses, code }))
+            let PairingLink { address, alternates, code } = read_pairing_link(link)?;
+            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), address, alternates, code }))
         }
         ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
         ["--list"] => Ok(PairCommand::List),
@@ -172,11 +171,10 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             // The argument is not shown: a code given where the address goes would be printed.
             let address: SocketAddr = address.parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
             let code = PairingCode::read(code)?;
-            Ok(PairCommand::Pair { name: reached.to_owned(), addresses: vec![address], code })
+            Ok(PairCommand::Pair { name: reached.to_owned(), link: PairingLink { address, alternates: vec![], code } })
         }
         [reached, link] if !reached.starts_with('-') => {
-            let (addresses, code) = read_pairing_link(link)?;
-            Ok(PairCommand::Pair { name: reached.to_owned(), addresses, code })
+            Ok(PairCommand::Pair { name: reached.to_owned(), link: read_pairing_link(link)? })
         }
         [] => Err("choose a pairing action".to_owned()),
         [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on")] => {

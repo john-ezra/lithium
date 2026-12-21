@@ -26,12 +26,14 @@ pub(crate) struct Standing {
     pub needs_kind: bool,
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
+    pub lan: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
 enum Change {
     Kind(MachineKind),
     By(ReachableBy),
+    Lan(bool),
 }
 
 type ReachableRequest = (Change, oneshot::Sender<Result<(), String>>);
@@ -50,7 +52,7 @@ impl ReachableSetting {
     pub(super) fn load(directory: &std::path::Path) -> Self {
         let initial = initial(directory).unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot read machine settings, leaving work and listening disabled: {error}");
-            Some(Own { kind: MachineKind::Controller, by: None, closed: true })
+            Some(Own { kind: MachineKind::Controller, closed: true, ..Own::default() })
         });
         let kind = initial.unwrap_or_default().kind;
         let standing = watch::channel(Standing { kind, ..Standing::default() }).0;
@@ -70,8 +72,17 @@ impl Listeners {
     /// With no way to be reached kept, naming places in `LITHIUM_LISTEN` means [`ReachableBy::Tailscale`], and naming
     /// none leaves this machine with none.
     fn standing(&self, kept: Own, needs_kind: bool) -> Standing {
-        let by = kept.by.or((!kept.closed && !needs_kind && !self.named.is_empty()).then_some(ReachableBy::Tailscale));
-        Standing { needs_kind, kind: kept.kind, by }
+        let lan = configurable(&self.named).then_some(kept.lan);
+        let by = kept.by.or_else(|| {
+            if kept.closed || needs_kind {
+                None
+            } else if lan == Some(true) {
+                Some(ReachableBy::Code)
+            } else {
+                (!self.named.is_empty()).then_some(ReachableBy::Tailscale)
+            }
+        });
+        Standing { needs_kind, kind: kept.kind, by, lan }
     }
 }
 
@@ -81,19 +92,26 @@ impl Own {
         self.kind = kind;
         if setup {
             self.closed = false;
-            if self.by.is_none() {
-                self.by = Some(if tailscale::installed() { ReachableBy::Tailscale } else { ReachableBy::Code });
+            if self.by.is_none() && tailscale::installed() {
+                self.by = Some(ReachableBy::Tailscale);
             }
         }
         self
     }
 }
 
-/// Where `LITHIUM_LISTEN` names, or else every address of this machine.
-pub(super) fn places(named: &[ListenAddress]) -> Vec<ListenAddress> {
-    match named {
-        [] => vec![ListenAddress::Lan { port: SHARED_PORT }],
-        named => named.to_vec(),
+// The service supplies TailscaleAfterKind in the absence of an explicit LITHIUM_LISTEN.
+fn configurable(named: &[ListenAddress]) -> bool {
+    named.is_empty() || named == [ListenAddress::TailscaleAfterKind]
+}
+
+pub(super) fn places(named: &[ListenAddress], lan: bool) -> Vec<ListenAddress> {
+    if lan && configurable(named) {
+        vec![ListenAddress::Lan { port: SHARED_PORT }]
+    } else if named.is_empty() && tailscale::installed() {
+        vec![ListenAddress::Tailscale { port: SHARED_PORT }]
+    } else {
+        named.to_vec()
     }
 }
 
@@ -136,7 +154,7 @@ impl Machines {
         // Older services and explicit addresses already opted into listening.
         let needs_kind = match kept {
             Some(own) => own.closed,
-            None => named.is_empty(),
+            None => configurable(&named),
         };
         let kept = kept.unwrap_or_default();
         let mut listeners = Listeners { named, kept, serve, running: JoinSet::new() };
@@ -148,7 +166,7 @@ impl Machines {
         async move {
             let Some(mut asked) = asked else { return };
             if standing.by.is_some() {
-                let places = places(&listeners.named);
+                let places = places(&listeners.named, kept.lan);
                 machines.open(&mut listeners, places).await;
                 machines.reachable.standing.send_modify(|_| ());
             }
@@ -163,6 +181,7 @@ impl Machines {
                     _ = moved.tick() => {
                         if lock(&machines.listening).iter().any(|bound| bound.ip().is_unspecified()) {
                             machines.publish();
+                            machines.reachable.standing.send_modify(|_| ());
                         }
                     }
                 }
@@ -203,12 +222,17 @@ impl Machines {
     }
 
     pub(super) fn reachability_answer(&self) -> MachinesAnswer {
-        let (Standing { needs_kind, kind, by }, listening) = self.reachability();
-        MachinesAnswer::Reachability { needs_kind, kind, by, listening }
+        let (Standing { needs_kind, kind, by, lan }, listening) = self.reachability();
+        MachinesAnswer::Reachability { needs_kind, kind, by, lan, listening }
     }
 
     pub(super) async fn set_reachability(&self, by: ReachableBy) -> Result<MachinesAnswer, String> {
         self.change_own(Change::By(by)).await?;
+        Ok(self.reachability_answer())
+    }
+
+    pub(super) async fn set_lan(&self, enabled: bool) -> Result<MachinesAnswer, String> {
+        self.change_own(Change::Lan(enabled)).await?;
         Ok(self.reachability_answer())
     }
 
@@ -253,9 +277,7 @@ impl Machines {
         }
         let (standing, listening) = self.reachability();
         roster.is_kind(own, standing.kind);
-        if !listening.is_empty() {
-            roster.listens_at(own, listening);
-        }
+        roster.listens_at(own, listening);
         Ok(())
     }
 
@@ -268,12 +290,32 @@ impl Machines {
         let kept = match change {
             Change::Kind(kind) => listeners.kept.choosing(kind, self.standing().needs_kind),
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
+            Change::Lan(lan) => {
+                if !configurable(&listeners.named) {
+                    return Err("LITHIUM_LISTEN sets the listening addresses for this machine.".into());
+                }
+                if listeners.kept.lan == lan {
+                    self.reachable.standing.send_modify(|_| ());
+                    return Ok(());
+                }
+                let kind = if self.standing().needs_kind { MachineKind::Both } else { listeners.kept.kind };
+                Own { lan, kind, closed: false, ..listeners.kept }
+            }
         };
         let standing = listeners.standing(kept, false);
-        let places = (standing.by.is_some() && listeners.running.is_empty()).then(|| places(&listeners.named));
+        let rebind = listeners.kept.lan != kept.lan;
+        let places = (standing.by.is_some() && (rebind || listeners.running.is_empty()))
+            .then(|| places(&listeners.named, kept.lan));
+        if matches!(change, Change::By(_)) && places.as_ref().is_some_and(Vec::is_empty) {
+            return Err("No address to listen on. Enable the local network or start Tailscale first.".into());
+        }
         files::write_reachable(&self.directory, kept)
             .map_err(|error| format!("cannot keep this machine's kind and how it can be reached: {error}"))?;
         listeners.kept = kept;
+        if rebind {
+            listeners.running.shutdown().await;
+            lock(&self.listening).clear();
+        }
         if let Some(places) = places {
             self.open(listeners, places).await;
         }

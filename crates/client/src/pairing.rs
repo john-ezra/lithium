@@ -22,14 +22,24 @@ pub fn is_pairing_link(typed: &str) -> bool {
     typed.trim().starts_with(LINK_SCHEME)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingLink {
+    pub address: SocketAddr,
+    pub alternates: Vec<SocketAddr>,
+    pub code: PairingCode,
+}
+
 /// The error never holds what was typed, which holds the code.
-pub fn read_pairing_link(typed: &str) -> Result<(Vec<SocketAddr>, PairingCode), String> {
+pub fn read_pairing_link(typed: &str) -> Result<PairingLink, String> {
     let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
     let Some((addresses, code)) = carried else {
         return Err("a pairing link is lithium://, addresses between commas, #, and a code".to_owned());
     };
-    let addresses = addresses.trim_end_matches('/').split(',').map(str::parse).collect::<Result<_, _>>();
-    Ok((addresses.map_err(|_| ADDRESS_FAULT.to_owned())?, PairingCode::read(code)?))
+    let mut addresses =
+        addresses.trim_end_matches('/').split(',').map(|address| address.parse().map_err(|_| ADDRESS_FAULT));
+    let address = addresses.next().ok_or(ADDRESS_FAULT)??;
+    let alternates = addresses.collect::<Result<_, _>>()?;
+    Ok(PairingLink { address, alternates, code: PairingCode::read(code)? })
 }
 
 pub fn paired(name: &str) -> String {
@@ -129,7 +139,7 @@ pub fn connections(member: &Member, shown: impl Fn(&str) -> String) -> Option<St
 
 #[cfg(test)]
 mod tests {
-    use super::{pairing_link, read_pairing_link};
+    use super::{PairingLink, pairing_link, read_pairing_link};
     use crate::data::PairingCode;
     use std::net::SocketAddr;
 
@@ -139,9 +149,15 @@ mod tests {
         let addresses: Vec<SocketAddr> = vec!["100.64.0.7:7300".parse().unwrap(), "192.168.1.7:7300".parse().unwrap()];
         let link = pairing_link(&addresses, &code);
         assert_eq!(link, format!("lithium://100.64.0.7:7300,192.168.1.7:7300#{}", code.written()));
-        assert_eq!(read_pairing_link(&link), Ok((addresses, code.clone())));
+        assert_eq!(
+            read_pairing_link(&link),
+            Ok(PairingLink { address: addresses[0], alternates: vec![addresses[1]], code: code.clone() })
+        );
         let one = format!("lithium://192.168.1.7:7300/#{}", code.written());
-        assert_eq!(read_pairing_link(&one), Ok((vec!["192.168.1.7:7300".parse().unwrap()], code.clone())));
+        assert_eq!(
+            read_pairing_link(&one),
+            Ok(PairingLink { address: addresses[1], alternates: vec![], code: code.clone() })
+        );
         assert!(read_pairing_link(&format!("lithium://192.168.1.7:7300,home#{}", code.written())).is_err());
     }
 }

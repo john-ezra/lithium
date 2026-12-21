@@ -86,7 +86,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 17;
+pub const MACHINES_VERSION: u32 = 16;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,9 +117,17 @@ pub enum ConnectionHello {
 pub enum HubAction {
     Status,
     Create,
-    Move { name: String },
+    Move {
+        name: String,
+    },
     Recover,
-    Rejoin { name: String, addresses: Vec<SocketAddr>, code: PairingCode },
+    Rejoin {
+        name: String,
+        address: SocketAddr,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        alternates: Vec<SocketAddr>,
+        code: PairingCode,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +173,9 @@ pub enum MachinesRequest {
     /// Each address is dialed in turn until one pairs.
     Pair {
         name: String,
-        addresses: Vec<SocketAddr>,
+        address: SocketAddr,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        alternates: Vec<SocketAddr>,
         code: PairingCode,
     },
     /// Answered with [`MachinesAnswer::Machines`].
@@ -200,6 +210,10 @@ pub enum MachinesRequest {
     /// [`MachinesAnswer::Reachability`] once kept, or with [`MachinesAnswer::Refused`], changing nothing.
     SetReachability {
         by: ReachableBy,
+    },
+    /// Opt this machine in or out of local network listening. Explicit listener addresses take precedence.
+    SetLan {
+        enabled: bool,
     },
     /// Ask this machine (None) or a reachable member to keep its new work role.
     SetKind {
@@ -282,6 +296,9 @@ pub enum MachinesAnswer {
         needs_kind: bool,
         kind: MachineKind,
         by: Option<ReachableBy>,
+        /// None for daemons with fixed addresses or without local network setup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan: Option<bool>,
         listening: Vec<SocketAddr>,
     },
     /// `None` is this machine.

@@ -135,7 +135,7 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
     let wrong = PairingCode::from_bytes([7; 16]);
 
     let pair = |name: &str, code: &PairingCode| {
-        caller.ask(&MachinesRequest::Pair { name: name.to_owned(), addresses: vec![address], code: code.clone() })
+        caller.ask(&MachinesRequest::Pair { name: name.to_owned(), address, alternates: vec![], code: code.clone() })
     };
     assert!(matches!(pair("Elsewhere", &wrong), MachinesAnswer::Refused { .. }));
     assert_eq!(pair("Mac mini", &code), MachinesAnswer::Done);
@@ -177,7 +177,7 @@ fn until(what: &str, holds: impl Fn() -> bool) {
 fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daemon<'a>, Daemon<'a>) {
     let (target, caller) = (Daemon::start(target_path, "127.0.0.1:0"), Daemon::start(caller_path, ""));
     let (code, address) = code_for(&target, "Framework");
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), addresses: vec![address], code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     (target, caller)
 }
@@ -188,7 +188,7 @@ fn a_pairing_dials_each_address_in_turn_until_one_pairs() {
     let (target, caller) = (Daemon::start(&target_path, "127.0.0.1:0"), Daemon::start(&caller_path, ""));
     let (code, address) = code_for(&target, "Framework");
     let unheard = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), addresses: vec![unheard, address], code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: unheard, alternates: vec![address], code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
 }
 
@@ -271,7 +271,7 @@ async fn a_controller_is_online_through_another_member_until_its_last_link_ends(
     let pair = |caller: &Daemon, name: &str, alias: &str| {
         let (code, address) = code_for(&desk, name);
         assert_eq!(
-            caller.ask(&MachinesRequest::Pair { name: alias.to_owned(), addresses: vec![address], code }),
+            caller.ask(&MachinesRequest::Pair { name: alias.to_owned(), address, alternates: vec![], code }),
             MachinesAnswer::Done
         );
     };
@@ -319,7 +319,7 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     let caller = Daemon::start(&caller_path, "");
     until("the member learns it was removed", || caller.members().is_empty());
     let (code, address) = code_for(&target, "Framework");
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), addresses: vec![address], code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     let paired_again = target.member("Framework");
 
@@ -360,7 +360,7 @@ fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
     };
     let ((revoked, taken_back), (_, good)) = (code_for("Framework"), code_for("Elsewhere"));
     let pair =
-        |code| caller.ask(&MachinesRequest::Pair { name: "Mac mini".to_owned(), addresses: vec![address], code });
+        |code| caller.ask(&MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code });
 
     assert_eq!(target.ask(&MachinesRequest::Revoke { code: revoked }), MachinesAnswer::Done);
     let with_revoked = pair(taken_back);
@@ -514,6 +514,7 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
         needs_kind: false,
         kind,
         by: Some(ReachableBy::Code),
+        lan: None,
         listening,
     };
 
@@ -524,7 +525,7 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     let nothing = MachinesAnswer::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() };
     assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
     let (code, _) = code_for(&target, "Framework");
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), addresses: vec![address], code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
 
@@ -673,7 +674,7 @@ async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_acros
     home.call(edit(ProjectChange::Actions(vec![setup.clone()]))).await.unwrap();
     let (code, address) = code_for(&from, "Laptop");
     assert_eq!(
-        to.ask(&MachinesRequest::Pair { name: "Desk".to_owned(), addresses: vec![address], code }),
+        to.ask(&MachinesRequest::Pair { name: "Desk".to_owned(), address, alternates: vec![], code }),
         MachinesAnswer::Done
     );
     tokio::time::timeout(crate::client::HUNG, async {
@@ -764,7 +765,7 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     let [a, b, c] = paths.each_ref().map(|path| Daemon::start(path, "127.0.0.1:0"));
     let (code, a_at) = code_for(&a, "B");
     assert_eq!(
-        b.ask(&MachinesRequest::Pair { name: "A".to_owned(), addresses: vec![a_at], code }),
+        b.ask(&MachinesRequest::Pair { name: "A".to_owned(), address: a_at, alternates: vec![], code }),
         MachinesAnswer::Done
     );
     // A member cannot publish an invitation while cut off from the hub.
@@ -775,7 +776,7 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     switch(&a, "B", false);
     switch(&b, "A", false);
     let (code, b_at) = code_for(&b, "C");
-    let join = |code| c.ask(&MachinesRequest::Pair { name: "B".to_owned(), addresses: vec![b_at], code });
+    let join = |code| c.ask(&MachinesRequest::Pair { name: "B".to_owned(), address: b_at, alternates: vec![], code });
     assert!(matches!(join(code), MachinesAnswer::Refused { .. }));
     assert!(c.members().is_empty());
     switch(&b, "A", true);
@@ -816,7 +817,7 @@ async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_
     for (name, joining) in [("Desk", &first), ("Laptop", &second)] {
         let (code, address) = code_for(&hub, name);
         assert_eq!(
-            joining.ask(&MachinesRequest::Pair { name: "Hub".into(), addresses: vec![address], code }),
+            joining.ask(&MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code }),
             MachinesAnswer::Done
         );
     }

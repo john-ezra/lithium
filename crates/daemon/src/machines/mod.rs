@@ -244,7 +244,9 @@ impl Machines {
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
-            MachinesRequest::Pair { name, addresses, code } => self.pair_code(name, addresses, &code, false).await,
+            MachinesRequest::Pair { name, address, alternates, code } => {
+                self.pair_code(name, address, alternates, &code, false).await
+            }
             MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
                 MachinesAnswer::Machines { members, dialed_at, codes }
             }),
@@ -266,6 +268,7 @@ impl Machines {
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
+            MachinesRequest::SetLan { enabled } => self.set_lan(enabled).await,
             MachinesRequest::SetKind { machine, kind } => match self.set_kind(machine.as_deref(), kind).await {
                 Ok(answer) => return MachinesReply::Said(answer),
                 Err(why) => Err(why),
@@ -381,12 +384,14 @@ impl Machines {
     async fn pair_code(
         &self,
         name: String,
-        addresses: Vec<SocketAddr>,
+        address: SocketAddr,
+        alternates: Vec<SocketAddr>,
         code: &PairingCode,
         replace: bool,
     ) -> Result<MachinesAnswer, String> {
         named(&name)?;
-        if addresses.is_empty() || addresses.iter().any(|address| address.port() == 0) {
+        let addresses = std::iter::once(address).chain(alternates);
+        if addresses.clone().any(|address| address.port() == 0) {
             return Err("a pairing needs an address, and each a port other than 0".to_owned());
         }
         if !replace && self.roster()?.member(&name).is_some() {
@@ -724,6 +729,7 @@ pub enum ListenAddress {
     Tailscale {
         port: u16,
     },
+    TailscaleAfterKind,
     /// Every address of this machine, answering only nearby machines.
     Lan {
         port: u16,
@@ -748,7 +754,7 @@ impl ListenAddress {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")
             }
-            Self::Tailscale { .. } => format!(
+            Self::Tailscale { .. } | Self::TailscaleAfterKind => format!(
                 "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
             ),
             Self::Lan { port } => {
@@ -760,7 +766,11 @@ impl ListenAddress {
         let address = match self {
             Self::At(address) => address,
             Self::Lan { port } => SocketAddr::from(([0, 0, 0, 0], port)),
-            Self::Tailscale { port } => {
+            Self::Tailscale { .. } | Self::TailscaleAfterKind => {
+                let port = match self {
+                    Self::Tailscale { port } => port,
+                    _ => SHARED_PORT,
+                };
                 let status = tailscale::status().await.map_err(|why| cannot(&why))?;
                 let address = status.addresses.into_iter().find(IpAddr::is_ipv4);
                 SocketAddr::new(address.ok_or_else(|| cannot(&tailscale::Unavailable::NoAddress))?, port)
@@ -774,9 +784,8 @@ impl ListenAddress {
 
 pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
     let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
-    // A service installed before the local network was the default names the default so.
     if listen == AFTER_KIND {
-        return Ok(Vec::new());
+        return Ok(vec![ListenAddress::TailscaleAfterKind]);
     }
     let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
     listen.split([' ', ',']).filter(|place| !place.is_empty()).map(listen_place).collect()

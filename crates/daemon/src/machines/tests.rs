@@ -68,7 +68,7 @@ impl Daemon {
     }
 
     async fn pair(&self, name: &str, address: SocketAddr, code: &PairingCode) -> MachinesAnswer {
-        self.ask(MachinesRequest::Pair { name: name.to_owned(), addresses: vec![address], code: code.clone() }).await
+        self.ask(MachinesRequest::Pair { name: name.to_owned(), address, alternates: vec![], code: code.clone() }).await
     }
 
     async fn list(&self) -> Vec<Member> {
@@ -177,7 +177,8 @@ async fn a_restarted_member_keeps_a_deleted_threads_usage_once_even_with_the_hub
     let terminals = crate::Terminals::with_shell(["/bin/false"]);
     let owner =
         Arc::new(crate::daemon::Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
-    let pair = MachinesRequest::Pair { name: "Hub".into(), addresses: vec![address], code: hub.allow("Owner").await };
+    let pair =
+        MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code: hub.allow("Owner").await };
     assert_eq!(said_of(&owner.machines, pair).await, MachinesAnswer::Done);
 
     let mut changes = viewer.machines.follow_catalogue();
@@ -416,11 +417,15 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
 }
 
 #[test]
-fn a_machine_listens_at_every_address_unless_listen_names_places_of_its_own() {
+fn a_local_network_listener_requires_opt_in_and_never_replaces_explicit_addresses() {
     let lan = vec![ListenAddress::Lan { port: SHARED_PORT }];
-    assert_eq!(reachable::places(&[]), lan);
+    assert!(!reachable::places(&[], false).contains(&lan[0]));
+    let service = [ListenAddress::TailscaleAfterKind];
+    assert_eq!(reachable::places(&service, false), service);
+    assert_eq!(reachable::places(&service, true), lan);
+    assert_eq!(reachable::places(&[], true), lan);
     let named = [ListenAddress::Tailscale { port: 7301 }, ListenAddress::At("192.0.2.7:7300".parse().unwrap())];
-    assert_eq!(reachable::places(&named), named);
+    assert_eq!(reachable::places(&named, true), named);
 }
 
 #[test]

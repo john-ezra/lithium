@@ -239,8 +239,8 @@ impl Machines {
                 lock(&self.codes).clear();
                 "Recovered the last confirmed settings into a new group. Have each returning machine join with a new code.".into()
             }
-            HubAction::Rejoin { name, addresses, code } => {
-                self.pair_code(name, addresses, &code, true).await?;
+            HubAction::Rejoin { name, address, alternates, code } => {
+                self.pair_code(name, address, alternates, &code, true).await?;
                 "Joined the replacement group. Local files and threads stayed here.".into()
             }
         };

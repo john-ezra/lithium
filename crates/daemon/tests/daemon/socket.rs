@@ -123,7 +123,7 @@ fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
         asking(&mut client, &mut thread).await;
         for (path, name) in [(&owner, "Owner"), (&viewer, "Viewer")] {
             let (code, address) = crate::client::code_from(&hub, name).await;
-            let pair = MachinesRequest::Pair { name: "Hub".into(), addresses: vec![address], code };
+            let pair = MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code };
             assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
         }
         (client, thread)

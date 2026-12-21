@@ -6,11 +6,11 @@
 use crate::daemons::{Daemons, Ticket};
 use crate::link::{Link, answered_otherwise};
 use crate::machine;
+use crate::pairing::PairingLink;
 use crate::response::Response;
 use crate::response::machines::{self, MachinesResponse};
-use lithium_protocol::machines::{MachineKind, MachinesRequest, PairingCode, ReachableBy};
+use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use std::io;
-use std::net::SocketAddr;
 
 impl Daemons {
     pub fn project_environment(
@@ -58,8 +58,9 @@ impl Daemons {
     }
 
     /// Answered once both sides keep the machine at `address`, known by `name`.
-    pub fn pair_machine(&self, name: String, addresses: Vec<SocketAddr>, code: PairingCode) -> Ticket {
-        self.ask_group(MachinesRequest::Pair { name, addresses, code })
+    pub fn pair_machine(&self, name: String, link: PairingLink) -> Ticket {
+        let PairingLink { address, alternates, code } = link;
+        self.ask_group(MachinesRequest::Pair { name, address, alternates, code })
     }
 
     /// The members, where this machine is dialed, and the codes still good and unused.
@@ -98,6 +99,10 @@ impl Daemons {
 
     /// Kept across restarts, and in force at once where this machine listens. Answered once kept, or refused, changing
     /// nothing.
+    pub fn set_lan(&self, enabled: bool) -> Ticket {
+        self.ask_group(MachinesRequest::SetLan { enabled })
+    }
+
     pub fn set_reachability(&self, by: ReachableBy) -> Ticket {
         self.ask_group(MachinesRequest::SetReachability { by })
     }
@@ -142,8 +147,9 @@ impl Link {
         self.ask_group(MachinesRequest::Allow { name }).await
     }
 
-    pub async fn pair_machine(&mut self, name: String, addresses: Vec<SocketAddr>, code: PairingCode) -> Response {
-        self.ask_group(MachinesRequest::Pair { name, addresses, code }).await
+    pub async fn pair_machine(&mut self, name: String, link: PairingLink) -> Response {
+        let PairingLink { address, alternates, code } = link;
+        self.ask_group(MachinesRequest::Pair { name, address, alternates, code }).await
     }
 
     pub async fn list_machines(&mut self) -> Response {
@@ -186,6 +192,10 @@ impl Link {
 
     pub async fn read_reachability(&mut self) -> Response {
         self.ask_group(MachinesRequest::Reachability).await
+    }
+
+    pub async fn set_lan(&mut self, enabled: bool) -> Response {
+        self.ask_group(MachinesRequest::SetLan { enabled }).await
     }
 
     pub async fn set_reachability(&mut self, by: ReachableBy) -> Response {
