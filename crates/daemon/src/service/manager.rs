@@ -337,7 +337,12 @@ impl Manager {
     }
 
     pub(super) fn restart(self, name: &str, file: &Path) -> Result<(), String> {
+        self.run(name, file, true)
+    }
+
+    pub(super) fn run(self, name: &str, file: &Path, restart: bool) -> Result<(), String> {
         match self {
+            Self::Systemd if !restart => systemctl("start the service", &["start", &unit(name)]),
             Self::Systemd => {
                 // A service that failed too often to be started again is started only once that is forgotten.
                 _ = quietly(Command::new("systemctl").args(["--user", "reset-failed", &unit(name)]));
@@ -351,7 +356,12 @@ impl Manager {
                     // One request, which launchd carries out even if the command that made it is ended first. It starts
                     // the agent as launchd last read it, which is as written, since `install`, the one command that
                     // writes the file, has launchd take the agent again.
-                    ran("start the service again", Command::new("launchctl").args(["kickstart", "-k", &target(name)]))
+                    let mut kick = Command::new("launchctl");
+                    kick.arg("kickstart");
+                    if restart {
+                        kick.arg("-k");
+                    }
+                    ran("start the service", kick.arg(target(name)))
                 } else {
                     let file = file.to_str().ok_or("the agent's path is not UTF-8")?;
                     ran("start the service", Command::new("launchctl").args(["bootstrap", &domain(), file]))

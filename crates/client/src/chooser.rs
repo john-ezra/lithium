@@ -140,7 +140,7 @@ pub fn available(facts: &impl Facts, command: Command) -> bool {
 /// What the palette calls the command, where it says more than the table's title.
 pub fn title(facts: &impl Facts, command: Command) -> &'static str {
     match command {
-        Command::Model if needs_provider(facts) => "Choose providers",
+        Command::Model if needs_provider(facts) => "Choose an agent",
         Command::Worktree if wants_worktree(facts) => "Start without a worktree",
         command => entry_of(command).title,
     }

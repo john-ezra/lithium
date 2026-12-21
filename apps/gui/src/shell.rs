@@ -77,6 +77,8 @@ pub struct Shell {
     frame: Frame,
     /// The dialog shown over everything.
     dialog: Option<DialogKind>,
+    /// On first launch the empty workspace stays out of view until setup ends.
+    welcoming: bool,
     /// The column with the keys, as Alt and an arrow or a click gives them.
     column: Option<Column>,
     /// The key last pressed, until it is let go: GPUI tells the shell no key held down, so a press of it again is the
@@ -138,6 +140,7 @@ impl Shell {
             features,
             frame: Frame::new(state),
             dialog: None,
+            welcoming: false,
             column: None,
             down: None,
             confirming: None,
@@ -544,11 +547,13 @@ impl Shell {
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
+        self.welcoming = matches!(opening, Opening::Welcome { first: true, .. });
         self.give_keys(window, cx);
     }
 
     /// The dialog shown goes, hearing that it does.
     fn put_away_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.welcoming = false;
         if let Some(dialog) = self.dialog.take().and_then(|kind| self.dialog_view(kind)) {
             dialog.put_away(window, cx);
         }
@@ -729,7 +734,7 @@ impl Shell {
             .occlude()
             .absolute()
             .inset_0()
-            .bg(colors.background.opacity(0.45))
+            .bg(colors.background.opacity(if self.welcoming { 1. } else { 0.45 }))
             .flex()
             .justify_center()
             .items_start()

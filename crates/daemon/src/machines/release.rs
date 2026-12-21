@@ -65,9 +65,11 @@ impl Machines {
         let status = tokio::task::spawn_blocking(move || machines.own_release(action))
             .await
             .map_err(|_| "Update interrupted")??;
-        if restarting {
+        if restarting && crate::service::on_open() {
+            crate::service::RESTART.notify_one();
+        } else if restarting {
             // Our manager stops us too. Waiting asynchronously lets shutdown drop this task.
-            let launcher = std::env::args_os().next().ok_or("Cannot find the service launcher")?;
+            let launcher = std::env::args_os().next().ok_or("Cannot find the daemon launcher")?;
             tokio::process::Command::new(launcher)
                 .args(["service", "restart"])
                 .status()
@@ -161,16 +163,14 @@ impl Updates {
     }
 
     fn check(&self, channel: Channel, running: &str) -> Result<Option<Plan>, String> {
-        crate::service::require_login_service()?;
-        // The service keeps the path through current or latest even after it moves.
+        crate::service::require_restartable()?;
+        // The launcher keeps the path through current or latest even after it moves.
         let launcher = std::env::args_os()
             .next()
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .ok_or("Cannot find the service launcher")?;
-        let program =
-            lithium_protocol::canonical(launcher.with_file_name(format!("lithium{}", std::env::consts::EXE_SUFFIX)))
-                .map_err(|_| "Cannot find the installed interface")?;
+            .ok_or("Cannot find the daemon launcher")?;
+        let program = lithium_protocol::canonical(&launcher).map_err(|_| "Cannot find the installed daemon")?;
         let installer = Installer::of(Path::new("mise"), &program)?;
         let installed = installer.version()?;
         let current = lithium_update::Version::parse(&installed).map_err(|_| "Unknown installed version")?;
@@ -222,11 +222,11 @@ impl Updates {
         let selected = std::process::Command::new(&plan.launcher)
             .arg("--version")
             .output()
-            .map_err(|_| "Cannot verify the service version")?;
+            .map_err(|_| "Cannot verify the daemon version")?;
         if !selected.status.success()
             || String::from_utf8_lossy(&selected.stdout).trim() != format!("lithiumd {target}")
         {
-            return Err("The service does not follow the new version. Check the install path or pin.".into());
+            return Err("The daemon launcher does not follow the new version. Check the install path or pin.".into());
         }
         self.check_work(&plan)
     }

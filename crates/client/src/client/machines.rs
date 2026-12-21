@@ -8,11 +8,11 @@ use crate::daemons::{Daemons, MachinesListed, Reachability, Shown};
 use crate::data::{Configure, EnvironmentAction, HubAction, PreferenceAction, ProjectId, ReleaseAction};
 use crate::link::Disconnected;
 use crate::machine::{self, Machine, Roster, ThreadAt};
+use crate::pairing::PairingLink;
 use crate::revision::Revision;
 use crate::skills::Destination;
 use lithium_protocol::Task;
-use lithium_protocol::machines::{MachineKind, PairingCode, ReachableBy};
-use std::net::SocketAddr;
+use lithium_protocol::machines::{MachineKind, ReachableBy};
 use std::sync::Arc;
 
 /// The commands, each as [`Daemons`]' own says.
@@ -49,8 +49,8 @@ impl Client {
         self.ask(move |daemons| daemons.revoke_pairing_code(code))
     }
 
-    pub fn pair_machine(&self, name: String, address: SocketAddr, code: PairingCode) -> Ticket {
-        self.ask(move |daemons| daemons.pair_machine(name, address, code))
+    pub fn pair_machine(&self, name: String, link: PairingLink) -> Ticket {
+        self.ask(move |daemons| daemons.pair_machine(name, link))
     }
 
     pub fn list_tailnet(&self) -> Ticket {
@@ -71,6 +71,10 @@ impl Client {
 
     pub fn read_reachability(&self) -> Ticket {
         self.ask(|daemons| daemons.read_reachability())
+    }
+
+    pub fn set_lan(&self, enabled: bool) -> Ticket {
+        self.ask(move |daemons| daemons.set_lan(enabled))
     }
 
     pub fn set_reachability(&self, by: ReachableBy) -> Ticket {
