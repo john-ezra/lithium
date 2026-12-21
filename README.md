@@ -152,7 +152,7 @@ For a private project request, press `Tab` to check the files and machines invol
 
 Lithium starts on this machine alone. To share work, open **Connect a machine** on each computer. You can find it with `Alt+K` or in **Settings > Environments**. Once connected, the action is **Add machine**.
 
-- **With Tailscale**, choose **Allow my Tailscale devices** on the computer you usually leave on. On the other computer, choose the first from the list. Both must use the same Tailscale account.
+- **With Tailscale**, choose **Allow my Tailscale devices** on the computer you usually leave on. On the other computer, select that computer by name. Both must use the same Tailscale account.
 - **On the same local network**, choose **Connect over local network** on both computers and confirm. On the first, choose **Create a pairing link**, give the other computer a name or accept the suggestion, then choose **Copy pairing link**. On the second, choose **Paste a pairing link**, paste and confirm. The link works once for five minutes.
 
 Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.

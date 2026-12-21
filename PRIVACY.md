@@ -36,7 +36,7 @@ Hourly token counts and costs remain without message text or thread IDs. Deletin
 
 Pair only machines you trust. Members connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
 
-Members exchange addresses, public keys and available Tailscale device IDs. With Tailscale installed, group setup lets devices on the same Tailscale account pair without a code by default. You can require a code.
+Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
 
 Lithium starts locally. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can use it within five minutes, so share it privately. Copying a link places it on your clipboard.
 
