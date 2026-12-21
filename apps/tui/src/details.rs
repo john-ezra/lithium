@@ -12,13 +12,14 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
 use crate::links;
-use crate::list::{ThreadStanding, standing_word};
+use crate::list::painted;
 use crate::pull_request::{PullRequestId, line_counts};
 use crate::todos;
 use crate::viewer::FileId;
 use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, ModelUsage, Thread, ThreadState, Todo};
 use lithium_client::keys::{Command, Hint};
 use lithium_client::machine::ThreadAt;
+use lithium_client::standing::{ThreadStanding, standing_word};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -453,7 +454,7 @@ impl Pen<'_> {
     fn pull_requests(&self, thread: &Thread) -> Option<Section> {
         let theme = self.theme;
         let entry = |link: &lithium_client::data::PullRequestLink| {
-            let stands = link.standing().map(|standing| standing_word(standing, theme));
+            let stands = link.standing().map(|standing| painted(standing_word(standing), theme));
             let stands = stands.map(|(word, color)| format!(" {word}").fg(color));
             let watched = link.watching().map(|_| " · watched".fg(theme.muted));
             let named = [Some(format!("#{}", link.number).fg(theme.foreground)), stands, watched];
@@ -512,7 +513,7 @@ impl Pen<'_> {
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |(agent, related): (&Agent, bool)| {
             let stands = stands(agent);
-            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.word(theme).1);
+            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(painted(stands.word(), theme).1);
             let end = match agent.ran_for() {
                 Some(ran) => ran.fg(theme.muted),
                 None if agent.state == "failed" => agent.state.fg(theme.error),

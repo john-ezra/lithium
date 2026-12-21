@@ -15,7 +15,7 @@ use crate::find;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::{Lane, Room};
 use crate::keys_line::KeysLine;
-use crate::list::{List, ThreadStanding};
+use crate::list::List;
 use crate::message_box;
 use crate::page;
 use crate::slash::{self, Typed};
@@ -25,6 +25,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
 use lithium_client::keys::{Command, Hint, Reach, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::standing::ThreadStanding;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -291,7 +292,6 @@ impl CompanionPane for ChildPane {
 
     /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
-        let theme = app.theme();
         let draft = self.draft(model);
         if self.side_chat
             && let Some(conversation) = self.conversation()
@@ -322,7 +322,7 @@ impl CompanionPane for ChildPane {
             (None, Some(thread)) if thread.state() == ThreadState::Waiting => {
                 thread.wait_reason().map(|reason| one_line(app, &reason)).unwrap_or_else(|| "waiting".to_owned())
             }
-            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0.to_owned(),
+            (None, Some(thread)) => ThreadStanding::of(thread).word().0.to_owned(),
             (None, None) => String::new(),
         };
         let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());

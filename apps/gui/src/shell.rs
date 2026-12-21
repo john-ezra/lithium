@@ -5,6 +5,7 @@
 //! commands, and carries out what views ask, in [`asks`].
 
 mod asks;
+mod navigation;
 
 use crate::Places;
 use crate::daemons::{self, Daemons, Told};
@@ -24,6 +25,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
+use navigation::Navigation;
 
 pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
@@ -57,6 +59,7 @@ pub struct Shell {
     wanted: Option<Wanted>,
     /// While the page's new thread starts: whether a new thread's page follows, rather than the thread it makes.
     then_new: Option<bool>,
+    navigation: Navigation,
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -98,6 +101,7 @@ impl Shell {
             confirming: None,
             wanted: None,
             then_new: None,
+            navigation: Navigation::default(),
             own: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -211,15 +215,19 @@ impl Shell {
             return None;
         }
         match entry_of(command).owner {
-            Owner::Shell => self.shell_can(stack, command, window),
+            Owner::Shell => self.shell_can(stack, command, window, cx),
             owner => self.features.owning(owner).map(|feature| feature.available(command, cx)),
         }
     }
 
     /// Whether each of the shell's own commands that is built can run.
-    fn shell_can(&self, stack: Stack, command: Command, window: &Window) -> Option<bool> {
+    fn shell_can(&self, stack: Stack, command: Command, window: &Window, cx: &App) -> Option<bool> {
         match command {
-            Command::ThreadsColumn | Command::DetailsColumn => Some(true),
+            Command::ThreadsColumn | Command::DetailsColumn | Command::Threads => Some(true),
+            Command::Back | Command::Forward => Some(self.navigation.destination(command, cx).is_some()),
+            // The list knows its rows, which these step among.
+            Command::Jump(_) => self.features.at(Place::Threads).map(|list| list.available(command, cx)),
+            command if command.cycles() => self.features.at(Place::Threads).map(|list| list.available(command, cx)),
             Command::Palette | Command::Keys => {
                 let kind = Self::shows(command)?;
                 self.features.owning(Owner::Dialog(kind)).map(|_| stack.dialog != Some(kind))
@@ -246,6 +254,10 @@ impl Shell {
     fn run_own(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
             Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
+            Command::Threads => self.show_threads(window, cx),
+            Command::Back | Command::Forward => self.step(command, window, cx),
+            command @ Command::Jump(_) => self.list_runs(command, window, cx),
+            command if command.cycles() => self.list_runs(command, window, cx),
             Command::DetailsColumn => self.toggle(Column::Details, window, cx),
             Command::Palette | Command::Keys => {
                 if let Some(kind) = Self::shows(command) {
@@ -318,6 +330,26 @@ impl Shell {
             (None, PaneDirection::Right) => shows(Column::Details).then_some(Some(Column::Details)),
             (Some(Column::Threads), PaneDirection::Right) | (Some(Column::Details), PaneDirection::Left) => Some(None),
             _ => None,
+        }
+    }
+
+    /// The projects list takes the keys, showing its column where it is hidden; with them, it gives them back.
+    fn show_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stack.column == Some(Column::Threads) {
+            self.stack.column = None;
+        } else {
+            if !self.frame.shows(Column::Threads) {
+                self.frame.toggle(Column::Threads);
+            }
+            self.stack.column = Some(Column::Threads);
+        }
+        self.give_keys(window, cx);
+    }
+
+    /// One of the shell's commands the projects list carries out, as it knows its rows.
+    fn list_runs(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(list) = self.features.at(Place::Threads) {
+            list.run(command, window, cx);
         }
     }
 
@@ -438,6 +470,7 @@ impl Shell {
             .bg(colors.background.opacity(0.45))
             .flex()
             .justify_center()
+            .items_start()
             .pt(px(96.))
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())

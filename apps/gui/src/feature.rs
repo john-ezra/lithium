@@ -95,7 +95,6 @@ pub enum Place {
 
 /// What a view hears, each thing by every view.
 #[derive(Clone, Copy, Debug)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Heard<'a> {
     /// The daemons told something, which the snapshot now holds.
     Notice(&'a Notice),
@@ -127,6 +126,8 @@ pub enum Word {
     Removed(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
+    /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
+    Archive,
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.

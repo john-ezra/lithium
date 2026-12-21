@@ -29,7 +29,7 @@ use crate::interface::{Interface, LastProject};
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
 use crate::links::{self, Target};
-use crate::list::{DraftId, List, ListChoice, PageContext, Parked, SPIN_EVERY, Spot};
+use crate::list::{DraftId, List, ListChoice, PageContext, Parked, Spot, choice};
 use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::Notifications;
@@ -63,6 +63,7 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
+use lithium_client::standing::SPIN_EVERY;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -1290,7 +1291,7 @@ impl Screen {
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
             Command::Jump(_) => {
-                let choice = self.destination(command).and_then(Spot::choice);
+                let choice = self.destination(command).and_then(choice);
                 self.list_chose(app, choice);
             }
             Command::ThreadActionsCurrent => {

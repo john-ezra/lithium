@@ -11,12 +11,11 @@ use crate::find;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::focus::PageLayer;
 use crate::frame::{Lane, Room};
-use crate::group::NO_PROJECT;
 use crate::issues;
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
-use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
+use crate::list::{branch_shown, painted};
 use crate::menu::{self, Then};
 use crate::message_box::{MessageBox, SendMode};
 use crate::recall::Direction;
@@ -30,10 +29,12 @@ use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, Selection, TaskStatus, Thread, ThreadId,
     ThreadState,
 };
+use lithium_client::group::NO_PROJECT;
 use lithium_client::keys::{self, Command, Hint};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::standing::{ThreadStanding, running_badge, watch_holds_for};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -266,7 +267,7 @@ fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -
                 parts.push(one_line(app, &reason));
             }
         }
-        own => parts.push(own.word(&app.theme()).0.to_owned()),
+        own => parts.push(own.word().0.to_owned()),
     }
     parts.extend(watch_holds_for(thread));
     if let Some((machine, label)) = &facts.child {
@@ -719,7 +720,7 @@ impl Page {
         let status_color = match (&*self.shown, facts.down.is_some() || catching_up) {
             (_, true) => theme.warning,
             (PageContents::Thread(conversation), false) if !rewinding => {
-                ThreadStanding::of(&conversation.borrow().thread()).word(&theme).1
+                painted(ThreadStanding::of(&conversation.borrow().thread()).word(), &theme).1
             }
             _ => theme.muted,
         };

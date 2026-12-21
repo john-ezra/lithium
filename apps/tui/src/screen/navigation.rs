@@ -1,5 +1,7 @@
 //! History advances when a page arrives. An open can be overtaken by another choice, or still supply a child pane.
 use super::*;
+use lithium_client::history::History;
+use lithium_client::listing;
 
 /// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
 #[derive(PartialEq, Eq)]
@@ -33,62 +35,6 @@ impl Navigation {
         self.wanted.take_if(|id| id.machine == machine);
         self.find_after.take_if(|(id, ..)| id.machine == machine);
         self.history.prune(machine);
-    }
-}
-
-#[derive(Default)]
-struct History {
-    pages: Vec<ThreadAt>,
-    at: usize,
-    stepping: Option<usize>,
-}
-
-impl History {
-    fn destination(&self, shown: Option<ThreadAt>, back: bool) -> Option<ThreadAt> {
-        self.step(shown, back).map(|i| self.pages[i])
-    }
-
-    fn begin(&mut self, shown: Option<ThreadAt>, back: bool) -> Option<ThreadAt> {
-        let to = self.step(shown, back)?;
-        self.stepping = Some(to);
-        Some(self.pages[to])
-    }
-
-    /// A new thread's page is not in the history; back from it goes to the thread it came from.
-    fn step(&self, shown: Option<ThreadAt>, back: bool) -> Option<usize> {
-        let at = self.at;
-        let on = shown.is_some_and(|shown| self.pages.get(at) == Some(&shown));
-        match (back, on) {
-            (true, true) => at.checked_sub(1),
-            (true, false) => (at < self.pages.len()).then_some(at),
-            (false, true) => (at + 1 < self.pages.len()).then_some(at + 1),
-            (false, false) => None,
-        }
-    }
-
-    fn arrived(&mut self, shown: Option<ThreadAt>) {
-        let Some(shown) = shown else {
-            self.pages.truncate(self.at + 1);
-            return;
-        };
-        if let Some(to) = self.stepping.take()
-            && self.pages.get(to) == Some(&shown)
-        {
-            self.at = to;
-            return;
-        }
-        if self.pages.get(self.at) == Some(&shown) {
-            return;
-        }
-        self.pages.truncate(self.at + 1);
-        self.pages.push(shown);
-        self.at = self.pages.len() - 1;
-    }
-
-    fn prune(&mut self, machine: Machine) {
-        let kept_through = self.pages.iter().take(self.at + 1).filter(|id| id.machine != machine).count();
-        self.pages.retain(|id| id.machine != machine);
-        (self.at, self.stepping) = (kept_through.saturating_sub(1), None);
     }
 }
 
@@ -159,11 +105,8 @@ impl Screen {
 
     pub(super) fn resume_project(&mut self, app: &App, project: GroupKey) {
         let threads = self.list.project_threads(project);
-        // Two machines may have listed their threads before the repository identity grouped them.
-        let remembered = self.interface.last_threads();
-        let last = remembered.iter().rev().find_map(|id| threads.iter().find(|(_, start)| *start == Some(*id)));
-        if let Some((id, _)) = last.or_else(|| threads.first()) {
-            self.open(app, *id);
+        if let Some(id) = listing::resumed(&threads, self.interface.last_threads()) {
+            self.open(app, id);
         } else {
             match self.list.start_in_group(project, self.on, &self.daemons.avoided()) {
                 Ok((machine, folder)) => self.new_with(app, machine, folder, None),

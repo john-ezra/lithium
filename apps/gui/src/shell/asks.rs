@@ -1,7 +1,7 @@
 //! What the shell does for each [`Ask`], and how what the page shows follows the library: a thread opened shows once
 //! the library holds it, and a new thread started shows once made. These are the plain forms of the terminal
-//! interface's own: the rules its screen adds, such as a side chat opening beside its parent or a project resuming its
-//! last thread, are to move into the client library and come here from there.
+//! interface's own: the rules its screen adds, such as a side chat opening beside its parent, are to move into the
+//! client library and come here from there, as a project resuming its last thread has, in [`super::navigation`].
 
 use super::Shell;
 use crate::daemons::Daemons;
@@ -49,11 +49,7 @@ impl Asked for Shell {
             Ask::Leave { .. } => {}
             Ask::NewHere => self.new_here(window, cx),
             Ask::New { machine, folder, text } => self.new_in(machine, folder, text, window, cx),
-            Ask::Enter(project) => {
-                if let Some(folder) = project_folder(project, cx) {
-                    self.new_in(project.machine, folder, None, window, cx);
-                }
-            }
+            Ask::Enter(project) => self.enter(project, window, cx),
             Ask::MoveNew { machine, folder } => {
                 if matches!(Showing::global(cx).page(), Page::New(_)) {
                     self.new_in(machine, folder, None, window, cx);
@@ -91,7 +87,7 @@ impl Shell {
     }
 
     /// Changes what the window shows, and says so.
-    fn showing(&mut self, change: impl FnOnce(&mut Showing), window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn showing(&mut self, change: impl FnOnce(&mut Showing), window: &mut Window, cx: &mut Context<Self>) {
         change(cx.global_mut::<Showing>());
         self.shown_moved(window, cx);
     }
@@ -99,6 +95,7 @@ impl Shell {
     /// The library follows what the window shows, and every view hears that it moved.
     fn shown_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow(cx);
+        self.navigation.arrived(cx);
         self.tell_all(Heard::Shown, window, cx);
         cx.notify();
     }
@@ -108,7 +105,13 @@ impl Shell {
     }
 
     /// The page shows the thread at once where the library holds it, and else once it does.
-    fn open(&mut self, at: ThreadAt, find: Option<(String, ItemId)>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open(
+        &mut self,
+        at: ThreadAt,
+        find: Option<(String, ItemId)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let daemons = Daemons::global(cx);
         if daemons.snapshot().thread(at).is_some() {
             self.let_wanted_go(cx);
@@ -145,7 +148,7 @@ impl Shell {
         }
     }
 
-    fn new_in(
+    pub(super) fn new_in(
         &mut self,
         machine: Machine,
         folder: String,

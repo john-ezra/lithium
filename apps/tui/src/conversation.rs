@@ -12,7 +12,7 @@ use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable
 use crate::frame::Room;
 use crate::large;
 use crate::links::Target;
-use crate::list::{ThreadStanding, settle_change, settling, watch_holds_for};
+use crate::list::{settle_change, settling};
 use crate::panes::Companion;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
 use crate::steps;
@@ -32,6 +32,7 @@ use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
+use lithium_client::standing::{ThreadStanding, watch_holds_for};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;

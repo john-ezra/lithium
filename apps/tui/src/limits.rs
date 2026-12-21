@@ -235,10 +235,4 @@ fn length(minutes: u32) -> String {
     }
 }
 
-pub(crate) fn duration(seconds: u64) -> String {
-    match (seconds / 86_400, seconds / 3600, seconds / 60) {
-        (days, ..) if days >= 2 => format!("{days}d"),
-        (_, hours, _) if hours >= 2 => format!("{hours}h"),
-        (.., minutes) => format!("{}m", minutes.max(1)),
-    }
-}
+pub(crate) use lithium_client::standing::duration;

@@ -1,17 +1,16 @@
-use super::rows::{Row, listed_thread};
-use super::{List, Spot, capitalized, cycle};
+use super::{List, Spot, capitalized, painted};
 use crate::fit::{folder_as_shown, one_line, wrapped};
-use crate::group::{self, Group};
 use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};
 use lithium_client::data::{Project, ProjectId, SendId, ThreadId, ThreadSummary};
-use lithium_client::group::GroupKey;
+use lithium_client::group::{self, Group, GroupKey};
+use lithium_client::listing::{self, Row, cycle, listed_thread};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::thread_list::ThreadList;
 use opentui::prelude::{App, Color, Theme};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-pub const NO_START_ON_MACHINE: &str = "Choose a machine set to Both to start a conversation.";
+pub use lithium_client::listing::NO_START_ON_MACHINE;
 
 /// The list as it stands, as seen from one machine; made to be read and let go, as the copy it holds is.
 pub struct OnMachine<'a> {
@@ -71,7 +70,7 @@ impl OnMachine<'_> {
 
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
         let activity = self.list.family().activity(&self.copy, self.at(thread.id));
-        self.list.row_stands(&self.copy, activity, self.machine, thread).word(theme)
+        painted(self.list.row_stands(&self.copy, activity, self.machine, thread).word(), theme)
     }
 
     pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
@@ -136,39 +135,15 @@ impl List {
     /// is this machine, `on` its home where that is another, and `also on` where this machine and another each keep
     /// it as a project. Checkouts with no project to be seen always say theirs.
     pub(super) fn placed(&self, group: &Group) -> String {
-        let named = |folders: &[(ProjectAt, &Project)], this_too: bool| {
-            let elsewhere = folders.iter().filter(|(at, _)| this_too || at.machine != Machine::HERE);
-            let mut names: Vec<String> = elsewhere.map(|(at, _)| self.machines.name(at.machine)).collect();
-            names.sort_by_cached_key(|name| name.to_lowercase());
-            names.dedup();
-            names.join(", ")
-        };
-        let homes = group.homes();
-        let here = homes.iter().any(|(at, _)| at.machine == Machine::HERE);
-        match named(homes, false) {
-            _ if homes.is_empty() && group.key != GroupKey::NoProject => {
-                format!("checkout on {}", named(group.checkouts(), true))
-            }
-            elsewhere if elsewhere.is_empty() => String::new(),
-            elsewhere if here => format!("also on {elsewhere}"),
-            elsewhere => format!("on {elsewhere}"),
-        }
+        group.placed(|machine| self.machines.name(machine))
     }
 
     /// The name of the project `id` is, or is a checkout of, and its machine by the rule of [`Self::placed`]: said
     /// unless it is this machine's project.
     pub fn project_named(&self, app: &App, id: ProjectAt) -> Option<(String, String)> {
-        let list = self.copy.read();
-        let (group, kept) = (self.group(&list, self.key_of(id)?)?, list.projects.get(&id)?);
-        let on = match id.machine != Machine::HERE || kept.checkout {
-            true => format!(" on {}", one_line(app, &self.machines.name(id.machine))),
-            false => String::new(),
-        };
-        let title = match kept.checkout || group.key == GroupKey::NoProject {
-            true => group.title(),
-            false => &kept.title,
-        };
-        Some((one_line(app, title), on))
+        let name = |machine| one_line(app, &self.machines.name(machine));
+        let (title, on) = listing::project_named(&self.copy.read(), &self.grouping, id, name)?;
+        Some((one_line(app, &title), on))
     }
 
     /// A matching repository can briefly have two preferred folders before registration settles.
@@ -281,40 +256,17 @@ impl List {
             .max_by_key(|at| at.id.0)
     }
 
-    fn in_project<'a>(
-        &self,
-        list: &'a ThreadList,
-        key: GroupKey,
-    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
-        let group = self.group(list, key);
-        list.threads.iter().filter_map(move |(at, thread)| {
-            let member =
-                group.as_ref()?.members().any(|(project, _)| project == ProjectAt::new(at.machine, thread.project));
-            member.then_some((*at, thread))
-        })
-    }
-
     pub fn project_starts(&self, at: ThreadAt) -> Option<Vec<SendId>> {
         let list = self.copy.read();
         let thread = list.threads.get(&at)?;
-        let project = ProjectAt::new(at.machine, thread.project);
-        if thread.place.settled.is_some() || !listed_thread(&self.family(), at, thread) {
-            return None;
-        }
-        let starts =
-            self.in_project(&list, self.key_of(project)?).filter_map(|(_, t)| t.started_by).collect::<Vec<_>>();
-        (!starts.is_empty()).then_some(starts)
+        let group = self.group(&list, self.key_of(ProjectAt::new(at.machine, thread.project))?)?;
+        listing::project_starts(&list, &self.family(), &group, at)
     }
 
     pub fn project_threads(&self, key: GroupKey) -> Vec<(ThreadAt, Option<SendId>)> {
         let list = self.copy.read();
-        let family = self.family();
-        let mut threads: Vec<_> = self
-            .in_project(&list, key)
-            .filter(|(at, thread)| thread.place.settled.is_none() && listed_thread(&family, *at, thread))
-            .collect();
-        threads.sort_unstable_by_key(|(at, t)| std::cmp::Reverse((t.active, at.machine, at.id.0)));
-        threads.into_iter().map(|(at, t)| (at, t.started_by)).collect()
+        let Some(group) = self.group(&list, key) else { return Vec::new() };
+        listing::project_threads(&list, &self.family(), &group)
     }
 
     pub fn adjacent_project(&self, current: Option<GroupKey>, previous: bool) -> Option<GroupKey> {

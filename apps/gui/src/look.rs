@@ -218,3 +218,17 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
 }
+
+/// The palette's color for a word the client library says in that hue.
+pub fn hue(hue: lithium_client::standing::Hue, cx: &App) -> Hsla {
+    use lithium_client::standing::Hue;
+    let colors = Look::global(cx).colors;
+    match hue {
+        Hue::Foreground => colors.foreground,
+        Hue::Muted => colors.muted,
+        Hue::Accent => colors.accent,
+        Hue::Success => colors.success,
+        Hue::Warning => colors.warning,
+        Hue::Error => colors.error,
+    }
+}
