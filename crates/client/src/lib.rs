@@ -21,6 +21,7 @@ pub mod daemons;
 pub mod data;
 pub mod family;
 pub mod files;
+pub mod find;
 pub mod group;
 pub mod inbox;
 pub mod keys;
