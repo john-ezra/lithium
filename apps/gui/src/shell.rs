@@ -10,6 +10,7 @@ mod confirming;
 mod navigation;
 mod notified;
 mod quitting;
+mod reopening;
 mod routing;
 mod workspace;
 
@@ -147,6 +148,8 @@ impl Shell {
     fn told(&mut self, told: &Told, window: &mut Window, cx: &mut Context<Self>) {
         match told {
             Told::Link => {
+                self.resume(window, cx);
+                self.reopen_if_newer(window, cx);
                 self.follow(cx);
                 self.tell_all(Heard::Link, window, cx);
             }

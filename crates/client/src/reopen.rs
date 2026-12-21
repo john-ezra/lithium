@@ -85,6 +85,11 @@ pub fn kept_in(program: &str, left: &Path) -> String {
     format!("What you had typed is kept: {program} --resume {} brings it back.", left.display())
 }
 
+/// Said where the thread the page showed did not open in the new app, for the reason given.
+pub fn not_opened(why: impl std::fmt::Display) -> String {
+    format!("The thread you were in did not open: {why}.")
+}
+
 /// Said where the app could not be replaced, for the reason given.
 pub fn not_reopened(why: &str) -> String {
     format!("Lithium did not reopen: {why}.")

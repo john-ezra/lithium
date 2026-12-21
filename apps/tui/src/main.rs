@@ -422,7 +422,7 @@ fn page_left(
         };
         match opened {
             Ok((machine, opened)) => return Ok((machine, StartPage::Thread(Box::new(opened)))),
-            Err(why) => left.notes.push(format!("The thread you were in did not open: {why}.")),
+            Err(why) => left.notes.push(reopen::not_opened(why)),
         }
     } else if let (Some(machine), Some(folder)) = (machine, left.untaken.new_folder()) {
         return Ok((machine, new_in(None, Some(folder.to_owned()).filter(|folder| !folder.is_empty()))));

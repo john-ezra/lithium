@@ -85,9 +85,13 @@ impl Releases for Releasing<'_> {
     }
 }
 
-/// Made as Settings is, and the check at startup put in hand.
+/// Made as Settings is, and the check at startup put in hand, unless the app takes the place of one an update
+/// replaced, which has just been updated.
 pub fn start(cx: &mut App) {
     cx.set_global(Updates::default());
+    if crate::reopen::resumes(cx) {
+        return;
+    }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(STARTUP_CHECK_AFTER).await;
         cx.update(|cx| {

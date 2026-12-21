@@ -4,7 +4,7 @@
 
 use crate::list::Parked;
 use lithium_client::machine::Machines;
-pub use lithium_client::reopen::{Left, LeftDraft, kept_in, not_reopened, not_taken_over};
+pub use lithium_client::reopen::{Left, LeftDraft, kept_in, not_opened, not_reopened, not_taken_over};
 use lithium_update::Installer;
 use opentui::app::AppProxy;
 use std::path::{Path, PathBuf};

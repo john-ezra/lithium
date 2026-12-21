@@ -29,11 +29,15 @@ impl Shell {
     }
 
     /// Whether anything typed is not yet sent: what the library holds that no daemon has taken, and what any view
-    /// holds of its own, a dialog only while it is up.
+    /// holds of its own.
     fn unsent(&self, cx: &App) -> bool {
+        Daemons::global(cx).snapshot().has_input() || self.holds_input(cx)
+    }
+
+    /// Whether any view holds something typed of its own, which only it keeps: a dialog only while it is up.
+    pub(super) fn holds_input(&self, cx: &App) -> bool {
         let shown = self.dialog.and_then(|kind| self.dialog_view(kind));
         let views = self.features.all().filter(|view| view.place != Some(Place::Dialog));
-        Daemons::global(cx).snapshot().has_input()
-            || views.chain(shown).chain(self.workspace.views()).any(|view| view.has_input(cx))
+        views.chain(shown).chain(self.workspace.views()).any(|view| view.has_input(cx))
     }
 }

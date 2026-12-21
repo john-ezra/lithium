@@ -1,7 +1,7 @@
 use super::*;
-use lithium_client::data::ThreadState;
 use crate::testing::rows;
 use crate::testing::*;
+use lithium_client::data::ThreadState;
 use lithium_protocol::request;
 use lithium_protocol::{
     ClientMessage, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, ThreadSummary, UncommittedCounts,

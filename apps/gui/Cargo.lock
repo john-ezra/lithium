@@ -3203,6 +3203,7 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "lithium-client",
+ "lithium-update",
  "opentui",
  "serde_json",
 ]
@@ -3223,6 +3224,16 @@ version = "0.0.0"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lithium-update"
+version = "0.0.0"
+dependencies = [
+ "lithium-protocol",
+ "semver",
  "serde",
  "serde_json",
 ]

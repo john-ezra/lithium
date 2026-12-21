@@ -3,8 +3,8 @@
 
 use crate::fit::one_line;
 use lithium_client::family::Family;
-use lithium_client::notify::Watching;
 pub use lithium_client::notify::Mode;
+use lithium_client::notify::Watching;
 use lithium_client::thread_list::ThreadList;
 use opentui::native::CapabilityFlags;
 use opentui::prelude::*;
