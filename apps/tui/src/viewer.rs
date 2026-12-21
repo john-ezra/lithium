@@ -19,6 +19,7 @@ use lithium_client::data::folded;
 use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::panes::FileId;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
@@ -26,97 +27,11 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};
 use opentui::syntax::Capture;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-
-/// A file by its path, as [`crate::links::named`] spells it, since T3 Code keeps one view of each path. On the machine
-/// of the thread shown the path alone says which file, whichever thread there names it, and that thread reads it. A
-/// file named by a thread beside the one shown that is on another machine is that machine's, so it is known by that
-/// thread too, and read through it. It is passed as cheaply as the other panes' names, by a handle to the path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FileId<Child = ThreadAt> {
-    path: usize,
-    by: Option<Child>,
-}
-
-thread_local! {
-    /// Each path met, once, at its handle's place.
-    static PATHS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-impl<Child> FileId<Child> {
-    /// The file at `path` on the machine of the thread shown.
-    pub fn of(path: &str) -> Self {
-        Self::named_by(path, None)
-    }
-
-    /// The file at `path` on the machine of `by`, a thread beside the one shown, where one is given.
-    pub fn named_by(path: &str, by: Option<Child>) -> Self {
-        let path = PATHS.with_borrow_mut(|paths| match paths.iter().position(|met| met == path) {
-            Some(at) => at,
-            None => {
-                paths.push(path.to_owned());
-                paths.len() - 1
-            }
-        });
-        Self { path, by }
-    }
-
-    pub fn path(&self) -> String {
-        PATHS.with_borrow(|paths| paths[self.path].clone())
-    }
-
-    pub fn map_child<Other>(self, name: impl FnOnce(Child) -> Option<Other>) -> Option<FileId<Other>> {
-        let by = match self.by {
-            Some(by) => Some(name(by)?),
-            None => None,
-        };
-        Some(FileId { path: self.path, by })
-    }
-}
-
-impl FileId {
-    /// The thread beside the one shown that it is read through, where it is on that thread's machine.
-    pub fn by(self) -> Option<ThreadAt> {
-        self.by
-    }
-
-    /// Whose file it is, `shown` being the machine of the thread shown.
-    pub fn machine(self, shown: Machine) -> Machine {
-        self.by.map_or(shown, |by| by.machine)
-    }
-}
-
-/// The thread's own file is kept as its path alone, as every file pane was before one could be another thread's.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Kept<Child> {
-    Own(String),
-    Named { path: String, by: Child },
-}
-
-impl<Child: Serialize> Serialize for FileId<Child> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let kept = match &self.by {
-            Some(by) => Kept::Named { path: self.path(), by },
-            None => Kept::Own(self.path()),
-        };
-        kept.serialize(serializer)
-    }
-}
-
-impl<'de, Child: Deserialize<'de>> Deserialize<'de> for FileId<Child> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Kept::deserialize(deserializer).map(|kept| match kept {
-            Kept::Own(path) => Self::of(&path),
-            Kept::Named { path, by } => Self::named_by(&path, Some(by)),
-        })
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ViewerRequest {

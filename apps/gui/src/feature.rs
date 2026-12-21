@@ -16,9 +16,10 @@
 //! it, as `Conversation::new(at, window, cx)`, and it implements [`View`] and not [`Feature`]. Whatever holds it, the
 //! page for the page's thread or a pane beside it, makes it, renders it as a child view, and hands it the shell's
 //! questions about the commands it owns. Panes are views of this kind kept by the shell, each found by what it shows,
-//! a [`crate::shown::PaneOf`], and opened with [`Ask::OpenPane`]. So a view written for the page now goes into a pane
-//! later unchanged, and the pane slice adds panes without changing either trait. The shell asks a view only through
-//! [`View`], and holds each by its own entity, never by its type, so that two of one kind can be held.
+//! a [`crate::shown::PaneOf`], opened with [`Ask::OpenPane`], and made by the one line for its kind in
+//! [`crate::panes`], which says how to add one. So a view written for the page goes into a pane unchanged. The shell
+//! asks a view only through [`View`], and holds each by its own entity, never by its type, so that two of one kind can
+//! be held.
 //!
 //! # Reading
 //!
@@ -66,7 +67,8 @@
 //! a key it is offered ([`View::key`]), names its keys for the keys line ([`View::hints`]), says what is true of it
 //! for a rule's `when` ([`View::context`]), and says what it has up that changes where a key goes
 //! ([`View::key_state`]): the conversation its find, choosing or review, the message box its menu, the projects column
-//! a question it asks, the details column a row marked, a dialog the command that put it up. The page's layers are
+//! a question it asks, the details column a row marked, a dialog the command that put it up, a pane what kind of pane
+//! it is. The page's layers are
 //! offered to the conversation or the message box with [`View::key_at`], which a view with more than one of them uses
 //! to tell them apart. The view that has the keys is the one whose [`View::focus`] holds GPUI's focus, or holds a
 //! widget that has it: a view takes the keys by focusing itself, and one that can be clicked focuses itself on the
@@ -82,6 +84,7 @@ use gpui::{
 };
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction};
+use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
@@ -100,6 +103,9 @@ pub struct KeyState {
     pub marked: bool,
     /// A dialog: the command whose key put it up, which puts it away pressed again.
     pub opened_by: Option<Command>,
+    /// A view in a pane: what the keys need of it, its kind first, by which the table's commands for that kind reach
+    /// it. With none, no key reaches the pane but those that run anywhere.
+    pub pane: Option<PaneKeys>,
 }
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
@@ -151,6 +157,8 @@ pub enum Word {
     Removed(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
+    /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
+    Archive,
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
@@ -226,7 +234,7 @@ pub enum Ask {
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
     New { machine: Machine, folder: String, text: Option<String> },
-    /// The page goes to the project: a new thread in it.
+    /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },

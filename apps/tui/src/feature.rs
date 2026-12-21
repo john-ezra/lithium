@@ -12,7 +12,6 @@
 use crate::confirm::Confirm;
 use crate::dialogs::DialogOpen;
 use crate::links::Target;
-use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
 use lithium_client::data::{
     BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
@@ -24,6 +23,7 @@ use lithium_client::group::GroupKey;
 use lithium_client::home;
 use lithium_client::keys::{Command, DialogKind, entry_of};
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
+use lithium_client::panes::Companion;
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use opentui::prelude::{App, Color, Theme};

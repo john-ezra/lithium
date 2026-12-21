@@ -1,7 +1,7 @@
 //! The screen marks each part of it an event changed, and draws what is marked once, as the event ends, however many
 //! changes the event made.
 
-use crate::panes::Companion;
+use lithium_client::panes::Companion;
 use opentui::prelude::*;
 use std::mem;
 use std::rc::Rc;
