@@ -4,10 +4,10 @@
 
 use super::Conversation;
 use super::choosing::Mark;
-use super::rows::{Drawing, mark_line, one_line};
+use super::rows::{Drawing, mark_line};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
-use crate::look::{LINE, Look, UNIT};
+use crate::look::{LINE, Look, UNIT, one_line};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,

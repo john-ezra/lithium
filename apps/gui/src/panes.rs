@@ -39,9 +39,9 @@
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
 use crate::shown::PaneOf;
-use crate::terminal::Terminal;
 #[cfg(doc)]
 use crate::shown::Showing;
+use crate::terminal::Terminal;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, Window, div,

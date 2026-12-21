@@ -329,7 +329,8 @@ pub fn bar_parts<K>(
         (false, true, true) => "hide terminals",
         (false, false, _) => "hide",
     };
-    let keyed = |key: &String, command, words: &str| BarPart { key: Some((key.clone(), command)), words: words.to_owned() };
+    let keyed =
+        |key: &String, command, words: &str| BarPart { key: Some((key.clone(), command)), words: words.to_owned() };
     let back = keys.back.as_ref().map(|key| keyed(key, Command::Terminal, back));
     let runs = session.is_some_and(Session::may_run) && !down;
     let close = keys.close.as_ref().filter(|_| runs);

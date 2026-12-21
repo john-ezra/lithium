@@ -9,6 +9,7 @@ use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
 use lithium_client::client::{Client, Notice, Observer, Snapshot};
 use lithium_client::link::Disconnected;
 use lithium_client::local::local_socket_path;
+use lithium_client::machine::Machine;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,6 +66,12 @@ impl Daemons {
     /// What the library held when it last told the app something. Empty until the client starts.
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// Whether that machine's daemon can be reached now.
+    pub fn reaches(&self, machine: Machine) -> bool {
+        let up = self.snapshot.machines().into_iter().find(|state| state.machine == machine);
+        self.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
     }
 
     pub fn link(&self) -> Link {

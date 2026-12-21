@@ -6,7 +6,7 @@
 //! and carries out the commands that open and close panes and move the keys among them.
 
 use super::Shell;
-use crate::daemons::{Daemons, Link};
+use crate::daemons::Daemons;
 use crate::feature::{BarPart, Place, Registered};
 use crate::keys::{Column, Command, PaneDirection};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
@@ -207,14 +207,11 @@ impl Shell {
     /// Whether the command of the panes can run where the keys are now, by the library's rule.
     pub(super) fn pane_works(&self, command: Command, window: &Window, cx: &App) -> bool {
         let showing = Showing::global(cx);
-        let views = showing.page().thread().is_some() && reachable(cx);
-        let changes =
-            views && showing.page().thread().is_some_and(|at| !Daemons::global(cx).snapshot().without_project(at));
         let standing = Standing {
             stack: self.stack(cx),
             panes: showing.panes(),
-            views,
-            changes,
+            views: showing.views(cx),
+            changes: showing.changes(cx),
             pull_request: current_pull_request(cx).is_some(),
             fits: layout::fits(showing.panes().tree(), self.space(window, cx)),
             reachable: reachable(cx),
@@ -340,6 +337,8 @@ impl Shell {
         let keyed = self.stack(cx).companion();
         let colors = Look::global(cx).colors;
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
+        // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
+        let reviewing = self.stack(cx).thread.reviewing;
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -365,7 +364,8 @@ impl Shell {
                             true => at.into_any_element(),
                             false => at
                                 .children(self.at(Place::Activity))
-                                .children(self.at(Place::MessageBox))
+                                .children(self.at(Place::Request))
+                                .children(self.at(Place::MessageBox).filter(|_| !reviewing))
                                 .into_any_element(),
                         }
                     }
@@ -410,11 +410,9 @@ impl Shell {
             let shown = div().id(("bar", at)).flex().gap(UNIT).when(at > 0, |shown| shown.child("·"));
             match &part.key {
                 Some((key, command)) => {
-                    // Keys are not lit on the warning's fill, where only one color reads.
-                    let lit = if said.asking { ink } else { colors.foreground };
                     let command = *command;
                     shown
-                        .child(div().font_family(mono.clone()).text_color(lit).child(key.clone()))
+                        .child(div().font_family(mono.clone()).text_color(ink).child(key.clone()))
                         .child(words)
                         .cursor_pointer()
                         .on_click(cx.listener(move |shell, _, window, cx| {
@@ -426,7 +424,16 @@ impl Shell {
                 None => shown.child(words),
             }
         });
-        let detail = said.detail.map(|detail| div().min_w_0().flex_shrink(1.).text_ellipsis_start().child(format!("· {detail}")));
+        // The title and its detail read as one, "terminal · …/folder", the detail cut at its start where room runs out.
+        let named = div().min_w_0().flex().gap(UNIT).child(div().flex_none().child(title)).when_some(
+            said.detail,
+            |named, detail| {
+                named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
+            },
+        );
+        // Keys are lit among quiet words, as the keys line lights them, but on the warning's fill, where only one color
+        // reads.
+        let quiet = if said.asking { ink } else { colors.muted };
         div()
             .h(LINE + UNIT * 2.)
             .flex_none()
@@ -436,10 +443,9 @@ impl Shell {
             .px(UNIT * 2.)
             .bg(fill)
             .text_color(ink)
-            .child(div().flex_none().child(title))
-            .children(detail)
+            .child(named)
             .child(div().flex_1())
-            .child(div().flex_none().flex().gap(UNIT).text_size(SMALL).children(parts))
+            .child(div().flex_none().flex().gap(UNIT).text_size(SMALL).text_color(quiet).children(parts))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),
@@ -449,10 +455,7 @@ impl Shell {
 
 /// Whether the page's thread's daemon can be reached.
 fn reachable(cx: &App) -> bool {
-    let daemons = Daemons::global(cx);
-    let machine = Showing::global(cx).machine();
-    let up = daemons.snapshot().machines().into_iter().find(|state| state.machine == machine);
-    daemons.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
+    Daemons::global(cx).reaches(Showing::global(cx).machine())
 }
 
 /// The pull request of the page's thread a pane would show, as T3 Code's panel opens it.

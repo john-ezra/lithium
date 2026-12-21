@@ -17,10 +17,9 @@ use crate::look::{Look, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
 use emulator::{Emulator, Pointer, PointerAction, PointerButton};
 use gpui::{
-    App, ClipboardItem, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton,
-    Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent,
-    Size, Styled,
-    Subscription, Window, div, px,
+    App, ClipboardItem, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Size,
+    Styled, Subscription, Window, div, px,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::commands::terminal::TerminalAt;
@@ -261,7 +260,14 @@ impl Terminal {
     }
 
     /// The pointer goes to the programs where they follow them, which says whether it went.
-    fn pointed(&self, action: PointerAction, position: Point<Pixels>, held: bool, modifiers: Modifiers, cx: &App) -> bool {
+    fn pointed(
+        &self,
+        action: PointerAction,
+        position: Point<Pixels>,
+        held: bool,
+        modifiers: Modifiers,
+        cx: &App,
+    ) -> bool {
         let runs = self.session.as_ref().is_some_and(Session::runs);
         let Some(emulator) = self.emulator.as_ref().filter(|emulator| runs && emulator.tracks_pointer()) else {
             return false;
@@ -386,18 +392,16 @@ impl View for Terminal {
                 };
                 match closing {
                     Closing::Now { tell } => {
-                        if tell
-                            && let (Some(at), Some(client)) = (self.terminal_at(), Daemons::global(cx).client())
-                        {
+                        if tell && let (Some(at), Some(client)) = (self.terminal_at(), Daemons::global(cx).client()) {
                             client.close_terminal(at);
                         }
                         cx.emit(Ask::Close);
                     }
-                    Closing::Ask => cx.emit(Ask::Confirm(Confirmation {
-                        question: terminal_pane::close_question(self.number),
-                        says: terminal_pane::CLOSE_SAYS.to_owned(),
-                        go_on: terminal_pane::CLOSE_END.to_owned(),
-                    })),
+                    Closing::Ask => cx.emit(Ask::Confirm(Confirmation::new(
+                        terminal_pane::close_question(self.number),
+                        terminal_pane::CLOSE_SAYS,
+                        [terminal_pane::CLOSE_KEEP, terminal_pane::CLOSE_END],
+                    ))),
                     Closing::Not => {}
                 }
             }
@@ -462,7 +466,7 @@ impl View for Terminal {
             }
             Heard::Notice(Notice::Thread(at)) if self.at == Some(*at) => cx.notify(),
             Heard::Notice(Notice::Changed(Part::Machines)) | Heard::Link | Heard::Shown => cx.notify(),
-            Heard::Confirmed => {
+            Heard::Confirmed(_) => {
                 if let (Some(at), Some(client)) = (self.terminal_at(), Daemons::global(cx).client())
                     && self.reachable(cx)
                 {
@@ -511,12 +515,14 @@ impl Render for Terminal {
             }
         }
         let look = Look::global(cx);
-        let (background, muted, error, mono) = (look.colors.background, look.colors.muted, look.colors.error, look.mono.clone());
+        let (background, muted, error, mono) =
+            (look.colors.background, look.colors.muted, look.colors.error, look.mono.clone());
         let cell = screen::cell(&mono, window);
         let shows = self.session.as_ref().is_some_and(Session::shows_screen);
         let grid = self.emulator.as_ref().filter(|_| shows).map(Emulator::grid).unwrap_or_default();
         let said = self.session.as_ref().and_then(Session::said);
-        let focused = self.focus.is_focused(window);
+        // The cursor is the shell's, so none shows once the shell has ended.
+        let focused = self.focus.is_focused(window) && self.session.as_ref().is_some_and(Session::runs);
         let view = cx.entity();
         let drawn = screen::screen(grid, cell, mono, colors, focused, move |laid_at, room, cx| {
             view.update(cx, |terminal, cx| terminal.laid_out(Laid { origin: laid_at, cell, room }, cx));
@@ -528,9 +534,18 @@ impl Render for Terminal {
             .bg(background)
             .p(UNIT * 2.)
             .text_size(TEXT)
-            .on_mouse_down(MouseButton::Left, cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)))
-            .on_mouse_down(MouseButton::Middle, cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)))
-            .on_mouse_down(MouseButton::Right, cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)),
+            )
             .on_mouse_move(cx.listener(|terminal, event, _, cx| terminal.moved(event, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|terminal, event, _, cx| terminal.released(event, cx)))
             .on_mouse_up(MouseButton::Middle, cx.listener(|terminal, event, _, cx| terminal.released(event, cx)))

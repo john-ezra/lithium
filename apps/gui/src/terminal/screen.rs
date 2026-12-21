@@ -5,7 +5,7 @@
 use super::emulator::{Cell, CursorShape, Grid};
 use crate::look::{TEXT, hsla};
 use gpui::{
-    App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Point, Size, Styled, StrikethroughStyle,
+    App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Point, Size, StrikethroughStyle, Styled,
     TextAlign, TextRun, UnderlineStyle, Window, canvas, fill, font, outline, point, px, size,
 };
 use lithium_client::data::TerminalSize;
@@ -45,7 +45,10 @@ pub fn screen(
                 for (from, until, bg) in runs(cells, |cell| cell.bg) {
                     if bg != background {
                         let at = point(bounds.origin.x + cell.width * from as f32, top);
-                        window.paint_quad(fill(Bounds::new(at, size(cell.width * (until - from) as f32, cell.height)), hsla(bg)));
+                        window.paint_quad(fill(
+                            Bounds::new(at, size(cell.width * (until - from) as f32, cell.height)),
+                            hsla(bg),
+                        ));
                     }
                 }
                 for (from, until, _) in runs(cells, Style::of) {
@@ -80,7 +83,9 @@ pub fn screen(
                     let at = point(at.x, at.y + cell.height - px(2.));
                     window.paint_quad(fill(Bounds::new(at, size(cell.width, px(2.))), color));
                 }
-                CursorShape::Hollow => window.paint_quad(outline(Bounds::new(at, cell), color, gpui::BorderStyle::Solid)),
+                CursorShape::Hollow => {
+                    window.paint_quad(outline(Bounds::new(at, cell), color, gpui::BorderStyle::Solid))
+                }
             }
         },
     )

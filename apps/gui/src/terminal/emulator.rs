@@ -12,11 +12,11 @@ use gpui::Keystroke;
 use lithium_client::data::TerminalSize;
 use lithium_client::palette::Rgb;
 use opentui::input::{KeyEventKind, Modifiers};
-use opentui::style::Attributes;
 use opentui::native::{
     Buffer, Capture, Context, ContextOptions, EmbeddedTerminal, EmbeddedTerminalOptions, TerminalCursorShape,
     TerminalKey, TerminalMouse, TerminalMouseAction, TerminalMouseButton, WidthMethod,
 };
+use opentui::style::Attributes;
 
 /// One cell of the screen as shown: the history where the view is scrolled back, with the selection drawn in.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,7 +114,8 @@ impl Emulator {
     pub fn new(size: TerminalSize, colors: [Rgb; 3]) -> Result<Self, String> {
         let failed = |error: opentui::Error| format!("the terminal emulator did not start: {error}");
         let context = Context::new(ContextOptions::default()).map_err(failed)?;
-        let options = EmbeddedTerminalOptions { cols: size.cols, rows: size.rows, ..EmbeddedTerminalOptions::default() };
+        let options =
+            EmbeddedTerminalOptions { cols: size.cols, rows: size.rows, ..EmbeddedTerminalOptions::default() };
         let terminal = EmbeddedTerminal::new(&context, options).map_err(failed)?;
         let buffer = Buffer::new(&context, size.cols.into(), size.rows.into(), WidthMethod::Unicode).map_err(failed)?;
         let emulator = Self { terminal, buffer, size };
@@ -124,7 +125,8 @@ impl Emulator {
 
     /// Foreground, background and cursor, as a terminal's theme sets them, which the programs can ask for.
     pub fn colors(&self, [foreground, background, cursor]: [Rgb; 3]) {
-        let osc = |number: u8, color: Rgb| format!("\x1b]{number};rgb:{:02x}/{:02x}/{:02x}\x1b\\", color.r, color.g, color.b);
+        let osc =
+            |number: u8, color: Rgb| format!("\x1b]{number};rgb:{:02x}/{:02x}/{:02x}\x1b\\", color.r, color.g, color.b);
         self.write((osc(10, foreground) + &osc(11, background) + &osc(12, cursor)).as_bytes());
         // Every row again, as the colors it drew in are gone.
         _ = self.terminal.invalidate();

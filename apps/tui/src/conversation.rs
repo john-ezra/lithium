@@ -55,7 +55,7 @@ use folding::{Folding, Placement};
 use items::Items;
 use replies::Replies;
 use review::Review;
-pub(crate) use review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget, asking};
+pub(crate) use review::{Answers, ReviewTarget, answer_owners, asking};
 
 /// What a key or a click did, carried out through the context at the conversation's edge.
 #[derive(Debug, PartialEq, Eq)]
@@ -157,7 +157,7 @@ pub struct Conversation {
     items: Items,
     folding: Folding,
     cards: Cards,
-    skills: OnceCell<crate::skills::Loaded>,
+    skills: OnceCell<lithium_client::conversation::skills::Loaded>,
     /// Of the copy, as the conversation last drew from it.
     drawn_at: Revision,
     /// Seconds since the Unix epoch.
@@ -287,8 +287,8 @@ impl Conversation {
     }
 
     /// Start from the whole conversation the first time the column asks, then follow individual calls.
-    pub fn skills(&self) -> &crate::skills::Loaded {
-        self.skills.get_or_init(|| crate::skills::Loaded::from_items(&self.thread.read().items))
+    pub fn skills(&self) -> &lithium_client::conversation::skills::Loaded {
+        self.skills.get_or_init(|| lithium_client::conversation::skills::Loaded::from_items(&self.thread.read().items))
     }
 
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
@@ -1261,13 +1261,7 @@ enum Hangs {
 }
 
 fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
-    match reply {
-        Reply::Chose(chosen) => {
-            let labels = chosen.iter().filter_map(|&choice| question.choices.get(choice as usize));
-            labels.map(|choice| one_line(app, &choice.label)).collect::<Vec<_>>().join(", ")
-        }
-        Reply::Wrote(words) => one_line(app, words),
-    }
+    lithium_client::review::question::reply_words(question, reply, |text| one_line(app, text))
 }
 
 enum FetchState {

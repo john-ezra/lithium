@@ -23,7 +23,7 @@ impl Input {
     pub(super) fn key(&mut self, key: &KeyEvent) {
         let text = match self {
             Self::Path(s) | Self::Name(s) | Self::File { file: s, .. } => s,
-            Self::Value { value, .. } => return value.key(key),
+            Self::Value { value, .. } => return value.key(&crate::keys::press(key)),
         };
         match key.code {
             _ if key.matches("ctrl+u") => text.clear(),
