@@ -1,7 +1,8 @@
 //! Where the app reaches its daemons, and nowhere else: the one [`Client`] the client library offers native apps,
-//! started here, and its observer's notices, each turned here into a redraw. Features read what the daemons hold from
-//! [`Daemons::global`]'s snapshot, send through its client, and hear each notice in [`crate::feature::Feature::heard`].
-//! The app never touches a socket, a wire message or the library's insides.
+//! started here, and its observer's notices, each turned here into a redraw. Features read what the daemons hold
+//! through [`Daemons::global`], send through its client, and hear each notice in [`crate::feature::Feature::heard`].
+//! The snapshot is read here and nowhere else, so that a change to the library's surface is a change to this file. The
+//! app never touches a socket, a wire message or the library's insides.
 
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedSender};
@@ -49,9 +50,17 @@ impl Daemons {
         self.client.as_ref().ok().and_then(Option::as_deref)
     }
 
-    /// What the library held when it last told the app something.
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+    /// This machine's name, while its daemon is linked.
+    pub fn here(&self) -> Option<String> {
+        match self.link() {
+            Link::Linked => self.snapshot.machines().into_iter().next().map(|this| this.name),
+            _ => None,
+        }
+    }
+
+    /// How many projects the daemons list.
+    pub fn projects(&self) -> usize {
+        self.snapshot.list().projects.len()
     }
 
     pub fn link(&self) -> Link {

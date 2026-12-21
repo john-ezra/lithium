@@ -26,7 +26,7 @@ impl Render for Page {
         let stands = match daemons.link() {
             Link::Starting => "linking".to_owned(),
             Link::Down(_) => "not linked".to_owned(),
-            Link::Linked => daemons.snapshot().machines().into_iter().next().map(|this| this.name).unwrap_or_default(),
+            Link::Linked => daemons.here().unwrap_or_default(),
         };
         let bar =
             div().flex().flex_row().justify_between().child(look::heading("New thread")).child(look::note(stands, cx));
