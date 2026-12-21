@@ -8,7 +8,8 @@
 use super::{Shell, confirming};
 use crate::feature::Place;
 use crate::keys::{self, Column, DialogKind, Hint, Layer};
-use crate::look::{HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::preferences;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
     Styled, TextRun, Window, canvas, div, font, px,
@@ -67,7 +68,7 @@ impl Shell {
         let wide = px(f32::from(area.width));
         let page = self.named(cx) == Named::Page;
         if footed && (pane == Pane::Thread || page) {
-            let room = (wide - MARGIN * 4.).min(LANE);
+            let room = preferences::lane_within(wide - MARGIN * 4., cx);
             let hints = if page { self.hints_now(cx) } else { Vec::new() };
             let kept: Vec<&Hint> = line::fitting(&hints, whole(room), measure(&hints, window, cx));
             let line = div().w_full().max_w(room).h(LINE).child(self.drawn(&[kept], None, cx));
