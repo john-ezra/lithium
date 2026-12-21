@@ -26,6 +26,7 @@ use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
 use lithium_client::keys::{Command, Hint, Reach, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::page_bar;
+use lithium_client::pictures;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -396,7 +397,7 @@ impl Feature for ChildPane {
             Command::Image => self.side_chat && self.writing.is_focused() && self.draft(model).edit.is_none(),
             Command::OpenImage => {
                 let draft = self.draft(model);
-                self.side_chat && self.writing_box.is_visible() && draft.edit.is_none() && Tray::has_images(&draft)
+                self.side_chat && self.writing_box.is_visible() && pictures::opens(&draft)
             }
             Command::DeleteSideChat => self.side_chat && model.up(self.id.machine) && model.follows(self.id),
             Command::AddToChat => self.added(model).is_some(),
