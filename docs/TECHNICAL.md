@@ -35,6 +35,8 @@ Each machine with a repository checkout needs `git`. For GitHub pull requests an
 
 The daemon looks for these programs on its `PATH`. You can add a program to a directory already on that path without restarting Lithium. If you add a directory to `PATH`, finish any running work before restarting the daemon. A [login service](#running-as-a-service) reads your login shell's `PATH` at startup.
 
+The [desktop app](#the-desktop-app) runs on Linux with glibc 2.35 or newer, as in Ubuntu 22.04, Debian 12 and Fedora 36 and later. It links `libxcb`, `libxkbcommon` and `libxkbcommon-x11`, and on ARM64 FreeType, and loads, as it starts, the Wayland client library on a Wayland desktop and the graphics driver through Vulkan or EGL. A desktop system has them all. OpenTUI's library comes in its archive.
+
 ### Choosing providers
 
 On a new machine, all providers start off, and the first app opened there, the terminal interface or the desktop app, offers to choose them. A controller skips provider setup and offers [Join a group](#pairing-machines) on its empty home screen. On other machines, press `J` in the first provider picker to join without enabling a local provider. To run agents here, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then connect another machine or, on a machine that can start conversations, open a project or start without one. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
