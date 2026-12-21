@@ -8,6 +8,7 @@
 mod asks;
 mod confirming;
 mod navigation;
+mod notified;
 mod quitting;
 mod routing;
 mod workspace;
@@ -43,6 +44,7 @@ pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
     daemons::start(cx);
+    crate::notify::start(places.state.as_deref(), cx);
     let state = places.state.clone();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
@@ -130,6 +132,7 @@ impl Shell {
             _subscriptions: subscriptions,
         };
         Self::ask_before_closing(window, cx);
+        Self::open_chosen(window, cx);
         shell.give_keys(window, cx);
         shell
     }

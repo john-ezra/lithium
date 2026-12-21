@@ -13,6 +13,7 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::notify;
 use crate::preferences;
 use asked::Asked;
 use gpui::{
@@ -34,6 +35,8 @@ pub enum Act {
     /// A row of the launch options.
     Account(accounts::Row),
     Updates(updates::Act),
+    /// How a thread that wants attention is told of.
+    Notify(lithium_client::notify::Mode),
 }
 
 impl From<Choice> for Act {
@@ -49,6 +52,7 @@ impl Act {
             Act::Account(accounts::Row::Arguments(_)) => "edit",
             Act::Account(accounts::Row::Account(_)) => "",
             Act::Updates(act) => act.does(),
+            Act::Notify(_) => "choose",
         }
     }
 }
@@ -114,10 +118,15 @@ impl Settings {
                 let listed = snapshot.machines_listed();
                 let profile = listed.as_ref().and_then(|group| group.preferences.as_deref());
                 let presets = listed.as_ref().map(|group| group.presets.clone()).unwrap_or_default();
-                let notifications = vec![
-                    Line::Setting("Thread notifications".to_owned()),
-                    Line::Said("The desktop app does not tell of threads yet.".to_owned()),
-                ];
+                let notify = notify::mode(cx);
+                let modes = lithium_client::notify::Mode::ALL.into_iter().map(|mode| Line::Choice {
+                    mark: Mark::Act(Act::Notify(mode)),
+                    name: mode.label().to_owned(),
+                    said: String::new(),
+                    chosen: mode == notify,
+                });
+                let notifications =
+                    [Line::Setting("Thread notifications".to_owned())].into_iter().chain(modes).collect();
                 let page = General {
                     theme,
                     themes: &themes,
@@ -321,6 +330,7 @@ impl Settings {
                     self.said = Some(said);
                 }
             }
+            Act::Notify(mode) => self.said = notify::choose(mode, cx).map(str::to_owned),
         }
         let _ = window;
         cx.notify();
@@ -386,6 +396,7 @@ impl View for Settings {
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         preferences::read_again(cx);
+        notify::read_again(cx);
         (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);
         self.refreshed.clear();
         self.search.update(cx, |search, cx| search.set_value("", window, cx));

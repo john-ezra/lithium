@@ -14,6 +14,7 @@ mod home;
 mod keys;
 mod listing;
 mod look;
+mod notify;
 mod panes;
 mod preferences;
 mod shell;

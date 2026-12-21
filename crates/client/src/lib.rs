@@ -48,6 +48,7 @@ pub mod machine;
 pub mod message_box;
 pub mod models;
 pub mod new_thread;
+pub mod notify;
 pub mod palette;
 pub mod panes;
 pub mod response;
