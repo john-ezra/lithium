@@ -27,8 +27,9 @@
 //!      heard. The shell focuses it to give the pane the keys.
 //!    - [`View::key`] takes the keys the view uses itself. A pane is offered keys there, never through
 //!      [`View::key_at`], which is the page's.
-//!    - [`View::hints`] names its keys for the keys line, and [`View::available`] and [`View::run`] answer for the
-//!      commands that come to it, below.
+//!    - [`View::hints`] names its keys, which the shell draws at the pane's foot whether or not it has the keys; a
+//!      kind that names them in its bar, as the terminal does, names none. [`View::available`] and [`View::run`]
+//!      answer for the commands that come to it, below.
 //!    - A terminal sets `context.terminal_focus` in [`View::context`] while `keyed` is true, so that a rule with
 //!      `"when": "terminalFocus"` in `keybindings.json` holds while it has the keys.
 //!    - [`View::bar`] says what the pane's bar says beyond its name, where the terminal interface's bar for that kind
@@ -82,6 +83,8 @@
 //!   [`crate::feature::Heard::Confirmed`], with the choice made, once the user goes on with what it asked with
 //!   [`crate::feature::Ask::Confirm`].
 
+mod launcher;
+
 use crate::changes::Changes;
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
@@ -93,11 +96,14 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, Window, div,
 };
+use launcher::Launcher;
+pub use launcher::offered;
 use lithium_client::keys::{PaneKeys, Reach};
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
     match of {
+        PaneOf::Launcher(_) => pane(cx.new(Launcher::new), window, cx),
         PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),

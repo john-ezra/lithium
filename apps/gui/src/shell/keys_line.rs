@@ -1,9 +1,9 @@
 //! The keys line: the keys of what has the keys, each as its view names it, laid where that view is, as the terminal
 //! interface lays them. The projects column names its keys inside itself, at its foot, over as many lines as they take;
-//! a dialog, or the confirmation, in a footer of its panel, the same; and the page, the details column and a pane on
-//! the line under the panes, under the pane they are for, on one line, the least useful giving way. How hints are
-//! broken over lines or fitted to one is the client library's, [`line`]; a click on the hint of a command runs it, as
-//! its key would.
+//! a dialog, or the confirmation, in a footer of its panel, the same; the page and the details column on one line at
+//! the foot of the thread's pane, under the message box, the least useful giving way; and a pane beside the thread
+//! its own, at its own foot, whether or not it has the keys, as the terminal's do. How hints are broken over lines or
+//! fitted to one is the client library's, [`line`]; a click on the hint of a command runs it, as its key would.
 
 use super::{Shell, confirming};
 use crate::feature::Place;
@@ -11,20 +11,25 @@ use crate::keys::{self, Column, DialogKind, Hint, Layer};
 use crate::look::{HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, UNIT};
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
-    Styled, TextRun, Window, canvas, div, font, prelude::FluentBuilder as _, px,
+    Styled, TextRun, Window, canvas, div, font, px,
 };
 use lithium_client::keys::line;
 use lithium_client::panes::Pane;
+use lithium_client::panes::layout::Area;
 use std::collections::HashMap;
 
 /// Between two hints on a line.
 const GAP: Pixels = px(16.);
 
 /// Where the keys of what has the keys are named.
+#[derive(PartialEq, Eq)]
 enum Named {
     Column,
     Dialog,
-    Under(Pane),
+    /// On the page's line, for the page or the details column.
+    Page,
+    /// In the pane beside the thread that has them, which names its own whether or not it has them.
+    Beside,
 }
 
 impl Shell {
@@ -35,8 +40,8 @@ impl Shell {
         match self.stack(cx).keys() {
             Layer::Dialog(_) => Named::Dialog,
             Layer::Column(Column::Threads) => Named::Column,
-            Layer::Pane(pane) => Named::Under(Pane::Companion(pane)),
-            Layer::Column(Column::Details) | Layer::Page(_) => Named::Under(Pane::Thread),
+            Layer::Pane(_) => Named::Beside,
+            Layer::Column(Column::Details) | Layer::Page(_) => Named::Page,
         }
     }
 
@@ -47,27 +52,38 @@ impl Shell {
         }
     }
 
-    /// The line under the panes, the height the panes leave it whether or not it names anything: under the thread's
-    /// pane from the left edge of its lane, where the message box is, and under a pane beside it from the edge its bar
-    /// names it from.
-    pub(super) fn keys_line(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let foot = div().relative().w_full().h(LINE).mb(MARGIN).flex_none();
-        let Named::Under(pane) = self.named(cx) else { return foot };
-        let laid = self.laid(window, cx);
-        // Where the pane is not shown, as the thread's is not while another shows alone, under what is.
-        let shown = laid.panes.iter().find(|(shown, _)| *shown == pane).or(laid.panes.first());
-        let Some(&(shown, area)) = shown else { return foot };
+    /// What the pane names at its foot. The thread's pane, or the one pane shown where it is not (`footed`), keeps a
+    /// line for the page's keys and the details column's, on one line inside the lane the message box is in, and
+    /// empty while something else has the keys. A pane beside the thread names its view's keys, as many lines as
+    /// they take.
+    pub(super) fn pane_keys(
+        &self,
+        pane: Pane,
+        footed: bool,
+        area: &Area,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let wide = px(f32::from(area.width));
-        let (inset, room) = match shown {
-            Pane::Thread => (MARGIN * 2., (wide - MARGIN * 4.).min(LANE)),
-            Pane::Companion(_) => (UNIT * 2., wide - UNIT * 4.),
-        };
-        let hints = self.hints_now(cx);
-        let kept: Vec<Hint> =
-            line::fitting(&hints, whole(room), measure(&hints, window, cx)).into_iter().cloned().collect();
-        let line = div().w_full().max_w(room).child(self.drawn(&[kept.iter().collect()], cx));
-        let under = div().absolute().top_0().left(px(f32::from(area.x))).w(wide).flex().px(inset);
-        foot.child(under.when(shown == Pane::Thread, |under| under.justify_center()).child(line))
+        let page = self.named(cx) == Named::Page;
+        if footed && (pane == Pane::Thread || page) {
+            let room = (wide - MARGIN * 4.).min(LANE);
+            let hints = if page { self.hints_now(cx) } else { Vec::new() };
+            let kept: Vec<&Hint> = line::fitting(&hints, whole(room), measure(&hints, window, cx));
+            let line = div().w_full().max_w(room).h(LINE).child(self.drawn(&[kept], None, cx));
+            let foot = div().w_full().flex_none().flex().justify_center().px(MARGIN * 2.).pb(MARGIN);
+            return Some(foot.child(line).into_any_element());
+        }
+        let Pane::Companion(companion) = pane else { return None };
+        let hints = self.workspace.view(companion)?.hints(cx);
+        if hints.is_empty() {
+            return None;
+        }
+        let hints = line::row(&hints, &keys::bindings(cx));
+        let lines = line::wrapped(&hints, whole(wide - UNIT * 4.), measure(&hints, window, cx));
+        // Its last line as far from the pane's foot as the thread's, so that two panes side by side name theirs level.
+        let foot = div().flex_none().px(UNIT * 2.).pt(UNIT * 2.).pb(MARGIN);
+        Some(foot.child(self.drawn(&lines, Some(pane), cx)).into_any_element())
     }
 
     /// The projects column's keys, under what it shows, while it has them.
@@ -91,12 +107,13 @@ impl Shell {
     /// broken to next time.
     pub(super) fn with_keys(&self, panel: AnyElement, window: &Window, cx: &mut Context<Self>) -> Div {
         let shell = cx.entity().downgrade();
+        // GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
         let measured = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 _ = shell.update(cx, |shell, cx| {
                     if shell.dialog_wide != bounds.size.width {
                         shell.dialog_wide = bounds.size.width;
-                        cx.notify();
+                        cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 });
             },
@@ -122,10 +139,12 @@ impl Shell {
             return None;
         }
         let lines = line::wrapped(&hints, whole(room), measure(&hints, window, cx));
-        Some(self.drawn(&lines, cx))
+        Some(self.drawn(&lines, None, cx))
     }
 
-    fn drawn(&self, lines: &[Vec<&Hint>], cx: &mut Context<Self>) -> Div {
+    /// The hints, a line each. A click on one beside the thread gives that pane the keys first, for its command to
+    /// run there.
+    fn drawn(&self, lines: &[Vec<&Hint>], pane: Option<Pane>, cx: &mut Context<Self>) -> Div {
         let look = Look::global(cx);
         let (colors, mono) = (look.colors, look.mono.clone());
         let mut at = 0_usize;
@@ -148,6 +167,9 @@ impl Shell {
                 at += 1;
                 row = row.child(match hint.command {
                     Some(command) => part.cursor_pointer().on_click(cx.listener(move |shell, _, window, cx| {
+                        if let Some(pane) = pane {
+                            shell.keys_to(pane, window, cx);
+                        }
                         if shell.works(command, window, cx) {
                             shell.run(command, window, cx);
                         }
