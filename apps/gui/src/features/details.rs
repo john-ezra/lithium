@@ -1,7 +1,8 @@
 //! The details column on the right, as the terminal interface's: what the thread on the page is, what opens beside it,
-//! what its next message runs on, how full its context is, its provider's limits, what it has cost, the issues and pull
-//! requests linked to it, the skills its agent loaded, and the agent's tasks. What it says, and in what order, is the client library's, in
-//! [`lithium_client::details`]; this draws it, and scrolls where it is taller than the window.
+//! its terminals, what its next message runs on, how full its context is, its provider's limits, what it has cost, the
+//! issues and pull requests linked to it, the skills its agent loaded, and the agent's tasks. What it says, and in what
+//! order, is the client library's, in [`lithium_client::details`]; this draws it, and scrolls where it is taller than
+//! the window.
 //!
 //! A click on a row that does something does it, wherever the keys are. While the column has the keys a mark is on one
 //! such row: the arrows move it, Enter does what a click would and gives the keys back to the page, and Escape gives
@@ -25,7 +26,7 @@ use lithium_client::daemons::Page;
 use lithium_client::data::{Thread, Todo};
 use lithium_client::details::{
     self, AccountLimits, Choice, Context as ContextSaid, Cost, Facts, Issue, Listed, PaneRow, PullRequest, Running,
-    RunsOn, Section, Skill, Workspace,
+    RunsOn, Section, Skill, Terminal, Workspace,
 };
 use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
@@ -287,7 +288,12 @@ impl Pen<'_, '_> {
                 }
             }
             // The app has none of these yet.
-            Section::Terminals | Section::Agents => {}
+            Section::Terminals(terminals) => {
+                self.head(head(None));
+                self.listed(terminals, Self::terminal);
+            }
+            // The agents' list draws it, once the app has one.
+            Section::Agents => {}
             Section::Issues(issues) => {
                 self.head(head(None));
                 self.listed(issues, Self::issue);
@@ -409,6 +415,13 @@ impl Pen<'_, '_> {
             clamped(title, details::TITLE_ROWS).text_color(colors.muted)
         });
         (div().child(div().line_height(LINE).truncate().child(key)).children(title), choice)
+    }
+
+    /// How it stands, then what its program last reported. Nothing chooses it, as in the terminal interface.
+    fn terminal(&self, Terminal { title, tone, detail }: Terminal) -> (Div, Option<Choice>) {
+        let title = div().line_height(LINE).truncate().text_color(look::tone(tone, self.cx)).child(title);
+        let detail = detail.map(|detail| one_line(&detail)).filter(|detail| !detail.is_empty());
+        (div().child(title).children(detail.map(|detail| self.muted(detail))), None)
     }
 
     fn running(&self, Running { label, text }: Running) -> (Div, Option<Choice>) {
