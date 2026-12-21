@@ -43,6 +43,7 @@ pub mod history;
 pub mod home;
 pub mod inbox;
 pub mod keys;
+pub mod launch;
 pub mod limits;
 pub mod link;
 pub mod listing;

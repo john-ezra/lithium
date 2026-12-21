@@ -30,18 +30,21 @@ use gpui::{
     Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
     deferred, div, prelude::*, px, size,
 };
+use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press};
+use lithium_client::launch::Request;
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 use navigation::Navigation;
 use routing::{Hearing, Seen};
 use std::path::Path;
 
-pub fn open(places: Places, cx: &mut App) {
+/// Opens the window, on the machine named `on` where one is, and once the library has started, what `request` asks.
+pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
-    daemons::start(cx);
+    daemons::start(on, cx);
     let state = places.state.clone();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
@@ -52,7 +55,7 @@ pub fn open(places: Places, cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
-        let shell = cx.new(|cx| Shell::new(state.as_deref(), window, cx));
+        let shell = cx.new(|cx| Shell::new(state.as_deref(), request, window, cx));
         cx.new(|cx| gpui_component::Root::new(shell, window, cx))
     })
     .detach_and_log_err(cx);
@@ -81,11 +84,15 @@ pub struct Shell {
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
     workspace: workspace::Workspace,
+    /// What the app was started to open, until the library has started.
+    launch: Option<Request>,
+    /// The agent the app was started with, until the new thread has been placed in a folder with it.
+    launch_agent: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Shell {
-    fn new(state: Option<&Path>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(state: Option<&Path>, request: Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut features = Features::default();
         features::register(&mut features, window, cx);
         let shell = cx.weak_entity();
@@ -126,6 +133,8 @@ impl Shell {
             navigation: Navigation::default(),
             own: cx.focus_handle(),
             workspace: workspace::Workspace::new(state),
+            launch: Some(request),
+            launch_agent: None,
             _subscriptions: subscriptions,
         };
         shell.give_keys(window, cx);
@@ -142,10 +151,18 @@ impl Shell {
     fn told(&mut self, told: &Told, window: &mut Window, cx: &mut Context<Self>) {
         match told {
             Told::Link => {
+                if Daemons::global(cx).client().is_some()
+                    && let Some(request) = self.launch.take()
+                {
+                    self.launched(request, window, cx);
+                }
                 self.follow(cx);
                 self.tell_all(Heard::Link, window, cx);
             }
             Told::Notice(notice) => {
+                if self.launch_agent.is_some() && matches!(notice, Notice::Changed(Part::NewThread)) {
+                    self.keep_launch_agent(cx);
+                }
                 self.page_hears(notice, window, cx);
                 self.navigation.visit(window, cx);
                 self.tell_all(Heard::Notice(notice), window, cx);
