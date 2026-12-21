@@ -21,7 +21,7 @@ The [README's steps](../README.md#installing) install Lithium from this reposito
 
 Both routes install `lithium`, `lithiumd` and OpenTUI's native library by default. You can install and run a release without a compiler, Node.js or npm. See [Building](#building) for the tools used to build from source.
 
-On Linux, either route can also add [the desktop app](#the-desktop-app), `lithium-gui`, as the README shows. It is a package of its own, of the same version as the Lithium it is added to, and its archive is laid over that version's folder, so the app sits in the `bin` that holds `lithium` and `lithiumd`. Each later upgrade by either route brings the app of the new version with it, and a machine without the app gets none. No release carries the app's archive yet.
+On Linux, either route can also add [the desktop app](#the-desktop-app), `lithium-gui`, once a release carries the app's archive. None does yet. Until one does, the script's `app` stops at the app's download and installs nothing, the mise option for the app is left out, and the app is built from source, as that section describes. It is a package of its own, of the same version as the Lithium it is added to, and its archive is laid over that version's folder, so the app sits in the `bin` that holds `lithium` and `lithiumd`. Each later upgrade by either route brings the app of the new version with it, and a machine without the app gets none.
 
 Open the desktop app or run `lithium` in a terminal. Both apps connect to the same local daemon. If it is absent, the first app to open starts it in the background, even when you open a thread on another machine. On Linux and macOS, an enabled [login service](#running-as-a-service) starts with its saved settings. Otherwise the app starts the `lithiumd` beside it. Closing the apps leaves your work running. Opening an app never enables startup at login or Linux user lingering.
 
@@ -83,7 +83,7 @@ It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and 
 
 The default installs the terminal app and daemon. End the command with `| sh -s -- headless` to install just the daemon. To run it in the foreground, use `lithiumd`. To start at login and accept connections from your own Tailscale devices, use `lithiumd service install --kind both`. Choose it in **Connect to another machine** on your other computer. The full `lithium pair` command is part of the terminal app.
 
-On Linux, `| sh -s -- app` installs the desktop app and daemon and adds Lithium to your app launcher. The launcher follows the `lithium-gui` link through `current`.
+On Linux, once a release carries the desktop app, `| sh -s -- app` installs the app and daemon and adds Lithium to your app launcher. The launcher follows the `lithium-gui` link through `current`.
 
 Adding an interface to the installation keeps the current version, including a Dev build. The installer checks every archive against its own SHA-256 and runs each new program before switching versions. An upgrade carries forward the interfaces you have. If a required archive is missing or fails verification, the previous version stays selected.
 
@@ -154,7 +154,25 @@ The [README's mise settings](../README.md#installing) control how mise finds and
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
-- `platforms.linux-x64.additional_asset_patterns` and its `linux-arm64` twin, for the desktop app on Linux. mise downloads the app's archive from the same release, checks its SHA-256, and lays it over the Lithium it installs, in every version it installs from then on, those `lithium update` asks for included. Kept under `platforms`, the option applies on Linux alone, so a config a Mac also reads still installs Lithium there, where no app's archive exists. mise records the patterns it installed a version with, and adds the app to an installed version only when that version is installed again. A plain `mise install` would resolve `latest` without Dev builds and, on a Dev build, add the app to an older Stable version instead. So the README's step names the exact version `lithiumd --version` prints, as `lithium update` names the version it asks for, which adds the app to the version in use and moves nothing. mise adds no entry to the app launcher: run `lithium-gui launcher install` once, from a terminal where mise puts Lithium on `PATH`, so the entry starts the app through mise's `latest` folder and follows each upgrade. The app's files are named `lithium-gui-<version>-<platform>.tar.gz`, which mise never takes for Lithium's own archive on a line without this option.
+
+Once a release carries the desktop app's archive, mise adds the app on Linux through one more option, `additional_asset_patterns`. Write Lithium's entry as this table in place of its line:
+
+```toml
+[tools."github:john-ezra/lithium"]
+version = "latest"
+minimum_release_age = "0s"
+platforms.linux-x64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-x64.tar.gz"]
+platforms.linux-arm64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-arm64.tar.gz"]
+```
+
+Then add the app to the version you have, and list it in your app launcher:
+
+```sh
+mise install "github:john-ezra/lithium@$(lithiumd --version | cut -d' ' -f2)"
+lithium-gui launcher install
+```
+
+mise downloads the app's archive from the same release, checks its SHA-256, and lays it over the Lithium it installs, in every version it installs from then on, those `lithium update` asks for included. Kept under `platforms`, the option applies on Linux alone, so a config a Mac also reads still installs Lithium there, where no app's archive exists. mise records the patterns it installed a version with, and adds the app to an installed version only when that version is installed again. A plain `mise install` would resolve `latest` without Dev builds and, on a Dev build, add the app to an older Stable version instead. So the step above names the exact version `lithiumd --version` prints, as `lithium update` names the version it asks for, which adds the app to the version in use and moves nothing. mise adds no entry to the app launcher: run `lithium-gui launcher install` once, from a terminal where mise puts Lithium on `PATH`, so the entry starts the app through mise's `latest` folder and follows each upgrade. The app's files are named `lithium-gui-<version>-<platform>.tar.gz`, which mise never takes for Lithium's own archive on a line without this option.
 
 ### Upgrading
 
