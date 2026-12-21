@@ -114,6 +114,10 @@ impl Conversation {
         let Some(hints) = hints else {
             self.rows = Rows::default();
             self.rows.add_new(&thread, cx);
+            // The thoughts the user opened stay open, whole.
+            for item in thread.items.iter().filter(|item| self.folding.opened(item.id)) {
+                self.rows.open_thought(&thread, item.id, cx);
+            }
             self.folding.lay_out(&thread);
             self.list.reset(self.rows.len());
             self.tick(cx);
