@@ -283,7 +283,7 @@ impl Screen {
             }
             Act::Configure(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.configuration.run(app, action, around);
+                    dialogs.settings.configuration.run(action, &mut settings::Configuring { app, cx: around });
                     DialogOutcome::Took
                 });
             }
