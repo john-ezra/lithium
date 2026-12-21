@@ -21,7 +21,7 @@ use crate::projects::ProjectPicker;
 use crate::rewind::Rewind;
 use crate::schedules::Schedules;
 use crate::search::Search;
-use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
+use crate::settings::{Act, Apart, Section, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::thread_edit::ThreadEdit;
 use crate::tray::DraftImages;
@@ -161,7 +161,7 @@ pub enum DialogOutcome {
     /// The dialog goes, and the command runs where it was opened.
     Run(Command),
     Act(Act),
-    Apart(SeparatePage),
+    Apart(Apart),
 }
 
 pub struct Dialogs {

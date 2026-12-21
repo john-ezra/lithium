@@ -84,6 +84,7 @@ use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::{KeysOrigin, Offered};
+use lithium_client::settings::Section;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
 /// [`KeyState::default`] has it.
@@ -152,6 +153,9 @@ pub enum Word {
     Say(SaidIn, String),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
     Archive,
+    /// A shared preference kept on this machine changed, so that what is in force may have, as
+    /// [`crate::preferences::in_force`] reads it.
+    Preferences,
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
@@ -187,6 +191,8 @@ pub enum Opening {
     Palette(DialogKind, Vec<Offered>, KeysOrigin),
     /// The chooser, choosing what the command chooses, for the thread named or else the page's.
     Chooser(Command, Option<ThreadAt>),
+    /// Settings, open at the section's page.
+    Settings(Section),
 }
 
 impl Opening {
@@ -194,6 +200,7 @@ impl Opening {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) => DialogKind::Chooser,
+            Self::Settings(_) => DialogKind::Settings,
         }
     }
 }
