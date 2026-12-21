@@ -65,6 +65,7 @@ pub mod panes;
 pub mod pictures;
 pub mod placement;
 pub mod project_picker;
+pub mod pull_request;
 pub mod response;
 pub mod review;
 pub mod revision;

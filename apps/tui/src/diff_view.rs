@@ -13,7 +13,7 @@ use crate::keys_line::KeysLine;
 use crate::theme;
 use crate::window::Window;
 use lithium_client::comments::Comment;
-use lithium_client::data::{Contents, Diff, FileDiff};
+use lithium_client::data::{Contents, FileDiff};
 use lithium_client::diff::{
     self, DiffState, HunkLine, Kind, Marked, Moved, Number, SIDE_BY_SIDE_LEAST, Scrolled, Tone as Said,
 };
@@ -106,11 +106,6 @@ enum Tone {
     Comment(usize),
 }
 
-/// Makes a path or a reason from the daemon one line, as it shows.
-fn cleaner(app: &App) -> impl Fn(&str) -> String + '_ {
-    move |text| one_line(app, text)
-}
-
 impl DiffView {
     pub fn new(app: &App, room: &Room, named: &KeysLine, clicks: &Clicks) -> Self {
         let notes = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
@@ -135,15 +130,6 @@ impl DiffView {
         }
     }
 
-    /// The diff is read again, as [`DiffState::read`] says.
-    pub fn read(&mut self, diff: &mut DiffState, kept: bool) {
-        if !kept {
-            self.forget(diff);
-        }
-        diff.read(kept);
-        self.laid = None;
-    }
-
     /// Which file was chosen, and where it was scrolled to.
     pub fn forget(&mut self, diff: &mut DiffState) {
         diff.forget();
@@ -160,20 +146,8 @@ impl DiffView {
         self.below = rows;
     }
 
-    pub fn answered(&mut self, app: &App, diff: &mut DiffState, said: Result<&Diff, &str>) -> bool {
-        let taken = diff.answered(said, cleaner(app));
-        if taken {
-            self.laid = None;
-        }
-        taken
-    }
-
     pub fn unanswered(app: &App, diff: &mut DiffState, why: &str) {
         diff.unanswered(&one_line(app, why));
-    }
-
-    pub fn more(app: &App, diff: &mut DiffState, said: Result<&Diff, &str>) {
-        diff.more(said, cleaner(app));
     }
 
     fn wide(&self) -> bool {
