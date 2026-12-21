@@ -114,9 +114,13 @@ impl Update {
         }
         // An app-launched daemon can have a service enabled for its next login. Only the daemon actually running
         // can replace itself, and a manually launched one refuses the check.
-        let restart = if let Ok(mut link) = Link::connect_for_machines(socket).await
-            && !matches!(link.running_as_service().await, Ok(true))
-        {
+        let ask_daemon = match Link::connect_for_machines(socket).await {
+            Ok(mut link) => !matches!(link.running_as_service().await, Ok(true)),
+            // After an upgrade only release requests may still be understood. Keep the service fallback for
+            // older daemons that predate that exchange.
+            Err(_) => local_release(socket, ReleaseAction::Status).await.is_ok(),
+        };
+        let restart = if ask_daemon {
             let status = match local_release(socket, ReleaseAction::Check).await {
                 Ok(status) => status,
                 Err(error) => {
