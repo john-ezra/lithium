@@ -82,6 +82,7 @@
 //!   [`crate::feature::Heard::Confirmed`], with the choice made, once the user goes on with what it asked with
 //!   [`crate::feature::Ask::Confirm`].
 
+use crate::changes::Changes;
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
 use crate::shown::PaneOf;
@@ -97,6 +98,7 @@ use lithium_client::keys::{PaneKeys, Reach};
 /// The view that draws a pane showing `of`, held as the shell holds every view.
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
     match of {
+        PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),
     }
