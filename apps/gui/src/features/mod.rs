@@ -2,12 +2,14 @@
 //! and may do is in [`crate::feature`].
 
 mod activity;
+mod agents;
 mod branches;
 mod chooser;
 mod details;
 mod fork;
 mod git_actions;
 mod goal;
+mod issues;
 mod large;
 mod machines;
 mod message_box;
@@ -17,11 +19,16 @@ mod private;
 mod projects;
 mod request;
 mod rewind;
+mod schedules;
 mod settings;
 mod threads;
 mod usage;
 mod welcome;
 mod writer;
+
+pub use chooser::chooses;
+pub use message_box::MessageBox;
+pub use request::Request;
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
@@ -35,6 +42,8 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<details::Details, S>(window, cx);
     features.add::<settings::Settings, S>(window, cx);
     features.add::<usage::Usage, S>(window, cx);
+    features.add::<schedules::Schedules, S>(window, cx);
+    features.add::<issues::Issues, S>(window, cx);
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
     features.add::<projects::Projects, S>(window, cx);
@@ -44,6 +53,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<threads::Rename, S>(window, cx);
     features.add::<large::Large, S>(window, cx);
     features.add::<welcome::Welcome, S>(window, cx);
+    features.add::<agents::Agents, S>(window, cx);
     features.add::<machines::Machines, S>(window, cx);
     features.add::<git_actions::Actions, S>(window, cx);
     features.add::<rewind::Rewind, S>(window, cx);

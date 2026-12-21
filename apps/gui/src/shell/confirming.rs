@@ -42,6 +42,21 @@ pub(super) fn hints() -> Vec<Hint> {
 }
 
 impl Shell {
+    /// Asks the confirmation over everything. It takes every key, and a dialog that asked it is not drawn behind it,
+    /// so the shell holds the focus while it shows: else GPUI sends a key's release only to the window, and the shell
+    /// takes the key as still held.
+    pub(super) fn confirm(
+        &mut self,
+        by: Asker,
+        confirmation: Confirmation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming = Some(Confirming::new(by, confirmation));
+        window.focus(&self.own, cx);
+        cx.notify();
+    }
+
     /// A key while the confirmation shows, which takes every key.
     pub(super) fn confirming_key(
         &mut self,
@@ -59,7 +74,8 @@ impl Shell {
         }
     }
 
-    /// The user chose: what asked hears which, unless it was the first, which backs out.
+    /// The user chose: what asked hears which, unless it was the first, which backs out, and what has the keys has
+    /// them again.
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         match by {
@@ -71,7 +87,7 @@ impl Shell {
             }
             Asker::EndTerminal(old, new) => self.replace_view(old, new, true, window, cx),
         }
-        cx.notify();
+        self.give_keys(window, cx);
     }
 
     /// The question, what going on costs, and a button for each choice, as T3 Code's confirm dialog asks.

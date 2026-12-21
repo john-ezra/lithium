@@ -258,6 +258,10 @@ impl View for Threads {
         if self.asking.is_some() {
             return self.prompt_key(keystroke, window, cx);
         }
+        // What it said stays until the next key, whatever that key does, as in the terminal interface.
+        if self.said.take().is_some() {
+            cx.notify();
+        }
         if keystroke.modifiers.modified() {
             return false;
         }
@@ -270,7 +274,6 @@ impl View for Threads {
             _ => None,
         };
         if let Some(by) = taken {
-            self.said = None;
             self.step(by, cx);
             return true;
         }
@@ -287,7 +290,6 @@ impl View for Threads {
                 true
             }
             "enter" => {
-                self.said = None;
                 self.enter(window, cx);
                 true
             }

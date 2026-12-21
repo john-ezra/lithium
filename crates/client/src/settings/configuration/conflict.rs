@@ -1,8 +1,6 @@
-use super::{Action, AgentSettings, Line, Target, choice};
-use crate::feature::{Ask, Context};
-use crate::fit::{one_line, wrapped};
-use lithium_client::data::{Conflict, ResolutionChoice as Pick, Resolve};
-use opentui::prelude::App;
+use super::machines::Target;
+use super::{Action, AgentSettings, Configures, Fit, Line, choice, unmoved};
+use crate::data::{Conflict, ResolutionChoice as Pick, Resolve};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,16 +16,16 @@ pub enum Page {
     Defer,
 }
 
-fn row(page: Page, label: &str, detail: &str) -> Line {
+fn row<A: From<Action>>(page: Page, label: &str, detail: &str) -> Line<A> {
     choice(Action::Conflict(page), label, detail, false)
 }
 
-pub(super) fn start(app: &App, index: usize, path: &str) -> Line {
-    row(Page::Open(index), &one_line(app, path), "Compare versions")
+pub(super) fn start<A: From<Action>>(fit: &dyn Fit, index: usize, path: &str) -> Line<A> {
+    row(Page::Open(index), &fit.one_line(path), "Compare versions")
 }
 
-impl AgentSettings {
-    pub(in crate::settings) fn conflict_back(&mut self) -> Option<Action> {
+impl<T: Copy + Eq> AgentSettings<T> {
+    pub(super) fn conflict_back(&mut self) -> Option<Action> {
         let status = self.status.as_mut()?;
         let conflict = status.conflict.take()?;
         self.conflict_file = None;
@@ -35,7 +33,7 @@ impl AgentSettings {
         Some(Action::Conflict(Page::Open(index)))
     }
 
-    pub(super) fn resolve(&mut self, app: &App, page: Page, cx: &mut dyn Context) -> Option<Resolve> {
+    pub(super) fn resolve(&mut self, page: Page, cx: &mut dyn Configures<Ticket = T>) -> Option<Resolve> {
         let status = self.status.as_ref()?;
         if let Page::Open(index) = page {
             self.conflict_file = None;
@@ -53,17 +51,14 @@ impl AgentSettings {
             Page::AskAgent => {
                 let folder = conflict.workspace.as_ref()?;
                 let machine = self.machine();
-                if !conflict.editable || !cx.daemons().machines().hosts_projects(machine) {
+                if !conflict.editable || !cx.hosts_projects(machine) {
                     self.error = Some("Ask on an editable machine set to Both.".into());
-                } else if !cx.model().up(machine) {
+                } else if !cx.up(machine) {
                     self.error = Some("Reconnect to open a draft on the selected machine.".into());
-                } else if self.target.remote().is_none()
-                    && !Path::new(folder).canonicalize().is_ok_and(|path| path == Path::new(folder))
-                {
+                } else if self.target.remote().is_none() && !unmoved(Path::new(folder)) {
                     self.error = Some("The merge folder changed. Refresh the conflict.".into());
                 } else {
-                    cx.close();
-                    cx.queue(Ask::New { machine, folder: folder.clone(), text: Some(proposal(conflict)) });
+                    cx.draft(machine, folder.clone(), proposal(conflict));
                 }
                 None
             }
@@ -73,8 +68,10 @@ impl AgentSettings {
             Page::Edit if self.target.remote().is_some() => None,
             Page::Edit => {
                 let path = Path::new(conflict.workspace.as_ref()?).join("merged").join(&conflict.name);
-                if path.canonicalize().is_ok_and(|p| p == path) {
-                    crate::opener::edit(app, path, 1);
+                if let Some(why) = cx.cannot_edit() {
+                    self.error = Some(why);
+                } else if unmoved(&path) {
+                    cx.edit(path);
                 } else {
                     self.error = Some("Check the merge folder before editing.".into());
                 }
@@ -110,19 +107,18 @@ fn proposal(conflict: &Conflict) -> String {
     text
 }
 
-pub(super) fn lines(
-    app: &App,
-    lines: &mut Vec<Line>,
-    width: usize,
+pub(super) fn lines<A: From<Action>, T>(
+    fit: &dyn Fit,
+    lines: &mut Vec<Line<A>>,
     conflict: &Conflict,
     detail: Option<usize>,
     can_run: bool,
-    target: &Target,
+    target: &Target<T>,
 ) {
-    let say = |lines: &mut Vec<Line>, text: &str| {
-        lines.extend(wrapped(app, &one_line(app, text), width).into_iter().map(Line::Said));
+    let say = |lines: &mut Vec<Line<A>>, text: &str| {
+        lines.extend(fit.wrapped(&fit.one_line(text)).into_iter().map(Line::Said));
     };
-    let name = one_line(app, &conflict.name);
+    let name = fit.one_line(&conflict.name);
     let preview = conflict.preview.as_ref();
     if let Some(result) = preview {
         lines.push(Line::Heading(format!("Review resolution · {name}")));
@@ -159,11 +155,7 @@ pub(super) fn lines(
     }
     for (i, file) in conflict.files.iter().enumerate() {
         let path = if file.path.is_empty() { &name } else { &file.path };
-        lines.push(row(
-            Page::File(i),
-            &one_line(app, path),
-            if detail == Some(i) { "Hide details" } else { "Details" },
-        ));
+        lines.push(row(Page::File(i), &fit.one_line(path), if detail == Some(i) { "Hide details" } else { "Details" }));
         if detail == Some(i) {
             for (j, text) in file.values.iter().enumerate() {
                 if preview.is_none() && conflict.local_version.is_some_and(|i| j == i + 1) {
@@ -193,7 +185,7 @@ pub(super) fn lines(
         return;
     }
     lines.push(Line::Heading("Review a choice".into()));
-    let keep = target.remote().map_or_else(|| "Keep local".to_owned(), |name| format!("Keep {}", one_line(app, name)));
+    let keep = target.remote().map_or_else(|| "Keep local".to_owned(), |name| format!("Keep {}", fit.one_line(name)));
     if conflict.local && conflict.local_version.is_none() {
         lines.push(row(Page::Preview(Pick::Local), &keep, "Current files"));
     }
@@ -201,7 +193,7 @@ pub(super) fn lines(
         if conflict.deletions.contains(&i) {
             continue;
         }
-        let machine = one_line(app, label);
+        let machine = fit.one_line(label);
         let label = format!("Version {}", i + 1);
         if conflict.local_version == Some(i) {
             lines.push(row(Page::Preview(Pick::Local), &keep, &format!("{label} · {machine}")));

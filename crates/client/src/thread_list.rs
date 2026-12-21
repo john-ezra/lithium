@@ -42,6 +42,12 @@ impl ThreadList {
         projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
     }
 
+    /// The projects on `machine`, in the order every list shows them: [`projects_in_order`].
+    pub fn projects_on(&self, machine: Machine) -> Vec<Project> {
+        let own = self.projects.iter().filter(|(at, _)| at.machine == machine).map(|(_, project)| project);
+        projects_in_order(own).into_iter().cloned().collect()
+    }
+
     /// The side chats beside `thread` that are not archived, newest first.
     pub fn side_chats(&self, thread: ThreadAt) -> Vec<(ThreadAt, &ThreadSummary)> {
         let beside = |(at, summary): &(&ThreadAt, &ThreadSummary)| {
@@ -207,4 +213,14 @@ pub fn branch_named(head: Option<&Head>, worktree: bool) -> String {
         (true, false) => format!("worktree {at}"),
         (false, _) => at.to_owned(),
     }
+}
+
+/// The most lately active first, as the list shows them, and then by name.
+pub fn projects_in_order<'a>(projects: impl IntoIterator<Item = &'a Project>) -> Vec<&'a Project> {
+    let mut projects: Vec<&Project> = projects.into_iter().collect();
+    projects.sort_by(|one, other| {
+        let by_activity = other.activity().cmp(&one.activity());
+        by_activity.then_with(|| one.title.cmp(&other.title)).then_with(|| one.id.cmp(&other.id))
+    });
+    projects
 }

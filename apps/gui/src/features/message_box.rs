@@ -7,6 +7,10 @@
 //! recall, and the files it attaches. Its text input is `gpui-component`'s, drawn in Lithium's palette; the block around
 //! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
 //! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
+//!
+//! A side chat's pane has a box of its own, made by [`MessageBox::of`] for its thread, as T3 Code's side chat has its
+//! own composer: it writes to the side chat as the page's writes to the page's thread, and of Lithium's commands runs
+//! only those that reach a side chat.
 
 mod handoff;
 mod placement;
@@ -14,7 +18,7 @@ mod placement;
 use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
-use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
+use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::look::{LINE, Look, MARGIN, SMALL, UNIT};
 use crate::pictures::Standing;
 use crate::preferences;
@@ -27,10 +31,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use lithium_client::beside;
 use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::{CommandList, OrganizeAction, Upload};
+use lithium_client::keys::Reach;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::message_box::menu::{MOST_SHOWN, Menu, MenuContext, MenuKey, MenuKeyOutcome, Then};
@@ -60,7 +66,9 @@ const IDLE: f32 = 0.64;
 
 pub struct MessageBox {
     input: Entity<TextareaState>,
-    /// Whose draft the box holds: the page's.
+    /// The thread it writes to, a side chat's in its pane, or else the page's thread or new thread.
+    thread: Option<ThreadAt>,
+    /// Whose draft the box holds.
     of: DraftOf,
     /// As the library last held it, which the box draws from beside its text.
     draft: Draft,
@@ -91,15 +99,69 @@ pub struct MessageBox {
 impl EventEmitter<Ask> for MessageBox {}
 
 impl MessageBox {
+    /// A side chat's box, in its pane, which writes to it.
+    pub fn of(at: ThreadAt, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::writing(Some(at), beside::PLACEHOLDER, window, cx)
+    }
+
+    fn writing(thread: Option<ThreadAt>, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let placeholder = placeholder.to_owned();
+        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).auto_grow(2, 12));
+        let typing = cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                this.typed(cx);
+            }
+        });
+        let moving = cx.observe(&input, |this: &mut Self, _, cx| this.follow_menu(false, cx));
+        let mut writing = Self {
+            input,
+            thread,
+            of: DraftOf::New,
+            draft: Draft::default(),
+            typed: Vec::new(),
+            runs: None,
+            menu: Menu::default(),
+            menu_at: Default::default(),
+            recalled: None,
+            side_chats: Vec::new(),
+            handoffs: handoff::Handoffs::default(),
+            pictures: Vec::new(),
+            tray_wide: px(0.),
+            _typing: typing,
+            _moving: moving,
+            placed: None,
+            _heads: if thread.is_none() { placement::watch(cx) } else { Task::ready(()) },
+        };
+        if thread.is_some() {
+            writing.follow(window, cx);
+        }
+        writing
+    }
+
+    /// What the box holds as typed, which the library may not have taken yet.
+    pub fn typed_now(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    /// What the box writes to: its thread, or what the page shows.
+    fn page(&self, cx: &App) -> Page {
+        self.thread.map_or_else(|| Showing::global(cx).page(), Page::Thread)
+    }
+
+    /// Whether a command of Lithium's typed in the box runs where it is: in a side chat's, only those that reach it.
+    fn reaches(&self, command: Command) -> bool {
+        self.thread.is_none() || entry_of(command).reach.holds(Reach::SIDE_CHAT)
+    }
+
     /// How the page stands for the box, as the library reads it.
     fn stands(&self, cx: &App) -> Stands {
-        let (daemons, page) = (Daemons::global(cx), Showing::global(cx).page());
+        let (daemons, page) = (Daemons::global(cx), self.page(cx));
         let snapshot = daemons.snapshot();
         let of = page.thread().and_then(|at| snapshot.thread(at));
         let thread = of.as_ref().map(|of| of.thread());
         let new = snapshot.new_thread();
         let new_thread = matches!(page, Page::New(_));
-        let machine = Showing::global(cx).machine();
+        let machine = page.machine();
         let followed = new_thread || of.as_ref().is_some_and(|of| of.follows());
         Stands {
             reachable: daemons.client().is_some() && snapshot.up(machine) && followed,
@@ -112,7 +174,7 @@ impl MessageBox {
 
     /// How the button stops the page's thread while nothing is typed, where it can: the whole thread, or its turn.
     fn stopping(&self, stands: &Stands, cx: &App) -> Option<(ThreadAt, Stopping)> {
-        let at = Showing::global(cx).page().thread()?;
+        let at = self.page(cx).thread()?;
         let thread = Daemons::global(cx).snapshot().thread(at)?.thread();
         message_box::stopping(&thread, stands.reachable, stands.editing).map(|stopping| (at, stopping))
     }
@@ -135,11 +197,13 @@ impl MessageBox {
             return;
         }
         let sending = self.stands(cx).sending(how);
-        let (page, daemons) = (Showing::global(cx).page(), Daemons::global(cx));
+        let (page, daemons) = (self.page(cx), Daemons::global(cx));
         let Some(client) = daemons.client() else { return };
         match (sending, page) {
             (Sending::Nothing, _) => {}
-            (Sending::Start { .. }, Page::New(machine)) if chooser::needs_provider(&ChooserPage::of(None, cx)) => {
+            (Sending::Start { .. }, Page::New(machine))
+                if chooser::needs_provider(&ChooserPage::of(self.thread, cx)) =>
+            {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
             }
             (Sending::Start { then_new }, Page::New(machine)) => {
@@ -152,7 +216,9 @@ impl MessageBox {
             }
             (Sending::Send { steer, then_new }, Page::Thread(at)) => {
                 client.send_draft(at, steer);
-                crate::preferences::use_page_project(cx);
+                if self.thread.is_none() {
+                    crate::preferences::use_page_project(cx);
+                }
                 self.clear(window, cx);
                 cx.emit(Ask::Say(Word::Typed));
                 cx.emit(Ask::ClearNotes);
@@ -173,7 +239,7 @@ impl MessageBox {
 
     /// The edit of a waiting message ends as `how` says, and the box holds again what it held before.
     fn end_edit(&mut self, how: EditEnd, cx: &mut Context<Self>) {
-        if let (Page::Thread(at), Some(client)) = (Showing::global(cx).page(), Daemons::global(cx).client()) {
+        if let (Page::Thread(at), Some(client)) = (self.page(cx), Daemons::global(cx).client()) {
             client.end_edit(at, how);
             self.replaced(cx);
         }
@@ -188,7 +254,7 @@ impl MessageBox {
 
     /// The box holds what the library holds for the page, and what the line under it says follows.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let page = Showing::global(cx).page();
+        let page = self.page(cx);
         let of = match page {
             Page::Thread(at) => DraftOf::Thread(at),
             Page::New(_) => DraftOf::New,
@@ -211,7 +277,9 @@ impl MessageBox {
             });
         }
         self.follow_menu(false, cx);
-        placement::look(&mut self.placed, false, cx);
+        if self.thread.is_none() {
+            placement::look(&mut self.placed, false, cx);
+        }
         cx.notify();
     }
 
@@ -227,7 +295,7 @@ impl MessageBox {
 
     /// How the page stands for Lithium's commands, given to `with`.
     fn here<R>(&self, cx: &App, with: impl FnOnce(&Here) -> R) -> R {
-        let (snapshot, page) = (Daemons::global(cx).snapshot(), Showing::global(cx).page());
+        let (snapshot, page) = (Daemons::global(cx).snapshot(), self.page(cx));
         let of = page.thread().and_then(|at| snapshot.thread(at));
         let thread = of.as_ref().map(|of| of.thread());
         let new = snapshot.new_thread();
@@ -235,11 +303,10 @@ impl MessageBox {
             Some(of) => of.agent(),
             None => new.agent.clone(),
         };
-        let at =
-            FolderAt { machine: Showing::global(cx).machine(), folder: folder_of(thread.as_deref(), &new.choices) };
+        let at = FolderAt { machine: page.machine(), folder: folder_of(thread.as_deref(), &new.choices) };
         let listed = agent.clone().and_then(|agent| snapshot.agent_commands(at, agent));
         let stands = self.stands(cx);
-        let page = ChooserPage::of(None, cx);
+        let page = ChooserPage::of(self.thread, cx);
         with(&Here {
             reachable: stands.reachable,
             starting: stands.starting,
@@ -258,7 +325,7 @@ impl MessageBox {
     /// What the menu opens on as the page stands: nothing while the page's daemon is out of reach or its new thread
     /// is starting, or while the thread shown is not yet held.
     fn menu_context(&self, cx: &App) -> MenuContext {
-        let (snapshot, page) = (Daemons::global(cx).snapshot(), Showing::global(cx).page());
+        let (snapshot, page) = (Daemons::global(cx).snapshot(), self.page(cx));
         let stands = self.stands(cx);
         if !stands.reachable || stands.starting {
             return MenuContext::default();
@@ -272,7 +339,8 @@ impl MessageBox {
             None => (new.choices.working_folder().to_owned(), new.agent),
         };
         let commands = self.here(cx, slash::allowed);
-        MenuContext { machine: Showing::global(cx).machine(), agent, folder, commands }
+        let commands = commands.into_iter().filter(|&command| self.reaches(command)).collect();
+        MenuContext { machine: page.machine(), agent, folder, commands }
     }
 
     /// The menu as the box's text and cursor stand, opening where they were `edited` onto a mark.
@@ -344,11 +412,12 @@ impl MessageBox {
             return false;
         }
         cx.emit(Ask::ClearNotes);
-        let at = Showing::global(cx).page().thread();
+        let at = self.page(cx).thread();
         match typed {
             Typed::Sent => {}
             Typed::Refused(name) => cx.emit(Ask::Note(format!("Lithium has no /{name} command"))),
             Typed::Unavailable(why) => cx.emit(Ask::Note(why.to_owned())),
+            Typed::Carried(command, _) if !self.reaches(command) => cx.emit(Ask::Note(beside::NEEDS_THREAD.to_owned())),
             Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
                 let Some(at) = at else { return true };
                 cx.emit(Ask::Say(Word::Organize(at, OrganizeAction::Rename(title.to_owned()))));
@@ -380,7 +449,7 @@ impl MessageBox {
     /// A command sent to the page's thread as a message of its own, compacting it or asking for a handoff's
     /// briefing. Whether it went.
     fn direct(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
-        let (Some(at), Some(client)) = (Showing::global(cx).page().thread(), Daemons::global(cx).client()) else {
+        let (Some(at), Some(client)) = (self.page(cx).thread(), Daemons::global(cx).client()) else {
             return false;
         };
         match command {
@@ -398,7 +467,7 @@ impl MessageBox {
             return false;
         }
         let Some(client) = Daemons::global(cx).client() else { return false };
-        match Showing::global(cx).page() {
+        match self.page(cx) {
             Page::Thread(at) => _ = client.send_command(at, text),
             Page::New(machine) => cx.emit(Ask::Start { alone: alone(machine, cx), then_new: false, text: Some(text) }),
         }
@@ -453,7 +522,7 @@ impl MessageBox {
     /// Up brings back the prompts sent before, newest first, into a box that holds nothing or one it brought back, and
     /// Down goes forward through them to an empty box, each only from the box's first or last line.
     fn recall(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(at) = Showing::global(cx).page().thread() else { return false };
+        let Some(at) = self.page(cx).thread() else { return false };
         let input = self.input.read(cx);
         let current = input.value().to_string();
         let (cursor, selected) = (input.cursor(), input.selected_range());
@@ -848,7 +917,7 @@ fn pictures(files: &[Upload], mut before: Vec<Thumbnail>, cx: &mut App) -> Vec<T
 /// the two cannot differ.
 pub(super) fn runs_on(page: Page, cx: &App) -> Option<RunSettings> {
     let snapshot = Daemons::global(cx).snapshot();
-    let machine = Showing::global(cx).machine();
+    let machine = page.machine();
     let (thread, agent, selection) = match page {
         Page::Thread(at) => {
             let of = snapshot.thread(at)?;
@@ -875,7 +944,7 @@ impl View for MessageBox {
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let at = Showing::global(cx).page().thread();
+        let at = self.page(cx).thread();
         match command {
             Command::Queue => self.send(SendMode::Queued, window, cx),
             Command::SendAndNew | Command::SendInBackground => self.send(SendMode::ThenNew, window, cx),
@@ -961,18 +1030,26 @@ impl View for MessageBox {
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {
         context.composer = keyed;
         context.empty = keyed && self.draft.is_empty() && self.input.read(cx).value().is_empty();
-        if let Some(at) = Showing::global(cx).page().thread() {
+        if let Some(at) = self.page(cx).thread() {
             let thread = Daemons::global(cx).snapshot().thread(at);
             context.turn = thread.is_some_and(|of| of.thread().running_turn.is_some());
         }
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
-        let page = Showing::global(cx).page();
+        let page = self.page(cx);
         let follows = match heard {
+            // As the terminal's screen adds a side chat to the page's box, and gives the box the keys.
+            Heard::Word(Word::Refer { thread, title }) if self.thread.is_none() => {
+                if let (DraftOf::Thread(_), Some(client)) = (self.of, Daemons::global(cx).client()) {
+                    client.refer_to_thread(self.of, thread.id, title.clone());
+                    window.focus(&self.input.focus_handle(cx), cx);
+                }
+                false
+            }
             Heard::Shown | Heard::Link => true,
             Heard::Notice(Notice::Thread(at)) => page.thread() == Some(*at),
-            Heard::Word(Word::Goal(text)) => {
+            Heard::Word(Word::Goal(text)) if self.thread.is_none() => {
                 self.goal(text.clone(), cx);
                 false
             }
@@ -1011,31 +1088,7 @@ impl Feature for MessageBox {
     const PLACE: Place = Place::MessageBox;
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(PLACEHOLDER).auto_grow(2, 12));
-        let typing = cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
-            if let InputEvent::Change = event {
-                this.typed(cx);
-            }
-        });
-        let moving = cx.observe(&input, |this: &mut Self, _, cx| this.follow_menu(false, cx));
-        Self {
-            input,
-            of: DraftOf::New,
-            draft: Draft::default(),
-            typed: Vec::new(),
-            runs: None,
-            menu: Menu::default(),
-            menu_at: Default::default(),
-            recalled: None,
-            side_chats: Vec::new(),
-            handoffs: handoff::Handoffs::default(),
-            pictures: Vec::new(),
-            tray_wide: px(0.),
-            _typing: typing,
-            _moving: moving,
-            placed: None,
-            _heads: placement::watch(cx),
-        }
+        Self::writing(None, PLACEHOLDER, window, cx)
     }
 }
 
@@ -1063,7 +1116,7 @@ impl Render for MessageBox {
             .when(self.menu.is_open(), |block| block.child(self.menu_view(cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_dropped(paths, cx)));
         let inset = gpui_component::Size::Medium.input_px();
-        let placed = placement::row(self.runs.as_ref(), inset, cx);
+        let placed = self.thread.is_none().then(|| placement::row(self.runs.as_ref(), inset, cx)).flatten();
         let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(MARGIN / 2.);
         page.child(block).children(placed)
     }

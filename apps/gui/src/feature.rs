@@ -84,13 +84,16 @@ use gpui::{
     AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Image, Keystroke, Render,
     Subscription, Window,
 };
+use lithium_client::agents::AgentGroup;
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
 use lithium_client::unsent::DraftOf;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
@@ -213,13 +216,19 @@ pub enum Word {
     Preferences,
     /// The check for updates as the app opened found one for so many machines, which the page tells of.
     UpdatesFound(usize),
+    /// The pane showing the file marks the line, counted from one, and brings it into sight in Source, as a link that
+    /// names a line opens it. Said after [`Ask::OpenPane`] opens the file's pane.
+    ShowLine(FileId, u32),
+    /// The user's editor here had the file at this path, and may have changed it: a pane showing it reads it again.
+    Edited(PathBuf),
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum SaidIn {
-    /// The projects list's status line, whether or not the list shows.
+    /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
+    /// the list has the keys, until the list's next key.
     List,
     /// Settings' notice line where Settings shows, and else a note on the page.
     Settings,
@@ -281,12 +290,16 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// Issues, at the personal API key that connects Linear, as Settings > Source control & issues opens it.
+    LinearKey,
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
+    /// The agents' view, the group shown whole, as the details column's row that counts the rest opens it.
+    Agents(AgentGroup),
     /// The chooser, choosing the model and mode new threads of the project start on, from Settings' projects page,
     /// which it goes back to as [`Opening::Project`].
     Defaults(ProjectAt),
@@ -319,6 +332,8 @@ impl Opening {
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
+            Self::Agents(_) => DialogKind::Agents,
+            Self::LinearKey => DialogKind::Issues,
             Self::Large(_) => DialogKind::Large,
         }
     }
@@ -409,7 +424,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         KeyState::default()
     }
 
-    /// The keys it names while it has the keys, the most useful first, for the keys line at the foot of the page.
+    /// The keys it names, the most useful first, as the last give way where room runs short. The shell names them where
+    /// the view is, while it has the keys: inside the projects column, under a dialog's panel, or on the line at the
+    /// foot of the thread's pane. A pane beside the thread names its own at its foot whether or not it has the keys, as
+    /// the terminal interface's do.
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         Vec::new()
     }
@@ -434,6 +452,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Of a view in a pane, its pane closed, as the user closed it or another took its place, and not as the page
+    /// turned to another thread, which drops the view too. A side chat never used is deleted here.
+    fn closed(&mut self, _cx: &mut Context<Self>) {}
 
     /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
     /// here of what it held only while it showed, as something typed.
@@ -477,6 +499,7 @@ trait Held {
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
+    fn closed(&self, cx: &mut App);
     fn put_away(&self, window: &mut Window, cx: &mut App);
 }
 
@@ -527,6 +550,10 @@ impl<V: View> Held for Entity<V> {
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.opened(opening, window, cx));
+    }
+
+    fn closed(&self, cx: &mut App) {
+        self.update(cx, |view, cx| view.closed(cx));
     }
 
     fn put_away(&self, window: &mut Window, cx: &mut App) {
@@ -595,6 +622,10 @@ impl Registered {
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.held.opened(opening, window, cx);
+    }
+
+    pub fn closed(&self, cx: &mut App) {
+        self.held.closed(cx);
     }
 
     pub fn put_away(&self, window: &mut Window, cx: &mut App) {
