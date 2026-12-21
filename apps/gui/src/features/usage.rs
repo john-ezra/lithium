@@ -6,7 +6,7 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, SMALL, UNIT, hsla};
+use crate::look::{self, LINE, Look, MARGIN, SMALL, STROKE, UNIT};
 use crate::shown::Showing;
 use crate::tabs;
 use gpui::{
@@ -15,7 +15,7 @@ use gpui::{
     div, point, px, relative,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
-use lithium_client::limits::{AccountLimits, AccountShows, Gauge, NO_LIMITS_HERE, filled, of_accounts};
+use lithium_client::limits::{AccountLimits, AccountShows, Gauge, NO_LIMITS_HERE, of_accounts};
 use lithium_client::link::DROPPED;
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
@@ -28,8 +28,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const PLOT: Pixels = px(160.);
 /// The axis's labels, beside the chart.
 const AXIS: Pixels = px(56.);
-/// A meter's, and the line of the split by type.
-const STROKE: Pixels = px(4.);
 const MARK: Pixels = px(8.);
 /// The columns of figures, right of the name each row takes the rest for.
 const FIGURE: Pixels = px(104.);
@@ -57,10 +55,6 @@ fn now() -> u64 {
 /// Figures in columns line up, digit under digit.
 fn tabular() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
-}
-
-fn color(tone: Tone, cx: &App) -> Hsla {
-    hsla(Look::global(cx).palette.tone(tone))
 }
 
 impl Usage {
@@ -173,7 +167,7 @@ impl Usage {
             let whole: u64 = types.parts.iter().map(|part| part.amount).sum();
             let shares = types.parts.iter().map(|part| {
                 let share = part.amount as f32 / whole.max(1) as f32;
-                div().h(STROKE).min_w(px(2.)).flex_basis(relative(share)).flex_shrink(1.).bg(color(part.tone, cx))
+                div().h(STROKE).min_w(px(2.)).flex_basis(relative(share)).flex_shrink(1.).bg(look::tone(part.tone, cx))
             });
             let named = types.parts.iter().map(|part| (Some(part.tone), part.name, part.said.clone()));
             parts.push(
@@ -231,7 +225,7 @@ impl gpui::EventEmitter<Ask> for Usage {}
 
 /// The provider's mark in its tone, where it has one, before the name, which gives way at its end.
 fn marked(tone: Option<Tone>, name: String, cx: &App) -> Div {
-    let mark = tone.map(|tone| div().flex_none().size(MARK).mr(UNIT * 2.).bg(color(tone, cx)));
+    let mark = tone.map(|tone| div().flex_none().size(MARK).mr(UNIT * 2.).bg(look::tone(tone, cx)));
     div().flex().items_center().min_w_0().children(mark).child(div().min_w_0().truncate().child(name))
 }
 
@@ -247,7 +241,7 @@ fn row<const N: usize>(name: Div, figures: [(&str, Hsla, Pixels); N]) -> Div {
 fn run_on(parts: impl Iterator<Item = (Option<Tone>, &'static str, String)>, cx: &App) -> Div {
     let colors = Look::global(cx).colors;
     let parts = parts.map(|(tone, name, said)| {
-        let mark = tone.map(|tone| div().size(MARK).mr(UNIT * 2.).bg(color(tone, cx)));
+        let mark = tone.map(|tone| div().size(MARK).mr(UNIT * 2.).bg(look::tone(tone, cx)));
         div()
             .flex()
             .items_center()
@@ -310,7 +304,7 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
                 held += amount;
                 // Anything at all shows.
                 let tall = (PLOT * (amount as f32 / axis.top as f32)).max(px(if amount > 0 { 1. } else { 0. }));
-                div().h(tall).flex_none().bg(color(*tone, cx))
+                div().h(tall).flex_none().bg(look::tone(*tone, cx))
             })
             .collect();
         parts.reverse();
@@ -364,12 +358,8 @@ fn limits(cx: &App) -> Vec<AnyElement> {
 fn gauge_row(Gauge { name, used, reset }: Gauge, cx: &App) -> AnyElement {
     let colors = Look::global(cx).colors;
     let percent = used.map(|(used, _)| format!("{used}%")).unwrap_or_default();
-    let percent_color = used.map_or(colors.muted, |(_, tone)| color(tone, cx));
-    let meter = used.map(|(used, tone)| {
-        // In hundredths of the meter, any use at all showing.
-        let share = filled(100, used) as f32 / 100.;
-        div().h(STROKE).w_full().bg(colors.track).child(div().h_full().w(relative(share)).bg(color(tone, cx)))
-    });
+    let percent_color = used.map_or(colors.muted, |(_, tone)| look::tone(tone, cx));
+    let meter = used.map(|(used, tone)| look::meter(used, tone, cx));
     div()
         .flex()
         .items_center()

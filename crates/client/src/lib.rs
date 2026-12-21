@@ -11,6 +11,7 @@
 //! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, change notices,
 //! and commands in.
 
+pub mod addresses;
 pub mod amounts;
 pub mod branches;
 mod catch_up;
@@ -23,6 +24,7 @@ pub mod commands;
 pub mod comments;
 pub mod daemons;
 pub mod data;
+pub mod details;
 pub mod family;
 pub mod files;
 pub mod find;

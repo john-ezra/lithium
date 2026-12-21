@@ -12,8 +12,10 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Div, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled, WindowAppearance, div, px,
+    relative,
 };
-use lithium_client::palette::{Given, Mode, Palette, Rgb};
+use lithium_client::limits::filled;
+use lithium_client::palette::{Given, Mode, Palette, Rgb, Tone};
 use lithium_client::theme;
 
 /// The one size text is read at, and set in the chrome: lists, headings, the message box and the conversation.
@@ -28,6 +30,8 @@ pub const UNIT: Pixels = px(4.);
 pub const MARGIN: Pixels = px(16.);
 /// Hairline dividers between the columns.
 pub const HAIRLINE: Pixels = px(1.);
+/// A meter's thickness, and that of a line drawn as one.
+pub const STROKE: Pixels = px(4.);
 /// The most a line of the page runs: about ninety characters, as the terminal interface's lane of a hundred columns holds
 /// within its margins.
 pub const LANE: Pixels = px(760.);
@@ -217,4 +221,17 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 /// What is said of a part with nothing in it yet, or in the margin of what is: muted, at the reading size.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
+}
+
+/// The palette's color for a part the client library says in that tone.
+pub fn tone(tone: Tone, cx: &App) -> Hsla {
+    hsla(Look::global(cx).palette.tone(tone))
+}
+
+/// A window `percent` used, as long as it is given room for: the part used in its tone, over the track.
+pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
+    // In hundredths of the meter, any use at all showing.
+    let share = filled(100, percent) as f32 / 100.;
+    let track = Look::global(cx).colors.track;
+    div().h(STROKE).w_full().bg(track).child(div().h_full().w(relative(share)).bg(tone(used, cx)))
 }

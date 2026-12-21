@@ -20,6 +20,8 @@ pub enum PaneOf {
     Child(ThreadAt),
     /// A new pane, which offers what it can show.
     Launcher,
+    /// A pull request linked to the thread, by its number among the thread's.
+    PullRequest { thread: ThreadAt, number: u64 },
 }
 
 #[derive(Debug)]
