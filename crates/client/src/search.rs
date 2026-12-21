@@ -12,8 +12,8 @@ pub use keys::{Here, KeyEntry, KeySection, KeysOrigin, UNASSIGNED, capitalized};
 pub use why::{Standing, acts_on_page, unavailable};
 
 use crate::data::{
-    FoundMessage, FoundThread, Head, Hint as Found, HintField, ItemId, ThreadSummary, WHOLE_WORD, fold_search_query,
-    match_class, score_search_terms, score_thread,
+    FoundMessage, FoundThread, Head, Hint as Found, HintField, ItemId, MarkedSpan, ThreadSummary, WHOLE_WORD,
+    fold_search_query, match_class, score_search_terms, score_thread,
 };
 use crate::group::{GroupKey, PickableProject};
 use crate::keys::{Command, Hint, Keys, entry_of};
@@ -109,10 +109,17 @@ pub enum Chosen {
     Run(Command),
     /// Settings opens on the page, by its place among those search was given.
     Settings(usize),
-    Project { key: GroupKey, at: ProjectAt },
+    Project {
+        key: GroupKey,
+        at: ProjectAt,
+    },
     Open(ThreadAt),
     /// The thread opens, and find shows the words in the message.
-    Find { thread: ThreadAt, item: ItemId, find: String },
+    Find {
+        thread: ThreadAt,
+        item: ItemId,
+        find: String,
+    },
 }
 
 /// A heading and its rows.
@@ -538,7 +545,8 @@ impl Palette {
         if self.is_keys() {
             return KEYS_VIEW_HINTS;
         }
-        let blocked = matches!(self.selected(list), Some(Choice::Command(at)) if self.offered()[at].unavailable.is_some());
+        let blocked =
+            matches!(self.selected(list), Some(Choice::Command(at)) if self.offered()[at].unavailable.is_some());
         if blocked { &HINTS[1..] } else { HINTS }
     }
 
@@ -572,6 +580,28 @@ pub fn described(list: &dyn Listing, at: ThreadAt) -> Vec<String> {
     let branch = branch_named(summary.head.as_ref(), summary.worktree);
     let parts = [machine, project, branch, provider_name(&summary.agent).to_owned()];
     parts.into_iter().filter(|part| !part.is_empty()).collect()
+}
+
+/// The words found, cut where the daemon marked what matched: each piece with whether it is marked. Control characters
+/// are dropped from each piece rather than from `text`, so the marks stay where they were made.
+pub fn marked(text: &str, marks: &[MarkedSpan]) -> Vec<(String, bool)> {
+    let characters: Vec<char> = text.chars().collect();
+    let piece = |from: usize, to: usize| -> String {
+        characters[from..to].iter().filter(|character| !character.is_control()).collect()
+    };
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    for mark in marks {
+        let (start, end) = (mark.start as usize, (mark.end as usize).min(characters.len()));
+        if start < from || start >= end {
+            continue;
+        }
+        pieces.push((piece(from, start), false));
+        pieces.push((piece(start, end), true));
+        from = end;
+    }
+    pieces.push((piece(from, characters.len()), false));
+    pieces
 }
 
 /// What goes before a found message's words: whose they are.

@@ -6,3 +6,33 @@ pub use lithium_protocol::{
     Home, LoginService, RESTART_PENDING, canonical, edit_interface, home, log_panics_by_place_only, private_folder,
     program_named, refuse_unread_settings, share_or_device, started_as,
 };
+
+/// A folder as an app names it to the user: from `~` where it is in their home.
+pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
+    // A home of only slashes is the root, from which folders show as they are rather than from a `~`.
+    let home = home.map(|home| home.trim_end_matches('/')).filter(|home| !home.is_empty());
+    match home.and_then(|home| folder.strip_prefix(home)) {
+        Some("") => "~".to_owned(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => folder.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_as_shown;
+
+    #[test]
+    fn a_folder_in_the_home_directory_shows_from_a_tilde_and_any_other_as_it_is() {
+        let home = Some("/home/someone");
+
+        assert_eq!(folder_as_shown("/home/someone/project", home), "~/project");
+        assert_eq!(folder_as_shown("/home/someone", home), "~");
+        assert_eq!(folder_as_shown("/home/someone-else/project", home), "/home/someone-else/project");
+        assert_eq!(folder_as_shown("/srv/project", home), "/srv/project");
+        assert_eq!(folder_as_shown("/srv/project", Some("/")), "/srv/project");
+        assert_eq!(folder_as_shown("/srv/project", None), "/srv/project");
+        assert_eq!(folder_as_shown("/home/someone/project", Some("/home/someone/")), "~/project");
+        assert_eq!(folder_as_shown("/home/someone", Some("/home/someone//")), "~");
+    }
+}

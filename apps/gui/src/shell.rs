@@ -7,8 +7,8 @@
 mod asks;
 
 use crate::Places;
-use crate::daemons::{self, Daemons, Told};
-use crate::feature::{Confirmation, Features, Heard, Offered, Opening, Place, Registered};
+use crate::daemons::{self, Daemons, Link, Told};
+use crate::feature::{Confirmation, Features, Heard, Opening, Place, Registered};
 use crate::features;
 use crate::focus::{Layer, Stack};
 use crate::frame::{Column, Frame};
@@ -24,6 +24,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::daemons::Page;
+use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 
 pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
@@ -272,12 +273,13 @@ impl Shell {
     }
 
     /// Over everything, with the keys, where a view is that dialog. The palette is given every command as it stands
-    /// under it.
+    /// under it, and the keys of what had them.
     fn put_up(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
         let opening = match opening {
-            Opening::Plain(kind @ (DialogKind::Search | DialogKind::Keys)) => {
-                Opening::Palette(kind, self.offered(window, cx))
+            Opening::Plain(kind @ DialogKind::Search) => {
+                Opening::Palette(kind, self.offered(window, cx), self.here(cx))
             }
+            Opening::Plain(kind @ DialogKind::Keys) => Opening::Palette(kind, Vec::new(), self.here(cx)),
             opening => opening,
         };
         let kind = opening.kind();
@@ -287,22 +289,57 @@ impl Shell {
         self.give_keys(window, cx);
     }
 
-    /// Each command the palette lists, as it stands under the palette.
+    /// Each command the palette lists, as it stands under the palette: those no part of the app does yet are left out.
     fn offered(&self, window: &Window, cx: &App) -> Vec<Offered> {
         let under = Stack { dialog: None, ..self.stack };
         let works = |command| self.works(under, command, window, cx) == Some(true);
+        let snapshot = Daemons::global(cx).snapshot();
+        let thread = Showing::global(cx).page().thread();
+        let target = match thread.and_then(|at| snapshot.thread(at)) {
+            Some(of) => of.thread().title().into_owned(),
+            None => "New thread".to_owned(),
+        };
+        let standing = |works| Standing {
+            place: under.place(),
+            covered: self.stack.dialog.is_some_and(|kind| !matches!(kind, DialogKind::Search | DialogKind::Keys)),
+            side_chat_lacks: false,
+            composer: under.keys() == Layer::MessageBox,
+            reviews: true,
+            works,
+            own: None,
+            thread: thread.is_some(),
+            reachable: Daemons::global(cx).link() == Link::Linked,
+        };
         let listed = COMMANDS.iter().filter(|entry| entry.listed);
         listed
-            .map(|entry| Offered {
-                command: entry.command,
-                title: match self.features.owning(entry.owner) {
-                    Some(owner) => owner.title(entry.command, cx),
-                    None => entry.title,
-                },
-                key: keys::bindings(cx).key_of(entry.command, works),
-                works: works(entry.command),
+            .filter_map(|entry| {
+                let command = entry.command;
+                let unavailable = search::unavailable(command, &standing(self.works(under, command, window, cx)?));
+                Some(Offered {
+                    command,
+                    title: match self.features.owning(entry.owner) {
+                        Some(owner) => owner.title(command, cx),
+                        None => entry.title,
+                    },
+                    key: unavailable.is_none().then(|| keys::bindings(cx).key_of(command, works)).flatten(),
+                    slash: lithium_client::slash::name(command),
+                    target: (unavailable.is_none() && search::acts_on_page(command)).then(|| target.clone()),
+                    unavailable,
+                })
             })
             .collect()
+    }
+
+    /// The keys of what has them, as the keys view lists them first: those of its own, which no command names.
+    fn here(&self, cx: &App) -> KeysOrigin {
+        let here = match self.stack.keys() {
+            Layer::Dialog(_) => Here::Bare,
+            Layer::Column(Column::Threads) => Here::List,
+            Layer::Column(Column::Details) => Here::Details,
+            Layer::MessageBox | Layer::Page => Here::Page,
+        };
+        let hints = self.keyed().map(|feature| feature.hints(cx)).unwrap_or_default();
+        KeysOrigin { heading: here.heading(), own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
     }
 
     /// What has the keys after Alt and that arrow: the column on that side of the page, or the page from a column.

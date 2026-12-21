@@ -16,8 +16,8 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use lithium_client::search::{
-    Choice, ChoiceKey, Chosen, KeyEntry, KeysOrigin, Offered, Palette, SettingsPage, UNASSIGNED, beside, described,
-    field, whose,
+    self as searching, Choice, ChoiceKey, Chosen, KeyEntry, KeysOrigin, Offered, Palette, SettingsPage, UNASSIGNED,
+    beside, described, field, whose,
 };
 use opentui::input::KeyEvent;
 use opentui::layout::Length;
@@ -142,9 +142,11 @@ impl Search {
         // Looking up provider commands can launch the adapter. Only do it for a matching search.
         if !self.palette.is_keys()
             && !self.palette.typed_text().trim().is_empty()
-            && let Some(at) = self.palette.offered().iter().position(|row| {
-                row.command == Command::Compact && row.unavailable == Some(crate::slash::CHECKING)
-            })
+            && let Some(at) = self
+                .palette
+                .offered()
+                .iter()
+                .position(|row| row.command == Command::Compact && row.unavailable == Some(crate::slash::CHECKING))
             && self.palette.choices(&cx.list().on(cx.on())).contains(&Choice::Command(at))
             && let Some(thread) = cx.model().thread_shown()
             && let Some(agent) = cx.model().agent()
@@ -383,25 +385,13 @@ impl Search {
     }
 }
 
-/// Control characters are dropped from each piece rather than from `text`, so the marks stay where they were made.
 fn marked(text: &str, marks: &[MarkedSpan], theme: &Theme) -> Vec<Span<'static>> {
-    let characters: Vec<char> = text.chars().collect();
-    let piece = |from: usize, to: usize| -> String {
-        characters[from..to].iter().filter(|character| !character.is_control()).collect()
+    let pieces = searching::marked(text, marks).into_iter();
+    let span = |(piece, marked): (String, bool)| match marked {
+        true => Span::raw(piece).fg(theme.foreground).bold(),
+        false => Span::raw(piece).fg(theme.muted),
     };
-    let mut spans = Vec::new();
-    let mut from = 0;
-    for mark in marks {
-        let (start, end) = (mark.start as usize, (mark.end as usize).min(characters.len()));
-        if start < from || start >= end {
-            continue;
-        }
-        spans.push(Span::raw(piece(from, start)).fg(theme.muted));
-        spans.push(Span::raw(piece(start, end)).fg(theme.foreground).bold());
-        from = end;
-    }
-    spans.push(Span::raw(piece(from, characters.len())).fg(theme.muted));
-    spans
+    pieces.map(span).collect()
 }
 
 fn close(cx: &mut dyn DialogSurroundings) -> DialogOutcome {
