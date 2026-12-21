@@ -277,7 +277,7 @@ pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The palette's color for a part the client library says in that tone.
+/// The palette's color for what the client library says is drawn in that tone.
 pub fn tone(tone: Tone, cx: &App) -> Hsla {
     hsla(Look::global(cx).palette.tone(tone))
 }
