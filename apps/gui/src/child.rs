@@ -42,6 +42,8 @@ pub struct ChildPane {
     opening: Option<Ticket>,
     /// Why its thread could not be opened, said until it is.
     unopened: Option<String>,
+    /// Whether the question up is its own, whether to delete the side chat, rather than one a view within asked.
+    deleting: bool,
     _focused: Subscription,
 }
 
@@ -66,6 +68,7 @@ impl ChildPane {
             side_chat: None,
             opening: None,
             unopened: None,
+            deleting: false,
             _focused: focused,
         };
         pane.open(cx);
@@ -118,6 +121,10 @@ impl ChildPane {
     fn asked(&mut self, ask: &Ask, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::Close => self.give_keys(window, cx),
+            Ask::Confirm(_) => {
+                self.deleting = false;
+                cx.emit(ask.clone());
+            }
             ask => cx.emit(ask.clone()),
         }
     }
@@ -271,6 +278,7 @@ impl View for ChildPane {
             (Command::DeleteSideChat, _) if self.unused(cx) => cx.emit(Ask::Close),
             // As T3 Code's side chat pane asks before it deletes one, in its words.
             (Command::DeleteSideChat, _) => {
+                self.deleting = true;
                 let (question, says, choices) = beside::DELETE;
                 cx.emit(Ask::Confirm(Confirmation::new(question, says, choices)));
             }
@@ -363,6 +371,10 @@ impl View for ChildPane {
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Heard::Confirmed(_), true) = (heard, self.deleting) {
+            self.deleting = false;
+            return self.delete(cx);
+        }
         self.conversation.0.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
         if let Some(side_chat) = &self.side_chat {
             side_chat.request.0.update(cx, |request, cx| request.heard(heard, window, cx));
@@ -372,7 +384,6 @@ impl View for ChildPane {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => self.answered(*ticket, outcome, cx),
             Heard::Notice(Notice::Reconnected(machine)) if *machine == self.at.machine => self.open(cx),
             Heard::Link => self.open(cx),
-            Heard::Confirmed(_) if self.side_chat.is_some() => self.delete(cx),
             _ => {}
         }
         if let Heard::Notice(_) | Heard::Link = heard {
