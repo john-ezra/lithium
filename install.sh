@@ -11,7 +11,7 @@
 #
 #   LITHIUM_VERSION           the version to install, in place of the newest release
 #   LITHIUM_HOME              Lithium's home, in place of ~/.lithium
-#   LITHIUM_INSTALL_BIN_DIR   where the lithium and lithiumd commands go, in place of ~/.local/bin
+#   LITHIUM_INSTALL_BIN_DIR   where the commands go, in place of ~/.local/bin
 #   LITHIUM_RELEASE_BASE_URL  where a release's files are downloaded from, in place of GitHub
 #
 # Each version unpacks into a folder of its own in the home's versions, where `current` is a link to the one in use.
@@ -43,8 +43,9 @@ stage() {
     trap 'exit 143' TERM
 }
 
-# Lays the desktop app of $version over the Lithium in the folder given. The app's archive holds no folder of its own
-# name and its program comes last in it, so a folder that holds the program holds the whole app.
+# Lays the desktop app of $version over the Lithium in the folder given. Its library goes in first and its program last,
+# each by a rename, so a folder that holds the program holds the whole app, and a library left without it by a run cut
+# short is replaced.
 lay_app() {
     archive=$app-$version-$platform.tar.gz
     printf 'Downloading the desktop app %s\n' "$version" >&2
@@ -56,7 +57,10 @@ lay_app() {
     mkdir "$staging/$app"
     tar -xzf "$staging/$archive" -C "$staging/$app"
     "$staging/$app/bin/$app" --version >/dev/null 2>&1 || fail "the desktop app in $archive does not run here"
-    tar -xzf "$staging/$archive" -C "$1"
+    mkdir -p "$1/lib"
+    rm -rf "$1/lib/$app"
+    mv "$staging/$app/lib/$app" "$1/lib/$app"
+    mv "$staging/$app/bin/$app" "$1/bin/$app"
 }
 
 # Nothing runs until the whole script has arrived, so one cut short in the pipe from curl does nothing.

@@ -92,10 +92,21 @@ versions_host_exclude = ["john-ezra/lithium"]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
 ```
 
-For the desktop app on Linux, add `additional_asset_patterns` to the same line, run `mise install`, then `lithium-gui launcher install` to list it in your app launcher.
+For the desktop app on Linux, write Lithium's entry as this table in place of its line. It adds the app on Linux alone, so a Mac can read the same config.
 
 ```toml
-"github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s", additional_asset_patterns = ["lithium-gui-{{ version }}-{{ os() }}-{{ arch() }}.tar.gz"] }
+[tools."github:john-ezra/lithium"]
+version = "latest"
+minimum_release_age = "0s"
+platforms.linux-x64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-x64.tar.gz"]
+platforms.linux-arm64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-arm64.tar.gz"]
+```
+
+Then add the app to the version you have, and list it in your app launcher:
+
+```sh
+mise install "github:john-ezra/lithium@$(lithiumd --version | cut -d' ' -f2)"
+lithium-gui launcher install
 ```
 
 </details>

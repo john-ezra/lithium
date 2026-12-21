@@ -64,7 +64,8 @@ fn publish(release: &Path, version: &str) {
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     }
     fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"), made.join(&lithium).join("install.sh")).unwrap();
-    fs::create_dir(app.join("lib")).unwrap();
+    fs::create_dir_all(app.join("lib/lithium-gui")).unwrap();
+    fs::write(app.join("lib/lithium-gui/LICENSE.md"), "").unwrap();
     // The app's archive holds no folder of its own name.
     for (name, from, parts) in [
         (lithium.clone(), made.clone(), vec![lithium]),
