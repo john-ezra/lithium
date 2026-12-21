@@ -96,8 +96,10 @@ jobs:
             echo '```'
             echo "Size: $(du -h "$name.tar.gz" | cut -f1)"
             echo "Links: $(readelf -d unpacked/bin/lithium-gui | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
-            echo "Newest C library symbols asked for: $(objdump -T unpacked/bin/lithium-gui |
-              grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            # A weak symbol is used only where the C library has it, so it sets no minimum.
+            symbols=$(objdump -T unpacked/bin/lithium-gui)
+            echo "Newest C library it requires: $(grep -v ' w ' <<< "$symbols" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            echo "Used where present: $(grep ' w ' <<< "$symbols" | grep -o 'GLIBC_[0-9.]*).*' | tr -d ')' | tr '\n' ',')"
             echo "Image: $ImageOS $ImageVersion, $(ldd --version | head -1)"
             ldd unpacked/bin/lithium-gui
             echo '```'
