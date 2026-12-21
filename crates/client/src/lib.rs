@@ -2,8 +2,9 @@
 //! and bringing it back after a drop, which answer is to which request, and the one copy of what the daemons hold that
 //! the client follows, with each event folded in once, and the drafts typed for each thread, kept in memory. It also
 //! holds what every app does alike that is not drawing: the commands every app runs and the keys that run them, in
-//! [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and [`theme`]; and which columns show
-//! beside the page, in [`columns`].
+//! [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and [`theme`]; which columns show
+//! beside the page, in [`columns`]; how a thread stands, in [`standing`]; and what a conversation shows of a thread and
+//! how it folds the agent's work, in [`conversation`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
@@ -17,6 +18,7 @@ pub mod columns;
 mod command_lists;
 pub mod commands;
 pub mod comments;
+pub mod conversation;
 pub mod daemons;
 pub mod data;
 pub mod family;
@@ -34,6 +36,7 @@ pub mod response;
 pub mod revision;
 pub mod schedules;
 pub mod skills;
+pub mod standing;
 pub mod theme;
 pub mod thread_list;
 pub mod unsent;

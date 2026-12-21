@@ -1,5 +1,5 @@
 use super::rows::{Row, listed_thread};
-use super::{List, Spot, capitalized, cycle};
+use super::{List, Spot, StandingWord, capitalized, cycle};
 use crate::fit::{folder_as_shown, one_line, wrapped};
 use crate::group::{self, Group};
 use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};

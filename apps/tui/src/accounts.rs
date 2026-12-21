@@ -57,15 +57,7 @@ enum AccountPrompt {
     },
 }
 
-/// `kind` is the id of the provider's first account.
-pub fn provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-}
+pub use lithium_client::models::provider_name;
 
 /// Each provider's together, its first account first, so that the view heads each provider once.
 pub(crate) fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {

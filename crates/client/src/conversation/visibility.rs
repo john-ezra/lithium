@@ -1,11 +1,10 @@
 //! The local file is the standalone choice and the startup value until the daemon lists group preferences.
 
-use lithium_client::files::write_whole;
+use super::Visibility;
+use crate::files::write_whole;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "tool-calls";
-
-pub use lithium_client::data::ToolCalls as Visibility;
 
 pub struct StoredVisibility {
     chosen: Visibility,

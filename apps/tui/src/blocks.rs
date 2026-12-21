@@ -68,27 +68,7 @@ pub fn starts(markdown: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// Plain text for previews, keeping the contents of code spans and links.
-pub fn preview(markdown: &str) -> String {
-    let mut shown = String::new();
-    for event in Parser::new_ext(markdown, READ_AS) {
-        match event {
-            Event::Text(text) | Event::Code(text) | Event::InlineHtml(text) | Event::Html(text) => {
-                shown.push_str(&text)
-            }
-            Event::SoftBreak | Event::HardBreak => shown.push('\n'),
-            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableRow)
-                if !shown.ends_with('\n') =>
-            {
-                shown.push('\n')
-            }
-            Event::End(TagEnd::TableCell) => shown.push(' '),
-            Event::TaskListMarker(done) => shown.push_str(if done { "[x] " } else { "[ ] " }),
-            _ => {}
-        }
-    }
-    shown
-}
+pub use lithium_client::conversation::words::preview;
 
 /// A reply still being written reads as what it holds so far: an image counts once its address has closed.
 pub fn read(markdown: &str) -> Reply<'_> {

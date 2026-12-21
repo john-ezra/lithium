@@ -12,7 +12,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
 use crate::links;
-use crate::list::{ThreadStanding, standing_word};
+use crate::list::{StandingWord, ThreadStanding, standing_word};
 use crate::pull_request::{PullRequestId, line_counts};
 use crate::todos;
 use crate::viewer::FileId;

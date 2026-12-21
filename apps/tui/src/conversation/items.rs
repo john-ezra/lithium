@@ -1,10 +1,10 @@
 //! Each display belongs to one thread item, except requests drawn through their call. The conversation
 //! owns selection and scrolling, and folding decides which columns can show.
 use super::*;
-use crate::accounts::provider_name;
 use crate::fit::pre_wrapped;
-use crate::{input, todos};
-use lithium_client::data::{Switch, Todo};
+use crate::todos;
+use lithium_client::conversation::input;
+use lithium_client::data::Todo;
 use std::iter;
 
 pub(super) struct Items {
@@ -559,22 +559,14 @@ impl ItemDisplay {
             }
             Body::Note(text) => {
                 // As T3 Code marks where a new provider session started, and where the thread went on with another.
-                let words = match (&item.switch, item.kind) {
-                    (Some(Switch { from, to }), _) => {
-                        let (from, to) = (provider_name(from), provider_name(to));
-                        format!("Context handoff · {} → {}", one_line(app, from), one_line(app, to))
-                    }
-                    (None, ItemKind::Cleared) => "New session".to_owned(),
-                    (None, ItemKind::UserMessage) => "Context compaction".to_owned(),
-                    (None, _) => printable(&item.text),
-                };
+                let words = words::note(item, |text| one_line(app, text)).unwrap_or_else(|| printable(&item.text));
                 text.set_text(words);
             }
             Body::Wake(text) => {
-                text.set_text(wake_line(app, thread, item.id).unwrap_or_default());
+                text.set_text(words::wake(thread, item.id, |text| one_line(app, text)).unwrap_or_default());
             }
             Body::Failure(text) => {
-                text.set_text(format!("Turn failed: {}", printable(&item.text)));
+                text.set_text(printable(&words::failure(&item.text)));
             }
             Body::Markdown(markdown, reply) => {
                 let read = (item.text.len() != reply.held).then(|| blocks::read(&item.text));
@@ -734,7 +726,7 @@ fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, 
                     let from = if at == why { 0 } else { printed.len().saturating_sub(SETUP_LINES) };
                     printed[from..].iter().map(|line| (*line).to_owned()).collect()
                 }
-                Attachment::Stored { size, .. } => vec![format!("… {}", size_in_words(*size))],
+                Attachment::Stored { size, .. } => vec![format!("… {}", words::size_in_words(*size))],
                 Attachment::File { .. } => Vec::new(),
             });
             (ended.collect(), theme.error)
@@ -772,11 +764,11 @@ impl Lines {
                     Some(FetchState::Read(whole)) => Ok(whole.clone()),
                     Some(FetchState::Reading) => Err(format!("Loading {what}…")),
                     Some(FetchState::Failed(reason)) => Err(format!("Couldn't load {what}: {reason}")),
-                    None => Err(format!("{preview}\n… {media_type} · {}", size_in_words(*size))),
+                    None => Err(format!("{preview}\n… {media_type} · {}", words::size_in_words(*size))),
                 }
             }
             Attachment::Stored { media_type, size, preview: None, .. } => {
-                Err(format!("{media_type} · {}", size_in_words(*size)))
+                Err(format!("{media_type} · {}", words::size_in_words(*size)))
             }
             // A tool's output is never a file the user attached, but shows as one would.
             Attachment::File { .. } => Err(attachment_text(attachment)),
@@ -916,7 +908,7 @@ fn glance(attachment: &Attachment) -> Vec<String> {
     let (text, kept) = match attachment {
         Attachment::Inline { text, .. } => (text.as_str(), None),
         Attachment::Stored { media_type, size, preview, .. } => {
-            (preview.as_deref().unwrap_or(""), Some(format!("{media_type} · {}", size_in_words(*size))))
+            (preview.as_deref().unwrap_or(""), Some(format!("{media_type} · {}", words::size_in_words(*size))))
         }
         Attachment::File { .. } => ("", attach::attached_label(attachment)),
     };

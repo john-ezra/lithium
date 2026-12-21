@@ -66,7 +66,7 @@ pub fn clipboard_image(outcome: ClipboardOutcome, attached: &[Upload]) -> Result
 }
 
 pub fn label(name: &str, media_type: &str, size: u64, pasted: bool) -> String {
-    let size = crate::conversation::size_in_words(size);
+    let size = lithium_client::conversation::words::size_in_words(size);
     match (pasted, media_type.starts_with("image/")) {
         (true, _) => format!("Pasted text · {size}"),
         (false, true) => format!("Image {name} · {size}"),

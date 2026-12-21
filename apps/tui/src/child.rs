@@ -15,7 +15,7 @@ use crate::find;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::{Lane, Room};
 use crate::keys_line::KeysLine;
-use crate::list::{List, ThreadStanding};
+use crate::list::{List, StandingWord, ThreadStanding};
 use crate::message_box;
 use crate::page;
 use crate::slash::{self, Typed};

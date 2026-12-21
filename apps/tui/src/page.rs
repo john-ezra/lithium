@@ -5,7 +5,6 @@
 use crate::chooser;
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
-use crate::conversation;
 use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
@@ -16,7 +15,7 @@ use crate::issues;
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
-use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
+use crate::list::{StandingWord, ThreadStanding, branch_shown, running_badge, watch_holds_for};
 use crate::menu::{self, Then};
 use crate::message_box::{MessageBox, SendMode};
 use crate::recall::Direction;
@@ -25,6 +24,7 @@ use crate::shown::{LeavePermit, PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
+use lithium_client::conversation::words::outcome;
 use lithium_client::daemons::Daemons;
 use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, Selection, TaskStatus, Thread, ThreadId,
@@ -1483,9 +1483,9 @@ fn ran(thread: &Thread) -> &'static str {
     let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
     match thread.state() {
         ThreadState::Working | ThreadState::Asking | ThreadState::Waiting => "running",
-        ThreadState::Failed => conversation::outcome(TaskStatus::Failed),
-        ThreadState::Idle if stopped => conversation::outcome(TaskStatus::Cancelled),
-        ThreadState::Idle => conversation::outcome(TaskStatus::Completed),
+        ThreadState::Failed => outcome(TaskStatus::Failed),
+        ThreadState::Idle if stopped => outcome(TaskStatus::Cancelled),
+        ThreadState::Idle => outcome(TaskStatus::Completed),
     }
 }
 

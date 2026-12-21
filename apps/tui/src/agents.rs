@@ -1,5 +1,4 @@
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::conversation;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Ask, Context, Feature, Model};
@@ -8,6 +7,7 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::panes::Companion;
 use crate::window::Window;
+use lithium_client::conversation::words::outcome;
 use lithium_client::data::{Task, Thread, ThreadId, ThreadState};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
@@ -54,7 +54,7 @@ impl Agent {
             _ => task
                 .ended
                 .as_ref()
-                .map_or(if child.is_some() { "running" } else { "starting" }, |end| conversation::outcome(end.status)),
+                .map_or(if child.is_some() { "running" } else { "starting" }, |end| outcome(end.status)),
         };
         let model = reached.model(task);
         let mut runs_on =
@@ -164,15 +164,6 @@ pub const FIRST_SHOWN: usize = 6;
 const MORE_SHOWN: usize = 12;
 
 pub const PREVIOUS: &str = "Previous agents";
-
-pub fn elapsed(ms: u64) -> String {
-    let seconds = ms / 1000;
-    match (seconds / 3600, seconds / 60) {
-        (0, 0) => format!("{seconds}s"),
-        (0, minutes) => format!("{minutes}m {:02}s", seconds % 60),
-        (hours, minutes) => format!("{hours}h {:02}m", minutes % 60),
-    }
-}
 
 pub fn elapsed_short(ms: u64) -> String {
     let seconds = ms / 1000;

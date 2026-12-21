@@ -136,3 +136,13 @@ pub(crate) fn favorite_in(favorites: &Favorites, offered: Option<&DaemonOffer>, 
 fn provider(offered: Option<&DaemonOffer>, agent: &str) -> String {
     offered.map_or_else(|| agent.to_owned(), |offered| offered.provider_of(agent))
 }
+
+/// A provider's name as the user reads it. `kind` is the id of the provider's first account.
+pub fn provider_name(kind: &str) -> &str {
+    match kind {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        other => other,
+    }
+}

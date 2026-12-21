@@ -1,8 +1,8 @@
 //! Drawn only from the thread and the folds the user opened, so a client that opens a thread late shows what one that
 //! watched it shows.
 
-use crate::visibility::Visibility;
-use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use super::Visibility;
+use crate::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 

@@ -19,8 +19,8 @@ use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
 use crate::theme::{self, Themed};
-use crate::visibility::Visibility;
 use crate::window::Window;
+use lithium_client::conversation::Visibility;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     Account, AccountChange, Availability, DefaultModel, Defaults, Member, Project, RuntimeMode, Writer,
