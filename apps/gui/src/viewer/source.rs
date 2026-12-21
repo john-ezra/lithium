@@ -1,8 +1,10 @@
 //! Source: the file's lines, numbered, in the monospace face, colored as its language says through the kit's
 //! tree-sitter grammars in Lithium's code colors, as code in a reply is. A long line wraps, numbered on its first row.
-//! The rows are a list that lays out only those in sight, so even a large file costs a screenful to draw.
+//! The rows are a list that lays out only those in sight, so even a large file costs a screenful to draw. Their text
+//! is selected with the mouse and copied, the numbers beside it not, as `selecting` says.
 
 use super::Viewer;
+use super::selecting::Selecting;
 use crate::find_line::marked;
 use crate::look::{LINE, Look, MARGIN, UNIT};
 use gpui::prelude::FluentBuilder;
@@ -23,11 +25,14 @@ pub(super) struct Source {
     /// A line, counted from nothing, to bring into sight once the rows are laid out: with a third of them above it,
     /// or with `top`, at the top.
     reveal: Option<(usize, bool)>,
+    /// Of the file as last read.
+    selecting: Selecting,
 }
 
 impl Source {
-    pub fn new() -> Self {
-        Self { list: ListState::new(0, ListAlignment::Top, px(400.)), colors: None, coloring: None, reveal: None }
+    pub fn new(cx: &mut Context<Viewer>) -> Self {
+        let (list, selecting) = (ListState::new(0, ListAlignment::Top, px(400.)), Selecting::new(cx));
+        Self { list, colors: None, coloring: None, reveal: None, selecting }
     }
 
     /// The file read, or read again, where the rows were. Colored apart from the app, since a large file takes a
@@ -37,6 +42,7 @@ impl Source {
         self.list.reset(file.count());
         self.list.scroll_to(ListOffset { item_ix: top.item_ix.min(file.count() - 1), ..top });
         (self.colors, self.coloring) = (None, None);
+        self.selecting = Selecting::new(cx);
         if !file.formatted() {
             return;
         }
@@ -53,6 +59,11 @@ impl Source {
                 cx.notify();
             });
         }));
+    }
+
+    /// The bytes of the file selected.
+    pub fn chosen(&self, cx: &App) -> Option<std::ops::Range<usize>> {
+        self.selecting.chosen(cx)
     }
 
     /// The first line shown, counted from nothing.
@@ -109,12 +120,13 @@ impl Source {
         let row = cx.processor(|viewer: &mut Viewer, number: usize, _window, cx| {
             row(viewer, number, cx).unwrap_or_else(|| div().into_any_element())
         });
+        let rows = list(self.list.clone(), move |number, window, cx| row(number, window, cx)).size_full();
         div()
             .size_full()
             .py(UNIT * 2.)
             .font_family(look.mono.clone())
             .line_height(LINE)
-            .child(list(self.list.clone(), move |number, window, cx| row(number, window, cx)).size_full())
+            .child(self.selecting.over(rows.into_any_element(), &self.list))
     }
 }
 
@@ -151,6 +163,8 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
             (range, style)
         })
         .collect();
+    let text = StyledText::new(shown).with_highlights(highlights);
+    let text = viewer.rows.selecting.line(file, number, text, viewer.rows.chosen(cx).as_ref());
     let here = viewer.line.is_some_and(|line| line as usize == number + 1);
     let digits = file.count().to_string().len();
     let element = div()
@@ -165,14 +179,7 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
                 .text_color(if here { colors.foreground } else { colors.muted })
                 .child(format!("{:>digits$}", number + 1)),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h(LINE)
-                .text_color(colors.foreground)
-                .child(StyledText::new(shown).with_highlights(highlights)),
-        );
+        .child(div().flex_1().min_w_0().min_h(LINE).text_color(colors.foreground).child(text));
     Some(element.into_any_element())
 }
 
