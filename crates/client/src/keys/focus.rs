@@ -121,6 +121,11 @@ impl ThreadPane {
         .into_iter()
         .flatten()
     }
+
+    /// What is open over the message box and the conversation, the top of it: find, the menu, or a choosing.
+    pub fn over(self) -> Option<PageLayer> {
+        self.layers().next().filter(|layer| matches!(layer, PageLayer::Find | PageLayer::Menu | PageLayer::Choosing(_)))
+    }
 }
 
 /// What can have the keys, as it stands: the dialog over everything, the column given the keys, which a dialog may show
@@ -243,29 +248,40 @@ pub fn takes_keys_in_panes(entry: &CommandEntry) -> bool {
 pub struct PaneKeys {
     /// Which of the kinds of pane the table's rows name it is.
     pub kind: Reach,
-    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing.
-    pub ending: Option<Command>,
+    /// Of a conversation's pane, what is open over it that takes keys ahead of the pane's commands, as it does on the
+    /// page: its find, its message box's menu, or a choosing, as among its steps.
+    pub over: Option<PageLayer>,
     /// An input or confirmation keeps even the keys it leaves to its widget.
     pub holds_keys: bool,
     /// A terminal whose program may be running, which then has the keys that quit.
     pub running: bool,
 }
 
-/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while it is
-/// choosing, as on the page, only the one that ends the choosing and those the page runs before it.
+impl PaneKeys {
+    /// A conversation's pane, a side chat's or a subagent's, with what is open on it. A review is not over it: the pane's
+    /// own commands reach it while one is open.
+    pub fn conversation(side_chat: bool, open: ThreadPane) -> Self {
+        Self { kind: Reach::conversation(side_chat), over: open.over(), holds_keys: false, running: false }
+    }
+}
+
+/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while
+/// something is open over it, only those the page lets through what is open: the one that ends a choosing and those the
+/// page runs before it, and, over a menu, none of the pane's own.
 pub struct Reaches {
     kind: Reach,
-    ending: Option<Command>,
+    over: Option<PageLayer>,
 }
 
 impl Reaches {
     pub fn of(pane: PaneKeys) -> Self {
-        Self { kind: pane.kind, ending: pane.ending }
+        Self { kind: pane.kind, over: pane.over }
     }
 
     pub fn pane(&self, command: Command) -> bool {
         let entry = entry_of(command);
-        let held = self.ending.is_some_and(|ending| command != ending && entry.page_order != Some(PageOrder::First));
+        let through = |layer| Layer::<()>::Page(layer).lets_through().into_iter().any(|ahead| ahead.holds(entry));
+        let held = self.over.is_some_and(|layer| !through(layer));
         !held && entry.reach.holds(self.kind)
     }
 
@@ -277,6 +293,15 @@ impl Reaches {
             && entry.page_order.is_some()
             && !entry.reach.holds(self.kind)
             && !command.sends()
+    }
+
+    /// Of a conversation's pane, whether the command is one of the page's that its kind does not take: search says to
+    /// focus the main conversation for it.
+    pub fn lacks(&self, command: Command) -> bool {
+        let entry = entry_of(command);
+        matches!(self.kind, Reach::CHILD | Reach::SIDE_CHAT)
+            && entry.page_order.is_some()
+            && !entry.reach.holds(self.kind)
     }
 }
 
@@ -328,7 +353,7 @@ mod tests {
     use super::*;
 
     fn keyed(kind: Reach) -> Option<((), PaneKeys)> {
-        Some(((), PaneKeys { kind, ending: None, holds_keys: false, running: false }))
+        Some(((), PaneKeys { kind, over: None, holds_keys: false, running: false }))
     }
 
     fn returns(command: Command, kind: Reach) -> bool {

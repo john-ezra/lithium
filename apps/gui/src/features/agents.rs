@@ -110,22 +110,17 @@ impl Agents {
                 self.agent(line, agent, cx)
             }
             AgentRow::Previous => {
-                let agents = self.list.agents();
                 let open = self.list.previous_open();
                 let mark = if open { "▾" } else { "▸" };
-                let failed = agents.failed();
-                let failed = (failed > 0).then(|| div().text_color(colors.error).child(format!("{failed} failed")));
-                let count = (!open).then(|| muted(agents.previous.len().to_string()));
+                let said = self.list.agents().previous_said(open).into_iter();
+                let said = said.map(|(said, tone)| div().text_color(look::tone(tone, cx)).child(said));
                 line.child(
                     div().flex_1().min_w_0().truncate().text_color(colors.muted).child(format!("{mark} {PREVIOUS}")),
                 )
-                .children(failed)
-                .children(count)
+                .children(said)
                 .into_any_element()
             }
-            AgentRow::More(group) => {
-                line.child(muted(format!("+ Show {} more", self.list.more(group)))).into_any_element()
-            }
+            AgentRow::More(group) => line.child(muted(self.list.more_said(group))).into_any_element(),
         }
     }
 
@@ -239,7 +234,7 @@ impl Render for Agents {
         let (title, lineage) = Self::lineage(cx).unwrap_or_default();
         self.list.follow(lineage);
         let colors = Look::global(cx).colors;
-        let heading = format!("{} · {}", self.list.agents().heading(), look::one_line(&title));
+        let heading = self.list.title(&look::one_line(&title));
         let rows: Vec<AnyElement> =
             self.list.rows().to_vec().into_iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
         if std::mem::take(&mut self.follow) && !rows.is_empty() {

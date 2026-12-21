@@ -466,9 +466,8 @@ impl Pen<'_, '_> {
         for &(agent, related) in agents.iter().take(most) {
             self.row(false, self.agent(agent, related, turn), Choice::agent(agent, related));
         }
-        let rest = agents.len().saturating_sub(most);
-        if rest > 0 {
-            self.row(false, self.muted(format!("{rest} more")), Some(Choice::MoreAgents(group)));
+        if let Some(rest) = details::more(agents.len().saturating_sub(most)) {
+            self.row(false, self.muted(rest), Some(Choice::MoreAgents(group)));
         }
     }
 

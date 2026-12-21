@@ -21,9 +21,10 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Size,
     Styled, Subscription, Window, div, px,
 };
+use lithium_client::beside;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::commands::terminal::TerminalAt;
-use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, ThreadState};
+use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize};
 use lithium_client::keys::{PaneKeys, Reach};
 use lithium_client::local::{folder_as_shown, home};
 use lithium_client::machine::{Machine, ThreadAt};
@@ -444,7 +445,7 @@ impl View for Terminal {
 
     fn key_state(&self, _cx: &App) -> KeyState {
         let running = self.session.as_ref().is_some_and(Session::may_run);
-        let pane = PaneKeys { kind: Reach::TERMINAL, ending: None, holds_keys: false, running };
+        let pane = PaneKeys { kind: Reach::TERMINAL, over: None, holds_keys: false, running };
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 
@@ -485,7 +486,7 @@ impl View for Terminal {
         let snapshot = Daemons::global(cx).snapshot();
         let thread = snapshot.thread(at)?.thread();
         let down = down(at.machine, cx);
-        let asking = thread.state() == ThreadState::Asking && down.is_none();
+        let asking = beside::asking(&thread, down.is_some());
         let word = terminal_pane::bar_word(self.session.as_ref(), down, asking, thread.terminal_hint(self.number));
         let bindings = keys::bindings(cx);
         let works = |command| matches!(command, Command::Terminal | Command::TerminalClose);

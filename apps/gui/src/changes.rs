@@ -242,7 +242,7 @@ impl View for Changes {
     }
 
     fn key_state(&self, _cx: &App) -> KeyState {
-        let pane = PaneKeys { kind: Reach::CHANGES, ending: None, holds_keys: self.state.writes(), running: false };
+        let pane = PaneKeys { kind: Reach::CHANGES, over: None, holds_keys: self.state.writes(), running: false };
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 

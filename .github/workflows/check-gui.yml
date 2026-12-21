@@ -1,15 +1,15 @@
 name: Check the desktop app
 
 # The desktop app is a Cargo workspace of its own on a newer Rust, so it is checked apart from bin/check, which never
-# builds it: on a change to the app, or to the crates and manifests it is built from.
+# builds it: on a change to the app, or to the crates and manifests it is built from, the daemon and the watcher its
+# last step runs it with among them.
 on:
   pull_request:
     paths: &paths
       - apps/gui/**
-      - crates/client/**
-      - crates/local/**
-      - crates/protocol/**
+      - crates/**
       - Cargo.toml
+      - Cargo.lock
       - rustfmt.toml
       - bin/check-gui
       - bin/fetch-opentui
@@ -45,6 +45,13 @@ jobs:
           sudo apt-get install --no-install-recommends --yes \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig-dev libfreetype-dev
 
+      # What the last step shows the app on and types into it with: a compositor that needs no screen, a virtual
+      # keyboard, Mesa's Vulkan drawn on the processor, and the buses' daemon and their monitor.
+      - name: Install a desktop without a screen
+        run: |
+          sudo apt-get install --no-install-recommends --yes \
+            sway wtype mesa-vulkan-drivers dbus-daemon dbus-bin
+
       - name: Install Rust ${{ env.RUST_VERSION }}
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
@@ -52,6 +59,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: apps/gui
+          workspaces: |
+            apps/gui
+            . -> target/check-gui
 
       - run: bin/check-gui

@@ -188,6 +188,11 @@ impl Reach {
         Self(self.0 | other.0)
     }
 
+    /// The kind of a conversation's pane: a side chat's, which takes messages, or a subagent's, there to read.
+    pub fn conversation(side_chat: bool) -> Self {
+        if side_chat { Self::SIDE_CHAT } else { Self::CHILD }
+    }
+
     /// Whether it reaches any of the places `there` names.
     pub fn meets(self, there: Self) -> bool {
         self.0 & there.0 != 0

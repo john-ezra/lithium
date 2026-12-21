@@ -212,9 +212,11 @@ impl Screen {
 
     fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
         let entry = keys::entry_of(command);
-        let side_chat_lacks = matches!(self.stack().companion(), Some(child @ Companion::Child(_))
-            if entry.page_order.is_some()
-                && !self.companions.get(child).is_some_and(|pane| Reaches::of(pane_keys(pane)).pane(command)));
+        let side_chat_lacks = self
+            .stack()
+            .companion()
+            .and_then(|pane| self.companions.get(pane))
+            .is_some_and(|pane| Reaches::of(pane_keys(pane)).lacks(command));
         let works = self.works(app, command);
         let own = match crate::slash::name(command) {
             Some(_) if !works => {

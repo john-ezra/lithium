@@ -18,8 +18,8 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 const BACKSTOP: Duration = Duration::from_secs(5);
 
@@ -27,7 +27,11 @@ pub struct ObservedProcess {
     /// A pidfd, so a signal can never reach another process that takes its number.
     process: OwnedFd,
     result: Option<Report>,
+    reached: Reached,
 }
+
+/// What the program has reached so far, in the order first reached, told as each reach is recorded.
+type Reached = Arc<(Mutex<Vec<ProgramReach>>, Condvar)>;
 
 type Report = mpsc::Receiver<io::Result<Observation>>;
 
@@ -116,6 +120,8 @@ impl ObservedProcess {
         }
         let (started, start) = mpsc::sync_channel(1);
         let (ended, result) = mpsc::sync_channel(1);
+        let reached = Reached::default();
+        let recording = Arc::clone(&reached);
         // The thread that seizes the program is the only one the kernel lets trace it.
         std::thread::Builder::new().name("reach".to_owned()).spawn(move || {
             let (spawned_tx, spawned_rx) = mpsc::sync_channel::<io::Result<Child>>(1);
@@ -155,7 +161,7 @@ impl ObservedProcess {
             };
             // Unblock the child so it calls execve while already seized with PTRACE_O_TRACESECCOMP.
             let _ = std::fs::File::from(go_w).write_all(&[1]);
-            let mut tracer = Tracer::new(root);
+            let mut tracer = Tracer::new(root, recording);
             let child = match tracer.wait_for_initial_exec(&spawned_rx) {
                 Ok(child) => child,
                 Err(error) => {
@@ -167,7 +173,24 @@ impl ObservedProcess {
             let _ = ended.send(tracer.watch(child));
         })?;
         let process = start.recv().map_err(io::Error::other)??;
-        Ok(Self { process, result: Some(result) })
+        Ok(Self { process, result: Some(result), reached })
+    }
+
+    /// Whether the program reaches what `sought` looks for within `within`, as it runs.
+    pub fn wait_until(&self, within: Duration, sought: impl Fn(&ProgramReach) -> bool) -> bool {
+        let deadline = Instant::now() + within;
+        let (reached, told) = &*self.reached;
+        let mut reached = reached.lock().expect("the reaches are consistent");
+        loop {
+            if reached.iter().any(&sought) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            reached = told.wait_timeout(reached, left).expect("the reaches are consistent").0;
+        }
     }
 
     pub fn signal(&self, signal: c_int) -> io::Result<()> {
@@ -292,7 +315,7 @@ struct Tracer {
     root: pid_t,
     ended: Option<ExitStatus>,
     ended_at: Option<ProgramReach>,
-    reaches: Vec<ProgramReach>,
+    reaches: Reached,
     seen: HashSet<(Option<PathBuf>, Reach)>,
     programs: HashMap<pid_t, PathBuf>,
     /// Threads in a call `skip_call` emptied, to be failed at its exit.
@@ -312,9 +335,9 @@ enum Next {
 }
 
 impl Tracer {
-    fn new(root: pid_t) -> Self {
+    fn new(root: pid_t, reaches: Reached) -> Self {
         let stopped_once = HashSet::from([root]);
-        let (reaches, seen, programs, denying) = (Vec::new(), HashSet::new(), HashMap::new(), HashSet::new());
+        let (seen, programs, denying) = (HashSet::new(), HashMap::new(), HashSet::new());
         Self { root, ended: None, ended_at: None, reaches, seen, programs, denying, stopped_once }
     }
 
@@ -414,7 +437,8 @@ impl Tracer {
             Some(status) => status,
             None => child.wait()?,
         };
-        Ok(Observation { reaches: self.reaches, status, ended_at: self.ended_at })
+        let reaches = self.reaches.0.lock().expect("the reaches are consistent").clone();
+        Ok(Observation { reaches, status, ended_at: self.ended_at })
     }
 
     fn next(&mut self, thread: pid_t, status: c_int) -> Next {
@@ -462,7 +486,8 @@ impl Tracer {
                 self.stopped_once.iter().for_each(|&left| kill(left));
             }
             if self.seen.insert((by.clone(), reach.clone())) {
-                self.reaches.push(ProgramReach { by: by.clone(), reach });
+                self.reaches.0.lock().expect("the reaches are consistent").push(ProgramReach { by: by.clone(), reach });
+                self.reaches.1.notify_all();
             }
         }
     }
