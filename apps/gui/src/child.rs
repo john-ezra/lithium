@@ -43,7 +43,6 @@ pub struct ChildPane {
     unopened: Option<String>,
     /// Whether the question up is its own, whether to delete the side chat, rather than one a view within asked.
     deleting: bool,
-    _focused: Subscription,
 }
 
 struct SideChat {
@@ -57,18 +56,14 @@ impl ChildPane {
         let asks = cx.subscribe_in(&conversation, window, |pane: &mut Self, _, ask: &Ask, window, cx| {
             pane.asked(ask, window, cx);
         });
-        let focus = cx.focus_handle();
-        // The shell gives the pane the keys by focusing it; within, they go where it is writing.
-        let focused = cx.on_focus(&focus, window, |pane: &mut Self, window, cx| pane.give_keys(window, cx));
         let mut pane = Self {
             at,
-            focus,
+            focus: cx.focus_handle(),
             conversation: (conversation, asks),
             side_chat: None,
             opening: None,
             unopened: None,
             deleting: false,
-            _focused: focused,
         };
         pane.open(cx);
         pane.follow(window, cx);
@@ -128,19 +123,22 @@ impl ChildPane {
         }
     }
 
-    /// The keys go where the pane is writing: find's line while it is open, the request while it is reviewed, a side
-    /// chat's box, and else the pane itself.
     fn give_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.writing(cx), cx);
+    }
+
+    /// Where the pane is writing, which has its keys: find's line while it is open, the request while it is reviewed,
+    /// a side chat's box while it shows, and else the pane itself.
+    fn writing(&self, cx: &App) -> FocusHandle {
         let conversation = self.conversation(cx).focus(cx);
-        let side_chat = self.side_chat.as_ref().and_then(|side_chat| {
+        let side_chat = self.side_chat.as_ref().filter(|_| self.held(cx)).and_then(|side_chat| {
             let request = side_chat.request.0.read(cx);
             match request.key_state(cx).page.reviewing {
                 true => request.focus(cx),
                 false => side_chat.writing.0.read(cx).focus(cx),
             }
         });
-        let focus = conversation.or(side_chat).unwrap_or_else(|| self.focus.clone());
-        window.focus(&focus, cx);
+        conversation.or(side_chat).unwrap_or_else(|| self.focus.clone())
     }
 
     /// Of the thread asked for: why the daemon would not open it.
@@ -341,8 +339,8 @@ impl View for ChildPane {
         beside::hints(doing, |command, does| bindings.hint(command, does, |other| self.available(other, cx)))
     }
 
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.writing(cx))
     }
 
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {

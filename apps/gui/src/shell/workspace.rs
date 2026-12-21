@@ -198,7 +198,8 @@ impl Shell {
 
     /// A click within the pane gives it the keys before anything within hears the click, as GPUI tells of focus only
     /// as it draws, so that a control acts for its own pane: the thread's message box for the thread, a side chat's for
-    /// the side chat. What the click focuses within then keeps the keyboard.
+    /// the side chat. GPUI's focus then follows, by [`Shell::keep_focus`](super::Shell): what the click focuses within
+    /// the pane keeps the keyboard if it is what the pane's view names, and gives it back to that otherwise.
     fn clicked_in(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let keyed = match pane {
             Pane::Thread => self.stack(cx).thread_has_keys(),

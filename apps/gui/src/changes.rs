@@ -14,7 +14,7 @@ use crate::look::{LINE, Look, MARGIN, SMALL, TEXT, UNIT, note};
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder,
+    MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Mutations, Room};
@@ -44,7 +44,6 @@ pub struct Changes {
     asked: Option<Asked>,
     comment: Entity<TextareaState>,
     view: DiffView,
-    _given: Subscription,
 }
 
 impl EventEmitter<Ask> for Changes {}
@@ -74,20 +73,8 @@ impl Changes {
             TextareaState::new(window, cx).placeholder("Add a comment…").auto_grow(WRITING_LINES, WRITING_LINES)
         });
         let focus = cx.focus_handle();
-        // While a comment is written, the pane given the keys gives them on to its field.
-        let given = cx.on_focus(&focus, window, |changes: &mut Self, window, cx| {
-            if changes.state.writes() {
-                window.focus(&changes.comment.focus_handle(cx), cx);
-            }
-        });
-        let mut changes = Self {
-            state: ChangesState::default(),
-            focus,
-            asked: None,
-            comment,
-            view: DiffView::default(),
-            _given: given,
-        };
+        let mut changes =
+            Self { state: ChangesState::default(), focus, asked: None, comment, view: DiffView::default() };
         // It reads as it opens, as the terminal's does.
         if let Some(thread) = shown(cx) {
             changes.read(thread, false, window, cx);
@@ -269,8 +256,12 @@ impl View for Changes {
         own.into_iter().chain(others.into_iter().flatten()).collect()
     }
 
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
+    /// The comment's field while one is written.
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(match self.state.writes() {
+            true => self.comment.focus_handle(cx),
+            false => self.focus.clone(),
+        })
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
