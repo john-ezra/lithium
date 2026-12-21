@@ -7,7 +7,7 @@ use lithium_client::family::Activity;
 use lithium_client::listing::{NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::standing::{self, Hue, ThreadStanding, pull_requests_word, running_badge};
-use lithium_client::thread_list::ThreadList;
+use lithium_client::thread_list::{ThreadList, branch_named};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -34,7 +34,7 @@ pub fn painted<T>((word, hue): (T, Hue), theme: &Theme) -> (T, Color) {
 }
 
 pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
-    standing::branch_shown(&one_line(app, standing::head_named(head)), worktree)
+    one_line(app, &branch_named(head, worktree))
 }
 
 impl List {

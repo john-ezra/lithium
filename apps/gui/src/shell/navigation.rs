@@ -4,13 +4,11 @@
 //! the list's rows and jumping by number are the projects list's, which knows its rows.
 
 use super::Shell;
-use crate::daemons::Daemons;
 use crate::keys::Command;
+use crate::listing::Listed;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::data::SendId;
-use lithium_client::family::Family;
-use lithium_client::group;
 use lithium_client::history::History;
 use lithium_client::listing;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
@@ -37,17 +35,14 @@ impl Navigation {
         let shown = Showing::global(cx).page().thread();
         self.history.arrived(shown);
         let Some(at) = shown else { return };
-        let snapshot = Daemons::global(cx).snapshot();
-        let list = snapshot.list();
-        let Some(start) = list.threads.get(&at).and_then(|thread| thread.started_by) else { return };
+        let read = Listed::of(cx);
+        let Some(thread) = read.list().threads.get(&at) else { return };
+        let Some(start) = thread.started_by else { return };
         if self.last_threads.last() == Some(&start) {
             return;
         }
-        let family = Family::of(&list.threads, &snapshot.roster());
-        let project = ProjectAt::new(at.machine, list.threads[&at].project);
-        let Some(key) = snapshot.group_of(project) else { return };
-        let Some(group) = group::group(&list.projects, snapshot, key) else { return };
-        if let Some(starts) = listing::project_starts(&list, &family, &group, at) {
+        let Some(group) = read.group(read.group_of(ProjectAt::new(at.machine, thread.project))) else { return };
+        if let Some(starts) = listing::project_starts(read.list(), read.family(), &group, at) {
             listing::remember(&mut self.last_threads, &starts, Some(start));
         }
     }
@@ -60,16 +55,13 @@ impl Navigation {
     /// Where the project takes the page: the thread it last showed of it, or its most lately active, or a new thread
     /// in the folder its group starts from on the page's machine.
     fn goes(&self, project: ProjectAt, cx: &App) -> Goes {
-        let snapshot = Daemons::global(cx).snapshot();
-        let list = snapshot.list();
-        let family = Family::of(&list.threads, &snapshot.roster());
-        let key = snapshot.group_of(project).unwrap_or(group::GroupKey::Own(project));
-        let Some(group) = group::group(&list.projects, snapshot, key) else { return Goes::Nowhere };
-        let threads = listing::project_threads(&list, &family, &group);
+        let read = Listed::of(cx);
+        let Some(group) = read.group(read.group_of(project)) else { return Goes::Nowhere };
+        let threads = listing::project_threads(read.list(), read.family(), &group);
         if let Some(at) = listing::resumed(&threads, &self.last_threads) {
             return Goes::Thread(at);
         }
-        match group.starts_on(Showing::global(cx).machine(), &snapshot.avoided()) {
+        match group.starts_on(Showing::global(cx).machine(), &read.snapshot().avoided()) {
             Some((at, project)) => Goes::New(at.machine, project.folder.clone()),
             None => Goes::Nowhere,
         }

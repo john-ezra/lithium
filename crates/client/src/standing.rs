@@ -4,7 +4,7 @@
 use crate::family::{Activity, ActivityKind};
 use crate::machine::ThreadAt;
 use crate::thread_list::ThreadList;
-use lithium_protocol::{Head, PullRequestBadge, PullRequestStanding, Thread, ThreadPlace, ThreadState, ThreadSummary};
+use lithium_protocol::{PullRequestBadge, PullRequestStanding, Thread, ThreadPlace, ThreadState, ThreadSummary};
 use std::time::Duration;
 
 /// Which of the theme's colors a word is shown in.
@@ -202,23 +202,5 @@ pub fn duration(seconds: u64) -> String {
         (days, ..) if days >= 2 => format!("{days}d"),
         (_, hours, _) if hours >= 2 => format!("{hours}h"),
         (.., minutes) => format!("{}m", minutes.max(1)),
-    }
-}
-
-/// The branch or commit a thread is at, as its head says.
-pub fn head_named(head: Option<&Head>) -> &str {
-    match head {
-        Some(Head::Branch(at) | Head::Detached(at)) => at,
-        None => "",
-    }
-}
-
-/// What a thread's row and bar say of where it works: `at`, its branch or commit on one line, after `worktree` where
-/// it has a worktree of its own.
-pub fn branch_shown(at: &str, worktree: bool) -> String {
-    match (worktree, at.is_empty()) {
-        (true, true) => "worktree".to_owned(),
-        (true, false) => format!("worktree {at}"),
-        (false, _) => at.to_owned(),
     }
 }

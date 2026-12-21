@@ -4,7 +4,7 @@
 use super::snapshot::Read;
 use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, Shown};
-use crate::group::{GroupKey, KeyOf};
+use crate::group::GroupKey;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::revision::Revision;
 use crate::thread_list::ThreadList;
@@ -76,13 +76,6 @@ impl Snapshot {
     /// Whether this client asked to remove the project, and the daemon has yet to answer.
     pub fn removing(&self, project: ProjectAt) -> bool {
         self.list.removing.contains(&project)
-    }
-}
-
-/// As the daemons last said, when the snapshot was read: a project not listed then is a group of its own.
-impl KeyOf for Snapshot {
-    fn key_of(&self, at: ProjectAt, _folder: &str) -> GroupKey {
-        self.group_of(at).unwrap_or(GroupKey::Own(at))
     }
 }
 

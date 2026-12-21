@@ -4,12 +4,12 @@
 //! thread leaves its row is worked out here too, so that an app keeps only which row is chosen and draws.
 
 use crate::family::{ActivityKind, Family};
-use crate::group::{self, Group, GroupKey, KeyOf};
+use crate::group::{self, Group, GroupKey};
 use crate::keys::{Command, entry_of};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
-use lithium_protocol::{SendId, ThreadSummary};
+use lithium_protocol::{Project, SendId, ThreadSummary};
 use std::collections::HashMap;
 
 /// What the archive says with nothing in it: a line, and a muted line under it.
@@ -94,7 +94,7 @@ impl Listing {
         list.threads.iter().filter_map(move |(&at, thread)| {
             let member = match self {
                 Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
-                Self::Projects { .. } => listed_thread(family, at, thread),
+                Self::Projects { .. } => family.lists(at, thread),
             };
             (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project))).then_some((at, thread))
         })
@@ -118,11 +118,6 @@ pub struct Beside<'a> {
     pub drafting: Option<ProjectAt>,
     /// Otherwise a project shows only when it has active threads or a new thread is being started in it.
     pub every_project: bool,
-}
-
-/// Whether the thread has a row of its own outside the archive: one archived, or a child under its parent, has none.
-pub fn listed_thread(family: &Family, at: ThreadAt, thread: &ThreadSummary) -> bool {
-    thread.place.archived.is_none() && family.parent(at).is_none()
 }
 
 /// The row that stands for the thread the page shows: its own, or that of the thread it was delegated from.
@@ -294,7 +289,7 @@ pub fn project_threads(list: &ThreadList, family: &Family, group: &Group) -> Vec
             let project = ProjectAt::new(at.machine, thread.project);
             group.members().any(|(member, _)| member == project)
                 && thread.place.settled.is_none()
-                && listed_thread(family, **at, thread)
+                && family.lists(**at, thread)
         })
         .collect();
     threads.sort_unstable_by_key(|(at, t)| std::cmp::Reverse((t.active, at.machine, at.id.0)));
@@ -379,7 +374,7 @@ pub fn asking_besides(list: &ThreadList, family: &Family, besides: Option<Thread
 /// has a row and is not settled; else none.
 pub fn project_starts(list: &ThreadList, family: &Family, group: &Group, at: ThreadAt) -> Option<Vec<SendId>> {
     let thread = list.threads.get(&at)?;
-    if thread.place.settled.is_some() || !listed_thread(family, at, thread) {
+    if thread.place.settled.is_some() || !family.lists(at, thread) {
         return None;
     }
     let of_group = |(at, thread): (&ThreadAt, &ThreadSummary)| {
@@ -595,12 +590,13 @@ const REMOVES_CHECKOUT: &[&str] =
 /// A checkout, and the threads without a project, go by their group's title. `machine` names a machine.
 pub fn project_named(
     list: &ThreadList,
-    keys: &impl KeyOf,
+    key_of: impl Fn(ProjectAt, &Project) -> GroupKey,
     id: ProjectAt,
     machine: impl Fn(Machine) -> String,
 ) -> Option<(String, String)> {
     let kept = list.projects.get(&id)?;
-    let group = group::group(&list.projects, keys, keys.key_of(id, &kept.folder))?;
+    let key = key_of(id, kept);
+    let group = group::group(&list.projects, key_of, key)?;
     let on = match id.machine != Machine::HERE || kept.checkout {
         true => format!(" on {}", machine(id.machine)),
         false => String::new(),

@@ -12,6 +12,7 @@ use crate::daemons::{Daemons, Link};
 use crate::feature::KeyState;
 use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::keys::{self, Command, Hint};
+use crate::listing::Listed;
 use crate::look::{self, MARGIN, UNIT};
 use crate::shown::Showing;
 use actions::Awaiting;
@@ -20,18 +21,14 @@ use gpui::{
     MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div, px,
 };
 use gpui_component::input::InputState;
-use lithium_client::client::{Notice, Part, Snapshot, Ticket};
+use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
-use lithium_client::family::Family;
-use lithium_client::group::{self, Group};
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
-use lithium_client::thread_list::ThreadList;
 use lithium_client::unsent::DraftOf;
 use prompts::Asking;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 /// The new thread the page shows, the one draft the app keeps.
 const DRAFT: DraftId = DraftId::FIRST;
@@ -82,46 +79,22 @@ const WORDS_FROM: Pixels = px(360.);
 
 impl EventEmitter<Ask> for Threads {}
 
-/// What the rows are read from, as it stands.
-struct Read {
-    snapshot: Arc<Snapshot>,
-    list: Arc<ThreadList>,
-    family: Family,
-}
-
-impl Read {
-    fn of(cx: &App) -> Self {
-        let snapshot = Arc::new(Daemons::global(cx).snapshot().clone());
-        let list = snapshot.list();
-        let family = Family::of(&list.threads, &snapshot.roster());
-        Self { snapshot, list, family }
-    }
-
-    fn groups(&self) -> Vec<Group<'_>> {
-        group::groups(&self.list.projects, &*self.snapshot)
-    }
-
-    fn group(&self, key: group::GroupKey) -> Option<Group<'_>> {
-        group::group(&self.list.projects, &*self.snapshot, key)
-    }
-}
-
 impl Threads {
     /// The project the page's new thread is in, where the page shows one, which the list shows though it has no
     /// thread.
-    fn drafting(&self, read: &Read, cx: &App) -> Option<ProjectAt> {
+    fn drafting(&self, read: &Listed, cx: &App) -> Option<ProjectAt> {
         let Page::New(machine) = Showing::global(cx).page() else { return None };
-        let project = read.list.project_in(machine, &read.snapshot.new_thread().choices.folder)?;
+        let project = read.list().project_in(machine, &read.snapshot().new_thread().choices.folder)?;
         Some(ProjectAt::new(machine, project.id))
     }
 
     /// The page's new thread's own row, as the list started it or something is typed in it.
-    fn drafted(&self, read: &Read, cx: &App) -> Option<ProjectAt> {
-        let typed = !read.snapshot.draft(DraftOf::New).is_empty();
+    fn drafted(&self, read: &Listed, cx: &App) -> Option<ProjectAt> {
+        let typed = !read.snapshot().draft(DraftOf::New).is_empty();
         self.drafting(read, cx).filter(|_| self.drafted || typed)
     }
 
-    fn listing(&self, read: &Read, cx: &App) -> Listing {
+    fn listing(&self, read: &Listed, cx: &App) -> Listing {
         match self.archive {
             true => Listing::Archive,
             false => self.jumps(read, cx),
@@ -129,42 +102,42 @@ impl Threads {
     }
 
     /// What a number jumps among: the projects' rows, whether or not the archive shows.
-    fn jumps(&self, read: &Read, cx: &App) -> Listing {
+    fn jumps(&self, read: &Listed, cx: &App) -> Listing {
         let here = Showing::global(cx).page().thread();
-        Listing::Projects { here: listing::row_shown(&read.list, &read.family, here), open: self.settled_open }
+        Listing::Projects { here: listing::row_shown(read.list(), read.family(), here), open: self.settled_open }
     }
 
-    fn ordered<'a>(&self, read: &'a Read, listing: Listing, cx: &App) -> Vec<Row<'a>> {
+    fn ordered<'a>(&self, read: &'a Listed, listing: Listing, cx: &App) -> Vec<Row<'a>> {
         let drafting = self.drafting(read, cx);
         let drafts: Vec<_> = self.drafted(read, cx).map(|at| (at, DRAFT)).into_iter().collect();
         let beside = Beside { drafts: &drafts, drafting, every_project: false };
-        listing::ordered(&read.list, &read.family, read.groups(), listing, beside)
+        listing::ordered(read.list(), read.family(), read.groups(), listing, beside)
     }
 
-    fn order(&self, read: &Read, cx: &App) -> Vec<Spot> {
+    fn order(&self, read: &Listed, cx: &App) -> Vec<Spot> {
         self.ordered(read, self.listing(read, cx), cx).iter().map(Row::spot).collect()
     }
 
-    fn jump_rows(&self, read: &Read, cx: &App) -> Vec<Spot> {
+    fn jump_rows(&self, read: &Listed, cx: &App) -> Vec<Spot> {
         listing::jump_rows(&self.ordered(read, self.jumps(read, cx), cx))
     }
 
     /// The row chosen moves with the rows, as the terminal's does: it stays where it still shows, and else goes to the
     /// nearest that does.
     fn rows_moved(&mut self, cx: &App) {
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         let order = self.order(&read, cx);
         if let Some(cursor) = self.cursor {
             let left = match (cursor, self.chosen_place) {
                 (Spot::Thread(at), Some((chosen, held))) if chosen == at => {
-                    read.list.threads.get(&at).is_some_and(|t| {
+                    read.list().threads.get(&at).is_some_and(|t| {
                         (held.settled.is_none() && t.place.settled.is_some())
                             || (held.archived.is_none() && t.place.archived.is_some())
                     })
                 }
                 _ => false,
             };
-            self.cursor = listing::chosen_after(cursor, &self.seen, &order, left, &read.list);
+            self.cursor = listing::chosen_after(cursor, &self.seen, &order, left, read.list());
         }
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             let rows = self.ordered(&read, self.listing(&read, cx), cx);
@@ -173,26 +146,26 @@ impl Threads {
         self.remember(&read, order);
     }
 
-    fn remember(&mut self, read: &Read, order: Vec<Spot>) {
+    fn remember(&mut self, read: &Listed, order: Vec<Spot>) {
         self.seen = order;
         self.chosen_place = match self.cursor {
-            Some(Spot::Thread(at)) => read.list.threads.get(&at).map(|thread| (at, thread.place)),
+            Some(Spot::Thread(at)) => read.list().threads.get(&at).map(|thread| (at, thread.place)),
             _ => None,
         };
     }
 
     /// As the list takes the keys: the row of a thread asking, else the page's, else the one chosen before.
     fn choose_on_showing(&mut self, cx: &App) {
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         let rows = self.ordered(&read, self.listing(&read, cx), cx);
         let shown = Showing::global(cx).page().thread();
-        self.cursor = listing::chosen_on_showing(&rows, &read.list, &read.family, shown, self.cursor);
+        self.cursor = listing::chosen_on_showing(&rows, read.list(), read.family(), shown, self.cursor);
         let order = rows.iter().map(Row::spot).collect();
         self.remember(&read, order);
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         let order = self.order(&read, cx);
         if let Some(stepped) = listing::stepped(&order, self.cursor, by) {
             self.cursor = Some(stepped);
@@ -222,7 +195,7 @@ impl Threads {
             Spot::Thread(at) if !self.archive => self.open(Ask::Open(at), cx),
             Spot::Thread(_) => {}
             Spot::Project(key) if !self.archive => {
-                let read = Read::of(cx);
+                let read = Listed::of(cx);
                 let machine = Showing::global(cx).machine();
                 if let Some(group) = read.group(key) {
                     let (at, _) = group.acts_on(machine);

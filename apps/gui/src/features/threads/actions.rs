@@ -2,10 +2,11 @@
 //! answer, in the terminal's words. Which command works on which row is the client library's
 //! ([`lithium_client::listing::offers`]); so is the order the cycling keys and the numbers go by.
 
-use super::{DRAFT, Read, Threads};
+use super::{DRAFT, Threads};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Confirmation};
 use crate::keys::Command;
+use crate::listing::Listed;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::client::{Outcome, Ticket};
@@ -50,16 +51,16 @@ pub(super) enum Removal {
 
 impl Threads {
     /// The row chosen, as the commands act on it.
-    fn chosen<'a>(&self, read: &'a Read) -> Chosen<'a> {
+    fn chosen<'a>(&self, read: &'a Listed) -> Chosen<'a> {
         let thread = match self.cursor {
-            Some(Spot::Thread(at)) => read.list.threads.get(&at).map(|thread| (at, thread)),
+            Some(Spot::Thread(at)) => read.list().threads.get(&at).map(|thread| (at, thread)),
             _ => None,
         };
         let alone = thread.is_some_and(|(at, thread)| {
             let project = ProjectAt::new(at.machine, thread.project);
-            read.snapshot.group_of(project) == Some(GroupKey::NoProject)
+            read.snapshot().group_of(project) == Some(GroupKey::NoProject)
         });
-        let page_folder = !read.snapshot.new_thread().choices.folder.is_empty();
+        let page_folder = !read.snapshot().new_thread().choices.folder.is_empty();
         Chosen {
             spot: self.cursor,
             thread: thread.map(|(_, thread)| thread),
@@ -73,7 +74,7 @@ impl Threads {
     /// Of the list's commands, and of the shell's that step among its rows, whether one runs now. The list's own act on
     /// the row chosen, so only while it has the keys, but for starting a thread without a project.
     pub(super) fn works(&self, command: Command, cx: &App) -> bool {
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         match command {
             Command::NewWithoutProject => self.starts_alone(&read).is_some(),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
@@ -90,34 +91,35 @@ impl Threads {
     }
 
     pub(super) fn titled(&self, command: Command, cx: &App) -> &'static str {
-        listing::title(command, &self.chosen(&Read::of(cx)))
+        listing::title(command, &self.chosen(&Listed::of(cx)))
     }
 
     /// The word the keys line names a command of the list's by.
     pub(super) fn word(&self, command: Command, cx: &App) -> Option<&'static str> {
-        let read = Read::of(cx);
-        let projects = !read.list.projects.is_empty();
+        let read = Listed::of(cx);
+        let projects = !read.list().projects.is_empty();
         listing::hint(command, &self.chosen(&read), projects, self.works(command, cx))
     }
 
     /// The machine a thread without a project starts on: the page's, unless the page's new thread is starting.
-    fn starts_alone(&self, read: &Read) -> Option<Machine> {
-        let new = read.snapshot.new_thread();
+    fn starts_alone(&self, read: &Listed) -> Option<Machine> {
+        let new = read.snapshot().new_thread();
         (!new.starting).then_some(new.starts_alone).flatten()
     }
 
     /// Where a cycling key goes from the page's thread: a thread's row, or a project's.
-    fn destination(&self, read: &Read, command: Command, cx: &App) -> Option<Spot> {
+    fn destination(&self, read: &Listed, command: Command, cx: &App) -> Option<Spot> {
         let shown = Showing::global(cx).page().thread();
         let previous = matches!(command, Command::PreviousThread | Command::PreviousProject);
         match command {
             Command::NextThread | Command::PreviousThread => {
-                let open = listing::row_shown(&read.list, &read.family, shown).map_or(Spot::Draft(DRAFT), Spot::Thread);
+                let open =
+                    listing::row_shown(read.list(), read.family(), shown).map_or(Spot::Draft(DRAFT), Spot::Thread);
                 listing::adjacent_thread(&self.jump_rows(read, cx), open, previous).map(Spot::Thread)
             }
             Command::NextProject | Command::PreviousProject => {
                 let machine = Showing::global(cx).machine();
-                let avoided = read.snapshot.avoided();
+                let avoided = read.snapshot().avoided();
                 let current = self.current_group(read, cx);
                 let rows = self.ordered(read, self.jumps(read, cx), cx);
                 let projects: Vec<GroupKey> = rows
@@ -127,7 +129,7 @@ impl Threads {
                         // A project with only workers can still have an existing thread to resume.
                         let goes = Some(group.key) == current
                             || group.starts_on(machine, &avoided).is_some()
-                            || !listing::project_threads(&read.list, &read.family, &group).is_empty();
+                            || !listing::project_threads(read.list(), read.family(), &group).is_empty();
                         goes.then_some(group.key)
                     })
                     .collect();
@@ -139,22 +141,22 @@ impl Threads {
     }
 
     /// The group of the project of the page: its thread's, or its new thread's.
-    fn current_group(&self, read: &Read, cx: &App) -> Option<GroupKey> {
+    fn current_group(&self, read: &Listed, cx: &App) -> Option<GroupKey> {
         let project = match Showing::global(cx).page() {
             lithium_client::daemons::Page::Thread(at) => {
-                let thread = read.list.threads.get(&at)?;
+                let thread = read.list().threads.get(&at)?;
                 ProjectAt::new(at.machine, thread.project)
             }
             lithium_client::daemons::Page::New(machine) => {
-                let folder = read.snapshot.new_thread().choices.folder;
-                ProjectAt::new(machine, read.list.project_in(machine, &folder)?.id)
+                let folder = read.snapshot().new_thread().choices.folder;
+                ProjectAt::new(machine, read.list().project_in(machine, &folder)?.id)
             }
         };
-        read.snapshot.group_of(project)
+        read.snapshot().group_of(project)
     }
 
     pub(super) fn act(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         let Some(client) = Daemons::global(cx).client() else { return };
         match command {
             Command::NewWithoutProject => {
@@ -185,7 +187,7 @@ impl Threads {
             Command::ThreadActions => self.open_menu(window, cx),
             command => {
                 let Some(Spot::Thread(at)) = self.cursor else { return };
-                let Some(thread) = read.list.threads.get(&at) else { return };
+                let Some(thread) = read.list().threads.get(&at) else { return };
                 if let Some(change) = listing::organizing(command, &thread.place) {
                     return self.organize_one(at, change, cx);
                 }
@@ -203,24 +205,24 @@ impl Threads {
     }
 
     /// A new thread in the project of the row chosen, or the page's folder with none chosen.
-    fn new_thread(&mut self, read: &Read, cx: &mut Context<Self>) {
+    fn new_thread(&mut self, read: &Listed, cx: &mut Context<Self>) {
         let (machine, folder) = match self.cursor {
             Some(Spot::Thread(at)) => {
-                let Some(thread) = read.list.threads.get(&at) else { return };
-                let project = read.list.projects.get(&ProjectAt::new(at.machine, thread.project));
+                let Some(thread) = read.list().threads.get(&at) else { return };
+                let project = read.list().projects.get(&ProjectAt::new(at.machine, thread.project));
                 (at.machine, project.map_or(&thread.folder, |project| &project.folder).clone())
             }
             Some(Spot::Project(key)) => {
                 let Some(group) = read.group(key) else { return };
                 let on = Showing::global(cx).machine();
-                match group.starts_on(on, &read.snapshot.avoided()) {
+                match group.starts_on(on, &read.snapshot().avoided()) {
                     Some((at, project)) => (at.machine, project.folder.clone()),
                     None => return self.say(listing::NO_START_ON_MACHINE.to_owned(), true),
                 }
             }
             Some(Spot::Settled) => return,
             Some(Spot::Draft(_)) | None => {
-                let new = read.snapshot.new_thread();
+                let new = read.snapshot().new_thread();
                 (Showing::global(cx).machine(), new.choices.folder)
             }
         };
@@ -236,11 +238,11 @@ impl Threads {
             let (_, done) = listing::organized_words(&change);
             return self.say(format!("Not {done}, as the daemon could not be reached."), true);
         };
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         let leaving = match change {
             _ if Showing::global(cx).page().thread() != Some(thread) => None,
             OrganizeAction::Settle => {
-                let row = listing::row_shown(&read.list, &read.family, Some(thread));
+                let row = listing::row_shown(read.list(), read.family(), Some(thread));
                 Some(listing::after(&self.jump_rows(&read, cx), row))
             }
             OrganizeAction::Archive => Some(Vec::new()),
@@ -250,13 +252,13 @@ impl Threads {
         self.awaiting.insert(ticket, Awaiting::Organize { thread, change, leaving });
     }
 
-    fn archive_settled(&mut self, read: &Read, cx: &mut Context<Self>) {
+    fn archive_settled(&mut self, read: &Listed, cx: &mut Context<Self>) {
         if self.shelving.is_some() {
             return self.say("They are being archived already: a daemon has yet to answer.".to_owned(), true);
         }
         let rows = self.ordered(read, listing::Listing::Projects { here: None, open: true }, cx);
         let threads = listing::on_shelf(&rows);
-        let named = threads.iter().filter_map(|at| Some((*at, one_line(&read.list.threads.get(at)?.title))));
+        let named = threads.iter().filter_map(|at| Some((*at, one_line(&read.list().threads.get(at)?.title))));
         self.shelving = Some(Shelving::of(named.collect()));
         let Some(client) = Daemons::global(cx).client() else { return };
         for thread in threads {
@@ -267,13 +269,13 @@ impl Threads {
     }
 
     /// Deleting a thread or removing a project asks first, in the terminal's words.
-    fn ask_delete(&mut self, read: &Read, cx: &mut Context<Self>) {
+    fn ask_delete(&mut self, read: &Listed, cx: &mut Context<Self>) {
         let at = match self.cursor {
             Some(Spot::Thread(at)) => at,
             Some(Spot::Project(key)) => return self.ask_removal(read, key, cx),
             _ => return,
         };
-        let Some(thread) = read.list.threads.get(&at) else { return };
+        let Some(thread) = read.list().threads.get(&at) else { return };
         if self.deleting.contains(&at) {
             return self.say("It is being deleted already: the daemon has yet to answer.".to_owned(), true);
         }
@@ -282,27 +284,27 @@ impl Threads {
             "" => "Delete this new thread?".to_owned(),
             title => format!("Delete “{title}”?"),
         };
-        let says = listing::deletion_says(&read.list, &read.family, at).join("\n\n");
+        let says = listing::deletion_says(read.list(), read.family(), at).join("\n\n");
         self.confirming = Some(Removal::Thread(at, listing::named(&title)));
         cx.emit(Ask::Confirm(Confirmation { question, says, go_on: "Delete".to_owned() }));
     }
 
     /// Of the project the page's machine acts on in the group chosen.
-    fn ask_removal(&mut self, read: &Read, key: GroupKey, cx: &mut Context<Self>) {
+    fn ask_removal(&mut self, read: &Listed, key: GroupKey, cx: &mut Context<Self>) {
         let Some(group) = read.group(key) else { return };
         let (at, project) = group.acts_on(Showing::global(cx).machine());
-        if read.snapshot.removing(at) {
+        if read.snapshot().removing(at) {
             return self.say("It is being removed already: the daemon has yet to answer.".to_owned(), true);
         }
-        let roster = read.snapshot.roster();
+        let roster = read.snapshot().roster();
         let name = |machine| one_line(&roster.name(machine));
-        let Some((title, on)) = listing::project_named(&read.list, &*read.snapshot, at, name) else { return };
+        let Some((title, on)) = listing::project_named(read.list(), read.key_of(), at, name) else { return };
         let title = one_line(&title);
-        let Some(asked) = listing::removal_asked(&read.list, at, &on) else { return };
+        let Some(asked) = listing::removal_asked(read.list(), at, &on) else { return };
         let question = format!("{}{title}{}", asked.before, asked.after);
         let path = format!("Path: {}", one_line(&project.folder));
         let says = [path.as_str()].into_iter().chain(asked.says).collect::<Vec<_>>().join("\n\n");
-        self.confirming = Some(Removal::Project(at, listing::removed_named(&read.list, at, &title, &on)));
+        self.confirming = Some(Removal::Project(at, listing::removed_named(read.list(), at, &title, &on)));
         cx.emit(Ask::Confirm(Confirmation { question, says, go_on: "Remove".to_owned() }));
     }
 
@@ -353,7 +355,7 @@ impl Threads {
             ) => {
                 self.organized(thread, &change, None, cx);
                 if let Some(then) = leaving {
-                    let to = listing::first_open(&Read::of(cx).list, &then);
+                    let to = listing::first_open(Listed::of(cx).list(), &then);
                     cx.emit(Ask::Leave { thread, to });
                 }
             }
@@ -372,12 +374,12 @@ impl Threads {
             }
             (Awaiting::NoProject(machine), Outcome::Response(Response::Project(ProjectResponse::Made(project)))) => {
                 let at = ProjectAt::new(machine, *project);
-                let read = Read::of(cx);
-                let Some(folder) = read.list.projects.get(&at).map(|project| project.folder.clone()) else {
+                let read = Listed::of(cx);
+                let Some(folder) = read.list().projects.get(&at).map(|project| project.folder.clone()) else {
                     return true;
                 };
-                if !read.snapshot.new_thread().starting {
-                    self.cursor = read.snapshot.group_of(at).map(Spot::Project);
+                if !read.snapshot().new_thread().starting {
+                    self.cursor = read.snapshot().group_of(at).map(Spot::Project);
                 }
                 self.drafted = true;
                 cx.emit(Ask::New { machine, folder, text: None });
@@ -424,10 +426,10 @@ impl Threads {
             }
             (Awaiting::AddProject(machine, _), Outcome::Response(Response::Project(ProjectResponse::Made(id)))) => {
                 let project = ProjectAt::new(machine, *id);
-                let read = Read::of(cx);
-                let roster = read.snapshot.roster();
+                let read = Listed::of(cx);
+                let roster = read.snapshot().roster();
                 if !roster.hosts_projects(machine) {
-                    self.cursor = read.snapshot.group_of(project).map(Spot::Project);
+                    self.cursor = read.snapshot().group_of(project).map(Spot::Project);
                     self.say(
                         format!("Added a checkout on {} for delegated work.", one_line(&roster.name(machine))),
                         false,
@@ -454,7 +456,7 @@ impl Threads {
 
     /// Says what came of a change asked of a thread: of one archived with the shelf, with the rest of the shelf.
     fn organized(&mut self, thread: ThreadAt, change: &OrganizeAction, refused: Option<&str>, cx: &mut Context<Self>) {
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         if *change == OrganizeAction::Archive
             && let Some(shelving) = self.shelving.as_mut()
             && shelving.answered(thread, refused)
@@ -469,7 +471,7 @@ impl Threads {
         match refused {
             Some(reason) => self.say(format!("Cannot {verb} it: {reason}"), true),
             None => {
-                let title = read.list.threads.get(&thread).map(|thread| one_line(&thread.title)).unwrap_or_default();
+                let title = read.list().threads.get(&thread).map(|thread| one_line(&thread.title)).unwrap_or_default();
                 if let Some(said) = listing::organized_said(change, &title) {
                     self.say(said, false);
                 }

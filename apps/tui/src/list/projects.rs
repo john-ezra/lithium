@@ -2,15 +2,44 @@ use super::{List, Spot, capitalized, painted};
 use crate::fit::{folder_as_shown, one_line, wrapped};
 use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};
 use lithium_client::data::{Project, ProjectId, SendId, ThreadId, ThreadSummary};
-use lithium_client::group::{self, Group, GroupKey};
-use lithium_client::listing::{self, Row, cycle, listed_thread};
+use lithium_client::group::{self, Group, GroupKey, PickableProject};
+use lithium_client::listing::{self, Row, cycle};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::search::Listing;
 use lithium_client::thread_list::ThreadList;
 use opentui::prelude::{App, Color, Theme};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 pub use lithium_client::listing::NO_START_ON_MACHINE;
+
+/// Search reads the list as the projects column shows it.
+impl Listing for OnMachine<'_> {
+    fn machine(&self) -> Machine {
+        self.machine
+    }
+
+    fn summary(&self, at: ThreadAt) -> Option<&ThreadSummary> {
+        self.copy.threads.get(&at)
+    }
+
+    fn listed(&self) -> Vec<(ThreadAt, &ThreadSummary)> {
+        self.list.row_threads(&self.copy).collect()
+    }
+
+    fn project_title(&self, at: ProjectAt) -> Option<String> {
+        let key = self.list.grouping.key_of(at, &self.copy.projects.get(&at)?.folder);
+        Some(self.list.group(&self.copy, key)?.title().to_owned())
+    }
+
+    fn pickable(&self) -> Vec<PickableProject> {
+        self.list.pickable(self.machine, None)
+    }
+
+    fn name(&self, machine: Machine) -> String {
+        self.list.machines.name(machine)
+    }
+}
 
 /// The list as it stands, as seen from one machine; made to be read and let go, as the copy it holds is.
 pub struct OnMachine<'a> {
@@ -28,14 +57,6 @@ impl OnMachine<'_> {
         self.list.on(machine)
     }
 
-    pub fn name(&self) -> String {
-        self.list.machines.name(self.machine)
-    }
-
-    pub fn elsewhere(&self) -> impl Iterator<Item = (ThreadAt, &ThreadSummary)> {
-        self.list.row_threads(&self.copy).filter(|(at, _)| at.machine != self.machine)
-    }
-
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.copy.threads.get(&ThreadAt::new(self.machine, id))
     }
@@ -46,9 +67,7 @@ impl OnMachine<'_> {
 
     /// The name of the project the folder is or is a checkout of, as its home has it.
     pub fn project_title(&self, id: ProjectId) -> Option<String> {
-        let at = ProjectAt::new(self.machine, id);
-        let key = self.list.grouping.key_of(at, &self.copy.projects.get(&at)?.folder);
-        Some(self.list.group(&self.copy, key)?.title().to_owned())
+        Listing::project_title(self, ProjectAt::new(self.machine, id))
     }
 
     /// Each eligible checkout on the chosen machine, including alternatives.
@@ -63,33 +82,10 @@ impl OnMachine<'_> {
         projects_in_order(own).into_iter().cloned().collect()
     }
 
-    /// Every machine's, as [`List::pickable`] gives them from this machine.
-    pub fn pickable(&self) -> Vec<PickableProject> {
-        self.list.pickable(self.machine, None)
-    }
-
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
         let activity = self.list.family().activity(&self.copy, self.at(thread.id));
         painted(self.list.row_stands(&self.copy, activity, self.machine, thread).word(), theme)
     }
-
-    pub fn listed(&self) -> impl Iterator<Item = &ThreadSummary> {
-        let machine = self.machine;
-        self.list.row_threads(&self.copy).filter(move |(at, _)| at.machine == machine).map(|(_, thread)| thread)
-    }
-}
-
-/// A group of projects as the palette and a new thread's project picker offer it, by the project it acts on.
-#[derive(Clone)]
-pub struct PickableProject {
-    pub key: GroupKey,
-    pub at: ProjectAt,
-    pub title: String,
-    pub folder: String,
-    /// The other machines its projects are on, as T3 Code's badge says them, or empty where all are on this one.
-    pub on: String,
-    /// Each of its projects' titles and folders, which the palette finds it by, as T3 Code's finds a group.
-    pub names: Vec<String>,
 }
 
 impl List {
@@ -102,47 +98,33 @@ impl List {
     }
 
     pub(super) fn group<'a>(&self, list: &'a ThreadList, key: GroupKey) -> Option<Group<'a>> {
-        group::group(&list.projects, &self.grouping, key)
+        group::group(&list.projects, |at, project| self.grouping.key_of(at, &project.folder), key)
     }
 
-    /// A row for each project, in the list's order but with `current`'s first, as T3 Code's project pickers list them:
-    /// every machine's projects, whether or not the list shows their folder. Each acts on its project where a new
-    /// thread of it starts from `machine`, as [`Group::starts_on`] has it, so checkouts with no project to be seen
-    /// are not among them.
+    /// Every machine's projects, as [`group::pickable`] offers them from `machine`, with `current`'s first.
     pub fn pickable(&self, machine: Machine, current: Option<ProjectAt>) -> Vec<PickableProject> {
         let current = current.and_then(|at| self.key_of(at));
-        let avoided = self.machines.avoided();
-        let pick = |group: Group| {
-            let (at, project) = group.starts_on(machine, &avoided)?;
-            let (title, folder, on) = (group.title().to_owned(), project.folder.clone(), self.placed(&group));
-            let names = group.members().flat_map(|(_, member)| [member.title.clone(), member.folder.clone()]);
-            Some(PickableProject { key: group.key, at, title, folder, on, names: names.collect() })
-        };
-        let list = self.copy.read();
-        let mut pickable: Vec<PickableProject> = self.groups(&list).into_iter().filter_map(pick).collect();
-        if let Some(at) = pickable.iter().position(|pickable| Some(pickable.key) == current) {
-            let current = pickable.remove(at);
-            pickable.insert(0, current);
-        }
-        pickable
+        group::pickable(self.groups(&self.copy.read()), &self.machines.read(), machine, current)
     }
 
     pub(super) fn groups<'a>(&self, list: &'a ThreadList) -> Vec<Group<'a>> {
-        group::groups(&list.projects, &self.grouping)
+        group::groups(&list.projects, |at, project| self.grouping.key_of(at, &project.folder))
     }
 
-    /// Which machine a group is on, by the one rule that says it wherever a project is named: nothing where its home
-    /// is this machine, `on` its home where that is another, and `also on` where this machine and another each keep
-    /// it as a project. Checkouts with no project to be seen always say theirs.
     pub(super) fn placed(&self, group: &Group) -> String {
-        group.placed(|machine| self.machines.name(machine))
+        group.placed(&self.machines.read())
     }
 
     /// The name of the project `id` is, or is a checkout of, and its machine by the rule of [`Self::placed`]: said
     /// unless it is this machine's project.
     pub fn project_named(&self, app: &App, id: ProjectAt) -> Option<(String, String)> {
         let name = |machine| one_line(app, &self.machines.name(machine));
-        let (title, on) = listing::project_named(&self.copy.read(), &self.grouping, id, name)?;
+        let (title, on) = listing::project_named(
+            &self.copy.read(),
+            |at, project| self.grouping.key_of(at, &project.folder),
+            id,
+            name,
+        )?;
         Some((one_line(app, &title), on))
     }
 
@@ -249,9 +231,7 @@ impl List {
         let (list, family) = (self.copy.read(), self.family());
         list.threads
             .iter()
-            .filter(|(at, thread)| {
-                at.machine == id.machine && thread.project == id.id && listed_thread(&family, **at, thread)
-            })
+            .filter(|(at, thread)| at.machine == id.machine && thread.project == id.id && family.lists(**at, thread))
             .map(|(at, _)| *at)
             .max_by_key(|at| at.id.0)
     }

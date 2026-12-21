@@ -5,6 +5,7 @@ mod activity;
 mod details;
 mod message_box;
 mod page;
+mod palette;
 mod threads;
 
 use crate::feature::{Asked, Features};
@@ -16,4 +17,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<activity::Activity, S>(window, cx);
     features.add::<message_box::MessageBox, S>(window, cx);
     features.add::<details::Details, S>(window, cx);
+    features.add::<palette::Palette, S>(window, cx);
 }

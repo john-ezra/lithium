@@ -2,8 +2,8 @@ use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
 use crate::theme::{BAR, RIGHT, Themed, in_room, mixed};
-use lithium_client::data::folded;
-use lithium_client::keys::Hint;
+use lithium_client::find::{ASKS, QUERY_MOST, Typing, count};
+pub use lithium_client::find::{PAUSE, hints, occurrences, sought};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};
@@ -12,10 +12,6 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
-
-const QUERY_MOST: usize = 200;
-
-pub const PAUSE: Duration = Duration::from_millis(100);
 
 const WIDTH: u16 = 40;
 
@@ -40,30 +36,6 @@ impl FindStyles {
             active: Style::new().fg(crate::theme::painted(theme).background).bg(theme.warning),
         }
     }
-}
-
-pub fn sought(query: &str) -> Vec<char> {
-    query.trim().chars().map(folded).collect()
-}
-
-/// Byte ranges of `text`, from its start, never overlapping.
-pub fn occurrences(text: &str, sought: &[char]) -> Vec<Range<usize>> {
-    if sought.is_empty() {
-        return Vec::new();
-    }
-    let characters: Vec<(usize, char)> = text.char_indices().map(|(at, character)| (at, folded(character))).collect();
-    let end_of = |index: usize| characters.get(index).map_or(text.len(), |(at, _)| *at);
-    let mut ranges = Vec::new();
-    let mut index = 0;
-    while index + sought.len() <= characters.len() {
-        if characters[index..index + sought.len()].iter().map(|(_, character)| character).eq(sought.iter()) {
-            ranges.push(characters[index].0..end_of(index + sought.len()));
-            index += sought.len();
-        } else {
-            index += 1;
-        }
-    }
-    ranges
 }
 
 /// `ranges` are byte ranges of the pieces' texts read together; the range numbered `active` is marked more strongly.
@@ -122,58 +94,51 @@ pub fn after_pause<T: 'static>(
     }
 }
 
-pub fn hints() -> Vec<Hint> {
-    vec![Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")]
-}
-
 pub struct FindLine {
     pub view: View,
     panel: View,
     says: Text,
     input: Input,
     count: Text,
-    open: bool,
+    typing: Typing,
     room: Room,
-    /// Numbers each change typed; `ran` is the last that find has looked for.
-    typed: u64,
-    ran: u64,
 }
 
 impl FindLine {
     pub fn new(app: &App, room: &Room) -> Self {
         let says = Text::new(app, "Find ").shrink(0.0).wrap(WrapMode::None);
-        let input = Input::new(app).placeholder("Find in thread").max_length(QUERY_MOST).grow(1.0);
+        let input = Input::new(app).placeholder(ASKS).max_length(QUERY_MOST).grow(1.0);
         let count = Text::new(app, "").shrink(0.0).wrap(WrapMode::None);
         let line = View::new(app).row().overflow(Overflow::Hidden).child(&says).child(&input).child(&count);
         let panel = dialog::panel(app).padding_x(SIDES).child(&line);
         // Its right edge lines up with the message box's.
         let view = View::new(app).row().justify(Justify::End).padding_edge(Edge::Right, RIGHT).child(&panel);
         view.visible(false);
-        Self { view, panel, says, input, count, open: false, room: room.clone(), typed: 0, ran: 0 }
+        Self { view, panel, says, input, count, typing: Typing::default(), room: room.clone() }
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.typing.is_open()
     }
 
     pub fn open(&mut self, query: Option<&str>) {
         if let Some(query) = query {
             self.input.set_value(query);
         }
-        self.open = true;
+        self.typing.open();
         self.view.visible(true);
         self.input.focus();
     }
 
     pub fn close(&mut self) {
-        self.open = false;
+        self.typing.close();
         self.input.set_value("");
         self.count.set_text("");
         self.view.visible(false);
     }
 
     pub fn focus(&self) {
-        if self.open && !self.input.is_focused() {
+        if self.typing.is_open() && !self.input.is_focused() {
             self.input.focus();
         }
     }
@@ -184,23 +149,22 @@ impl FindLine {
 
     /// Numbers a change typed.
     pub fn changed(&mut self) -> u64 {
-        self.typed += 1;
-        self.typed
+        self.typing.changed()
     }
 
     /// Whether find is open and has yet to look for the change numbered `typed`, the latest.
     pub fn due(&self, typed: u64) -> bool {
-        typed == self.typed && self.ran != typed && self.open
+        self.typing.due(typed)
     }
 
     /// Whether find has looked for what was last typed.
     pub fn looked(&self) -> bool {
-        self.ran == self.typed
+        self.typing.looked()
     }
 
     /// Find has looked for what was last typed.
     pub fn ran(&mut self) {
-        self.ran = self.typed;
+        self.typing.ran();
     }
 
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
@@ -210,10 +174,9 @@ impl FindLine {
     /// Numbered from one.
     pub fn show_count(&self, app: &App, found: Option<(usize, usize)>) {
         let theme = in_room(app.theme(), &self.room);
-        let (said, color) = match found {
+        let (said, color) = match count(found) {
             None => (String::new(), theme.muted),
-            Some((_, 0)) => (" 0/0".to_owned(), theme.error),
-            Some((at, total)) => (format!(" {}/{total}", at + 1), theme.muted),
+            Some((said, none)) => (format!(" {said}"), if none { theme.error } else { theme.muted }),
         };
         let room = usize::from(self.width().saturating_sub(2 * SIDES));
         // The input keeps a column at least.
@@ -231,6 +194,6 @@ impl FindLine {
         self.says.fg(theme.muted);
         self.input.in_theme(&theme);
         self.panel.width(self.width()).padding_y(u16::from(rows >= ROWS));
-        self.view.height(rows).visible(self.open && rows > 0);
+        self.view.height(rows).visible(self.typing.is_open() && rows > 0);
     }
 }

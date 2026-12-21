@@ -2,7 +2,8 @@
 //! the status line at its foot. A click on a row chooses it and does what enter does.
 
 use super::actions::one_line;
-use super::{DRAFT, Read, Threads, WORDS_FROM};
+use super::{DRAFT, Threads, WORDS_FROM};
+use crate::listing::Listed;
 use crate::look::{self, LINE, Look, MARGIN, UNIT};
 use crate::shown::Showing;
 use gpui::{
@@ -12,6 +13,7 @@ use gpui::{
 use lithium_client::listing::{self, NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
 use lithium_client::standing::{self, SPIN_EVERY, ThreadStanding, pull_requests_word, running_badge};
+use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::DraftOf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,8 +28,8 @@ impl Threads {
     /// The title, and how many rows are asking that the page does not show.
     pub(super) fn bar(&self, keyed: bool, cx: &App) -> impl IntoElement {
         let colors = Look::global(cx).colors;
-        let read = Read::of(cx);
-        let asking = listing::asking_besides(&read.list, &read.family, None);
+        let read = Listed::of(cx);
+        let asking = listing::asking_besides(read.list(), read.family(), None);
         let title = if self.archive { "Archived threads" } else { "Projects" };
         div()
             .px(MARGIN)
@@ -52,11 +54,11 @@ impl Threads {
     }
 
     pub(super) fn rows(&mut self, keyed: bool, cx: &mut Context<Self>) -> AnyElement {
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         let rows = self.ordered(&read, self.listing(&read, cx), cx);
         let empty: Option<&[&str]> = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED),
-            () if read.list.projects.is_empty() && !self.archive => Some(&[NO_PROJECTS]),
+            () if read.list().projects.is_empty() && !self.archive => Some(&[NO_PROJECTS]),
             () if rows.is_empty() => Some(&[NO_THREADS]),
             () => None,
         };
@@ -68,7 +70,7 @@ impl Threads {
         }
         let narrow = self.wide < WORDS_FROM;
         let page = Showing::global(cx).page();
-        let open = listing::row_shown(&read.list, &read.family, page.thread())
+        let open = listing::row_shown(read.list(), read.family(), page.thread())
             .map(Spot::Thread)
             .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(DRAFT)));
         let chosen = self.cursor.filter(|_| keyed);
@@ -133,7 +135,7 @@ impl Threads {
     }
 
     /// What a row says, and whether its mark turns.
-    fn row(&self, read: &Read, row: &Row, is_open: bool, narrow: bool, now: u64, cx: &App) -> (AnyElement, bool) {
+    fn row(&self, read: &Listed, row: &Row, is_open: bool, narrow: bool, now: u64, cx: &App) -> (AnyElement, bool) {
         let look = Look::global(cx);
         let colors = look.colors;
         let muted = |text: String| div().flex_none().pl(UNIT * 2.).text_color(colors.muted).child(text);
@@ -146,7 +148,7 @@ impl Threads {
         };
         match row {
             Row::Draft(_) => {
-                let typed = one_line(&read.snapshot.draft(DraftOf::New).text);
+                let typed = one_line(&read.snapshot().draft(DraftOf::New).text);
                 let named = if typed.is_empty() { "New thread".to_owned() } else { typed };
                 let line = div()
                     .flex()
@@ -156,9 +158,9 @@ impl Threads {
                 (line.into_any_element(), false)
             }
             Row::Project(group) => {
-                let removing = group.members().any(|(at, _)| read.snapshot.removing(at));
-                let roster = read.snapshot.roster();
-                let on = group.placed(|machine| roster.name(machine));
+                let removing = group.members().any(|(at, _)| read.snapshot().removing(at));
+                let roster = read.snapshot().roster();
+                let on = group.placed(&roster);
                 let line = div()
                     .flex()
                     .w_full()
@@ -173,19 +175,18 @@ impl Threads {
             }
             Row::Thread { machine, thread, project } => {
                 let at = ThreadAt::new(*machine, thread.id);
-                let activity = read.family.activity(&read.list, at);
+                let activity = read.family().activity(read.list(), at);
                 // Reading a reply reveals whatever still runs. The dot itself never joins the spinner.
                 let stands = match narrow && thread.unseen {
                     true => ThreadStanding::Done,
-                    false => ThreadStanding::of_row(&read.list, activity, at, thread, self.deleting.contains(&at)),
+                    false => ThreadStanding::of_row(read.list(), activity, at, thread, self.deleting.contains(&at)),
                 };
                 let (word, hue) = stands.word();
                 let shown = if narrow { stands.mark(self.turn) } else { word };
                 let running = running_badge(activity.tasks, activity.commands, narrow);
                 let kept = standing::kept(&thread.place, now);
                 let pulls = thread.pull_request.map(pull_requests_word);
-                let branch =
-                    standing::branch_shown(&one_line(standing::head_named(thread.head.as_ref())), thread.worktree);
+                let branch = one_line(&branch_named(thread.head.as_ref(), thread.worktree));
                 let named = one_line(&thread.title);
                 let named = match named.is_empty() {
                     true => title("new thread".to_owned()).text_color(colors.muted),

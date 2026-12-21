@@ -3,7 +3,7 @@ use crate::click::RowClick;
 use lithium_client::data::{ThreadPlace, ThreadSummary};
 use lithium_client::family::Family;
 use lithium_client::group::GroupKey;
-use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot, first, listed_thread, row_shown};
+use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot, first, row_shown};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::ThreadList;
@@ -376,7 +376,7 @@ impl List {
         list: &'a ThreadList,
     ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
         let family = self.family();
-        list.threads.iter().filter_map(move |(&at, thread)| listed_thread(&family, at, thread).then_some((at, thread)))
+        list.threads.iter().filter_map(move |(&at, thread)| family.lists(at, thread).then_some((at, thread)))
     }
 
     /// Marks a thread or draft for its actions menu.

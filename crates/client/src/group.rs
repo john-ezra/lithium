@@ -3,7 +3,7 @@
 //! the project is a group of its own.
 
 use crate::daemons::{Offers, Ticket};
-use crate::machine::{Machine, ProjectAt};
+use crate::machine::{Machine, ProjectAt, Roster};
 use crate::revision::Revision;
 use lithium_protocol::{Project, ProjectRepository};
 use std::cell::RefCell;
@@ -41,18 +41,6 @@ struct Record {
     /// The request last asked of each machine, since an answer to an earlier one may come after it.
     asked: HashMap<Machine, Ticket>,
     revision: Revision,
-}
-
-/// Says which group a project is of: the grouping as the daemons last said, or a snapshot that read it.
-pub trait KeyOf {
-    /// Of the project at `at`, whose folder is `folder`.
-    fn key_of(&self, at: ProjectAt, folder: &str) -> GroupKey;
-}
-
-impl KeyOf for Grouping {
-    fn key_of(&self, at: ProjectAt, folder: &str) -> GroupKey {
-        Grouping::key_of(self, at, folder)
-    }
 }
 
 impl Grouping {
@@ -115,9 +103,9 @@ impl Grouping {
     }
 }
 
-/// The projects of one group, as the projects list shows them on one row: this machine's folders first, then each
-/// paired machine's. The preferred checkout seeds a new thread; every checkout contributes its owner's threads,
-/// including when that owner is offline.
+/// A project as the projects list shows it: the folders of one group, this machine's first, then each paired machine's.
+/// Every checkout contributes its owner's threads, including when that owner is offline, and the preferred one seeds a
+/// new thread.
 pub struct Group<'a> {
     pub key: GroupKey,
     /// A preference can be unsettled while a folder awaits registration.
@@ -165,22 +153,21 @@ impl<'a> Group<'a> {
             .copied()
     }
 
-    /// Which machine the group is on, by the one rule that says it wherever a project is named: nothing where its
-    /// home is this machine, `on` its home where that is another, and `also on` where this machine and another each
-    /// keep it as a project. Checkouts with no project to be seen always say theirs. `name` names a machine.
-    pub fn placed(&self, name: impl Fn(Machine) -> String) -> String {
+    /// Which machine it is on, by the one rule that says it wherever a project is named: nothing where its home is
+    /// this machine, `on` its home where that is another, and `also on` where this machine and another each keep it as
+    /// a project. Checkouts with no project to be seen always say theirs.
+    pub fn placed(&self, machines: &Roster) -> String {
         let named = |folders: &[(ProjectAt, &Project)], this_too: bool| {
             let elsewhere = folders.iter().filter(|(at, _)| this_too || at.machine != Machine::HERE);
-            let mut names: Vec<String> = elsewhere.map(|(at, _)| name(at.machine)).collect();
+            let mut names: Vec<String> = elsewhere.map(|(at, _)| machines.name(at.machine)).collect();
             names.sort_by_cached_key(|name| name.to_lowercase());
             names.dedup();
             names.join(", ")
         };
-        let homes = self.homes();
-        let here = homes.iter().any(|(at, _)| at.machine == Machine::HERE);
-        match named(homes, false) {
-            _ if homes.is_empty() && self.key != GroupKey::NoProject => {
-                format!("checkout on {}", named(self.checkouts(), true))
+        let here = self.homes.iter().any(|(at, _)| at.machine == Machine::HERE);
+        match named(&self.homes, false) {
+            _ if self.homes.is_empty() && self.key != GroupKey::NoProject => {
+                format!("checkout on {}", named(&self.checkouts, true))
             }
             elsewhere if elsewhere.is_empty() => String::new(),
             elsewhere if here => format!("also on {elsewhere}"),
@@ -206,11 +193,14 @@ impl<'a> Group<'a> {
     }
 }
 
-/// Every group, the most lately active first.
-pub fn groups<'a>(projects: &'a HashMap<ProjectAt, Project>, keys: &impl KeyOf) -> Vec<Group<'a>> {
+/// Every group of the projects, in the list's order, each project's key given by `key_of`.
+pub fn groups<'a>(
+    projects: &'a HashMap<ProjectAt, Project>,
+    key_of: impl Fn(ProjectAt, &Project) -> GroupKey,
+) -> Vec<Group<'a>> {
     let mut members: HashMap<GroupKey, Vec<(ProjectAt, &Project)>> = HashMap::new();
     for (at, project) in projects {
-        members.entry(keys.key_of(*at, &project.folder)).or_default().push((*at, project));
+        members.entry(key_of(*at, project)).or_default().push((*at, project));
     }
     let mut groups: Vec<Group> = members.into_iter().map(|(key, members)| Group::of(key, members)).collect();
     groups.sort_unstable_by(Group::comes_before);
@@ -218,8 +208,49 @@ pub fn groups<'a>(projects: &'a HashMap<ProjectAt, Project>, keys: &impl KeyOf) 
 }
 
 /// The group of that key, gathered alone, as [`groups`] would hold it.
-pub fn group<'a>(projects: &'a HashMap<ProjectAt, Project>, keys: &impl KeyOf, key: GroupKey) -> Option<Group<'a>> {
-    let of_it = projects.iter().filter(|(at, project)| keys.key_of(**at, &project.folder) == key);
+pub fn group<'a>(
+    projects: &'a HashMap<ProjectAt, Project>,
+    key_of: impl Fn(ProjectAt, &Project) -> GroupKey,
+    key: GroupKey,
+) -> Option<Group<'a>> {
+    let of_it = projects.iter().filter(|(at, project)| key_of(**at, project) == key);
     let members: Vec<_> = of_it.map(|(at, project)| (*at, project)).collect();
     (!members.is_empty()).then(|| Group::of(key, members))
+}
+
+/// A group of projects as search and a new thread's project picker offer it, by the project it acts on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickableProject {
+    pub key: GroupKey,
+    pub at: ProjectAt,
+    pub title: String,
+    pub folder: String,
+    /// The other machines its projects are on, as T3 Code's badge says them, or empty where all are on this one.
+    pub on: String,
+    /// Each of its projects' titles and folders, which search finds it by, as T3 Code's finds a group.
+    pub names: Vec<String>,
+}
+
+/// A row for each group, in the order given but with `current`'s first, as T3 Code's project pickers list them: every
+/// machine's projects, whether or not the list shows their folder. Each acts on its project where a new thread of it
+/// starts from `machine`, as [`Group::starts_on`] has it, so checkouts with no project to be seen are not among them.
+pub fn pickable(
+    groups: Vec<Group>,
+    machines: &Roster,
+    machine: Machine,
+    current: Option<GroupKey>,
+) -> Vec<PickableProject> {
+    let avoided = machines.avoided();
+    let pick = |group: Group| {
+        let (at, project) = group.starts_on(machine, &avoided)?;
+        let (title, folder, on) = (group.title().to_owned(), project.folder.clone(), group.placed(machines));
+        let names = group.members().flat_map(|(_, member)| [member.title.clone(), member.folder.clone()]);
+        Some(PickableProject { key: group.key, at, title, folder, on, names: names.collect() })
+    };
+    let mut pickable: Vec<PickableProject> = groups.into_iter().filter_map(pick).collect();
+    if let Some(at) = pickable.iter().position(|pickable| Some(pickable.key) == current) {
+        let current = pickable.remove(at);
+        pickable.insert(0, current);
+    }
+    pickable
 }

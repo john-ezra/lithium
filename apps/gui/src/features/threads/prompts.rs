@@ -3,11 +3,12 @@
 //! the actions menu of the row chosen. While it asks, its field types every key but those that run over the list.
 //! What it may ask and what it takes are the client library's ([`lithium_client::asking`]).
 
+use super::Threads;
 use super::actions::{Awaiting, one_line};
-use super::{Read, Threads};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::keys::{self, Command, CommandPlace, Hint, KeyContext, KeyResolution};
+use crate::listing::Listed;
 use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT};
 use crate::shown::Showing;
 use gpui::{
@@ -49,10 +50,10 @@ const CHOOSE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "c
 const ADD_KEYS: &[Hint] = &[Hint::own("enter", "add"), Hint::own("esc", "cancel")];
 
 impl Threads {
-    pub(super) fn ask_rename(&mut self, read: &Read, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask_rename(&mut self, read: &Listed, window: &mut Window, cx: &mut Context<Self>) {
         match self.cursor {
             Some(Spot::Thread(at)) => {
-                let Some(thread) = read.list.threads.get(&at) else { return };
+                let Some(thread) = read.list().threads.get(&at) else { return };
                 let title = thread.title.clone();
                 self.ask(Asking::Thread(at), &title, window, cx);
             }
@@ -68,9 +69,9 @@ impl Threads {
 
     /// As the terminal's: a machine that controls others and has none paired pairs first; with one machine to add on,
     /// its folder is asked at once.
-    pub(super) fn ask_to_add(&mut self, read: &Read, window: &mut Window, cx: &mut Context<Self>) {
-        let unpaired = read.snapshot.machines_listed().is_some_and(|group| group.members.is_empty());
-        if unpaired && read.snapshot.roster().is_controller(Machine::HERE) {
+    pub(super) fn ask_to_add(&mut self, read: &Listed, window: &mut Window, cx: &mut Context<Self>) {
+        let unpaired = read.snapshot().machines_listed().is_some_and(|group| group.members.is_empty());
+        if unpaired && read.snapshot().roster().is_controller(Machine::HERE) {
             return cx.emit(Ask::Run(Command::Pair));
         }
         match self.add_on(read)[..] {
@@ -96,15 +97,15 @@ impl Threads {
         THREAD_ACTIONS.iter().copied().filter(|command| self.works(*command, cx)).collect()
     }
 
-    fn add_on(&self, read: &Read) -> Vec<Machine> {
+    fn add_on(&self, read: &Listed) -> Vec<Machine> {
         let down: HashSet<Machine> = read
-            .snapshot
+            .snapshot()
             .machines()
             .into_iter()
             .filter(|state| state.down.is_some())
             .map(|state| state.machine)
             .collect();
-        asking::add_on(&read.snapshot.roster(), |machine| down.contains(&machine))
+        asking::add_on(&read.snapshot().roster(), |machine| down.contains(&machine))
     }
 
     fn ask(&mut self, asking: Asking, value: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -143,7 +144,7 @@ impl Threads {
             }
             (Asking::Machine(at), "enter") => self.ask(Asking::Folder(at), ADD_FROM, window, cx),
             (Asking::Machine(at), _) if by != 0 => {
-                let machines = self.add_on(&Read::of(cx));
+                let machines = self.add_on(&Listed::of(cx));
                 let place = machines.iter().position(|machine| *machine == at).unwrap_or(0);
                 let place = place.saturating_add_signed(by).min(machines.len().saturating_sub(1));
                 self.asking = machines.get(place).map(|machine| Asking::Machine(*machine));
@@ -194,12 +195,12 @@ impl Threads {
         let Some(client) = Daemons::global(cx).client() else {
             return self.say("Not sent, as the daemon could not be reached.".to_owned(), true);
         };
-        let read = Read::of(cx);
+        let read = Listed::of(cx);
         match asking {
             Asking::Thread(at) => {
                 self.hide_question(window, cx);
                 let title = value.trim().to_owned();
-                if read.list.threads.get(&at).is_some_and(|listed| listed.title != title) {
+                if read.list().threads.get(&at).is_some_and(|listed| listed.title != title) {
                     self.organize_one(at, OrganizeAction::Rename(title), cx);
                 }
             }
@@ -222,13 +223,15 @@ impl Threads {
     }
 
     /// The folder of the project the page has open on the machine, which a relative path starts from.
-    fn start_from(&self, read: &Read, machine: Machine, cx: &App) -> Option<String> {
+    fn start_from(&self, read: &Listed, machine: Machine, cx: &App) -> Option<String> {
         let project = match Showing::global(cx).page() {
             Page::Thread(at) if at.machine == machine => {
-                let thread = read.list.threads.get(&at)?;
-                read.list.projects.get(&ProjectAt::new(machine, thread.project))
+                let thread = read.list().threads.get(&at)?;
+                read.list().projects.get(&ProjectAt::new(machine, thread.project))
             }
-            Page::New(on) if on == machine => read.list.project_in(machine, &read.snapshot.new_thread().choices.folder),
+            Page::New(on) if on == machine => {
+                read.list().project_in(machine, &read.snapshot().new_thread().choices.folder)
+            }
             _ => None,
         };
         project.map(|project| project.folder.clone())
@@ -273,13 +276,13 @@ impl Threads {
     pub(super) fn question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let asking = self.asking.filter(|asking| !matches!(asking, Asking::Actions(..)))?;
         let colors = Look::global(cx).colors;
-        let read = Read::of(cx);
-        let roster = read.snapshot.roster();
+        let read = Listed::of(cx);
+        let roster = read.snapshot().roster();
         let (heading, aside) = match asking {
             Asking::Thread(_) => ("Rename thread", None),
             Asking::Project(at) => {
                 let name = |machine| one_line(&roster.name(machine));
-                let on = listing::project_named(&read.list, &*read.snapshot, at, name).map(|(_, on)| on);
+                let on = listing::project_named(read.list(), read.key_of(), at, name).map(|(_, on)| on);
                 ("Rename project", on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty()))
             }
             Asking::Machine(_) => ("Add project", None),
