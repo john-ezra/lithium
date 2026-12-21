@@ -19,6 +19,7 @@ pub use updates::{Manage, Releases, Updates, availability};
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
 use crate::machine::Machine;
+use crate::search::SettingsPage;
 use crate::theme::ThemeChoice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +62,16 @@ pub const SEARCH_ASKS: &str = "Search settings...";
 impl Section {
     pub fn all() -> impl Iterator<Item = Section> {
         GROUPS.into_iter().flat_map(|(_, sections)| sections.iter().copied())
+    }
+
+    /// Every page as search lists it, by its name and its words, numbered in the order of [`Section::all`].
+    pub fn searched() -> Vec<SettingsPage> {
+        Self::all().map(|section| SettingsPage { name: section.name(), words: section.words() }).collect()
+    }
+
+    /// The page search chose, by the number [`Section::searched`] gave it.
+    pub fn searched_at(at: usize) -> Option<Section> {
+        Self::all().nth(at)
     }
 
     pub fn name(self) -> &'static str {

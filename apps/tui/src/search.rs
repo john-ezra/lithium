@@ -16,8 +16,8 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use lithium_client::search::{
-    self as searching, Choice, ChoiceKey, Chosen, KeyEntry, KeysOrigin, Offered, Palette, SettingsPage, UNASSIGNED,
-    beside, described, field, whose,
+    self as searching, Choice, ChoiceKey, Chosen, KeyEntry, KeysOrigin, Offered, Palette, UNASSIGNED, beside,
+    described, field, whose,
 };
 use opentui::input::KeyEvent;
 use opentui::layout::Length;
@@ -90,9 +90,8 @@ impl Search {
     }
 
     pub fn show(&mut self, shown: Option<ThreadAt>, offered: Vec<Offered>, settings: bool) {
-        let pages = settings::Section::all().filter(|_| settings);
-        let pages = pages.map(|section| SettingsPage { name: section.name(), words: section.words() });
-        self.palette = Palette::search(offered, pages.collect(), shown);
+        let pages = if settings { settings::Section::searched() } else { Vec::new() };
+        self.palette = Palette::search(offered, pages, shown);
         self.shown_anew();
     }
 
@@ -274,7 +273,7 @@ impl Search {
                 return lines;
             }
             Choice::Settings(at) => {
-                let name = settings::Section::all().nth(*at).map_or("", settings::Section::name);
+                let name = settings::Section::searched_at(*at).map_or("", settings::Section::name);
                 return vec![self.named_line(app, &format!("Settings · {name}"), "", chosen)];
             }
             Choice::Project(project) => {
@@ -457,7 +456,7 @@ impl Dialog for Search {
                 Ask::Run(command)
             }
             Chosen::Settings(at) => {
-                let Some(section) = settings::Section::all().nth(at) else { return DialogOutcome::Took };
+                let Some(section) = settings::Section::searched_at(at) else { return DialogOutcome::Took };
                 around.close();
                 around.queue(Ask::Run(Command::Settings));
                 Ask::OpenDialog(DialogOpen::Settings(section))

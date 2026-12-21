@@ -155,7 +155,8 @@ impl Settings {
             Section::Updates => self.updates.lines(cx),
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => not_yet("Projects, with each project's defaults, setup and environment,"),
-            Section::Keybindings => not_yet("The keys view"),
+            // Put up in Settings' place as the page opens.
+            Section::Keybindings => Vec::new(),
             Section::ScheduledTasks => not_yet("Scheduled tasks"),
             Section::SourceControl => not_yet("Linear"),
             Section::Environments => not_yet("The machines page"),
