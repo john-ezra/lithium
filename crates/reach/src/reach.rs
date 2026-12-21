@@ -22,6 +22,10 @@ pub enum Reach {
         call: String,
         why: &'static str,
     },
+    /// Heard on a bus the check runs for a desktop app, which only that app speaks on.
+    Said {
+        message: Box<BusMessage>,
+    },
     /// Made to fail before the kernel ran it, so it reached nothing.
     Denied {
         call: &'static str,
@@ -47,6 +51,24 @@ pub struct NamedPath {
     pub leads_to: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Bus {
+    Session,
+    System,
+}
+
+/// What a message on a bus asks of whom; `None` where the message leaves it out.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BusMessage {
+    pub bus: Bus,
+    /// A method call or a signal.
+    pub kind: String,
+    pub destination: Option<String>,
+    pub path: Option<String>,
+    pub interface: Option<String>,
+    pub member: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Address {
     Unix(NamedPath),
@@ -63,6 +85,7 @@ impl fmt::Display for Reach {
             Self::Exec { path } => write!(formatter, "exec {path}"),
             Self::Socket { family } => write!(formatter, "socket of family {}", family_name(*family)),
             Self::Address { call, address } => write!(formatter, "{call} {address}"),
+            Self::Said { message } => write!(formatter, "on the {} bus, {message}", message.bus),
             Self::Refused { call, .. } => write!(formatter, "{call}"),
             Self::Denied { call } => write!(formatter, "{call}, made to fail before the kernel ran it"),
             Self::Unseen { what } => write!(formatter, "{what}"),
@@ -77,6 +100,23 @@ impl fmt::Display for NamedPath {
             write!(formatter, " (leading to {})", self.leads_to.display())?;
         }
         Ok(())
+    }
+}
+
+impl fmt::Display for Bus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Session => "session",
+            Self::System => "system",
+        })
+    }
+}
+
+impl fmt::Display for BusMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".to_owned());
+        let (interface, member) = (named(&self.interface), named(&self.member));
+        write!(formatter, "{} {interface}.{member} on {} to {}", self.kind, named(&self.path), named(&self.destination))
     }
 }
 

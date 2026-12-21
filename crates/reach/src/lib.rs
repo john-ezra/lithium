@@ -7,9 +7,9 @@ mod calls;
 mod observe;
 mod reach;
 
-pub use allowed::{Breach, Places, ReachPolicy};
+pub use allowed::{Breach, Desktop, Places, ReachPolicy};
 pub use observe::{Observation, ObservedProcess};
-pub use reach::{Address, NamedPath, ProgramReach, Reach};
+pub use reach::{Address, Bus, BusMessage, NamedPath, ProgramReach, Reach};
 
 /// So that the conversation takes each path the daemon takes with Claude.
 pub mod stand_in {
