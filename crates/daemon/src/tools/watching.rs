@@ -258,21 +258,24 @@ esac
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_merge_the_agent_only_queued_wakes_its_thread_when_it_merges() {
+    #[test]
+    fn a_merge_the_agent_only_queued_wakes_its_thread_when_it_merges() {
         let directory = TestDirectory::new();
-        let agents = Agents::new().register("merging", |_, _| Box::new(Merging));
-        let (daemon, thread, _, bin) = watching(&directory, agents).await;
-        let (_, mut events) = thread.subscribe().unwrap();
-        thread.send(SentMessage::typed("Merge it.")).unwrap();
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
-        let mut memory = watch::Memory::default();
-        watch::look(&daemon, &mut memory, watch::now()).await;
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let agents = Agents::new().register("merging", |_, _| Box::new(Merging));
+            let (daemon, thread, _, bin) = watching(&directory, agents).await;
+            let (_, mut events) = thread.subscribe().unwrap();
+            thread.send(SentMessage::typed("Merge it.")).unwrap();
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+            let mut memory = watch::Memory::default();
+            watch::look(&daemon, &mut memory, watch::now()).await;
 
-        std::fs::write(bin.join("pull.json"), pull("MERGED", running(), json!([]))).unwrap();
-        // The stand-in answers every probe with 304, so only the long refresh reads it again.
-        watch::look(&daemon, &mut memory, watch::now() + 60 * 60_000).await;
+            std::fs::write(bin.join("pull.json"), pull("MERGED", running(), json!([]))).unwrap();
+            // The stand-in answers every probe with 304, so only the long refresh reads it again.
+            watch::look(&daemon, &mut memory, watch::now() + 60 * 60_000).await;
 
-        assert_eq!(summaries(&thread), ["#7: merged, stopped watching"]);
+            assert_eq!(summaries(&thread), ["#7: merged, stopped watching"]);
+        });
     }
 }
