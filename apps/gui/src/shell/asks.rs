@@ -240,16 +240,13 @@ impl Shell {
                     self.turn_to(Page::Thread(*at), None, window, cx);
                 }
             }
-            Notice::NotStarted { reason } => {
-                self.then_new = None;
-                let reason = reason.clone();
-                self.showing(|showing| showing.note(reason), window, cx);
-            }
+            Notice::NotStarted { .. } => self.then_new = None,
             _ => {}
         }
+        self.not_taken(notice, window, cx);
     }
 }
 
-fn project_folder(project: ProjectAt, cx: &App) -> Option<String> {
+pub(super) fn project_folder(project: ProjectAt, cx: &App) -> Option<String> {
     Daemons::global(cx).snapshot().list().projects.get(&project).map(|project| project.folder.clone())
 }

@@ -114,9 +114,10 @@ impl Showing {
         self.notes.clear();
     }
 
-    /// On the page where the thread shows, and else kept until it does.
+    /// On the page where the thread shows on it or in a pane beside it, as its box is on screen, and else kept until the
+    /// page shows it.
     pub(crate) fn tell(&mut self, at: ThreadAt, said: String) {
-        match self.page == Page::Thread(at) {
+        match self.page == Page::Thread(at) || self.panes.companions().contains(&PaneOf::Child(at)) {
             true => self.notes.push(said),
             false => self.kept.entry(at).or_default().push(said),
         }

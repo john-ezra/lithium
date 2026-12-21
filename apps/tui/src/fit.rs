@@ -114,10 +114,7 @@ pub fn one_line(app: &App, text: &str) -> String {
 
 /// If nothing of it shows, words that say so, so that the words around it still say something true.
 pub fn shown_reason(app: &App, reason: &str) -> String {
-    match one_line(app, reason) {
-        reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
-        reason => reason,
-    }
+    lithium_client::message_box::not_taken::reason(one_line(app, reason))
 }
 
 /// As [`printable`] leaves it, so that it is measured as it shows. Broken between words or after a slash in one, as a

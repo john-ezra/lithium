@@ -38,7 +38,7 @@ use crate::link::{Disconnected, Outage};
 use crate::machine::{Machine, ThreadAt};
 use crate::response::Response;
 use crate::unsent::Draft;
-use lithium_protocol::{ItemId, SendId, ThreadId};
+use lithium_protocol::{ItemId, SendId, Thread, ThreadId};
 use owner::{Owner, Post, Published, Sent};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,10 +97,12 @@ pub enum Notice {
         reason: String,
     },
     /// A thread followed when the link dropped that the daemon did not open again. The library let go of it, and of
-    /// what was typed or sent on it, which nothing could reach.
+    /// what was typed or sent on it, which nothing could reach, as [`crate::gone`] says; `last` is its copy as the
+    /// library last held it.
     NotReopened {
         at: ThreadAt,
         why: NotReopened,
+        last: Option<Arc<Thread>>,
     },
     NotStopped {
         at: ThreadAt,
@@ -120,8 +122,12 @@ pub enum Notice {
         why: NotChanged,
     },
     /// The daemon no longer has the thread, which was deleted or lost. The library let go of it, and of what was typed
-    /// or sent on it, which nothing could reach.
-    Gone(ThreadAt),
+    /// or sent on it, which nothing could reach, as [`crate::gone`] says; `last` is its copy as the library last held
+    /// it.
+    Gone {
+        at: ThreadAt,
+        last: Option<Arc<Thread>>,
+    },
     /// The machine left the group.
     Went(Machine),
 }

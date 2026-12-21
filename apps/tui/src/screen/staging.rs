@@ -451,13 +451,13 @@ impl Screen {
         self.marks.page(app);
     }
 
-    /// The library put the new thread's first message back in its box.
+    /// The library put the new thread's first message back in its box, which `note` says.
     pub(super) fn start_refused(&mut self, app: &App, note: String) {
         if self.page.shown.end_start().is_none() {
             return;
         }
         self.show_page_draft(app);
-        self.note(self.send_notice(DraftOf::New, &note));
+        self.note(note);
         self.marks.page(app);
     }
 }
