@@ -21,6 +21,8 @@ pub enum Line {
     Under(String),
     /// Said in place of choices.
     Said(String),
+    /// Why there are none to choose from, as the daemon would not list them.
+    Refused(String),
     Choice {
         name: String,
         description: String,
@@ -68,6 +70,7 @@ pub fn rows<V: 'static>(
             }
             Line::Under(name) => look::note(name, cx).pl(UNIT * 2.).into_any_element(),
             Line::Said(said) => look::note(said, cx).into_any_element(),
+            Line::Refused(said) => look::note(said, cx).text_color(colors.error).into_any_element(),
             Line::Choice { name, description, chosen, on_cursor } => {
                 let number = choice;
                 choice += 1;

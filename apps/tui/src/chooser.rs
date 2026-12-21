@@ -11,7 +11,7 @@ use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::chooser::{self, Facts, Row, Subject, Taken};
 use lithium_client::daemons::{DaemonOffer, Ticket};
-use lithium_client::data::{GitStanding, Selection, Thread};
+use lithium_client::data::{BranchList, GitStanding, Selection, Thread};
 use lithium_client::keys::{Command, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
@@ -200,6 +200,18 @@ impl Facts for feature::Model<'_> {
 
     fn machine_name(&self, machine: Machine) -> String {
         feature::Model::machine_name(self, machine)
+    }
+
+    fn branches(&self, folder: &str) -> Option<BranchList> {
+        feature::Model::branches(self, folder)
+    }
+
+    fn switching(&self, folder: &str) -> Option<String> {
+        feature::Model::switching(self, folder)
+    }
+
+    fn new_base(&self) -> Option<String> {
+        feature::Model::new_base(self)
     }
 }
 

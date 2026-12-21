@@ -14,7 +14,7 @@ use crate::models::Catalog;
 use crate::new_thread::NewThread;
 use crate::revision::Revision;
 use lithium_protocol::{
-    Action, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue, Options,
+    Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue, Options,
     RememberedChoice, RuntimeMode, Selection, Thread,
 };
 use std::collections::BTreeMap;
@@ -106,6 +106,12 @@ pub trait Facts {
     fn avoided(&self) -> Vec<Machine>;
     fn head(&self, at: &FolderAt) -> Option<GitStanding>;
     fn machine_name(&self, machine: Machine) -> String;
+    /// The branches of the folder on the page's machine.
+    fn branches(&self, folder: &str) -> Option<BranchList>;
+    /// The branch the folder on the page's machine is moving to, by the name it shows by until the daemon answers.
+    fn switching(&self, folder: &str) -> Option<String>;
+    /// The branch the new thread's worktree would start from.
+    fn new_base(&self) -> Option<String>;
 }
 
 /// Whether the page's new thread has no provider to start on, so that choosing a model is choosing providers.

@@ -15,7 +15,7 @@ use gpui::{
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Taken};
 use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
 use lithium_client::daemons::DaemonOffer;
-use lithium_client::data::{GitStanding, Selection, Thread};
+use lithium_client::data::{BranchList, GitStanding, Selection, Thread};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
@@ -36,14 +36,14 @@ pub struct Chooser {
 }
 
 /// What the chooser reads of the page: the thread named, or else the page's thread or new thread.
-struct Page<'a> {
+pub(super) struct Page<'a> {
     snapshot: &'a Snapshot,
     on: Machine,
     shown: Option<ThreadAt>,
 }
 
 impl<'a> Page<'a> {
-    fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
+    pub(super) fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
         let showing = Showing::global(cx);
         let shown = thread.or(showing.page().thread());
         let on = shown.map_or(showing.machine(), |at| at.machine);
@@ -124,6 +124,18 @@ impl Facts for Page<'_> {
     fn machine_name(&self, machine: Machine) -> String {
         let machines = self.snapshot.machines();
         machines.into_iter().find(|state| state.machine == machine).map(|state| state.name).unwrap_or_default()
+    }
+
+    fn branches(&self, folder: &str) -> Option<BranchList> {
+        self.snapshot.branches(FolderAt { machine: self.on, folder: folder.to_owned() })
+    }
+
+    fn switching(&self, folder: &str) -> Option<String> {
+        self.snapshot.switching(FolderAt { machine: self.on, folder: folder.to_owned() })
+    }
+
+    fn new_base(&self) -> Option<String> {
+        self.snapshot.new_thread().base
     }
 }
 
