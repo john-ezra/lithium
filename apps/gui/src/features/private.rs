@@ -5,7 +5,7 @@
 //! says and what its keys do are the client library's, in [`lithium_client::review`].
 //!
 //! The value is held only by [`SecretInput`], which no text field, and so no field's undo, selection or clipboard,
-//! ever sees; it is taken as it is sent, and cleared whenever the dialog opens or puts itself away.
+//! ever sees; it is taken as it is sent, and cleared whenever the dialog opens or goes, however it goes.
 
 use crate::daemons::Daemons;
 use crate::dialog;
@@ -130,6 +130,10 @@ impl View for Private {
 
     fn has_input(&self, _cx: &App) -> bool {
         !self.input.is_empty()
+    }
+
+    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.input.clear();
     }
 
     fn heard(&mut self, _heard: crate::feature::Heard, _window: &mut Window, cx: &mut Context<Self>) {

@@ -7,17 +7,20 @@ use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::listing::Listed;
+use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
     ScrollHandle, Window,
 };
-use lithium_client::chooser::{self, Facts, Models, Part, Row, Taken};
+use lithium_client::chooser::{self, Facts, Models, Part, Row, Subject, Taken};
 use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
 use lithium_client::daemons::DaemonOffer;
 use lithium_client::data::{BranchList, GitStanding, Selection, Thread};
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{FolderAt, Machine, ThreadAt};
+use lithium_client::listing;
+use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
@@ -33,6 +36,8 @@ pub struct Chooser {
     follow: bool,
     /// The tickets that a project's defaults set come back under.
     setting: Vec<Ticket>,
+    /// The project whose defaults it chooses, opened from Settings, which it goes back to.
+    defaults: Option<ProjectAt>,
 }
 
 /// What the chooser reads of the page: the thread named, or else the page's thread or new thread.
@@ -193,6 +198,41 @@ impl Chooser {
     }
 }
 
+impl Chooser {
+    /// Opened on the model and mode new threads of the project start on, as the terminal's Settings opens it: the
+    /// agents its machine offers, and the mode every project starts in where it names none.
+    fn open_defaults(&mut self, project: ProjectAt, cx: &mut Context<Self>) {
+        let read = Listed::of(cx);
+        let snapshot = read.snapshot();
+        let Some(kept) = read.list().projects.get(&project) else { return cx.emit(Ask::Close) };
+        let roster = snapshot.roster();
+        let named = |machine| one_line(&roster.name(machine));
+        let (title, on) = listing::project_named(read.list(), read.key_of(), project, named).unwrap_or_default();
+        let offered = snapshot.offer(project.machine);
+        let own = kept.defaults.model.as_ref().map(|model| model.agent.as_str());
+        let (agents, mode) = match &offered {
+            Some(offered) => (offered.offered_to_choose(own), offered.default_mode),
+            None => Default::default(),
+        };
+        let subject = Subject::Defaults {
+            title: format!("{}{on}", one_line(&title)),
+            agents,
+            defaults: kept.defaults.clone(),
+            mode,
+        };
+        self.choosing.show(snapshot, project.machine, Some(project), subject, offered.as_ref());
+        self.defaults = Some(project);
+        self.drawn = snapshot.revision();
+        (self.scroll, self.follow) = (ScrollHandle::new(), true);
+        if let Some(client) = Daemons::global(cx).client() {
+            for agent in self.choosing.agents() {
+                client.refresh_models(project.machine, agent.clone());
+            }
+        }
+        cx.notify();
+    }
+}
+
 impl EventEmitter<Ask> for Chooser {}
 
 impl View for Chooser {
@@ -230,7 +270,10 @@ impl View for Chooser {
             return false;
         }
         match keystroke.key.as_str() {
-            "escape" => cx.emit(Ask::Close),
+            "escape" => match self.defaults.take() {
+                Some(project) => cx.emit(Ask::PutUp(Opening::Project(project))),
+                None => cx.emit(Ask::Close),
+            },
             "up" | "down" => {
                 let by = if keystroke.key == "up" { -1 } else { 1 };
                 self.choosing.step(Self::models(cx), by);
@@ -296,6 +339,10 @@ impl View for Chooser {
     }
 
     fn opened(&mut self, opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
+        self.defaults = None;
+        if let Opening::Defaults(project) = opening {
+            return self.open_defaults(*project, cx);
+        }
         let Opening::Chooser(command, thread) = opening else { return };
         let page = Page::of(*thread, cx);
         let models = Self::models(cx);
@@ -329,6 +376,7 @@ impl Feature for Chooser {
             scroll: ScrollHandle::new(),
             follow: false,
             setting: Vec::new(),
+            defaults: None,
         }
     }
 }
