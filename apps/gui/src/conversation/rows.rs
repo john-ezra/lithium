@@ -17,6 +17,7 @@ use gpui::{
 use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use lithium_client::comments;
 use lithium_client::conversation::steps::{self, Fold, Run};
+use lithium_client::conversation::waiting::Waiting;
 use lithium_client::conversation::words::{self, size_in_words};
 use lithium_client::conversation::{input, todos};
 use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
@@ -135,6 +136,37 @@ impl Rows {
         let row = div().flex().flex_col().gap(LINE).children(blocks);
         if within_run { row } else { row.pb(LINE) }.into_any_element()
     }
+}
+
+/// The conversation's foot: the messages waiting their turn, in the order they will go, each muted on its bar with the
+/// word for how it waits under it, and the one the message box edits on the accent's bar.
+pub(super) fn foot(waiting: &[Waiting], cx: &Context<Conversation>) -> AnyElement {
+    if waiting.is_empty() {
+        return div().into_any_element();
+    }
+    let colors = Look::global(cx).colors;
+    let messages = waiting.iter().map(|waiting| {
+        let message = div()
+            .border_l(px(2.))
+            .border_color(if waiting.edited { colors.accent } else { colors.muted })
+            .bg(colors.surface)
+            .px(UNIT * 3.)
+            .py(UNIT * 2.)
+            .line_height(LINE)
+            .text_color(colors.muted)
+            .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
+            .children(
+                waiting
+                    .message
+                    .attachments
+                    .iter()
+                    .map(|attachment| div().child(held(attachment).unwrap_or_else(|e| e))),
+            );
+        let word = (!waiting.word.is_empty())
+            .then(|| div().pl(UNIT * 3.).line_height(LINE).italic().text_color(colors.muted).child(waiting.word));
+        div().child(message).children(word)
+    });
+    div().flex().flex_col().gap(LINE).pb(LINE).children(messages).into_any_element()
 }
 
 fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState>, usize) {

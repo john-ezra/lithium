@@ -20,11 +20,11 @@ use lithium_client::change::ThreadChange;
 use lithium_client::comments;
 use lithium_client::conversation::commands::{self, ReadChange};
 use lithium_client::conversation::words;
-use lithium_client::conversation::{Visibility, activity, steps};
+use lithium_client::conversation::{Visibility, activity, steps, waiting};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
     Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadId, WaitingMessage,
+    TaskStatus, Thread, ThreadId,
 };
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
@@ -537,50 +537,27 @@ impl Conversation {
         self.add_items(app, &thread);
     }
 
-    fn starting<'a>(&self, thread: &'a Thread) -> Option<&'a WaitingMessage> {
-        activity::starting(thread, self.reachable)
-    }
-
     fn draw_waiting(&mut self, app: &App) {
         let thread = self.thread.read();
-        let waiting = &thread.waiting;
         let theme = self.theme(app);
         let muted = theme.muted;
-        let editing = self.editing;
-        let starting = self.starting(&thread).map(|message| message.id);
-        let mut visible = false;
-        for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let compact = message.requests_compaction();
-            if compact && starting == Some(message.id) {
+        let shown = waiting::shown(&thread, self.reachable, self.editing, |text| one_line(app, text));
+        for row in &mut self.waiting_messages {
+            let Some(waiting) = shown.iter().find(|waiting| waiting.message.id == row.id) else {
                 row.view.visible(false);
                 continue;
-            }
+            };
             row.view.visible(true);
-            visible = true;
-            let text = if compact {
-                words::COMPACTION.to_owned()
-            } else {
-                words::wake(&thread, message.id, |text| one_line(app, text))
-                    .unwrap_or_else(|| comments::shown(&message.text))
-            };
-            let edited = editing == Some(row.id);
-            let label = match (edited, message.held) {
-                (true, ..) => "editing",
-                (false, true) => "queue paused",
-                (false, false) if message.steering => "waiting to be read",
-                (false, false) if starting == Some(message.id) => "",
-                (false, false) => "queued",
-            };
-            let shown = (text, edited, label.to_owned());
-            if row.shown.as_ref() != Some(&shown) {
-                let color = if edited { theme.accent } else { muted };
-                row.text.set_text(shown.0.clone());
-                row.label.set_text(label).visible(!label.is_empty());
+            let drawn = (waiting.said.clone(), waiting.edited, waiting.word.to_owned());
+            if row.shown.as_ref() != Some(&drawn) {
+                let color = if waiting.edited { theme.accent } else { muted };
+                row.text.set_text(drawn.0.clone());
+                row.label.set_text(waiting.word).visible(!waiting.word.is_empty());
                 row.block.border_color(color);
-                row.shown = Some(shown);
+                row.shown = Some(drawn);
             }
         }
-        self.waiting.visible(visible);
+        self.waiting.visible(!shown.is_empty());
     }
 
     /// Milliseconds since the Unix epoch.
