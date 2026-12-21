@@ -226,7 +226,7 @@ fn choices(request: &Request, call: &Call, question: &Question, cx: &mut Context
                     (one_line(words), String::new(), wrote)
                 }
             };
-            let tick = question.several.then(|| if chosen { TICKED } else { UNTICKED });
+            let tick = question.several.then_some(if chosen { TICKED } else { UNTICKED });
             let after = (chosen && !question.several).then_some(PICKED);
             let own_written = *row == Row::Own && call.writing();
             let shown: AnyElement = if own_written {
