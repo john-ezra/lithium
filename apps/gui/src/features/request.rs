@@ -13,6 +13,7 @@ mod drawn;
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, Hint, Owner, PageLayer, ThreadPane};
+use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, Render,
@@ -276,6 +277,8 @@ impl View for Request {
                 self.follow(window, cx);
             }
             Heard::Notice(notice) if self.details.heard(notice) => cx.notify(),
+            // It keeps to the lane in force.
+            heard if preferences::moved(heard) => cx.notify(),
             _ => {}
         }
     }

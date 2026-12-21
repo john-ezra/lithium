@@ -67,7 +67,7 @@ use lithium_client::panes::{self, Companion, FileId, Focus, Pane, Panes, PullReq
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
-use lithium_client::settings::StoredToolCalls;
+use lithium_client::settings::{STARTUP_CHECK_AFTER, StoredToolCalls};
 use lithium_client::standing::SPIN_EVERY;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -249,7 +249,7 @@ pub fn build(
         screen.borrow_mut().take_up(app, left);
     } else if screen.borrow().interface.checks_updates_on_startup() {
         let screen = Rc::downgrade(&screen);
-        app.set_timeout(lithium_client::settings::STARTUP_CHECK_AFTER, move |cx| {
+        app.set_timeout(STARTUP_CHECK_AFTER, move |cx| {
             let Some(screen) = screen.upgrade() else { return };
             let mut screen = screen.borrow_mut();
             if screen.interface.refresh_startup_checks() {

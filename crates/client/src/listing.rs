@@ -319,7 +319,8 @@ pub fn resumed(threads: &[(ThreadAt, Option<SendId>)], remembered: &[SendId]) ->
 }
 
 /// The row chosen as the list takes the keys: a thread asking that the page does not show, else the page's, else the
-/// row chosen before where it still shows, else the first.
+/// row chosen before, else the first, each only where its row shows: the archive may list neither the page's thread
+/// nor the row chosen in the list.
 pub fn chosen_on_showing(
     rows: &[Row],
     list: &ThreadList,
@@ -336,8 +337,8 @@ pub fn chosen_on_showing(
         }
         _ => None,
     });
-    let before = before.filter(|cursor| rows.iter().any(|row| row.spot() == *cursor));
-    asking.or(shown).or(before).or_else(|| first(rows))
+    let shows = |spot: &Spot| rows.iter().any(|row| row.spot() == *spot);
+    asking.or(shown.filter(shows)).or(before.filter(shows)).or_else(|| first(rows))
 }
 
 /// Where the row chosen goes once the rows moved from `before` to `after`: it stays on a row that still shows, and

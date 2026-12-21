@@ -62,6 +62,7 @@ pub mod pairing;
 pub mod palette;
 pub mod panes;
 pub mod pictures;
+pub mod pull_request;
 pub mod reopen;
 pub mod response;
 pub mod review;

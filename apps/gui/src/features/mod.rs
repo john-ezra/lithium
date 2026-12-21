@@ -16,7 +16,7 @@ mod palette;
 mod private;
 mod request;
 mod rewind;
-pub mod settings;
+mod settings;
 mod threads;
 mod usage;
 mod welcome;
