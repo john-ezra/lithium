@@ -89,9 +89,39 @@ pub(crate) fn running_as_service() -> bool {
     std::env::args_os().nth(1).is_some_and(|arg| arg == LOGIN)
 }
 
-pub(crate) fn require_login_service() -> Result<(), String> {
+pub(crate) fn on_open() -> bool {
+    std::env::args_os().nth(1).is_some_and(|arg| arg == lithium_protocol::ON_OPEN)
+}
+
+/// The daemon ends agents and releases its store before replacing itself.
+pub(crate) static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub async fn restart_requested() {
+    RESTART.notified().await
+}
+
+/// Use an enabled service's saved settings without replacing a daemon that is already starting. Windows tasks
+/// always stop a previous instance, so leave them to their login trigger.
+pub fn start_if_enabled() -> Result<bool, String> {
+    if cfg!(windows) {
+        return Ok(false);
+    }
+    let service = service()?;
+    if !service.file.try_exists().map_err(|e| format!("Cannot check the login service: {e}"))?
+        || !service.manager.enabled(&service.name)?
+    {
+        return Ok(false);
+    }
+    service.manager.run(&service.name, &service.file, false)?;
+    Ok(true)
+}
+
+pub(crate) fn require_restartable() -> Result<(), String> {
+    if on_open() {
+        return Ok(());
+    }
     if !running_as_service() {
-        return Err("Foreground daemon. Use lithium update on this machine.".into());
+        return Err("Finish active work, stop the foreground daemon and start lithiumd again after updating.".into());
     }
     service()?.installed()
 }
