@@ -25,6 +25,12 @@ pub fn layout(thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility)
     Layout { runs: runs(thread, &hidden, &left_out, &delegations), folds, delegations, left_out }
 }
 
+/// What `visibility` leaves out of the thread, as [`layout`] says, for what needs no more of the layout.
+pub fn left_out_by(thread: &Thread, visibility: Visibility) -> HashSet<ItemId> {
+    let opens = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+    left_out(thread, visibility, &opens)
+}
+
 /// The calls an open request asks about, which show whatever the mode so that the request does.
 fn asked_about(thread: &Thread) -> HashSet<ItemId> {
     let open = thread.items.iter().filter(|item| item.state == ItemState::Open);
@@ -319,7 +325,8 @@ fn is_work(item: &Item) -> bool {
     )
 }
 
-fn shows(item: &Item) -> bool {
+/// Whether the item says anything yet: a reply or a thought only once it holds more than white space.
+pub fn shows(item: &Item) -> bool {
     match item.kind {
         ItemKind::AssistantText => !item.text.trim().is_empty() || !item.attachments.is_empty(),
         ItemKind::Thinking => !item.text.trim().is_empty(),

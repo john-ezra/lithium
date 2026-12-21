@@ -4,31 +4,63 @@
 //! with [`Conversation::new`].
 //!
 //! A thread may hold thousands of items while a reply streams in many small pieces, so the conversation is a list that
-//! lays out only the rows in sight, a row for each item of the thread, and each change the library names redraws only
-//! the rows it touched.
+//! lays out only the rows in sight, a row for each item of the thread, and each change the library names measures again
+//! only the rows it touched.
 
+mod cards;
+mod folding;
 mod rows;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, View};
 use crate::look::{LANE, LINE, MARGIN};
+use folding::Folding;
 use gpui::{
-    Context, EventEmitter, FollowMode, IntoElement, Keystroke, ListAlignment, ListOffset, ListState, ParentElement,
-    Render, Styled, Window, div, list, px,
+    App, Context, EventEmitter, FollowMode, Global, IntoElement, Keystroke, ListAlignment, ListOffset, ListState,
+    ParentElement, Render, Styled, Task, Window, div, list, px,
 };
 use lithium_client::change::ThreadChange;
-use lithium_client::client::Notice;
+use lithium_client::client::{Notice, Part};
+use lithium_client::conversation::{StoredVisibility, Visibility};
 use lithium_client::daemons::Since;
+use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::machine::ThreadAt;
 use lithium_client::revision::Revision;
-use rows::Rows;
+use rows::{Drawing, Rows};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The "Tool calls in chat" choice kept on this machine, which holds until this machine's daemon lists its group's.
+struct KeptToolCalls(StoredVisibility);
+
+impl Global for KeptToolCalls {}
+
+pub fn start(state: Option<&Path>, cx: &mut App) {
+    let kept = state.map_or_else(StoredVisibility::kept_nowhere, StoredVisibility::in_state);
+    cx.set_global(KeptToolCalls(kept));
+}
+
+/// Which of the agent's work the conversation shows: the group's choice, once its daemon lists it, and else this
+/// machine's.
+pub fn tool_calls(cx: &App) -> Visibility {
+    let listed = Daemons::global(cx).snapshot().machines_listed();
+    let group = listed.and_then(|group| group.preferences.and_then(|profile| profile.effective().tool_calls));
+    group.unwrap_or_else(|| cx.try_global::<KeptToolCalls>().map_or_else(Visibility::default, |kept| kept.0.chosen()))
+}
 
 pub struct Conversation {
     at: ThreadAt,
     /// Of the thread's copy, as the conversation last drew from it.
     drawn: Revision,
+    /// As it last drew it; none until the library holds a copy.
+    thread: Option<Arc<Thread>>,
     rows: Rows,
+    folding: Folding,
     list: ListState,
+    /// While a task shown runs, a tick each second.
+    ticking: Option<Task<()>>,
 }
 
 impl EventEmitter<Ask> for Conversation {}
@@ -39,7 +71,15 @@ impl Conversation {
         // At its end, it follows what is added there, as the terminal's sticks to its end.
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
-        let mut conversation = Self { at, drawn: Revision::default(), rows: Rows::default(), list };
+        let mut conversation = Self {
+            at,
+            drawn: Revision::default(),
+            thread: None,
+            rows: Rows::default(),
+            folding: Folding::new(tool_calls(cx)),
+            list,
+            ticking: None,
+        };
         conversation.draw_since(cx);
         conversation
     }
@@ -54,33 +94,114 @@ impl Conversation {
         let Some(of) = Daemons::global(cx).snapshot().thread(self.at) else { return };
         let since = of.since(self.drawn);
         self.drawn = of.revision();
-        let thread = of.thread();
-        let touched = match since {
+        let hints = match since {
             Since::Nothing => return,
             Since::Afresh => None,
             Since::Hints(hints) if hints.iter().any(|hint| matches!(hint, ThreadChange::Rewound(_))) => None,
             Since::Hints(hints) => Some(hints),
         };
-        match touched {
-            None => {
-                self.rows = Rows::default();
-                self.rows.add_new(&thread, cx);
-                self.list.reset(self.rows.len());
-            }
-            Some(hints) => {
-                let before = self.rows.len();
-                for hint in &hints {
-                    if let ThreadChange::Item(id) = hint
-                        && let Some(at) = self.rows.redraw(&thread, *id, cx)
-                    {
-                        self.list.remeasure_items(at..at + 1);
-                    }
+        let thread = of.thread();
+        self.thread = Some(thread.clone());
+        let Some(hints) = hints else {
+            self.rows = Rows::default();
+            self.rows.add_new(&thread, cx);
+            self.folding.lay_out(&thread);
+            self.list.reset(self.rows.len());
+            self.tick(cx);
+            cx.notify();
+            return;
+        };
+        let before = self.rows.len();
+        self.rows.add_new(&thread, cx);
+        self.list.splice(before..before, self.rows.len() - before);
+        let mut touched = BTreeSet::new();
+        for hint in &hints {
+            match hint {
+                ThreadChange::Item(id) => {
+                    touched.extend(self.rows.redraw(&thread, *id, cx));
+                    // A run's line says what its steps do.
+                    touched.extend(self.folding.head(*id).and_then(|head| self.rows.row(head)));
                 }
-                self.rows.add_new(&thread, cx);
-                self.list.splice(before..before, self.rows.len() - before);
+                ThreadChange::Task(task) => touched.extend(self.folding.card_row(*task)),
+                ThreadChange::Setup => {
+                    let running = thread
+                        .items
+                        .iter()
+                        .filter(|item| item.kind == ItemKind::Setup && item.state == ItemState::Open);
+                    touched.extend(running.filter_map(|item| self.rows.row(item.id)));
+                }
+                ThreadChange::Rewound(_) | ThreadChange::Other => {}
             }
         }
+        touched.extend(self.folding.lay_out(&thread));
+        self.remeasure(touched);
+        self.tick(cx);
         cx.notify();
+    }
+
+    fn remeasure(&self, rows: impl IntoIterator<Item = usize>) {
+        let count = self.rows.len();
+        for row in rows.into_iter().filter(|row| *row < count) {
+            self.list.remeasure_items(row..row + 1);
+        }
+    }
+
+    /// Laid out again where the "Tool calls in chat" choice in force has changed.
+    fn follow_tool_calls(&mut self, cx: &mut Context<Self>) {
+        if self.folding.set_visibility(tool_calls(cx)) {
+            self.lay_out_again(cx);
+        }
+    }
+
+    fn lay_out_again(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread.clone() else { return };
+        let changed = self.folding.lay_out(&thread);
+        self.remeasure(changed);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_fold(&mut self, under: ItemId, cx: &mut Context<Self>) {
+        self.folding.toggle_fold(under);
+        self.lay_out_again(cx);
+    }
+
+    pub(crate) fn toggle_run(&mut self, head: ItemId, cx: &mut Context<Self>) {
+        self.folding.toggle_run(head);
+        self.lay_out_again(cx);
+    }
+
+    pub(crate) fn toggle_group(&mut self, lead: u32, cx: &mut Context<Self>) {
+        self.folding.toggle_group(lead);
+        self.lay_out_again(cx);
+    }
+
+    pub(crate) fn toggle_step(&mut self, step: ItemId, cx: &mut Context<Self>) {
+        self.folding.toggle_step(step);
+        if let Some(thread) = self.thread.clone().filter(|_| self.folding.opened(step)) {
+            self.rows.open_thought(&thread, step, cx);
+        }
+        self.remeasure(self.rows.row(step));
+        cx.notify();
+    }
+
+    /// Ticks each second while a task shown runs, so that the time its card says it has run keeps counting.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let tasks = self.thread.iter().flat_map(|thread| &thread.tasks);
+        let running = tasks.into_iter().any(|task| task.ended.is_none());
+        match (running, self.ticking.is_some()) {
+            (true, false) => {
+                self.ticking = Some(cx.spawn(async move |conversation, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        if conversation.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            (false, true) => self.ticking = None,
+            _ => {}
+        }
     }
 
     /// The keys that move through the conversation, as the terminal's: a page, a line, or to either end. Back at its
@@ -102,6 +223,11 @@ impl Conversation {
     }
 }
 
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
 impl View for Conversation {
     fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let took = self.scroll_key(keystroke);
@@ -114,6 +240,7 @@ impl View for Conversation {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Thread(at)) if *at == self.at => self.draw_since(cx),
+            Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) => self.follow_tool_calls(cx),
             Heard::Link => cx.notify(),
             _ => {}
         }
@@ -122,8 +249,11 @@ impl View for Conversation {
 
 impl Render for Conversation {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = cx.processor(|conversation: &mut Self, at: usize, _window, cx| {
-            let drawn = conversation.rows.draw(at, cx);
+        let now = now_ms();
+        let row = cx.processor(move |conversation: &mut Self, at: usize, _window, cx| {
+            let Some(thread) = conversation.thread.clone() else { return div() };
+            let drawing = Drawing { at: conversation.at, thread: &thread, folding: &conversation.folding, now };
+            let drawn = conversation.rows.draw(at, &drawing, cx);
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(drawn))
         });
         div()
