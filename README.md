@@ -84,13 +84,7 @@ irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 
 See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
 
-On Linux, the desktop app needs only the daemon. The script keeps any terminal app already installed and updates both together.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- app
-```
-
-No release carries the desktop app yet. Until one does, [build its archive](docs/TECHNICAL.md#the-desktop-app) on Linux.
+A desktop app for Linux is built, and no release carries it yet. Until one does, [build it from source](docs/TECHNICAL.md#the-desktop-app).
 
 <details>
 <summary>Install with mise instead</summary>
@@ -108,23 +102,6 @@ versions_host_exclude = ["john-ezra/lithium"]
 ```
 
 For the daemon alone, add `matching_regex = "^lithiumd-"` inside the braces after `minimum_release_age = "0s"`, separated by a comma.
-
-For the desktop app on Linux, write Lithium's entry as this table in place of its line. It adds the app on Linux alone, so a Mac can read the same config.
-
-```toml
-[tools."github:john-ezra/lithium"]
-version = "latest"
-minimum_release_age = "0s"
-platforms.linux-x64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-x64.tar.gz"]
-platforms.linux-arm64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-arm64.tar.gz"]
-```
-
-Then add the app to the version you have, and list it in your app launcher:
-
-```sh
-mise install "github:john-ezra/lithium@$(lithiumd --version | cut -d' ' -f2)"
-lithium-gui launcher install
-```
 
 </details>
 
