@@ -18,6 +18,7 @@ use gpui::{
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
+use lithium_client::machine::Machine;
 use lithium_client::panes::kept::{self, Layouts};
 use lithium_client::panes::layout::{self, PaneLayout};
 use lithium_client::panes::{Focus, Measures, Pane, Panes, PullRequestId, Space, Standing};
@@ -49,7 +50,7 @@ struct Held {
 impl Workspace {
     pub(super) fn new(state: Option<&Path>) -> Self {
         let layouts = state.map_or_else(Layouts::kept_nowhere, Layouts::in_state);
-        Self { page: Page::New(lithium_client::machine::Machine::HERE), views: HashMap::new(), layouts }
+        Self { page: Page::New(Machine::HERE), views: HashMap::new(), layouts }
     }
 
     pub(super) fn view(&self, pane: PaneOf) -> Option<&Registered> {
@@ -207,7 +208,8 @@ impl Shell {
     pub(super) fn pane_works(&self, command: Command, window: &Window, cx: &App) -> bool {
         let showing = Showing::global(cx);
         let views = showing.page().thread().is_some() && reachable(cx);
-        let changes = views && showing.page().thread().is_some_and(|at| !snapshot_alone(at, cx));
+        let changes =
+            views && showing.page().thread().is_some_and(|at| !Daemons::global(cx).snapshot().without_project(at));
         let standing = Standing {
             stack: self.stack(cx),
             panes: showing.panes(),
@@ -391,11 +393,6 @@ fn reachable(cx: &App) -> bool {
     let machine = Showing::global(cx).machine();
     let up = daemons.snapshot().machines().into_iter().find(|state| state.machine == machine);
     daemons.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
-}
-
-/// Whether the thread is in no project, and so has no changes of a project to show.
-fn snapshot_alone(at: lithium_client::machine::ThreadAt, cx: &App) -> bool {
-    Daemons::global(cx).snapshot().without_project(at)
 }
 
 /// The pull request of the page's thread a pane would show, as T3 Code's panel opens it.
