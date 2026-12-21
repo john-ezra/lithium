@@ -36,6 +36,11 @@ pub fn frame(title: impl IntoElement, status: Option<impl IntoElement>, cx: &App
         .child(bar)
 }
 
+/// A text field under the bar, such as a filter over the rows, ruled off from them.
+pub fn field(input: impl IntoElement, cx: &App) -> Div {
+    div().px(MARGIN).pb(UNIT * 2.).border_b_1().border_color(Look::global(cx).colors.border).child(input)
+}
+
 /// Over a group of rows.
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div().px(MARGIN).pt(UNIT * 3.).pb(UNIT).font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())

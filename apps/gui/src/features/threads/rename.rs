@@ -3,15 +3,15 @@
 //! a [`Word::Organize`], which sends it and says what came of it, as a rename typed in full after `/rename` does.
 
 use super::prompts::RENAME_KEYS;
-use crate::choices;
 use crate::daemons::Daemons;
+use crate::dialog;
 use crate::feature::{Ask, Feature, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{HAIRLINE, LINE, Look, UNIT};
+use crate::look::{Look, TEXT, UNIT};
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
-    Render, Styled, Window, div, prelude::FluentBuilder,
+    Render, Styled, Window, prelude::FluentBuilder,
 };
 use gpui_component::input::{Input, InputState};
 use lithium_client::asking::{self, THREAD_CHANGED};
@@ -112,13 +112,11 @@ impl Feature for Rename {
 impl Render for Rename {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
-        let field = div()
-            .border_b(HAIRLINE)
-            .border_color(colors.border)
-            .pb(UNIT)
-            .child(Input::new(&self.input).appearance(false));
-        choices::panel("Rename thread", cx).child(field).when_some(self.refused, |panel, refused| {
-            panel.child(div().text_color(colors.warning).line_height(LINE).child(refused))
-        })
+        let field = dialog::field(Input::new(&self.input).appearance(false), cx);
+        dialog::frame("Rename thread", None::<&str>, cx)
+            .text_size(TEXT)
+            .child(field)
+            .pb(UNIT * 2.)
+            .when_some(self.refused, |frame, refused| frame.child(dialog::said(refused, cx).text_color(colors.warning)))
     }
 }
