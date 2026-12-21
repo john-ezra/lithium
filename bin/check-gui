@@ -26,6 +26,11 @@ fi
 cargo fmt --check
 cargo clippy --locked --all-targets -- --deny warnings
 cargo test --locked
+# Every crate the app is built from has the notice bin/package-gui ships, as bin/check checks the rest's.
+built=$(mktemp)
+trap 'rm -f "$built"' EXIT
+cargo build --locked --message-format=json-render-diagnostics > "$built"
+(cd ../.. && bin/crate-notices > /dev/null) < "$built"
 
 if [ "$(uname -s)" != Linux ]; then
     echo "bin/check-gui: passed with cargo $found, but what the app reaches was NOT observed on this system; only Linux checks it"
@@ -33,7 +38,6 @@ if [ "$(uname -s)" != Linux ]; then
 fi
 
 # The daemon and the watcher are the main workspace's, built here on this newer Rust apart from what bin/check builds.
-cargo build --locked
 watcher=../../target/check-gui
 (cd ../.. && cargo build --locked --target-dir target/check-gui --bin lithiumd --bin lithium-reach --bin reach-shell)
 status=0

@@ -16,6 +16,7 @@ mod fonts;
 mod frame;
 mod home;
 mod keys;
+mod launcher;
 mod listing;
 mod look;
 mod measure;
@@ -41,8 +42,12 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: lithium-gui [options]
+       lithium-gui launcher install
 
 Opens Lithium's desktop app on a new thread in your last project.
+
+Commands:
+  launcher install  List the app in your desktop's app launcher
 
 Options:
   --on <machine>  Open on a linked machine
@@ -65,6 +70,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if let ["launcher", rest @ ..] = &args[..] {
+        return launcher(rest);
+    }
     if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -114,4 +122,22 @@ fn main() -> ExitCode {
         eprintln!("lithium-gui: {}", kept_in(reopen::PROGRAM, &file));
     }
     ExitCode::SUCCESS
+}
+
+fn launcher(args: &[&str]) -> ExitCode {
+    let done = match args {
+        [help] if matches!(*help, "-h" | "--help") => Ok(launcher::HELP.to_owned()),
+        ["install"] => launcher::install(),
+        _ => Err("expected launcher install\n\nRun 'lithium-gui launcher --help' for usage.".to_owned()),
+    };
+    match done {
+        Ok(said) => {
+            println!("{said}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("lithium-gui: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

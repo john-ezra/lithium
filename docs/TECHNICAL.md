@@ -19,6 +19,8 @@ The [README's steps](../README.md#installing) install Lithium from this reposito
 
 Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
 
+On Linux, either route can also add [the desktop app](#the-desktop-app), `lithium-gui`, as the README shows. It is a package of its own, of the same version as the Lithium it is added to, and its archive is laid over that version's folder, so the app sits in the `bin` that holds `lithium` and `lithiumd`. Each later upgrade by either route brings the app of the new version with it, and a machine without the app gets none. No release carries the app's archive yet.
+
 With either installation method, run `lithium` in a terminal. If the local daemon has no state directory or service yet and is not running, choose **Start now and at login** to [install the service](#running-as-a-service). **Start manually** initializes the state directory and exits. Start `lithiumd` in a separate terminal and run `lithium` again. Esc exits without making a choice. The desktop app makes the same offer as it opens, over its page that says no daemon is running. There **Start manually** and Esc close the offer and the app stays open, and it links as soon as the daemon answers.
 
 ### What each machine needs
@@ -65,9 +67,12 @@ Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carrie
   current              a link to the version in use
 ~/.local/bin/
   lithium, lithiumd    links through current
+  lithium-gui          with the desktop app, a link through current
 ```
 
-It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium` or `lithiumd` that it did not put there.
+It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium`, `lithiumd` or `lithium-gui` that it did not put there.
+
+End the command with `| sh -s -- app` to add the desktop app, on Linux. Where the script has installed Lithium, it adds the app of the version in use and leaves that version where it is; elsewhere it installs the newest Lithium first. It downloads the app's archive, checks it against the SHA-256 beside it, checks the app runs here, lays it over the version's folder, links `lithium-gui`, and runs `lithium-gui launcher install` through that link, so the launcher's entry leads through `current` to the newest. Every version it later unpacks, by `lithium update` or by running it again, gets the app where the version in use has it, before `current` moves to it. A release without the app's archive is refused, and the version in use is kept.
 
 The script leaves interactive setup to the first launch. For an unattended first install, end the command with `| sh -s -- --service` to enable and start the service, including Linux user lingering, or `| sh -s -- --no-service` for manual startup. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
 
@@ -124,6 +129,7 @@ Each line of the mise settings in the README's steps answers to something:
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
 - No `postinstall`. The archive carries Anthropic's Agent SDK, so a config written while releases left it out can drop that line.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
+- `additional_asset_patterns`, for the desktop app on Linux. mise downloads the app's archive from the same release, checks its SHA-256, and lays it over the Lithium it installs, in every version it installs from then on. Adding the line to a version already installed has `mise install` install that version again, with the app. mise adds no entry to the app launcher: run `lithium-gui launcher install` once, from a terminal where mise puts Lithium on `PATH`, so the entry starts the app through mise's `latest` folder and follows each upgrade. The app's files are named `lithium-gui-<version>-<platform>.tar.gz`, which mise never takes for Lithium's own archive on a line without this option.
 
 ### Upgrading
 
@@ -141,7 +147,7 @@ A restart stops running turns and processes in thread terminals. If new work sta
 
 Once this machine's daemon reports the new version, the interface replaces itself with the one just installed, as [Reopening after an update](#reopening-after-an-update) says. An update that leaves this machine out replaces nothing.
 
-Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
+Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. Where this machine has the desktop app, the same update brings the app of the new version, and an update from **Settings** does too. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
 
 Keep linked machines on compatible builds. A change to the protocol interrupts connections until the other machines are updated too: an interface speaks only to a daemon of its own protocol. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
@@ -859,7 +865,7 @@ The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daem
 - On Windows, `bin/lithiumdw.exe`, the service supervisor, and `bin/opentui.dll`, the shared library beside the executables.
 - `install.sh` (`install.ps1` on Windows), the copy of the install script that `lithium update` runs.
 
-`bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Both `bin/check` and `bin/package` check for missing notices offline.
+`bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Where the repository holds no licence text, or not that commit, say so under the URL and give what the package declares. Under a crate licensed under the MPL, it also says where the crate's source is. `bin/check`, `bin/check-gui`, `bin/package` and `bin/package-gui` check for missing notices offline.
 
 Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
 
@@ -902,6 +908,16 @@ bin/check-gui
 It fetches OpenTUI's native library as `bin/fetch-opentui` does, checks the app's formatting, runs Clippy on the app's own code with warnings denied, builds the app and runs its tests, with whichever cargo is first on `PATH`, and stops with a plain message where that cargo is older than the app needs. The crates the app shares with the rest are linted by `bin/check`. The same check runs in GitHub Actions on Rust 1.100.1 for every pull request and push that changes the app, the crates, the root manifest or lockfile, or the library's pinned fetch. Move that pin in `.github/workflows/check-gui.yml` with the app's `rust-version`.
 
 On Linux its last step watches the app as `bin/check` watches the terminal interface. It builds the daemon and the watcher into `target/check-gui`, starts a daemon of its own, and takes the app through a conversation with the test agent: it opens the app with `--agent test`, starts a thread, sends a message, shows the reply, opens the changes and a terminal, Settings and the usage dialog, and quits. Before typing, the check finishes a turn on a thread of its own over the daemon's socket and presses the key that jumps to that thread until the daemon hears the app mark it seen, which shows the window has the keyboard. The app is shown on a desktop of the check's own, in a runtime directory of its own: a Wayland compositor whose only screen is a virtual one, and a session bus and a system bus that run no services, on which every message the app sends is heard. The compositor is `sway` without a screen where it is installed, and otherwise Hyprland nested in the Wayland session the check runs in, which shows no window there. Keys are typed with `wtype`, and the buses are run with `dbus-daemon` and heard with `dbus-monitor`. The step fails on anything the terminal interface may not reach, apart from the compositor's socket and the two buses; in the home directory, the places where fontconfig, the Vulkan loader, Mesa and xkbcommon look for the user's fonts, drivers, shaders and compose keys; and on the buses, anything but the bus itself, the desktop portal's settings, whether a screen reader listens, and the power profile. Where no compositor, `wtype` or bus can be found, it passes and its last line says that what the app reaches was not observed.
+
+`bin/package-gui`, with the same cargo first on `PATH`, builds the app's archive for the Linux machine it runs on, as `target/dist/lithium-gui-<version>-<platform>.tar.gz`, where the platform is `linux-x64` or `linux-arm64`, with `lithium-gui-<version>-<platform>.tar.gz.sha256` beside it. It makes those two files and nothing else. The version is the one the built app names. The archive holds no folder of its own name, because it is laid over an install of Lithium of the same version, as the install script and mise lay it:
+
+- `bin/lithium-gui`, the app, last in the archive, so that a folder holding it holds the whole app.
+- `lib/lithium-gui/opentui/`, OpenTUI's shared library, which the app finds beside itself as the terminal interface finds its own, with the library's notices.
+- `lib/lithium-gui/LICENSE.md`, Lithium's license, and `lib/lithium-gui/licenses/Rust`, the notices for what the app's lockfile compiled, which say where the source of each crate under the MPL is.
+
+Nothing in it is a file of Lithium's own archive, so laying it over a version adds the app and changes nothing else. Unpacked into an empty folder, the app runs from there, with no setting. Its offer to start a daemon installs the service with the `lithiumd` beside it, so an app unpacked on its own says there is none and leaves you to start one. `bin/check-gui` checks that every crate the app compiles has its notice, as `bin/check` does for the rest.
+
+`lithium-gui launcher install` lists the app in the desktop's app launcher, with `lithium-gui.desktop` in `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`. Its entry starts the app by the path the command was run by, links kept, as `lithiumd service install` names the daemon to the service, so run it through the link an install keeps, not a version's folder. The entry has no icon, as the app has none yet.
 
 The window is a shell and the views that fill it. The shell, `apps/gui/src/shell.rs`, lays the frame out as the terminal interface lays out its screen, offers each key to the shared command table (`keys.rs`) and then to what has the keys, runs its own commands, names the keys of what has the keys where that view is, as the terminal interface does (inside the projects column, under a dialog's panel, or at the foot of the pane the view is in: the page's and the details column's on one line under the message box, and a pane beside the thread its own, whether or not it has the keys), draws confirmations, and carries out what views ask (`shell/asks.rs`). `apps/gui/src/feature.rs` holds the contract every view is built to, and its module doc is the guide to building one. In short:
 
@@ -1000,9 +1016,9 @@ After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`.
 To publish a Stable release manually, turn off `AUTOMATIC_RELEASES` before merging into `main`. Wait for Check to pass on the merge commit.
 
 1. Fetch tags with `git fetch origin --tags`. Run `bin/next-version "$(gh release view --json tagName --jq .tagName)" <commit> main` with the full commit SHA. If it prints no version, stop. That commit has already shipped.
-2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace` and leave the version changes uncommitted.
-3. Run `bin/package` on each machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
-4. Collect the three archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there and run both programs from each archive on its platform.
-5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all six files. GitHub CLI uploads them before publishing.
+2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace`, then on Linux run it again in `apps/gui` with [the app's cargo](#the-desktop-app), whose lockfile records the crates it shares at the version too. Leave the version changes uncommitted.
+3. Run `bin/package` on each machine, and `bin/package-gui` on each Linux machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
+4. Collect the five archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there, run both programs from each of Lithium's archives on its platform, and run `bin/lithium-gui --version` from each of the app's, unpacked into an empty folder.
+5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all ten files. GitHub CLI uploads them before publishing.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.

@@ -71,6 +71,14 @@ irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 
 See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
 
+On Linux, the desktop app installs beside Lithium and updates with it. This adds it, and installs Lithium first where the script has not:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- app
+```
+
+No release carries the desktop app yet. Until one does, [build its archive](docs/TECHNICAL.md#the-desktop-app) on Linux.
+
 <details>
 <summary>Install with mise instead</summary>
 
@@ -82,6 +90,12 @@ versions_host_exclude = ["john-ezra/lithium"]
 
 [tools]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
+```
+
+For the desktop app on Linux, add `additional_asset_patterns` to the same line, run `mise install`, then `lithium-gui launcher install` to list it in your app launcher.
+
+```toml
+"github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s", additional_asset_patterns = ["lithium-gui-{{ version }}-{{ os() }}-{{ arch() }}.tar.gz"] }
 ```
 
 </details>

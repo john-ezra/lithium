@@ -46,21 +46,24 @@ target=${CARGO_TARGET_DIR:-target}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# The paths of the dependencies' sources, which a panic's message names, are given from Cargo's home, which is in the
-# user's own; the workspace's are already relative.
+# The paths of the dependencies' sources, which a panic's message and a C assertion name, are given from Cargo's home,
+# which is in the user's own; the workspace's are already relative.
 # From the daemon's folder up to the archive's, then down to the adapter's.
 up=$(printf '%s\n' "$daemon" | sed 's|[^/][^/]*|..|g')
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 if [ "$platform" = windows-x64 ]; then
     # The build copies the library beside the programs from the repository's folder, and rustc names Windows paths.
     exe=.exe library_dir=bin cargo_home=$(cygpath -w "$cargo_home")
+    # MSVC, which builds the C on Windows, takes no -ffile-prefix-map.
+    cflags=
     set -- --bin lithiumdw
 else
     exe='' library_dir=lib/opentui
     export LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui
+    cflags="-ffile-prefix-map=$cargo_home=cargo"
     set --
 fi
-LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo" \
+LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo" CFLAGS="$cflags" \
     cargo build --profile dist --locked --bin lithiumd --bin lithium "$@" \
         --message-format=json-render-diagnostics > "$work/artifacts.jsonl"
 
