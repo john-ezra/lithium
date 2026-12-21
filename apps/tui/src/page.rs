@@ -13,7 +13,7 @@ use crate::focus::PageLayer;
 use crate::frame::{Lane, Room};
 use crate::group::NO_PROJECT;
 use crate::issues;
-use crate::keys::{self, Command, Hint};
+use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
 use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
@@ -30,6 +30,7 @@ use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, Selection, TaskStatus, Thread, ThreadId,
     ThreadState,
 };
+use lithium_client::keys::{self, Command, Hint};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
@@ -803,11 +804,8 @@ impl Page {
             () if choosing => facts.hint(Command::NewWithoutProject, "start without a project"),
             () => None,
         };
-        let headline_key = if pair {
-            keys::key_named("enter")
-        } else {
-            facts.key(Command::Project).and_then(|key| keys::key_named(&key))
-        };
+        let headline_key =
+            if pair { key_named("enter") } else { facts.key(Command::Project).and_then(|key| key_named(&key)) };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = matches!(&*self.shown, PageContents::Thread(conversation) if conversation.borrow().finding());
@@ -1009,7 +1007,7 @@ impl Page {
 
     fn say_composer(&self, app: &App, model: &Model, facts: &PageFacts, primary: PrimaryAction, room: usize) {
         let runs_on = self.runs_on(app, model);
-        let key = |command| facts.key(command).and_then(|key| keys::key_named(&key)).map(Click::Key);
+        let key = |command| facts.key(command).and_then(|key| key_named(&key)).map(Click::Key);
         let label = |text: &str, color, lead, click, gives_way| {
             let style = Style::new().fg(color);
             (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, click, gives_way })
@@ -1029,7 +1027,7 @@ impl Page {
             PrimaryAction::Halt(command) => key(command),
             PrimaryAction::Idle => None,
             PrimaryAction::Save | PrimaryAction::Resume | PrimaryAction::Steer | PrimaryAction::Send => {
-                keys::key_named("enter").map(Click::Key)
+                key_named("enter").map(Click::Key)
             }
         };
         let fill = if matches!(primary, PrimaryAction::Halt(_)) { theme.error } else { theme.accent };

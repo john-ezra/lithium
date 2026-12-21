@@ -15,7 +15,7 @@ use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::feature::{Answer, Ask, Context, Feature, Model, Tone, down_word};
 use crate::fit::{one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::keys::{Command, CommandPlace, Hint, KeyResolution, Keys, entry_of};
+use crate::keys;
 use crate::keys_line::KeysLine;
 use crate::not_loaded;
 use crate::window::Window;
@@ -24,6 +24,7 @@ pub use display::{SPIN_EVERY, ThreadStanding, branch_shown, standing_word, watch
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, OrganizeAction, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary};
 use lithium_client::group::{GroupKey, Grouping};
+use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys, entry_of};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
@@ -541,10 +542,10 @@ impl List {
         }
         let (bindings, model) = (self.bindings.clone(), cx.model());
         let pressed = bindings.borrow().pressed(
-            key,
+            &keys::press(key),
             CommandPlace::List,
             |command| Some(Some(command) == elsewhere || self.works(app, command, &model)),
-            |_| false,
+            &KeyContext::default(),
         );
         match pressed {
             KeyResolution::Runs(command) => Some(ListChoice::Run(command)),

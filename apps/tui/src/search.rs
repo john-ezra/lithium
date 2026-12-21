@@ -4,7 +4,6 @@ use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{self, Command, CommandPlace, Hint, Keys, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::{OnMachine, PickableProject, branch_shown};
 use crate::settings;
@@ -16,6 +15,7 @@ use lithium_client::data::{
     match_class, score_search_terms, score_thread,
 };
 use lithium_client::group::GroupKey;
+use lithium_client::keys::{self, Command, CommandPlace, Hint, Keys, entry_of};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;

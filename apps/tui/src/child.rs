@@ -14,7 +14,6 @@ use crate::feature::{Answer, Ask, At, Confirmation, Context, Feature, Keyed, Mod
 use crate::find;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::{Lane, Room};
-use crate::keys::{Command, Hint, Reach, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::{List, ThreadStanding};
 use crate::message_box;
@@ -24,6 +23,7 @@ use crate::theme::{self, BAR, RIGHT, Themed};
 use crate::tray::Tray;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
+use lithium_client::keys::{Command, Hint, Reach, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
