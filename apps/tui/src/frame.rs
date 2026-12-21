@@ -68,6 +68,7 @@ pub const MEASURES: Measures = Measures {
     companion: (COMPANION_LEAST, COMPANION_ROWS),
     rule: RULE,
     aspect: 2,
+    step: (1, 1),
 };
 
 /// The panes' space, `width` by `height` cells.
