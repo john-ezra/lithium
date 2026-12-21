@@ -13,6 +13,7 @@ use lithium_client::data::{Account, AccountChange};
 use lithium_client::keys::Hint;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+pub use lithium_client::models::provider_name;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -56,8 +57,6 @@ enum AccountPrompt {
         choice: Confirm,
     },
 }
-
-pub use lithium_client::models::provider_name;
 
 /// Each provider's together, its first account first, so that the view heads each provider once.
 pub(crate) fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {

@@ -7,7 +7,7 @@ use lithium_client::data::{Head, PullRequestBadge, PullRequestStanding, ThreadSt
 use lithium_client::family::{Activity, ActivityKind};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::standing::ThreadStanding;
-use lithium_client::thread_list::ThreadList;
+use lithium_client::thread_list::{ThreadList, branch_named};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -100,15 +100,7 @@ fn pull_requests_word(badge: PullRequestBadge, theme: &Theme) -> (String, Color)
 }
 
 pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
-    let at = match head {
-        Some(Head::Branch(at) | Head::Detached(at)) => one_line(app, at),
-        None => String::new(),
-    };
-    match (worktree, at.is_empty()) {
-        (true, true) => "worktree".to_owned(),
-        (true, false) => format!("worktree {at}"),
-        (false, _) => at,
-    }
+    one_line(app, &branch_named(head, worktree))
 }
 
 impl List {

@@ -269,7 +269,9 @@ impl Menu {
     fn commands_matching(&self, open: &Trigger, offered: Option<&CommandList>) -> Vec<Entry> {
         let query = open.query.trim().trim_start_matches('/').to_lowercase();
         let mut ranked: Vec<(u32, usize, Entry)> = Vec::new();
-        for (order, own) in slash::OWN.iter().filter(|own| own.offered(&self.context, offered, &query)).enumerate() {
+        for (order, own) in
+            slash::OWN.iter().filter(|own| slash::offered(own, &self.context, offered, &query)).enumerate()
+        {
             // By name alone, since enter runs what matches: a provider's name such as `context` must not find
             // `compact` by its description.
             let score = match query.is_empty() {
