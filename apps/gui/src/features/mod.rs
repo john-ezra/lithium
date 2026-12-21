@@ -33,6 +33,9 @@ pub use request::Request;
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
 
+/// What the page shows, as the pickers' rules and a new thread asked from it read it.
+pub(crate) use chooser::Page as ChooserPage;
+
 pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut Context<S>) {
     features.add::<threads::Threads, S>(window, cx);
     features.add::<page::Page, S>(window, cx);
