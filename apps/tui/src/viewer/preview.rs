@@ -6,9 +6,9 @@ use crate::conversation::said_colors;
 use crate::frame::Room;
 use crate::theme::{self, LEFT, RIGHT};
 use lithium_client::daemons::Ticket;
+use lithium_client::viewer::{front_matter, is_markdown};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use opentui::syntax::filetype_for_path;
 
 pub(super) struct Preview {
     pub scroll: ScrollBox,
@@ -19,9 +19,7 @@ pub(super) struct Preview {
 
 impl Preview {
     pub fn for_path(app: &App, path: &str) -> Option<Self> {
-        if filetype_for_path(path) != Some("markdown")
-            && !path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mdx"))
-        {
+        if !is_markdown(path) {
             return None;
         }
         let scroll = ScrollBox::new(app).grow(1.0).focusable(false).visible(false);
@@ -42,7 +40,7 @@ impl Preview {
             return;
         }
         self.column.clear();
-        let (yaml, body) = split(&read.text);
+        let (yaml, body) = front_matter(read.file.text());
         if let Some(yaml) = yaml {
             let metadata = Code::new(app)
                 .focusable(false)
@@ -93,26 +91,8 @@ impl Preview {
     /// Find and the editor need a source line. Use the first visible block, or the file's start in metadata.
     pub fn line_in_sight(&self, read: &LoadedFile) -> u32 {
         let Some((block, _)) = self.top_block() else { return 1 };
-        let (_, body) = split(&read.text);
-        let start = read.text.len() - body.len();
-        blocks::starts(body).nth(block).map_or(1, |byte| (read.line_of(start + byte) + 1) as u32)
+        let (_, body) = front_matter(read.file.text());
+        let start = read.file.text().len() - body.len();
+        blocks::starts(body).nth(block).map_or(1, |byte| (read.file.line_of(start + byte) + 1) as u32)
     }
-}
-
-/// Only a closed block at the very start is front matter. Its contents are literal, including nested keys and lists.
-fn split(text: &str) -> (Option<&str>, &str) {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if let Some((first, rest)) = text.split_once('\n')
-        && first.trim_end() == "---"
-    {
-        let mut end = 0;
-        for line in rest.split_inclusive('\n') {
-            if matches!(line.trim_end(), "---" | "...") {
-                let yaml = rest[..end].trim_end_matches(['\r', '\n']);
-                return ((!yaml.is_empty()).then_some(yaml), &rest[end + line.len()..]);
-            }
-            end += line.len();
-        }
-    }
-    (None, text)
 }

@@ -104,6 +104,25 @@ pub struct ThreadPane {
     pub reviewing: bool,
 }
 
+impl ThreadPane {
+    /// Its layers, top down: the message box over the conversation, its menu and a choosing over the box while they
+    /// are open, a request while the user reviews it, and find over all of them while it is open. A side chat's pane
+    /// offers its keys down these too, as the thread's pane does.
+    pub fn layers(self) -> impl Iterator<Item = PageLayer> {
+        [
+            self.finding.then_some(PageLayer::Find),
+            self.menu.then_some(PageLayer::Menu),
+            self.choosing.map(PageLayer::Choosing),
+            self.reviewing.then_some(PageLayer::Review),
+            Some(PageLayer::MessageBox),
+            Some(PageLayer::Shown),
+            Some(PageLayer::Typing),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 /// What can have the keys, as it stands: the dialog over everything, the column given the keys, which a dialog may show
 /// over, and the pane the panes give the keys to, with what is open on the thread's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,24 +135,13 @@ pub struct Stack<P> {
 }
 
 impl<P: Copy + PartialEq> Stack<P> {
-    /// Top down. The thread's pane is the message box over the page, its menu and a choosing over the box while they
-    /// are open, a request while the user reviews it, and find over all of them while it is open.
+    /// Top down: the dialog, the column, the pane beside the thread's with the keys, and else the thread's pane's own.
     pub fn layers(self) -> impl Iterator<Item = Layer<P>> {
         let thread = self.pane.is_none();
-        [
-            self.dialog.map(Layer::Dialog),
-            self.column.map(Layer::Column),
-            self.pane.map(Layer::Pane),
-            (thread && self.thread.finding).then_some(Layer::Page(PageLayer::Find)),
-            (thread && self.thread.menu).then_some(Layer::Page(PageLayer::Menu)),
-            self.thread.choosing.filter(|_| thread).map(|ending| Layer::Page(PageLayer::Choosing(ending))),
-            (thread && self.thread.reviewing).then_some(Layer::Page(PageLayer::Review)),
-            thread.then_some(Layer::Page(PageLayer::MessageBox)),
-            thread.then_some(Layer::Page(PageLayer::Shown)),
-            thread.then_some(Layer::Page(PageLayer::Typing)),
-        ]
-        .into_iter()
-        .flatten()
+        [self.dialog.map(Layer::Dialog), self.column.map(Layer::Column), self.pane.map(Layer::Pane)]
+            .into_iter()
+            .flatten()
+            .chain(self.thread.layers().filter(move |_| thread).map(Layer::Page))
     }
 
     /// The layers top down, each with the table's commands to run before it hears the key: each kind at the first layer

@@ -365,11 +365,13 @@ impl Link {
     }
 
     /// As [`Link::connect`], or [`Link::connect_on`] where `on` names a member, saying why it could not as a drop is
-    /// told: whether trying again can bring it.
-    pub async fn reach_told(path: &Path, on: Option<&str>) -> Result<Self, Disconnected> {
-        Self::reach(path, on, LocalUser::current(), HELLO_WITHIN)
-            .await
-            .map_err(|failed| Disconnected { reason: failed.error.to_string(), outage: failed.outage })
+    /// told: whether trying again can bring it; and whether nothing listens at `path` at all, as
+    /// [`crate::startup::absent`] tells.
+    pub async fn reach_told(path: &Path, on: Option<&str>) -> Result<Self, (Disconnected, bool)> {
+        Self::reach(path, on, LocalUser::current(), HELLO_WITHIN).await.map_err(|failed| {
+            let absent = crate::startup::absent(&failed.error);
+            (Disconnected { reason: failed.error.to_string(), outage: failed.outage }, absent)
+        })
     }
 
     pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
