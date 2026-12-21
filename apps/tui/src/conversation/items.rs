@@ -448,11 +448,12 @@ struct Said {
 
 impl Body {
     fn new(app: &App, item: &Item, thread: &Thread, theme: &Theme, replies: &Replies) -> (View, Self) {
-        let column = match item.kind {
+        let kind = if item.requests_compaction() { ItemKind::Compaction } else { item.kind };
+        let column = match kind {
             ItemKind::UserMessage if !thread.is_wake(item.id) => said(app, theme, theme.accent),
             _ => View::new(app).column().padding_edge(Edge::Left, INDENT),
         };
-        let body = match item.kind {
+        let body = match kind {
             ItemKind::UserMessage if thread.is_wake(item.id) => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
@@ -564,6 +565,7 @@ impl ItemDisplay {
                         format!("Context handoff · {} → {}", one_line(app, from), one_line(app, to))
                     }
                     (None, ItemKind::Cleared) => "New session".to_owned(),
+                    (None, ItemKind::UserMessage) => "Context compaction".to_owned(),
                     (None, _) => printable(&item.text),
                 };
                 text.set_text(words);

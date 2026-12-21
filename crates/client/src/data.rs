@@ -32,8 +32,8 @@ pub use lithium_protocol::{
     Question, Remark, RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule,
     ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues,
     TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadPlace,
-    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict, Writer,
-    checks_standing, folded,
+    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict,
+    WaitingMessage, Writer, checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
 pub use lithium_protocol::{PrivatePrompt, PrivateRequest, SecretValue};

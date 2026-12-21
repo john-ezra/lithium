@@ -9,6 +9,7 @@ use lithium_protocol::{
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
 };
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::future::Future;
 use std::io;
@@ -537,6 +538,17 @@ impl Turn {
     pub fn ahead(&self, preface: Option<&str>) -> Option<String> {
         let parts: Vec<&str> = preface.into_iter().chain(self.handoff.as_deref()).collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// Inline history would turn a command into a prompt. A new session cannot compact history it hasn't received.
+    pub(crate) fn prompt<'a>(&self, text: &'a str, preface: Option<&str>) -> Result<Cow<'a, str>, TurnFailed> {
+        let Some(ahead) = self.ahead(preface) else { return Ok(Cow::Borrowed(text)) };
+        if lithium_protocol::is_compact_command(text, self.attachments()) {
+            return Err(TurnFailed(
+                "Send a message first so this agent receives the conversation before compacting it.".to_owned(),
+            ));
+        }
+        Ok(Cow::Owned(crate::handoff::with_history(&ahead, text)))
     }
 
     /// In the order attached.

@@ -39,7 +39,7 @@ impl TitlingState {
         let said = log.live()?.items.iter().filter(|item| item.state != ItemState::Open);
         let said = said.filter_map(|item| {
             let user = match item.kind {
-                ItemKind::UserMessage => true,
+                ItemKind::UserMessage if !item.requests_compaction() => true,
                 ItemKind::AssistantText => false,
                 _ => return None,
             };
@@ -79,7 +79,8 @@ impl TitlingState {
 }
 
 fn keeps_the_program(text: &str, attachments: &[Attachment]) -> bool {
-    attachments.is_empty() && ["/compact", "/logout"].contains(&text.trim().to_lowercase().as_str())
+    lithium_protocol::is_compact_command(text, attachments)
+        || (attachments.is_empty() && text.trim().eq_ignore_ascii_case("/logout"))
 }
 
 /// The thread as its titling reaches it.

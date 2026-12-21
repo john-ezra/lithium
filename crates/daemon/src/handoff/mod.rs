@@ -176,7 +176,7 @@ pub(crate) fn side_chat(thread: ThreadId, since: &[Item]) -> String {
 /// An item of the main thread's as the note lists it, as T3 Code's `summarizeDeltaItem` does.
 fn activity(item: &Item) -> Option<String> {
     let said = match item.kind {
-        ItemKind::UserMessage => "User",
+        ItemKind::UserMessage if !item.requests_compaction() => "User",
         ItemKind::AssistantText => "Assistant",
         ItemKind::ToolCall => "Tool call",
         _ => return None,
@@ -202,7 +202,7 @@ struct HandoffItem {
 impl HandoffItem {
     fn of(item: &Item) -> Option<Self> {
         let (user, kind) = match item.kind {
-            ItemKind::UserMessage => (true, "message"),
+            ItemKind::UserMessage if !item.requests_compaction() => (true, "message"),
             ItemKind::AssistantText => (false, "message"),
             ItemKind::ToolCall => (false, "tool call"),
             ItemKind::Failure => (false, "failure"),

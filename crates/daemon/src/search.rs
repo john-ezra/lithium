@@ -142,7 +142,7 @@ impl ThreadSearch {
         self.subjects.push(Subject { id: thread.id, title, branch, project: project.map(str::to_owned) });
         let Some(matcher) = &self.matcher else { return };
         let messages = thread.items.iter().rev().filter(|item| match item.kind {
-            ItemKind::UserMessage => !thread.is_wake(item.id),
+            ItemKind::UserMessage => !thread.is_wake(item.id) && !item.requests_compaction(),
             ItemKind::AssistantText => item.state != ItemState::Open,
             _ => false,
         });

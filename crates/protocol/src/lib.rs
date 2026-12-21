@@ -2027,6 +2027,11 @@ pub struct LimitReading {
     pub heard: u64,
 }
 
+/// A command only on its own, both before and after the daemon resolves the attached files.
+pub fn is_compact_command<T>(text: &str, attachments: &[T]) -> bool {
+    attachments.is_empty() && text.trim().eq_ignore_ascii_case("/compact")
+}
+
 /// It keeps its id when it joins the conversation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingMessage {
@@ -2056,6 +2061,12 @@ pub struct WaitingMessage {
     /// The agent's program has it, as [`ThreadEvent::Steering`] says, and the agent has yet to take it in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steering: bool,
+}
+
+impl WaitingMessage {
+    pub fn requests_compaction(&self) -> bool {
+        is_compact_command(&self.text, &self.attachments)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2094,6 +2105,10 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn requests_compaction(&self) -> bool {
+        self.kind == ItemKind::UserMessage && is_compact_command(&self.text, &self.attachments)
+    }
+
     /// Codex's `lithium-direct/` names a tool it is to call only directly. Antigravity's `MCP Tool <tool>` goes through
     /// `call_mcp_tool`, whose input names the server and the tool.
     pub fn daemon_tool(&self) -> Option<&str> {
