@@ -9,7 +9,6 @@ use crate::conversation;
 use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
-use crate::focus::PageLayer;
 use crate::frame::{Lane, Room};
 use crate::issues;
 use crate::keys::key_named;
@@ -30,6 +29,7 @@ use lithium_client::data::{
     ThreadState,
 };
 use lithium_client::group::NO_PROJECT;
+use lithium_client::keys::PageLayer;
 use lithium_client::keys::{self, Command, Hint};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};

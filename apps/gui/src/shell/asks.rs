@@ -33,10 +33,10 @@ impl Asked for Shell {
             }
             Ask::Run(command) => {
                 if self.shows_dialog(by) {
-                    self.stack.dialog = None;
+                    self.dialog = None;
                     self.give_keys(window, cx);
                 }
-                if self.works(self.stack, command, window, cx) == Some(true) {
+                if self.works(command, window, cx) {
                     self.run(command, window, cx);
                 }
             }
@@ -72,16 +72,16 @@ impl Asked for Shell {
 impl Shell {
     /// Whether the view is the dialog shown.
     fn shows_dialog(&self, view: EntityId) -> bool {
-        let shown = self.stack.dialog.and_then(|kind| self.features.owning(Owner::Dialog(kind)));
+        let shown = self.dialog.and_then(|kind| self.features.owning(Owner::Dialog(kind)));
         shown.is_some_and(|dialog| dialog.id == view)
     }
 
     fn close(&mut self, by: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.features.get(by).and_then(|feature| feature.place);
         if self.shows_dialog(by) {
-            self.stack.dialog = None;
+            self.dialog = None;
         } else if let Some(Place::Threads | Place::Details) = place {
-            self.stack.column = None;
+            self.column = None;
         }
         self.give_keys(window, cx);
     }
