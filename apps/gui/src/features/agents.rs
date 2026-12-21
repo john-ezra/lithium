@@ -18,7 +18,7 @@ use gpui::{
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use lithium_client::agents::{
-    self, Agent, AgentRow, AgentsChoice, AgentsList, Lineage, KEYS, NONE, PREVIOUS, UNREACHED, state_tone,
+    self, Agent, AgentRow, AgentsChoice, AgentsList, KEYS, Lineage, NONE, PREVIOUS, UNREACHED, state_tone,
 };
 use lithium_client::client::{Notice, Part};
 use lithium_client::machine::ThreadAt;
@@ -116,10 +116,12 @@ impl Agents {
                 let failed = agents.failed();
                 let failed = (failed > 0).then(|| div().text_color(colors.error).child(format!("{failed} failed")));
                 let count = (!open).then(|| muted(agents.previous.len().to_string()));
-                line.child(div().flex_1().min_w_0().truncate().text_color(colors.muted).child(format!("{mark} {PREVIOUS}")))
-                    .children(failed)
-                    .children(count)
-                    .into_any_element()
+                line.child(
+                    div().flex_1().min_w_0().truncate().text_color(colors.muted).child(format!("{mark} {PREVIOUS}")),
+                )
+                .children(failed)
+                .children(count)
+                .into_any_element()
             }
             AgentRow::More(group) => {
                 line.child(muted(format!("+ Show {} more", self.list.more(group)))).into_any_element()
@@ -247,7 +249,16 @@ impl Render for Agents {
         dialog::frame(heading, None::<String>, cx)
             .track_focus(&self.focus)
             .children(none)
-            .child(div().id("agents").max_h(TALL).overflow_y_scroll().track_scroll(&self.scroll).flex().flex_col().children(rows))
+            .child(
+                div()
+                    .id("agents")
+                    .max_h(TALL)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
             .children(note)
             .child(div().h(MARGIN))
     }

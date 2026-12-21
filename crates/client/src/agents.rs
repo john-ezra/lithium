@@ -118,7 +118,10 @@ impl Agent {
     /// came from, and of a child that waits or runs in a way its mark alone does not tell.
     pub fn says_state(&self, related: bool) -> bool {
         related
-            || matches!(self.state, "unknown" | "waiting" | "background" | "asking" | "terminal blocked" | "terminal running")
+            || matches!(
+                self.state,
+                "unknown" | "waiting" | "background" | "asking" | "terminal blocked" | "terminal running"
+            )
     }
 }
 

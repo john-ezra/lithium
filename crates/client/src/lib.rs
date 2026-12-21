@@ -18,6 +18,7 @@ pub mod addresses;
 pub mod agents;
 pub mod amounts;
 pub mod asking;
+pub mod beside;
 pub mod branches;
 mod catch_up;
 pub mod change;

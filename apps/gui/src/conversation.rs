@@ -354,6 +354,17 @@ impl View for Conversation {
         }
     }
 
+    /// In a pane, where its keys are offered all at once: find's while it is open, the choosing's while it chooses,
+    /// and else its own.
+    fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let layer = match self.key_state(cx).page {
+            ThreadPane { finding: true, .. } => PageLayer::Find,
+            ThreadPane { choosing: Some(ending), .. } => PageLayer::Choosing(ending),
+            _ => PageLayer::Shown,
+        };
+        self.key_at(layer, keystroke, window, cx)
+    }
+
     fn key_state(&self, _cx: &App) -> KeyState {
         let links = self.chooses_links().then_some(Command::Links);
         let choosing = links.or(self.marked.map(|_| Command::Steps));

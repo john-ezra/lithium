@@ -352,11 +352,7 @@ impl List {
     }
 
     pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        let list = self.copy.read();
-        match parent.and_then(|parent| list.threads.get(&ThreadAt::new(on, parent))) {
-            Some(parent) if !parent.title.is_empty() => format!("{title} · for {}", parent.title),
-            _ => title.to_owned(),
-        }
+        self.copy.read().titled(on, title, parent)
     }
 
     pub fn show(&mut self, here: &PageContext) {
