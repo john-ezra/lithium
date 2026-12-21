@@ -58,8 +58,8 @@ impl Daemons {
     }
 
     /// Answered once both sides keep the machine at `address`, known by `name`.
-    pub fn pair_machine(&self, name: String, address: SocketAddr, code: PairingCode) -> Ticket {
-        self.ask_group(MachinesRequest::Pair { name, address, code })
+    pub fn pair_machine(&self, name: String, addresses: Vec<SocketAddr>, code: PairingCode) -> Ticket {
+        self.ask_group(MachinesRequest::Pair { name, addresses, code })
     }
 
     /// The members, where this machine is dialed, and the codes still good and unused.
@@ -142,8 +142,8 @@ impl Link {
         self.ask_group(MachinesRequest::Allow { name }).await
     }
 
-    pub async fn pair_machine(&mut self, name: String, address: SocketAddr, code: PairingCode) -> Response {
-        self.ask_group(MachinesRequest::Pair { name, address, code }).await
+    pub async fn pair_machine(&mut self, name: String, addresses: Vec<SocketAddr>, code: PairingCode) -> Response {
+        self.ask_group(MachinesRequest::Pair { name, addresses, code }).await
     }
 
     pub async fn list_machines(&mut self) -> Response {

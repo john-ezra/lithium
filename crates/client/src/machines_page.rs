@@ -53,7 +53,7 @@ pub enum Asked {
     Refresh,
     Devices,
     Allow(String),
-    Pair { name: String, address: SocketAddr, code: PairingCode },
+    Pair { name: String, addresses: Vec<SocketAddr>, code: PairingCode },
     PairTailnet(String),
     CreateGroup,
     TransferHub(String),
@@ -77,7 +77,7 @@ impl Asked {
     /// What is said once the daemon answers that it is done.
     fn done(&self, fit: &dyn Fit) -> Option<String> {
         match self {
-            Asked::Pair { name, address, .. } => Some(pairing::paired(&fit.one_line(name), *address)),
+            Asked::Pair { name, .. } => Some(pairing::paired(&fit.one_line(name))),
             Asked::Forget(name) => Some(pairing::forgot(&fit.one_line(name))),
             Asked::Revoke(code) => Some(pairing::revoked(*code)),
             _ => None,
@@ -158,7 +158,7 @@ const KINDS: [MachineKind; 3] = [MachineKind::Controller, MachineKind::Worker, M
 enum Prompt {
     Address,
     Code(SocketAddr),
-    Name(SocketAddr, PairingCode),
+    Name(Vec<SocketAddr>, PairingCode),
     Allowed,
     CreateGroup,
     TransferHub(String),
@@ -651,9 +651,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.settling = changed && !self.listed_since_asked;
                 asked.done(fit).map(|said| (said, false))
             }
-            (Asked::PairTailnet(_), Ok(MachinesResponse::Paired { name, address })) => {
+            (Asked::PairTailnet(_), Ok(MachinesResponse::Paired { name, .. })) => {
                 self.settling = !self.listed_since_asked;
-                Some((pairing::paired(&fit.one_line(&name), address), false))
+                Some((pairing::paired(&fit.one_line(&name)), false))
             }
             _ => Some(failed(doing, NOT_ASKED)),
         };
@@ -1057,14 +1057,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let typed = typed.trim();
         let next = match prompt.clone() {
             Prompt::Address if is_pairing_link(typed) => {
-                read_pairing_link(typed).map(|(address, code)| Prompt::Name(address, code))
+                read_pairing_link(typed).map(|(addresses, code)| Prompt::Name(addresses, code))
             }
             Prompt::Address => typed.parse().map(Prompt::Code).map_err(|_| ADDRESS_FAULT.to_owned()),
             Prompt::Code(address) => {
-                PairingCode::read(typed).map(|code| Prompt::Name(address, code)).map_err(str::to_owned)
+                PairingCode::read(typed).map(|code| Prompt::Name(vec![address], code)).map_err(str::to_owned)
             }
-            Prompt::Name(address, code) => {
-                return self.pair(Asked::Pair { name: typed.to_owned(), address, code }, asking);
+            Prompt::Name(addresses, code) => {
+                return self.pair(Asked::Pair { name: typed.to_owned(), addresses, code }, asking);
             }
             Prompt::Allowed => return self.pair(Asked::Allow(typed.to_owned()), asking),
             Prompt::CreateGroup
@@ -1218,7 +1218,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let question = match asking {
             Prompt::Address => "Pairing link or address (IP:port): ".to_owned(),
             Prompt::Code(address) => format!("Pairing code from {address}: "),
-            Prompt::Name(address, _) => format!("Name for the machine at {address}: "),
+            Prompt::Name(addresses, _) => format!("Name for the machine at {}: ", self::addresses(addresses)),
             Prompt::Allowed => "Name for the machine joining with this code: ".to_owned(),
             _ => return None,
         };
@@ -1361,15 +1361,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 None => lines.said("Not yet told by the daemon where it listens, so no pairing link shows.", 0),
                 Some(Reachability { listening, .. }) if listening.is_empty() => lines.said(
                     "This daemon listens at no address yet, so no machine can pair with the code until it does: its \
-                     pairing links show here then.",
+                     pairing link shows here then.",
                     0,
                 ),
                 Some(Reachability { listening, .. }) => {
-                    for address in listening {
-                        lines.drawn.push(Line::Secret { text: pairing_link(*address, &code.code), code: false });
-                    }
+                    lines.drawn.push(Line::Secret { text: pairing_link(listening, &code.code), code: false });
                     let pair = format!(
-                        "On {name}, pair with a pairing link, or with an address of {} and the code.",
+                        "On {name}, pair with the pairing link, or with an address of {} and the code.",
                         addresses(listening)
                     );
                     lines.said(&pair, 0);

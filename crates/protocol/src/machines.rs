@@ -86,7 +86,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 16;
+pub const MACHINES_VERSION: u32 = 17;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +119,7 @@ pub enum HubAction {
     Create,
     Move { name: String },
     Recover,
-    Rejoin { name: String, address: SocketAddr, code: PairingCode },
+    Rejoin { name: String, addresses: Vec<SocketAddr>, code: PairingCode },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,9 +162,10 @@ pub enum MachinesRequest {
         name: String,
     },
     /// Answered with [`MachinesAnswer::Done`] once both sides keep it.
+    /// Each address is dialed in turn until one pairs.
     Pair {
         name: String,
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
         code: PairingCode,
     },
     /// Answered with [`MachinesAnswer::Machines`].

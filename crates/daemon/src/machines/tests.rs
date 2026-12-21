@@ -68,7 +68,7 @@ impl Daemon {
     }
 
     async fn pair(&self, name: &str, address: SocketAddr, code: &PairingCode) -> MachinesAnswer {
-        self.ask(MachinesRequest::Pair { name: name.to_owned(), address, code: code.clone() }).await
+        self.ask(MachinesRequest::Pair { name: name.to_owned(), addresses: vec![address], code: code.clone() }).await
     }
 
     async fn list(&self) -> Vec<Member> {
@@ -177,7 +177,7 @@ async fn a_restarted_member_keeps_a_deleted_threads_usage_once_even_with_the_hub
     let terminals = crate::Terminals::with_shell(["/bin/false"]);
     let owner =
         Arc::new(crate::daemon::Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
-    let pair = MachinesRequest::Pair { name: "Hub".into(), address, code: hub.allow("Owner").await };
+    let pair = MachinesRequest::Pair { name: "Hub".into(), addresses: vec![address], code: hub.allow("Owner").await };
     assert_eq!(said_of(&owner.machines, pair).await, MachinesAnswer::Done);
 
     let mut changes = viewer.machines.follow_catalogue();
@@ -413,4 +413,34 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     std::fs::rename(folder, &moved).unwrap();
     let now = configure(Configure::Use(moved.display().to_string())).await;
     assert_eq!(now.instructions.as_deref(), Some("personal.md"));
+}
+
+#[test]
+fn a_machine_listens_at_every_address_unless_listen_names_places_of_its_own() {
+    let lan = vec![ListenAddress::Lan { port: SHARED_PORT }];
+    assert_eq!(reachable::places(&[]), lan);
+    let named = [ListenAddress::Tailscale { port: 7301 }, ListenAddress::At("192.0.2.7:7300".parse().unwrap())];
+    assert_eq!(reachable::places(&named), named);
+}
+
+#[test]
+fn connections_in_their_handshake_are_capped_from_one_source_and_in_all_and_freed_as_each_ends() {
+    let (handshaking, one) = (Handshaking::default(), IpAddr::from([192, 168, 1, 2]));
+    let held: Vec<_> = (0..16).map(|_| handshaking.hold(one).unwrap()).collect();
+    assert!(handshaking.hold(one).is_none());
+    drop(held);
+    let many: Vec<_> = (0..=255).map(|last| handshaking.hold(IpAddr::from([10, 0, 0, last])).unwrap()).collect();
+    assert!(handshaking.hold(one).is_none());
+    drop(many);
+    assert!(lock(&handshaking.0).is_empty());
+}
+
+#[test]
+fn a_lan_place_takes_a_port_and_answers_only_nearby_machines() {
+    assert_eq!(listen_place("lan"), Ok(ListenAddress::Lan { port: SHARED_PORT }));
+    assert_eq!(listen_place("lan:0"), Ok(ListenAddress::Lan { port: 0 }));
+    assert!(listen_place("lanx").is_err());
+    let near = ["192.168.1.2", "10.0.0.5", "127.0.0.1", "100.101.2.3", "169.254.0.9", "8.8.8.8", "100.128.0.1"]
+        .map(|ip| nearby(ip.parse().unwrap()));
+    assert_eq!(near, [true, true, true, true, true, false, false]);
 }

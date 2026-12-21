@@ -51,7 +51,7 @@ impl Asking for Asks<'_> {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
             Asked::Allow(name) => daemons.make_pairing_code(name),
-            Asked::Pair { name, address, code } => daemons.pair_machine(name, address, code),
+            Asked::Pair { name, addresses, code } => daemons.pair_machine(name, addresses, code),
             Asked::PairTailnet(device) => daemons.pair_tailnet_device(device, None, None),
             asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
                 daemons.hub(asked.hub().expect("a command of the hub"))

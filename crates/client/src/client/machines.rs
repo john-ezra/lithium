@@ -49,8 +49,8 @@ impl Client {
         self.ask(move |daemons| daemons.revoke_pairing_code(code))
     }
 
-    pub fn pair_machine(&self, name: String, address: SocketAddr, code: PairingCode) -> Ticket {
-        self.ask(move |daemons| daemons.pair_machine(name, address, code))
+    pub fn pair_machine(&self, name: String, addresses: Vec<SocketAddr>, code: PairingCode) -> Ticket {
+        self.ask(move |daemons| daemons.pair_machine(name, addresses, code))
     }
 
     pub fn list_tailnet(&self) -> Ticket {

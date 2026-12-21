@@ -156,7 +156,7 @@ For a new group, choose a machine that usually stays on as the **hub**. It share
 
 Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Environments**. For the installer example above, choose these [roles](docs/TECHNICAL.md#what-a-machine-is-for).
 
-1. **Desktop.** Open this machine's details and set **Kind** to **Both** so it can run Codex and send work to the Mac. Check **Listening at**. Setup uses Tailscale by default where installed. Without it, [set a listening address](docs/TECHNICAL.md#how-a-machine-can-be-reached) on the desktop and Mac. Choose **Create a group** on the desktop to make it the hub.
+1. **Desktop.** Open this machine's details and set **Kind** to **Both** so it can run Codex and send work to the Mac. Check **Listening at**. Setup listens on your local network, and on Tailscale where installed, so two machines on one network need nothing more. Choose **Create a group** on the desktop to make it the hub.
 2. **Mac mini.** Choose **Join a group** and select the desktop under the same Tailscale account or [pair by code](docs/TECHNICAL.md#pairing-machines). Choose **Worker** to take delegated work. If no prompt appears, set **Kind** in the machine's details. Check that the Mac is listening too.
 3. **Laptop.** Join through the desktop and choose **Controller** to work from here while the other machines run the agents.
 

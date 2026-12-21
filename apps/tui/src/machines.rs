@@ -55,7 +55,7 @@ pub enum PairCommand {
     Allow(String),
     Pair {
         name: String,
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
         code: PairingCode,
     },
     List,
@@ -89,7 +89,7 @@ impl PairCommand {
         match self {
             Self::Hub(action) => link.hub(action).await,
             Self::Allow(name) => link.make_pairing_code(name).await,
-            Self::Pair { name, address, code } => link.pair_machine(name, address, code).await,
+            Self::Pair { name, addresses, code } => link.pair_machine(name, addresses, code).await,
             Self::List => link.list_machines().await,
             Self::Forget(name) => link.forget_machine(name).await,
             Self::Switch { name, on } => link.switch_machine(name, on).await,
@@ -104,7 +104,7 @@ impl PairCommand {
 
     fn done(&self) -> Option<String> {
         match self {
-            Self::Pair { name, address, .. } => Some(paired(&printable_line(name), *address)),
+            Self::Pair { name, .. } => Some(paired(&printable_line(name))),
             Self::Forget(name) => Some(forgot(&printable_line(name))),
             Self::Revoke(code) => Some(revoked(*code)),
             _ => None,
@@ -145,8 +145,8 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         ["--move-hub", name] => Ok(PairCommand::Hub(HubAction::Move { name: name.into() })),
         ["--recover-hub", "--confirm"] => Ok(PairCommand::Hub(HubAction::Recover)),
         ["--join-replacement", name, link] => {
-            let (address, code) = read_pairing_link(link)?;
-            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), address, code }))
+            let (addresses, code) = read_pairing_link(link)?;
+            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), addresses, code }))
         }
         ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
         ["--list"] => Ok(PairCommand::List),
@@ -172,11 +172,11 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             // The argument is not shown: a code given where the address goes would be printed.
             let address: SocketAddr = address.parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
             let code = PairingCode::read(code)?;
-            Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
+            Ok(PairCommand::Pair { name: reached.to_owned(), addresses: vec![address], code })
         }
         [reached, link] if !reached.starts_with('-') => {
-            let (address, code) = read_pairing_link(link)?;
-            Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
+            let (addresses, code) = read_pairing_link(link)?;
+            Ok(PairCommand::Pair { name: reached.to_owned(), addresses, code })
         }
         [] => Err("choose a pairing action".to_owned()),
         [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on")] => {
@@ -296,15 +296,12 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
                      with this machine's kind and how it can be reached."
                 );
             } else {
-                let links: Vec<_> =
-                    listening.iter().map(|address| format!("    {}", pairing_link(*address, &code))).collect();
                 let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
                 said += &format!(
-                    "On {name}, run lithium pair with the name it is to know this machine by and {}, which holds an \
-                     address of this machine's and the code:\n\n{}\n\nor with an address of this machine's and the \
-                     code.\nThis daemon listens for other machines at {}.",
-                    if links.len() == 1 { "this pairing link" } else { "one of these pairing links" },
-                    links.join("\n"),
+                    "On {name}, run lithium pair with the name it is to know this machine by and this pairing link, \
+                     which holds this machine's addresses, tried in turn, and the code:\n\n    {}\n\nor with an \
+                     address of this machine's and the code.\nThis daemon listens for other machines at {}.",
+                    pairing_link(&listening, &code),
                     addresses.join(", "),
                 );
             }
@@ -315,9 +312,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::Switch { name, on }, MachinesResponse::Switched { told, not_told }) => {
             Ok(switched(&printable_line(&name), on, told, not_told))
         }
-        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => {
-            Ok(paired(&printable_line(&name), address))
-        }
+        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, .. }) => Ok(paired(&printable_line(&name))),
         (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
             Ok(reachability(kind, by, &listening))
         }

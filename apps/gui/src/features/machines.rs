@@ -63,7 +63,7 @@ impl Asking for Asks<'_> {
             Asked::Refresh => client.refresh_machines(),
             Asked::Devices => client.list_tailnet(),
             Asked::Allow(name) => client.make_pairing_code(name),
-            Asked::Pair { name, address, code } => client.pair_machine(name, address, code),
+            Asked::Pair { name, addresses, code } => client.pair_machine(name, addresses, code),
             Asked::PairTailnet(device) => client.pair_tailnet_device(device, None, None),
             asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
                 client.hub(asked.hub().expect("a command of the hub"))

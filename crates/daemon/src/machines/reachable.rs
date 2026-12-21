@@ -6,18 +6,18 @@ use super::roster::Roster;
 use super::{Bound, ListenAddress, Machines, files, lock};
 use crate::tailscale;
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, ReachableBy, SHARED_PORT};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-const NOWHERE: &str = "this machine has nowhere to listen for other machines: LITHIUM_LISTEN names no place, and \
-                       Tailscale is not installed here. Install Tailscale, or start the daemon with LITHIUM_LISTEN \
-                       naming an IP address and a port where other machines reach it";
-
 const NOT_SERVING: &str = "the daemon does not serve other machines";
+
+/// A laptop moves between networks, and its address with it.
+const ADDRESSES_CHECKED_EVERY: Duration = Duration::from_secs(60);
 
 /// What is in force of [`Own`]. `by` is `None` where it was never set and the daemon was started with no place to
 /// listen.
@@ -67,16 +67,6 @@ struct Listeners {
 }
 
 impl Listeners {
-    fn places(&self) -> Result<Vec<ListenAddress>, String> {
-        if !self.named.is_empty() {
-            Ok(self.named.clone())
-        } else if tailscale::installed() {
-            Ok(vec![ListenAddress::Tailscale { port: SHARED_PORT }])
-        } else {
-            Err(NOWHERE.to_owned())
-        }
-    }
-
     /// With no way to be reached kept, naming places in `LITHIUM_LISTEN` means [`ReachableBy::Tailscale`], and naming
     /// none leaves this machine with none.
     fn standing(&self, kept: Own, needs_kind: bool) -> Standing {
@@ -91,11 +81,19 @@ impl Own {
         self.kind = kind;
         if setup {
             self.closed = false;
-            if self.by.is_none() && tailscale::installed() {
-                self.by = Some(ReachableBy::Tailscale);
+            if self.by.is_none() {
+                self.by = Some(if tailscale::installed() { ReachableBy::Tailscale } else { ReachableBy::Code });
             }
         }
         self
+    }
+}
+
+/// Where `LITHIUM_LISTEN` names, or else every address of this machine.
+pub(super) fn places(named: &[ListenAddress]) -> Vec<ListenAddress> {
+    match named {
+        [] => vec![ListenAddress::Lan { port: SHARED_PORT }],
+        named => named.to_vec(),
     }
 }
 
@@ -138,7 +136,7 @@ impl Machines {
         // Older services and explicit addresses already opted into listening.
         let needs_kind = match kept {
             Some(own) => own.closed,
-            None => named.is_empty() || named == [ListenAddress::TailscaleAfterKind],
+            None => named.is_empty(),
         };
         let kept = kept.unwrap_or_default();
         let mut listeners = Listeners { named, kept, serve, running: JoinSet::new() };
@@ -150,15 +148,24 @@ impl Machines {
         async move {
             let Some(mut asked) = asked else { return };
             if standing.by.is_some() {
-                match listeners.places() {
-                    Ok(places) => machines.open(&mut listeners, places).await,
-                    Err(why) => eprintln!("lithiumd: {why}"),
-                }
+                let places = places(&listeners.named);
+                machines.open(&mut listeners, places).await;
                 machines.reachable.standing.send_modify(|_| ());
             }
             machines.publish();
-            while let Some((change, answer)) = asked.recv().await {
-                let _ = answer.send(machines.put_in_force(&mut listeners, change).await);
+            let mut moved = tokio::time::interval(ADDRESSES_CHECKED_EVERY);
+            loop {
+                tokio::select! {
+                    asked = asked.recv() => {
+                        let Some((change, answer)) = asked else { return };
+                        let _ = answer.send(machines.put_in_force(&mut listeners, change).await);
+                    }
+                    _ = moved.tick() => {
+                        if lock(&machines.listening).iter().any(|bound| bound.ip().is_unspecified()) {
+                            machines.publish();
+                        }
+                    }
+                }
             }
         }
     }
@@ -168,7 +175,27 @@ impl Machines {
     }
 
     pub(crate) fn reachability(&self) -> (Standing, Vec<SocketAddr>) {
-        (*self.reachable.standing.borrow(), lock(&self.listening).clone())
+        (*self.reachable.standing.borrow(), self.published())
+    }
+
+    /// Where other machines dial this one. A listener at every address is dialed at this machine's Tailscale address,
+    /// then at the one its default route leaves from.
+    pub(super) fn published(&self) -> Vec<SocketAddr> {
+        let mut published = Vec::new();
+        for bound in lock(&self.listening).iter() {
+            let found: Vec<IpAddr> = if bound.ip().is_unspecified() {
+                [[100, 100, 100, 100], [192, 0, 2, 1]].map(IpAddr::from).into_iter().filter_map(leaves_from).collect()
+            } else {
+                vec![bound.ip()]
+            };
+            for ip in found {
+                let address = SocketAddr::new(ip, bound.port());
+                if !published.contains(&address) {
+                    published.push(address);
+                }
+            }
+        }
+        published
     }
 
     pub(crate) fn follow_reachability(&self) -> watch::Receiver<Standing> {
@@ -227,10 +254,7 @@ impl Machines {
         let (standing, listening) = self.reachability();
         roster.is_kind(own, standing.kind);
         if !listening.is_empty() {
-            let mut addresses = listening;
-            addresses.sort();
-            addresses.dedup();
-            roster.listens_at(own, addresses);
+            roster.listens_at(own, listening);
         }
         Ok(())
     }
@@ -246,11 +270,7 @@ impl Machines {
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
         };
         let standing = listeners.standing(kept, false);
-        let places = match change {
-            _ if standing.by.is_none() || !listeners.running.is_empty() => None,
-            Change::By(_) => Some(listeners.places()?),
-            Change::Kind(_) => listeners.places().map_err(|why| eprintln!("lithiumd: {why}")).ok(),
-        };
+        let places = (standing.by.is_some() && listeners.running.is_empty()).then(|| places(&listeners.named));
         files::write_reachable(&self.directory, kept)
             .map_err(|error| format!("cannot keep this machine's kind and how it can be reached: {error}"))?;
         listeners.kept = kept;
@@ -272,4 +292,11 @@ impl Machines {
             listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone()));
         }
     }
+}
+
+/// Connecting a UDP socket sends nothing, and gives it the local address the route to `to` leaves from.
+pub(super) fn leaves_from(to: IpAddr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect((to, 9)).ok()?;
+    socket.local_addr().ok().map(|local| local.ip())
 }
