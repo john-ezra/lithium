@@ -1,63 +1,104 @@
-//! What every dialog is drawn in: a box over the layer, flat and square, its title at the top, and rows of choices in
-//! it. Settings was the first dialog drawn with them; another dialog uses them as they are.
+//! What a dialog is drawn with, whichever it is: its frame, with its title and what is said at the right of its bar;
+//! the heading of a group of rows; and a row of a list, chosen or not, with its name and what is said at its right,
+//! such as a key. Square and flat, in the look's palette, as the shell draws its confirmation.
 
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT};
-use gpui::prelude::FluentBuilder;
-use gpui::{App, Div, ElementId, InteractiveElement, ParentElement, SharedString, Stateful, Styled, Window, div, px};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
+    Styled, div, px,
+};
 
-/// How wide a dialog is: room for a choice's name and what is said of it on one line.
-pub const WIDE: gpui::Pixels = px(640.);
+/// How wide a dialog of rows is.
+pub const WIDE: Pixels = px(640.);
 
-/// The box, as tall as what it holds, up to what the window leaves under the layer's margin. Its title heads it.
-pub fn frame(title: impl Into<SharedString>, window: &Window, cx: &App) -> Div {
+/// The panel, with its bar: the title, and what is said at the right of it. What the dialog shows goes under it.
+pub fn frame(title: impl Into<SharedString>, status: Option<SharedString>, cx: &App) -> Div {
     let colors = Look::global(cx).colors;
-    let room = window.viewport_size().height - px(96.) * 2.;
+    let status = status.map(|status| div().min_w_0().truncate().text_color(colors.muted).child(status));
+    let bar = div()
+        .px(MARGIN)
+        .pt(MARGIN)
+        .pb(UNIT * 2.)
+        .flex()
+        .justify_between()
+        .gap(UNIT * 4.)
+        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(title.into()))
+        .children(status);
     div()
         .w(WIDE)
-        .max_h(room.max(px(160.)))
+        .self_start()
         .flex()
         .flex_col()
         .bg(colors.surface)
         .border(HAIRLINE)
         .border_color(colors.border)
-        .py(MARGIN / 2.)
-        .child(look::heading(title).px(MARGIN).pb(UNIT * 2.))
+        .child(bar)
 }
 
-/// A row that can be chosen: marked where the selection is, with `chosen` beside the value in force, its name, and
-/// what is said of it, muted.
-pub fn choice(
+/// Over a group of rows.
+pub fn heading(text: impl Into<SharedString>) -> Div {
+    div().px(MARGIN).pt(UNIT * 3.).pb(UNIT).font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
+}
+
+/// A row's name where the row is one of a setting's values: marked where it is the value in force, then its name,
+/// and muted beside it what is said of it.
+pub fn valued(in_force: bool, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
+    let colors = Look::global(cx).colors;
+    div()
+        .flex()
+        .gap(UNIT * 2.)
+        .child(div().w(UNIT * 3.).flex_none().text_color(colors.accent).when(in_force, |mark| mark.child("●")))
+        .child(div().flex_none().child(name.into()))
+        .child(div().min_w_0().truncate().text_color(colors.muted).child(said.into()))
+}
+
+/// Said among the rows, muted, set in to where the names of [`valued`] rows begin.
+pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .pl(MARGIN + UNIT * 5.)
+        .pr(MARGIN)
+        .text_color(Look::global(cx).colors.muted)
+        .line_height(LINE)
+        .child(text.into())
+}
+
+/// A row of a list: what it is named, and muted at its right what is said beside it. The chosen row is marked by the
+/// look's highlight. Lines under it, such as why a command cannot run, are added to it.
+pub fn row(
     id: impl Into<ElementId>,
-    name: impl Into<SharedString>,
-    said: impl Into<SharedString>,
     chosen: bool,
-    selected: bool,
+    name: impl IntoElement,
+    beside: Option<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
-    let look = Look::global(cx);
-    let colors = look.colors;
-    let said: SharedString = said.into();
+    let colors = Look::global(cx).colors;
+    let beside =
+        beside.map(|beside| div().flex_none().max_w(WIDE / 2.).truncate().text_color(colors.muted).child(beside));
+    let first = div()
+        .flex()
+        .justify_between()
+        .gap(UNIT * 4.)
+        .line_height(LINE)
+        .child(div().min_w_0().flex_1().truncate().child(name))
+        .children(beside);
     div()
         .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(UNIT * 2.)
         .px(MARGIN)
-        .min_h(LINE + UNIT * 2.)
-        .when(selected, |row| row.bg(colors.highlight))
+        .py(UNIT / 2.)
+        .flex()
+        .flex_col()
         .cursor_pointer()
-        .child(div().w(UNIT * 3.).flex_none().text_color(colors.accent).child(if chosen { "●" } else { "" }))
-        .child(div().flex_none().child(name.into()))
-        .child(div().min_w_0().truncate().text_color(colors.muted).child(said))
+        .when(chosen, |row| row.bg(colors.highlight))
+        .child(first)
 }
 
-/// A heading among the rows, which names a group of them or one setting.
-pub fn heading(text: impl Into<SharedString>) -> Div {
-    look::heading(text).px(MARGIN).pt(UNIT * 3.)
+/// A line under a row's first, muted and smaller.
+pub fn under(text: impl IntoElement, cx: &App) -> Div {
+    div().text_size(SMALL).line_height(LINE).truncate().text_color(Look::global(cx).colors.muted).child(text)
 }
 
-/// What is said among the rows, muted.
+/// Said in place of rows, or under them.
 pub fn said(text: impl Into<SharedString>, cx: &App) -> Div {
-    look::note(text, cx).px(MARGIN + UNIT * 5.)
+    div().px(MARGIN).py(UNIT * 2.).text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
 }

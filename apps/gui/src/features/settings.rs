@@ -10,9 +10,9 @@ mod updates;
 
 use crate::daemons::Daemons;
 use crate::dialog;
-use crate::feature::{Ask, Feature, Heard, Opening, Place, View, Word};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{self, Look, MARGIN, UNIT};
+use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::preferences;
 use asked::Asked;
 use gpui::{
@@ -221,7 +221,11 @@ impl Settings {
         if let Some(mark) = marks.get(to).copied() {
             self.put(mark);
             let row = lines.iter().position(|line| matches!(line, Line::Choice { mark: each, .. } if *each == mark));
-            if let Some(row) = row {
+            if let Some(mut row) = row {
+                // Going up, the heading and notes over the row come into view with it.
+                while by < 0 && row > 0 && !matches!(lines[row - 1], Line::Choice { .. }) {
+                    row -= 1;
+                }
                 self.scroll.scroll_to_item(row);
             }
         }
@@ -283,7 +287,7 @@ impl Settings {
             Act::Chose(Choice::EditGroup(group)) => self.group_defaults = group,
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
             Act::Chose(Choice::Accounts) => {
-                self.accounts = Some(accounts::Accounts::default());
+                self.accounts = Some(accounts::Accounts::new(window, cx));
                 self.cursor = None;
             }
             Act::Chose(Choice::Writer) => {
@@ -304,7 +308,7 @@ impl Settings {
             }
             Act::Account(row) => {
                 if let Some(accounts) = &mut self.accounts {
-                    accounts.chose(row, cx);
+                    accounts.chose(row, window, cx);
                 }
             }
             Act::Updates(act) => {
@@ -321,10 +325,11 @@ impl Settings {
         match line {
             Line::Heading(text) | Line::Setting(text) => dialog::heading(text.clone()).into_any_element(),
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
-            Line::Said(text) => dialog::said(text.clone(), cx).into_any_element(),
+            Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
                 let mark = *mark;
-                dialog::choice(("setting", at), name.clone(), said.clone(), *chosen, Some(mark) == marked, cx)
+                let name = dialog::valued(*chosen, name.clone(), said.clone(), cx);
+                dialog::row(("setting", at), Some(mark) == marked, name, None, cx)
                     .on_click(cx.listener(move |settings, _, window, cx| {
                         settings.said = None;
                         settings.put(mark);
@@ -405,16 +410,24 @@ impl View for Settings {
                 Some(Mark::Act(Act::Account(row))) => Some(*row),
                 _ => None,
             });
-            let (taken, confirm) = accounts.key(keystroke, row, cx);
+            let (taken, confirm) = accounts.key(keystroke, row, window, cx);
+            let asked = accounts.typing();
             if let Some(said) = accounts.take_said() {
                 self.said = Some(said);
             }
             if let Some(confirmation) = confirm {
                 cx.emit(Ask::Confirm(confirmation));
             }
-            if taken || typing {
+            if typing && !asked {
+                window.focus(&self.focus, cx);
+            }
+            if taken {
                 cx.notify();
                 return true;
+            }
+            // What is asked is typed in its field, which the key goes on to.
+            if typing {
+                return false;
             }
         }
         if keystroke.modifiers.modified() && !keystroke.modifiers.shift {
@@ -456,6 +469,10 @@ impl View for Settings {
         taken
     }
 
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { opened_by: Some(Command::Settings), ..KeyState::default() }
+    }
+
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let lines = self.lines(cx);
         let marked = self.marked(&lines);
@@ -484,6 +501,9 @@ impl View for Settings {
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        if let Some(field) = self.accounts.as_ref().and_then(|accounts| accounts.field_focus(cx)) {
+            return Some(field);
+        }
         match self.page {
             None => Some(self.search.focus_handle(cx)),
             Some(_) => Some(self.focus.clone()),
@@ -561,25 +581,36 @@ impl Render for Settings {
         let lines = self.lines(cx);
         let marked = self.marked(&lines);
         let rows: Vec<AnyElement> = lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, cx)).collect();
-        let mut frame = dialog::frame(self.title(), window, cx).track_focus(&self.focus);
-        if self.page.is_none() {
-            let field = div()
-                .mx(MARGIN)
-                .mb(UNIT * 2.)
-                .px(UNIT * 2.)
-                .py(UNIT)
-                .bg(colors.raised)
-                .child(Input::new(&self.search).appearance(false));
-            frame = frame.child(field);
-        }
-        if let Some(prompt) = self.accounts.as_ref().and_then(|accounts| accounts.prompt(cx)) {
-            frame = frame.child(div().px(MARGIN).pb(UNIT * 2.).child(prompt));
-        }
-        let list = div().id("settings-rows").flex().flex_col().min_h_0().overflow_y_scroll().track_scroll(&self.scroll);
-        frame = frame.child(list.children(rows));
-        if let Some(said) = &self.said {
-            frame = frame.child(div().px(MARGIN).pt(UNIT * 2.).text_color(colors.warning).child(said.clone()));
-        }
-        frame
+        // A field over the rows, as the palette sets its own.
+        let field = |question: Option<String>, input: &Entity<InputState>| {
+            div()
+                .px(MARGIN)
+                .pb(UNIT * 2.)
+                .flex()
+                .items_center()
+                .gap(UNIT * 2.)
+                .border_b_1()
+                .border_color(colors.border)
+                .children(question.map(|question| div().flex_none().line_height(LINE).child(question)))
+                .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false)))
+        };
+        let search = self.page.is_none().then(|| field(None, &self.search));
+        let prompt = self.accounts.as_ref().and_then(|accounts| accounts.prompt(cx));
+        let prompt = prompt.map(|(question, input)| field(Some(question), input));
+        let list = div()
+            .id("settings-rows")
+            .max_h(window.viewport_size().height * 0.6)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .pb(UNIT * 2.)
+            .children(rows);
+        let said = self.said.clone().map(|said| dialog::said(said, cx).text_color(colors.warning));
+        dialog::frame(self.title(), None, cx)
+            .track_focus(&self.focus)
+            .text_size(TEXT)
+            .children(search)
+            .children(prompt)
+            .child(list)
+            .children(said)
     }
 }

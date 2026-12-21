@@ -6,7 +6,8 @@ use super::{Act, Line, Mark};
 use crate::daemons::Daemons;
 use crate::feature::Confirmation;
 use crate::keys::Hint;
-use gpui::{App, Keystroke};
+use gpui::{App, AppContext, Entity, FocusHandle, Focusable, Keystroke, Window};
+use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::machine::Machine;
@@ -21,10 +22,11 @@ pub enum Row {
     Arguments(usize),
 }
 
-#[derive(Default)]
 pub struct Accounts {
-    /// What is asked, of which account by its id, and what has been typed.
-    asking: Option<(LaunchAsk, String, String)>,
+    /// What is asked, and of which account by its id, or of which provider for a new preset.
+    asking: Option<(LaunchAsk, String)>,
+    /// The field the answer is typed in.
+    field: Entity<InputState>,
     /// The changes asked, by ticket.
     changing: Vec<Ticket>,
     said: Option<String>,
@@ -39,6 +41,11 @@ fn accounts(cx: &App) -> Vec<Account> {
 }
 
 impl Accounts {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        let field = cx.new(|cx| InputState::new(window, cx));
+        Self { asking: None, field, changing: Vec::new(), said: None, removing: None }
+    }
+
     pub fn lines(&self, cx: &App) -> Vec<Line> {
         let mut lines = Vec::new();
         let mut provider = None;
@@ -73,55 +80,65 @@ impl Accounts {
         self.said.take()
     }
 
-    /// What is asked, with what has been typed and where the next character goes.
-    pub fn prompt(&self, cx: &App) -> Option<String> {
-        let (asking, id, typed) = self.asking.as_ref()?;
+    /// What is asked, and the field its answer is typed in, which has the keys while it is asked.
+    pub fn prompt(&self, cx: &App) -> Option<(String, &Entity<InputState>)> {
+        let (asking, id) = self.asking.as_ref()?;
         let accounts = accounts(cx);
         let account = accounts.iter().find(|account| account.id == *id);
         let of = match asking {
             LaunchAsk::NewName => provider_name(account.map_or(id.as_str(), |account| &account.provider)).to_owned(),
             _ => account.map_or_else(String::new, |account| account.name.clone()),
         };
-        Some(format!("{}{typed}▏", asking.question(&of)))
+        Some((asking.question(&of), &self.field))
+    }
+
+    /// The field's focus, while something is asked.
+    pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.asking.as_ref().map(|_| self.field.read(cx).focus_handle(cx))
+    }
+
+    /// Asks it, with the answer as it stands typed in the field, which takes the keys.
+    fn ask(&mut self, asking: LaunchAsk, of: String, typed: String, window: &mut Window, cx: &mut App) {
+        self.asking = Some((asking, of));
+        self.field.update(cx, |field, cx| field.set_value(typed, window, cx));
+        window.focus(&self.field.focus_handle(cx), cx);
     }
 
     /// Enter on a row: its arguments are edited.
-    pub fn chose(&mut self, row: Row, cx: &App) {
+    pub fn chose(&mut self, row: Row, window: &mut Window, cx: &mut App) {
         if let Row::Arguments(at) = row
-            && let Some(account) = accounts(cx).get(at)
+            && let Some(account) = accounts(cx).get(at).cloned()
         {
-            let typed = account.arguments.clone().unwrap_or_default();
-            self.asking = Some((LaunchAsk::Arguments, account.id.clone(), typed));
+            let typed = account.arguments.unwrap_or_default();
+            self.ask(LaunchAsk::Arguments, account.id, typed, window, cx);
         }
     }
 
     /// A letter on the row marked: `a` adds a preset of its provider, `r` renames it, `d` removes it, as confirmed.
-    /// While something is asked, it takes what is typed. Says whether it took the key, and what to confirm.
-    pub fn key(&mut self, keystroke: &Keystroke, row: Option<Row>, cx: &App) -> (bool, Option<Confirmation>) {
-        if let Some((asking, id, typed)) = &mut self.asking {
-            let held = &keystroke.modifiers;
+    /// While something is asked, Enter answers it and Escape lets it go, and the field types every other key. Says
+    /// whether it took the key, and what to confirm.
+    pub fn key(
+        &mut self,
+        keystroke: &Keystroke,
+        row: Option<Row>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (bool, Option<Confirmation>) {
+        if let Some((asking, of)) = &self.asking {
+            let plain = !keystroke.modifiers.modified();
             match keystroke.key.as_str() {
-                "escape" => self.asking = None,
-                "backspace" => drop(typed.pop()),
-                "u" if held.control => typed.clear(),
-                "enter" => {
-                    let (account, name) = (id.clone(), typed.clone());
+                "escape" if plain => self.asking = None,
+                "enter" if plain => {
+                    let (of, typed) = (of.clone(), self.field.read(cx).value().to_string());
                     let change = match asking {
-                        LaunchAsk::NewName => AccountChange::Add { provider: account, name },
-                        LaunchAsk::Rename => AccountChange::Rename { account, name },
-                        LaunchAsk::Arguments => AccountChange::SetArguments { account, arguments: name },
+                        LaunchAsk::NewName => AccountChange::Add { provider: of, name: typed },
+                        LaunchAsk::Rename => AccountChange::Rename { account: of, name: typed },
+                        LaunchAsk::Arguments => AccountChange::SetArguments { account: of, arguments: typed },
                     };
                     self.asking = None;
                     self.change(change, cx);
                 }
-                _ if !held.control && !held.alt && !held.platform => {
-                    if let Some(typed_char) = &keystroke.key_char {
-                        typed.extend(typed_char.chars().filter(|char| !char.is_control()));
-                    } else if keystroke.key == "space" {
-                        typed.push(' ');
-                    }
-                }
-                _ => {}
+                _ => return (false, None),
             }
             return (true, None);
         }
@@ -129,9 +146,9 @@ impl Accounts {
         let Some(account) = accounts(cx).get(at).cloned() else { return (false, None) };
         match keystroke.key.as_str() {
             "a" if account.arguments.is_some() => {
-                self.asking = Some((LaunchAsk::NewName, account.provider.clone(), String::new()));
+                self.ask(LaunchAsk::NewName, account.provider, String::new(), window, cx);
             }
-            "r" => self.asking = Some((LaunchAsk::Rename, account.id.clone(), account.name.clone())),
+            "r" => self.ask(LaunchAsk::Rename, account.id, account.name, window, cx),
             "d" if !account.is_first() => {
                 self.removing = Some(account.id.clone());
                 let provider = provider_name(&account.provider);
@@ -175,7 +192,7 @@ impl Accounts {
     /// The keys of the row marked, or of what is asked.
     pub fn hints(&self, row: Option<Row>, cx: &App) -> Vec<Hint> {
         if self.asking.is_some() {
-            return vec![Hint::own("enter", "save"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
+            return vec![Hint::own("enter", "save"), Hint::own("esc", "cancel")];
         }
         let Some(Row::Account(at)) = row else { return Vec::new() };
         let Some(account) = accounts(cx).get(at).cloned() else { return Vec::new() };
