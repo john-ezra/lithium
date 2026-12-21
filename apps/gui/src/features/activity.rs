@@ -6,7 +6,7 @@
 
 use crate::conversation::{now_ms, tool_calls};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, Place, View};
+use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::look::{LANE, LINE, Look, MARGIN, UNIT};
 use crate::shown::Showing;
 use gpui::{Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
@@ -75,9 +75,10 @@ impl View for Activity {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Thread(at)) if Showing::global(cx).page().thread() == Some(*at) => self.follow(cx),
-            Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) | Heard::Shown | Heard::Link => {
-                self.follow(cx)
-            }
+            Heard::Notice(Notice::Changed(Part::Machines | Part::Group))
+            | Heard::Word(Word::Preferences)
+            | Heard::Shown
+            | Heard::Link => self.follow(cx),
             _ => {}
         }
     }
