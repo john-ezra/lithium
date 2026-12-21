@@ -455,9 +455,13 @@ impl View for Settings {
                 self.updates.look(cx);
             }
         }
-        if let Opening::Project(project) = opening {
+        if let Opening::Project(project) | Opening::ProjectDefaults(project) = opening {
             self.enter(Section::Projects, window, cx);
             self.cursor = Some(Act::Project(ProjectRow::Defaults(*project)));
+        }
+        if let Opening::ProjectDefaults(project) = opening {
+            let focus = self.focus.clone();
+            self.said = self.projects.chose(ProjectRow::Defaults(*project), &mut self.cursor, &focus, window, cx);
         }
         self.scroll.scroll_to_item(0);
         cx.notify();

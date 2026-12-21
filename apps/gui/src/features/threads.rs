@@ -303,7 +303,7 @@ impl View for Threads {
         let enter = self.enter_hint(cx);
         let bindings = keys::bindings(cx);
         let works = |command: Command| self.works(command, cx);
-        let commands = keys::COMMANDS.iter().filter(|entry| entry.owner == keys::Owner::List);
+        let commands = keys::COMMANDS.iter().filter(|entry| keys::owner_of(entry.command) == keys::Owner::List);
         let commands = commands.filter_map(|entry| {
             let does = self.word(entry.command, cx)?;
             (enter != Some(does)).then(|| bindings.hint(entry.command, does, works)).flatten()
