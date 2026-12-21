@@ -104,7 +104,7 @@ impl Shell {
                 if starts {
                     self.then_new = Some(false);
                 }
-                self.turn_to(Page::New(machine.unwrap_or(Machine::HERE)), None, window, cx);
+                self.turn_to(Page::New(machine.unwrap_or(Machine::HERE)), None, left.explicit_draft, window, cx);
                 self.showing(|showing| said.into_iter().for_each(|said| showing.note(said)), window, cx);
             }
         }

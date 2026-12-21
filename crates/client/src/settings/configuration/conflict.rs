@@ -68,9 +68,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
             Page::Edit if self.target.remote().is_some() => None,
             Page::Edit => {
                 let path = Path::new(conflict.workspace.as_ref()?).join("merged").join(&conflict.name);
-                if let Some(why) = cx.cannot_edit() {
-                    self.error = Some(why);
-                } else if unmoved(&path) {
+                if unmoved(&path) {
                     cx.edit(path);
                 } else {
                     self.error = Some("Check the merge folder before editing.".into());

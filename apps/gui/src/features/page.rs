@@ -86,6 +86,10 @@ impl View for Page {
         }
     }
 
+    fn files_named(&self, cx: &App) -> Vec<String> {
+        self.conversation.as_ref().map(|(conversation, _)| conversation.read(cx).files_named(cx)).unwrap_or_default()
+    }
+
     /// Its own, or what its conversation has up that takes the keys, as find's line.
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         let conversation = self.conversation.as_ref().and_then(|(conversation, _)| conversation.read(cx).focus(cx));

@@ -6,7 +6,7 @@ use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
 use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find;
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{Columns, columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{Lane, Room};
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
@@ -28,7 +28,6 @@ use lithium_client::group::NO_PROJECT;
 use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
 use lithium_client::keys::PageLayer;
 use lithium_client::keys::{Command, Hint};
-use lithium_client::limits::{Form, LimitsText};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
@@ -260,23 +259,6 @@ pub struct PageFacts {
 fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
     let name = |machine| model.machine_name(machine);
     one_line(app, &page_bar::activity(thread, facts.child.as_ref(), model.on(), name))
-}
-
-/// A terminal measures in columns.
-struct Columns<'a>(&'a App);
-
-impl page_bar::Measure for Columns<'_> {
-    fn width(&self, text: &str) -> usize {
-        columns(self.0, text)
-    }
-
-    fn cut(&self, text: &str, room: usize) -> String {
-        cut_end(self.0, text, room)
-    }
-
-    fn chars(&self, count: usize) -> usize {
-        count
-    }
 }
 
 impl PageFacts {
@@ -842,7 +824,7 @@ impl Page {
             lithium_client::limits::text(&thread.limits, model.now()),
             thread.context,
         );
-        session(app, &said, width.saturating_sub(usize::from(LEFT + RIGHT)))
+        said.fitting(width.saturating_sub(usize::from(LEFT + RIGHT)), &Columns(app))
             .map(|form| limits::spans(form, &theme))
             .unwrap_or_default()
     }
@@ -1338,11 +1320,6 @@ fn ran(thread: &Thread) -> &'static str {
         ThreadState::Idle if stopped => outcome(TaskStatus::Cancelled),
         ThreadState::Idle => outcome(TaskStatus::Completed),
     }
-}
-
-/// Forms are tried in one order at every width, so a narrower row never shows what a wider one did not.
-fn session<'a>(app: &App, said: &'a LimitsText, room: usize) -> Option<&'a Form> {
-    said.fuller.iter().chain(&said.kept).find(|form| limits::width(app, form) <= room)
 }
 
 /// Cut to its rows as one text is, the last holding the start of what is left out.

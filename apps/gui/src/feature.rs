@@ -88,6 +88,7 @@ use lithium_client::agents::AgentGroup;
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
+use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
@@ -363,6 +364,8 @@ pub enum Ask {
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
     New { machine: Machine, folder: String, text: Option<String> },
+    /// The page shows the new thread put aside, putting aside the one it showed.
+    OpenDraft(DraftId),
     /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
     ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
@@ -459,6 +462,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         None
     }
 
+    /// Of the page: the paths of the files its replies shown name, in the order they read, which "Show in this pane"
+    /// offers as the terminal interface's does. Only the page is asked, as the pane menu opens.
+    fn files_named(&self, _cx: &App) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
 
@@ -508,6 +517,7 @@ trait Held {
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn has_input(&self, cx: &App) -> bool;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
+    fn files_named(&self, cx: &App) -> Vec<String>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
     fn closed(&self, cx: &mut App);
     fn put_away(&self, window: &mut Window, cx: &mut App);
@@ -560,6 +570,10 @@ impl<V: View> Held for Entity<V> {
 
     fn bar(&self, cx: &App) -> Option<PaneBar> {
         self.read(cx).bar(cx)
+    }
+
+    fn files_named(&self, cx: &App) -> Vec<String> {
+        self.read(cx).files_named(cx)
     }
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
@@ -636,6 +650,10 @@ impl Registered {
 
     pub fn bar(&self, cx: &App) -> Option<PaneBar> {
         self.held.bar(cx)
+    }
+
+    pub fn files_named(&self, cx: &App) -> Vec<String> {
+        self.held.files_named(cx)
     }
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {

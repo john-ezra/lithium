@@ -110,6 +110,12 @@ impl Pane {
             },
         }
     }
+
+    /// Whether the pane is named by a path, as a file's pane is, whose end names the file: where room runs out, such a
+    /// name gives way at its start, and any other, as a title, at its end.
+    pub fn named_by_path(self) -> bool {
+        matches!(self, Pane::Companion(Companion::File(_)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

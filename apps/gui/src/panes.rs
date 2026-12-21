@@ -97,7 +97,7 @@ use crate::terminal::Terminal;
 use crate::viewer::Viewer;
 use gpui::{AppContext, Context, Entity, Window};
 use launcher::Launcher;
-pub use launcher::offered;
+pub use launcher::offered_in_place;
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
