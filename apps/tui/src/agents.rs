@@ -1,15 +1,15 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::panes::Companion;
 use crate::window::Window;
 use lithium_client::data::{Task, Thread, ThreadId, ThreadState};
+use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::thread_list::ThreadList;
 use opentui::input::KeyEvent;

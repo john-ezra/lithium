@@ -3,10 +3,10 @@
 
 use crate::chooser::ChooserLine;
 use crate::fit::one_line;
-use crate::keys::Hint;
 use crate::menu::matching;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Folder, FolderListing};
+use lithium_client::keys::Hint;
 use lithium_client::machine::Machine;
 use opentui::input::KeyEvent;
 use opentui::prelude::App;

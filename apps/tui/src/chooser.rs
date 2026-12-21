@@ -4,7 +4,6 @@ use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{self, Answer, Ask, Context, Feature, SaidIn};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
@@ -12,6 +11,7 @@ use lithium_client::data::{
     Action, DefaultModel, Defaults, GitStanding, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice,
     RuntimeMode, Selection,
 };
+use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::models::Catalog;

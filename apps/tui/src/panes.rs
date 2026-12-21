@@ -4,6 +4,7 @@ use crate::frame;
 use crate::pull_request::PullRequestId;
 use crate::viewer::FileId;
 use lithium_client::data::TerminalNumber;
+use lithium_client::keys::PaneDirection;
 use lithium_client::machine::ThreadAt;
 use serde::{Deserialize, Serialize};
 
@@ -83,17 +84,9 @@ pub enum Axis {
     Down,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PaneDirection {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl PaneDirection {
-    pub fn axis(self) -> Axis {
-        match self {
+impl Axis {
+    pub fn of(direction: PaneDirection) -> Self {
+        match direction {
             PaneDirection::Left | PaneDirection::Right => Axis::Across,
             PaneDirection::Up | PaneDirection::Down => Axis::Down,
         }
@@ -148,7 +141,7 @@ impl Node {
     /// holds it where that is along `axis`, or else in a split of their own in its place, and no other pane changes
     /// size.
     fn split(&mut self, pane: Pane, toward: PaneDirection, with: Pane, width: u16, height: u16) -> bool {
-        let axis = toward.axis();
+        let axis = Axis::of(toward);
         let after = usize::from(matches!(toward, PaneDirection::Right | PaneDirection::Down));
         let Node::Split(along, parts) = self else {
             if *self != Node::Pane(pane) {
@@ -258,7 +251,7 @@ impl Node {
         if let Some(moved) = parts[at].0.resize(pane, toward, cells, part_width, part_height) {
             return Some(moved);
         }
-        if *axis != toward.axis() {
+        if *axis != Axis::of(toward) {
             return None;
         }
         let before = at.min(parts.len() - 2);
@@ -384,7 +377,7 @@ impl Panes {
     }
 
     pub fn split(&mut self, toward: PaneDirection, width: u16, height: u16) -> Result<Companion, Axis> {
-        let axis = toward.axis();
+        let axis = Axis::of(toward);
         let room = frame::placed(&self.tree, width, height).into_iter().find(|(pane, _)| *pane == self.keys);
         let halves = room.is_some_and(|(_, area)| can_halve(area, self.keys, axis));
         if !frame::fits(&self.tree, width, height) || !halves {
@@ -465,7 +458,7 @@ impl Panes {
         let mut parts = vec![(self.tree.clone(), 1)];
         let at = usize::from(matches!(toward, PaneDirection::Right | PaneDirection::Down));
         parts.insert(at, (Node::Pane(self.keys), 1));
-        self.tree = Node::Split(toward.axis(), parts);
+        self.tree = Node::Split(Axis::of(toward), parts);
         self.zoomed = false;
     }
 

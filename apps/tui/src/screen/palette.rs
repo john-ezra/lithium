@@ -278,6 +278,7 @@ impl Screen {
     pub(super) fn action_key(&self, app: &App, command: Command) -> Option<String> {
         let stack = self.stack();
         self.keys.borrow().effective(command, |key| {
+            let key = &crate::keys::event(key);
             for (layer, before) in stack.walk() {
                 for ahead in before {
                     let pressed =
