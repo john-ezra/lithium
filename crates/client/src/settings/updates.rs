@@ -9,6 +9,7 @@ use crate::data::{Availability, Channel, Member, ReleaseAction, ReleaseStatus};
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
+use std::time::Duration;
 
 /// What an app asks of the daemons for the updates page, and what it reads of them.
 pub trait Releases {
@@ -187,6 +188,19 @@ impl<T> Default for Updates<T> {
             local_last: false,
         }
     }
+}
+
+/// How long after an interface opens it checks the group for updates, where the user chose that it does.
+pub const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
+
+/// What the page says of the machines the check as the interface opened found an update for, with `key`, which opens
+/// Updates: in full, and in short where the full words do not fit.
+pub fn found(machines: usize, key: &str) -> (String, String) {
+    let full = match machines {
+        1 => format!("Update available for 1 machine · {key}"),
+        n => format!("Updates available for {n} machines · {key}"),
+    };
+    (full, format!("Updates ({machines}) · {key}"))
 }
 
 impl<T: Copy + Eq> Updates<T> {

@@ -24,7 +24,9 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use lithium_client::client::{Notice, Part};
 use lithium_client::data::MachineKind;
 use lithium_client::machine::Machine;
-use lithium_client::settings::{self, Apart, Choice, Fit, General, Host, OwnColors, Providers, SEARCH_ASKS, Section};
+use lithium_client::settings::{
+    self, Apart, Choice, Fit, General, Host, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
+};
 use std::collections::HashMap;
 
 /// What choosing a row does.
@@ -560,6 +562,9 @@ impl View for Settings {
             }
             _ => {}
         }
+        if let Some(found) = self.updates.found_moved() {
+            cx.emit(Ask::Say(Word::UpdatesFound(found)));
+        }
     }
 }
 
@@ -576,6 +581,13 @@ impl Feature for Settings {
                 cx.notify();
             }
         });
+        if preferences::checks_updates_on_startup(cx) {
+            cx.spawn(async move |settings, cx| {
+                cx.background_executor().timer(STARTUP_CHECK_AFTER).await;
+                _ = settings.update(cx, |settings, cx| settings.updates.check_on_startup(cx));
+            })
+            .detach();
+        }
         Self {
             focus: cx.focus_handle(),
             search,

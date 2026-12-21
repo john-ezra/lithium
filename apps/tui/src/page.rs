@@ -36,6 +36,7 @@ use lithium_client::message_box::{Primary, RunSettings, Stands};
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::placement;
+use lithium_client::settings::{found, keeps_lane};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -581,7 +582,7 @@ impl Page {
     }
 
     pub fn fit_lane(&self) {
-        let kept = self.readable || matches!(*self.shown, PageContents::New(_));
+        let kept = keeps_lane(self.readable, matches!(*self.shown, PageContents::New(_)));
         self.lane.fit(self.room.size(), kept);
     }
 
@@ -988,12 +989,8 @@ impl Page {
         self.updates.visible(show_updates);
         if show_updates {
             let key = facts.key(Command::Updates).unwrap_or_else(|| "Settings > Updates".into());
-            let notice = match facts.updates {
-                1 => format!("Update available for 1 machine · {key}"),
-                n => format!("Updates available for {n} machines · {key}"),
-            };
-            let notice =
-                if columns(app, &notice) <= room { notice } else { format!("Updates ({}) · {key}", facts.updates) };
+            let (notice, short) = found(facts.updates, &key);
+            let notice = if columns(app, &notice) <= room { notice } else { short };
             self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
         }
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
