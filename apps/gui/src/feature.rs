@@ -143,9 +143,7 @@ pub enum Heard<'a> {
     /// The user went on with what this view asked to confirm, by the choice at this place among the confirmation's
     /// [`Confirmation::choices`], never the first, which backs out. Only the view that asked hears it; where the user
     /// backs out, nothing is heard.
-    Confirmed(
-        #[expect(dead_code, reason = "read by the threads column's deletion with a worktree, which comes next")] usize,
-    ),
+    Confirmed(usize),
 }
 
 /// What a view says for other views, carried by the shell to every one of them as [`Heard::Word`], as the terminal
@@ -232,6 +230,8 @@ pub enum Opening {
     Settings(Section),
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
+    /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
+    Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
 }
@@ -243,6 +243,7 @@ impl Opening {
             Self::Chooser(..) => DialogKind::Chooser,
             Self::Settings(_) => DialogKind::Settings,
             Self::Welcome { .. } => DialogKind::Welcome,
+            Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
         }
     }
