@@ -221,6 +221,7 @@ impl Threads {
                 self.remember(&read, self.order(&read, cx));
                 self.follow_cursor();
                 self.open_menu(window, cx);
+                self.acting = self.asking.is_some();
             }
             command => {
                 let Some(Spot::Thread(at)) = self.cursor else { return };
@@ -384,6 +385,19 @@ impl Threads {
         self.confirm(Removal::Draft(id), Confirmation::new(question, asked.says, asked.choices), cx);
     }
 
+    /// As escape on the new thread's page asks, on the page's own draft's row, giving the page the keys back once it
+    /// is answered, as the terminal's list marks that row and asks.
+    pub(super) fn ask_discard_current(&mut self, cx: &mut Context<Self>) {
+        let read = Listed::of(cx);
+        let current = current_draft(&read);
+        self.asking = None;
+        self.cursor = Some(Spot::Draft(current));
+        self.remember(&read, self.order(&read, cx));
+        self.follow_cursor();
+        self.acting = true;
+        self.ask_discard(&read, current, cx);
+    }
+
     /// The shell asks it over everything, with the keys, and gives them back once it is answered, when the list keeps
     /// the row it asked of, as the terminal's list keeps its row through its own question.
     fn confirm(&mut self, removal: Removal, asked: Confirmation, cx: &mut Context<Self>) {
@@ -411,7 +425,15 @@ impl Threads {
             Removal::Project(at, named) => {
                 self.awaiting.insert(client.remove_project(at), Awaiting::Remove(named));
             }
-            Removal::Draft(id) if id == current_draft(&Listed::of(cx)) => cx.emit(Ask::DiscardDraft),
+            // As the terminal's: where escape asked it, the page goes back to where it was before the new thread.
+            Removal::Draft(id) if id == current_draft(&Listed::of(cx)) => {
+                cx.emit(Ask::DiscardDraft);
+                if std::mem::take(&mut self.acting) {
+                    self.questioned = false;
+                    cx.emit(Ask::Run(Command::Back));
+                    cx.emit(Ask::Close);
+                }
+            }
             Removal::Draft(id) => client.discard_parked(id),
         }
     }

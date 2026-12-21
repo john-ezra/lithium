@@ -1,7 +1,7 @@
 //! Choosing where a new thread starts, keeping the draft there and waiting for its checkout.
 
 use super::*;
-use lithium_client::unsent::Opens;
+use lithium_client::unsent::{Opens, has_draft};
 use lithium_client::welcome::FirstLaunch;
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
@@ -59,7 +59,7 @@ impl Screen {
     }
 
     pub(super) fn has_draft(&self) -> bool {
-        self.staging.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty()
+        has_draft(self.staging.explicit_draft, &self.daemons.unsent().draft(DraftOf::New))
     }
 
     pub(super) fn confirm_discard_draft(&mut self, app: &App) {

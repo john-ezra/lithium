@@ -359,10 +359,7 @@ impl List {
 
     /// Marks a thread or draft for its actions menu.
     pub fn mark_thread(&mut self, row: RowClick) -> bool {
-        let thread = self
-            .window
-            .pointed(row)
-            .filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_)) && !self.asks_the_user());
+        let thread = self.window.pointed(row).filter(|spot| spot.has_actions() && !self.asks_the_user());
         self.rows.cursor = thread.or(self.rows.cursor);
         thread.is_some()
     }

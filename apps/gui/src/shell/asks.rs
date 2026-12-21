@@ -6,9 +6,9 @@
 
 use super::Shell;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Asked, Heard, Place};
+use crate::feature::{Ask, Asked, Heard, Place, Word};
 use crate::features::ChooserPage;
-use crate::keys::Owner;
+use crate::keys::{Column, Owner};
 use crate::shown::{PaneOf, Showing};
 use gpui::{App, Context, EntityId, Window};
 use lithium_client::client::{Notice, Ticket};
@@ -19,7 +19,7 @@ use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::panes::kept;
-use lithium_client::unsent::{DraftOf, Opens};
+use lithium_client::unsent::{DraftOf, Opens, has_draft};
 
 /// A thread the page is to show once the library holds it, as it opens it.
 pub(super) struct Wanted {
@@ -53,6 +53,7 @@ impl Asked for Shell {
             Ask::NewHere => self.new_here(window, cx),
             Ask::New { machine, folder, text } => self.new_in(machine, folder, text, window, cx),
             Ask::OpenDraft(id) => self.open_draft(id, window, cx),
+            Ask::ConfirmDiscardDraft => self.confirm_discard_draft(window, cx),
             Ask::DiscardDraft => self.discard_draft(window, cx),
             Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, true, window, cx),
             Ask::Enter(project) => self.enter(project, window, cx),
@@ -240,6 +241,20 @@ impl Shell {
             }
         }
         self.turn_to(Page::New(machine), None, true, window, cx);
+    }
+
+    /// As the terminal's screen asks it: where the page's new thread is a draft, the projects list asks of it with
+    /// the keys, showing its column where it is hidden.
+    fn confirm_discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let showing = Showing::global(cx);
+        let drafted = has_draft(showing.asked(), &Daemons::global(cx).snapshot().draft(DraftOf::New));
+        if !matches!(showing.page(), Page::New(_)) || !drafted {
+            return;
+        }
+        if self.column != Some(Column::Threads) {
+            self.show_threads(window, cx);
+        }
+        self.tell_all(Heard::Word(&Word::DiscardDraft), window, cx);
     }
 
     /// What the page's new thread holds goes, and so does its row, as it is no longer one the user asked for; a

@@ -212,6 +212,9 @@ pub enum Word {
     Say(SaidIn, String),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
     Archive,
+    /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
+    /// page once it is answered.
+    DiscardDraft,
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
@@ -393,6 +396,9 @@ pub enum Ask {
     New { machine: Machine, folder: String, text: Option<String> },
     /// The page shows the new thread put aside, putting aside the one it showed.
     OpenDraft(DraftId),
+    /// Where the page's new thread is a draft, the projects list asks whether it goes, on its row and with the keys,
+    /// as escape on the new thread's page asks in the terminal interface.
+    ConfirmDiscardDraft,
     /// What the page's new thread holds goes, and so does its row, as it is no longer one the user asked for.
     DiscardDraft,
     /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.

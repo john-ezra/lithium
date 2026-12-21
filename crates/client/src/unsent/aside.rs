@@ -83,6 +83,12 @@ impl Aside {
     }
 }
 
+/// Whether the page's new thread is a draft: the user asked for it, or its box holds something. Its row shows, and
+/// escape on its page asks before it goes.
+pub fn has_draft(asked: bool, input: &Draft) -> bool {
+    asked || !input.is_empty()
+}
+
 /// Whether the page's new thread is put aside as the page leaves it: where it is placed, and it holds anything, or the
 /// user asked for it and it is not a handoff, which is nothing once its briefing is gone.
 pub(super) fn kept(new: &NewThread, input: &Draft, asked: bool) -> bool {

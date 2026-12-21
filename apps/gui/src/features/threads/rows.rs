@@ -125,6 +125,10 @@ impl Threads {
                         cx.notify();
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |threads, _, window, cx| threads.right_clicked(spot, window, cx)),
+                )
                 .child(said)
                 .children(self.menu(spot, cx));
             drawn.push(line.into_any_element());

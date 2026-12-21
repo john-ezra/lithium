@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 mod aside;
 
-pub use aside::{Aside, Opens, Parked};
+pub use aside::{Aside, Opens, Parked, has_draft};
 
 /// Whose box a draft is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
