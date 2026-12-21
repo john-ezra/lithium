@@ -3,6 +3,7 @@
 //! keeps what a view needs to name what changed.
 
 use super::{Client, Snapshot, Ticket};
+use crate::chooser::Part;
 use crate::daemons::{self, Since, ThreadSnapshot};
 use crate::machine::ThreadAt;
 use crate::revision::Revision;
@@ -56,6 +57,11 @@ impl Client {
     /// What the thread's next message runs on.
     pub fn choose(&self, at: ThreadAt, agent: String, selection: Selection) {
         self.change(move |daemons| daemons.choose(at, agent, selection));
+    }
+
+    /// As [`daemons::Daemons::apply_choice`].
+    pub fn apply_choice(&self, thread: Option<ThreadAt>, agent: String, selection: Selection, part: Part) {
+        self.change(move |daemons| daemons.apply_choice(thread, agent, selection, part));
     }
 
     pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Ticket {

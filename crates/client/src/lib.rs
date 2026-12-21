@@ -11,8 +11,10 @@
 //! and commands in.
 
 pub mod asking;
+pub mod branches;
 mod catch_up;
 pub mod change;
+pub mod chooser;
 pub mod client;
 pub mod columns;
 mod command_lists;
