@@ -4,12 +4,12 @@
 //! What it may ask and what it takes are the client library's ([`lithium_client::asking`]).
 
 use super::Threads;
-use super::actions::{Awaiting, one_line};
+use super::actions::Awaiting;
 use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::keys::{self, Command, CommandPlace, Hint, KeyContext, KeyResolution};
 use crate::listing::Listed;
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT};
+use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT, one_line};
 use crate::shown::Showing;
 use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement, Styled, Window,
