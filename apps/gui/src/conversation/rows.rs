@@ -178,7 +178,8 @@ pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conv
 
 fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState>, usize) {
     let held = text.to_owned();
-    (cx.new(|cx| TextViewState::markdown(&held, cx)), text.len())
+    // It keeps where it painted its text, so that a click finds the file it lands on.
+    (cx.new(|cx| TextViewState::markdown(&held, cx).hit_testable(true)), text.len())
 }
 
 /// Whether the item draws anything: a reply only once it says something, a message, a thought or a list only once it
@@ -233,6 +234,11 @@ fn body(
                 .into_any_element()
         }
         ItemKind::AssistantText => div()
+            .id(("reply", item.id.0))
+            .on_click({
+                let id = item.id;
+                cx.listener(move |conversation, click, _, cx| conversation.click_reply(id, click, cx))
+            })
             .pl(UNIT * 3.)
             .when_some(drawing.chosen(Mark::Message(item.id), cx), |said, chosen| said.bg(chosen))
             .children(said.map(|said| reply(item, said, drawing, cx)))
@@ -267,7 +273,10 @@ fn body(
 /// A reply as Markdown. Once it has ended, each code block at its top carries, beside its language, a word that copies
 /// it, as choosing it and pressing enter does, which shows where the choosing rests on the block.
 fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut Context<Conversation>) -> TextView {
-    let view = markdown_view(said, gallery::Images::of(item, drawing, cx));
+    let conversation = cx.weak_entity();
+    let view = markdown_view(said, gallery::Images::of(item, drawing, cx)).on_link_click(move |url, _, _, cx| {
+        _ = conversation.update(cx, |conversation, cx| conversation.click_link(url, cx));
+    });
     let starts: Vec<usize> = match item.state {
         ItemState::Open => Vec::new(),
         _ => words::code_blocks(&item.text).into_iter().map(|block| block.written.start).collect(),

@@ -1,15 +1,18 @@
 //! Choosing among the files and web addresses the replies shown name, as the terminal's Links command does: a mark
 //! starts at the last in sight and moves through them, and enter follows the one marked. A web address opens in the
-//! browser, and a file or a pull request in a pane beside the conversation, as T3 Code opens them.
+//! browser, a pull request in its pane, and a file in the file pane at the line it names, as T3 Code opens them; `e`
+//! opens the file in the user's editor instead, and `b` the pull request in the browser. A click on what a reply names
+//! follows it as enter does.
 
 use super::Conversation;
-use crate::feature::Ask;
+use crate::feature::{Ask, Word};
 use crate::keys::Hint;
 use crate::shown::{PaneOf, Showing};
-use gpui::{App, Context, Keystroke};
+use gpui::{App, ClickEvent, Context, Keystroke, MouseButton, SharedString, px};
 use gpui_component::text::RangeHighlight;
 use lithium_client::conversation::links::{self, Target};
 use lithium_client::data::{ItemId, ItemKind, ItemState};
+use lithium_client::machine::Machine;
 use lithium_client::panes::{FileId, PullRequestId};
 use std::ops::Range;
 
@@ -66,16 +69,17 @@ impl Conversation {
         true
     }
 
-    /// While choosing, the keys it names: enter follows the link, and `b` opens a pull request in the browser instead.
+    /// While choosing, the keys it names: enter follows the link, `e` opens a file in the editor where the thread's
+    /// files are on this machine, which the editor here can reach, and `b` a pull request in the browser.
     pub(super) fn links_hints(&self) -> Option<Vec<Hint>> {
         let links = self.links.as_ref()?;
-        let (enter, browser) = match &links.found[links.at].target {
-            Target::File { .. } => ("show", None),
+        let (enter, elsewhere) = match &links.found[links.at].target {
+            Target::File { .. } => ("show", (self.at.machine == Machine::HERE).then(|| Hint::own("e", "editor"))),
             Target::PullRequest { .. } => ("show", Some(Hint::own("b", "browser"))),
             Target::Web(_) => ("open in browser", None),
         };
         let hints =
-            [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), browser, Some(Hint::own("esc", "back"))];
+            [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), elsewhere, Some(Hint::own("esc", "back"))];
         Some(hints.into_iter().flatten().collect())
     }
 
@@ -91,6 +95,10 @@ impl Conversation {
             ("enter", true) => {
                 self.end_links(cx);
                 self.follow(target, false, cx);
+            }
+            ("e", true) if matches!(target, Target::File { .. }) => {
+                self.end_links(cx);
+                self.follow(target, true, cx);
             }
             ("b", true) if matches!(target, Target::PullRequest { .. }) => {
                 self.end_links(cx);
@@ -137,21 +145,58 @@ impl Conversation {
         Some(RangeHighlight::new(shown, colors.highlight).with_foreground(colors.foreground))
     }
 
-    /// As T3 Code opens what a reply names: a web address in the browser, a pull request in its pane or, asked, the
-    /// browser, and a file in its pane.
-    fn follow(&mut self, target: Target, browser: bool, cx: &mut Context<Self>) {
+    /// As T3 Code opens what a reply names: a web address in the browser, a pull request in its pane or, `elsewhere`,
+    /// the browser, and a file in its pane at the line it names or, `elsewhere`, in the user's editor.
+    fn follow(&mut self, target: Target, elsewhere: bool, cx: &mut Context<Self>) {
         match target {
-            Target::PullRequest { at, .. } if !browser => {
+            Target::PullRequest { at, .. } if !elsewhere => {
                 let id = PullRequestId::named(&at.host, &at.repository(), at.number);
                 cx.emit(Ask::OpenPane(PaneOf::PullRequest(id)));
             }
             Target::Web(url) | Target::PullRequest { url, .. } => cx.open_url(&url),
-            Target::File { path, .. } => {
+            Target::File { path, line } => {
                 // Its path is whole, so on the page's machine it is the page's thread's to read, whoever names it, and
                 // only another machine's is known by the thread that names it.
                 let by = Some(self.at).filter(|at| at.machine != Showing::global(cx).machine());
-                cx.emit(Ask::OpenPane(PaneOf::File(FileId::named_by(&path, by))));
+                let file = FileId::named_by(&path, by);
+                if elsewhere {
+                    crate::opener::edit(file, line.unwrap_or(1), cx);
+                    return;
+                }
+                cx.emit(Ask::OpenPane(PaneOf::File(file)));
+                if let Some(line) = line {
+                    cx.emit(Ask::Say(Word::ShowLine(file, line)));
+                }
             }
+        }
+    }
+
+    /// A Markdown link clicked in a reply, followed as the library reads its destination, rather than handed to the
+    /// browser as the kit would.
+    pub(super) fn click_link(&mut self, url: &SharedString, cx: &mut Context<Self>) {
+        let Some(thread) = &self.thread else { return };
+        if let Some(target) = links::target(Some(url), None, &thread.folder) {
+            self.follow(target, false, cx);
+        }
+    }
+
+    /// A left click without a modifier on a reply, which follows a file its code names, as the terminal's does. A
+    /// Markdown link is the kit's to report, in [`Self::click_link`], and a press dragged across the text selects it.
+    pub(super) fn click_reply(&mut self, id: ItemId, click: &ClickEvent, cx: &mut Context<Self>) {
+        let ClickEvent::Mouse(click) = click else { return };
+        let moved = click.up.position - click.down.position;
+        let dragged = moved.x.abs() > px(3.) || moved.y.abs() > px(3.);
+        if click.down.button != MouseButton::Left || click.down.modifiers.modified() || dragged {
+            return;
+        }
+        let (Some(thread), Some(said)) = (&self.thread, self.rows.said(id)) else { return };
+        let Some(at) = said.read(cx).source_offset_for_point(click.up.position).map(|hit| hit.offset()) else { return };
+        let Some(item) = thread.items.iter().find(|item| item.id == id) else { return };
+        let mut found = links::found(&item.text, &thread.folder).into_iter();
+        // A code span's source opens with its backticks, and a link's never does.
+        let code = found.find(|link| link.written.contains(&at) && item.text[link.written.clone()].starts_with('`'));
+        if let Some(code) = code {
+            self.follow(code.target, false, cx);
         }
     }
 }
