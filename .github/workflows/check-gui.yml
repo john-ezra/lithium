@@ -12,6 +12,7 @@ on:
       - Cargo.toml
       - rustfmt.toml
       - bin/check-gui
+      - bin/fetch-opentui
       - .github/workflows/check-gui.yml
   push:
     branches: [main, dev]

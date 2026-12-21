@@ -3,11 +3,12 @@
 //! several. Where the bar is too narrow for all of it, [`Parts::fit`] drops parts in one order, so a narrower bar
 //! never shows what a wider one did not. Each app measures its own text, through [`Measure`].
 
-use crate::data::{Foreground, IssueLink, ProgramKind, ProgramState, TerminalHint, Thread, ThreadState, ThreadSummary};
+use crate::data::{IssueLink, Thread, ThreadState, ThreadSummary};
 use crate::family::ActivityKind;
 use crate::machine::Machine;
 use crate::palette::Tone;
 use crate::standing::{ThreadStanding, running_badge, watch_holds_for};
+use crate::terminal_pane::label as terminal_label;
 
 /// A new thread's title.
 pub const NEW_THREAD: &str = "new thread";
@@ -32,33 +33,6 @@ pub trait Measure {
     fn cut(&self, text: &str, room: usize) -> String;
     /// The room `count` characters take.
     fn chars(&self, count: usize) -> usize;
-}
-
-/// What a terminal shows of its program, or else of its shell.
-pub fn terminal_status(hint: TerminalHint) -> String {
-    let word = match hint.program {
-        Some(ProgramState::Idle) => "program idle",
-        Some(ProgramState::Working) => "working",
-        Some(ProgramState::Blocked(Some(ProgramKind::Permission))) => "needs permission",
-        Some(ProgramState::Blocked(Some(ProgramKind::Question))) => "has a question",
-        Some(ProgramState::Blocked(Some(ProgramKind::Auth))) => "needs sign-in",
-        Some(ProgramState::Blocked(None)) => "blocked",
-        Some(ProgramState::Done) => "result ready",
-        Some(ProgramState::Error) => "program failed",
-        None => match hint.shell {
-            Foreground::Running => "command running",
-            Foreground::Exited(Some(code)) => return format!("command exited {code}"),
-            Foreground::Exited(None) => "command ended",
-            Foreground::Prompt => "at prompt",
-            Foreground::Unknown => "activity unknown",
-        },
-    };
-    hint.progress.map_or_else(|| word.to_owned(), |percent| format!("{word} {percent}%"))
-}
-
-/// A terminal, named by its number, with what it shows.
-pub fn terminal_label(hint: TerminalHint) -> String {
-    format!("terminal {} · {}", hint.number.0, terminal_status(hint))
 }
 
 /// The issues a thread is linked to, as one word.
