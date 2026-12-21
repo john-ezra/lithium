@@ -17,7 +17,7 @@ use crate::shown::Showing;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, Keystroke, ListAlignment, ListOffset, ListState, MouseButton, ParentElement, Pixels, Render,
-    ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, canvas, div, font, list,
+    ScrollStrategy, SharedString, Styled, Subscription, UniformListScrollHandle, Window, canvas, div, font, list,
     prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{Textarea, TextareaState};
@@ -60,6 +60,7 @@ pub struct Changes {
     reread: bool,
     /// The file last laid out and where it was scrolled to, kept while a read shows no file.
     kept: Option<(String, ListOffset)>,
+    _given: Subscription,
 }
 
 impl EventEmitter<Ask> for Changes {}
@@ -88,9 +89,16 @@ impl Changes {
         let comment = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Add a comment…").auto_grow(WRITING_LINES, WRITING_LINES)
         });
+        let focus = cx.focus_handle();
+        // While a comment is written, the pane given the keys gives them on to its field.
+        let given = cx.on_focus(&focus, window, |changes: &mut Self, window, cx| {
+            if changes.state.writes() {
+                window.focus(&changes.comment.focus_handle(cx), cx);
+            }
+        });
         let mut changes = Self {
             state: ChangesState::default(),
-            focus: cx.focus_handle(),
+            focus,
             asked: None,
             comment,
             files: UniformListScrollHandle::new(),
@@ -101,6 +109,7 @@ impl Changes {
             scrolls: false,
             reread: false,
             kept: None,
+            _given: given,
         };
         // It reads as it opens, as the terminal's does.
         if let Some(thread) = shown(cx) {
@@ -342,11 +351,8 @@ impl View for Changes {
         own.into_iter().chain(others.into_iter().flatten()).collect()
     }
 
-    fn focus(&self, cx: &App) -> Option<FocusHandle> {
-        match self.state.writes() {
-            true => Some(self.comment.focus_handle(cx)),
-            false => Some(self.focus.clone()),
-        }
+    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.focus.clone())
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
