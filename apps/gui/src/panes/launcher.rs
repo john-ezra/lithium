@@ -2,7 +2,7 @@
 //! order, and what each key does are the client library's ([`offers`]), as the terminal's new pane has them.
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Heard, KeyState, View};
+use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys;
 use crate::look::{self, LINE, Look, MARGIN, UNIT};
 use crate::shown::Showing;
@@ -81,9 +81,11 @@ impl View for Launcher {
         Some(self.focus.clone())
     }
 
-    fn bar(&self, cx: &App) -> Option<String> {
+    fn bar(&self, cx: &App) -> Option<PaneBar> {
         let search = keys::bindings(cx).key_of(Command::ChoosePane, |_| true);
-        Some(offers::launcher_bar(search.as_deref()))
+        let part =
+            |key| BarPart { key: Some((key, Command::ChoosePane)), words: "search".into(), short: "search".into() };
+        Some(PaneBar { title: None, detail: None, parts: search.map(part).into_iter().collect(), asking: false })
     }
 
     /// What it offers comes of the thread's terminals, pull requests and tasks, the list's side chats and the panes

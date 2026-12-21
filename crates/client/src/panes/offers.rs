@@ -94,11 +94,6 @@ pub fn offers(offering: &Offering) -> Vec<Offer> {
     offers
 }
 
-/// What a new pane's bar says: what it is and, where a key searches what it can show, that key.
-pub fn launcher_bar(search: Option<&str>) -> String {
-    search.map_or_else(|| "New pane".to_owned(), |key| format!("New pane    {key} search"))
-}
-
 /// What the user did in a new pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LauncherChoice {

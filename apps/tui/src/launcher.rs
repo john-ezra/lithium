@@ -7,8 +7,8 @@ use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::window::Window;
 use lithium_client::keys::{Command, Hint, Reach};
-use lithium_client::panes::offers::{self, Launcher as Choosing, LauncherChoice};
 pub use lithium_client::panes::offers::{Aside, Offer};
+use lithium_client::panes::offers::{Launcher as Choosing, LauncherChoice};
 use lithium_client::revision::Revision;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -45,7 +45,7 @@ impl Launcher {
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
         self.bar.bg(fill);
-        let title = offers::launcher_bar(search.as_deref());
+        let title = search.map_or_else(|| "New pane".to_owned(), |key| format!("New pane    {key} search"));
         self.title.fg(words).set_text(cut_end(app, &title, usize::from(width).saturating_sub(2)));
         let mark = self.choosing.marked(offers.len());
         let longest = offers.iter().map(|offer| columns(app, &offer.name) + 1 + offer.aside.said().len());
