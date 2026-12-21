@@ -308,10 +308,12 @@ enum Awaited {
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
 /// view that holds one reads the thread as the daemon last told it.
 #[derive(Clone, Debug)]
-pub struct ThreadCopy(Rc<RefCell<HeldThread>>);
+pub struct ThreadCopy(Rc<RefCell<ThreadSnapshot>>);
 
-#[derive(Debug)]
-struct HeldThread {
+/// A thread's copy as it stood, with the part of the thread each of its latest changes touched, which nothing heard
+/// later changes.
+#[derive(Clone, Debug)]
+pub struct ThreadSnapshot {
     thread: Arc<Thread>,
     revision: Revision,
     /// Where the copy was last replaced whole, which no hint reaches back past.
@@ -335,9 +337,32 @@ pub enum Since {
     Afresh,
 }
 
+impl ThreadSnapshot {
+    /// The thread as it stood.
+    pub fn thread(&self) -> Arc<Thread> {
+        self.thread.clone()
+    }
+
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// Of a view that last drew from the copy at `drawn`.
+    pub fn since(&self, drawn: Revision) -> Since {
+        if drawn == self.revision {
+            return Since::Nothing;
+        }
+        let reached = self.hints.front().map_or(self.revision, |(oldest, _)| *oldest);
+        if drawn > self.revision || drawn < self.whole || drawn.next() < reached {
+            return Since::Afresh;
+        }
+        Since::Hints(self.hints.iter().filter(|(at, _)| *at > drawn).map(|(_, hint)| *hint).collect())
+    }
+}
+
 impl ThreadCopy {
     fn new(thread: Thread) -> Self {
-        let held = HeldThread {
+        let held = ThreadSnapshot {
             thread: Arc::new(thread),
             revision: Revision::default(),
             whole: Revision::default(),
@@ -358,15 +383,17 @@ impl ThreadCopy {
 
     /// Of a view that last drew from the copy at `drawn`.
     pub fn since(&self, drawn: Revision) -> Since {
-        let held = self.0.borrow();
-        if drawn == held.revision {
-            return Since::Nothing;
-        }
-        let reached = held.hints.front().map_or(held.revision, |(oldest, _)| *oldest);
-        if drawn > held.revision || drawn < held.whole || drawn.next() < reached {
-            return Since::Afresh;
-        }
-        Since::Hints(held.hints.iter().filter(|(at, _)| *at > drawn).map(|(_, hint)| *hint).collect())
+        self.0.borrow().since(drawn)
+    }
+
+    /// The copy as it stands, with its hints, which no later event changes.
+    pub fn snapshot(&self) -> ThreadSnapshot {
+        self.0.borrow().clone()
+    }
+
+    /// Whether both are the one copy, and not one that replaced the other.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
     }
 
     fn change(&self, hint: ThreadChange, change: impl FnOnce(&mut Thread)) {
@@ -531,6 +558,11 @@ impl Offers {
 
     pub fn revision(&self) -> Revision {
         self.0.borrow().revision
+    }
+
+    /// Of every machine known, as it stands.
+    pub(crate) fn every(&self) -> HashMap<Machine, DaemonOffer> {
+        self.0.borrow().of.clone()
     }
 
     fn forget(&self, machine: Machine) {
@@ -930,6 +962,17 @@ impl Daemons {
 
     pub(crate) fn listed_commands(&mut self, at: FolderAt, agent: String, commands: CommandList) {
         self.commands.listed(at, agent, commands);
+    }
+
+    /// Whether anything more is to be told under the ticket: the reply to a call still asked, or more of a stream still
+    /// read.
+    pub(crate) fn tells_more(&self, ticket: Ticket) -> bool {
+        let Some(machine) = ticket.link() else { return false };
+        let request = RequestId(ticket.request);
+        let asked = self.asked.borrow();
+        let streams = self.streams.borrow();
+        asked.get(&machine).and_then(|asked| asked.get(&request)).is_some_and(|asked| asked.told)
+            || streams.get(&machine).and_then(|streams| streams.get(&request)).is_some_and(|stream| stream.told)
     }
 
     /// Whether the request is still asked of a connection that has not dropped.
