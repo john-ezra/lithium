@@ -420,8 +420,9 @@ impl Render for Conversation {
         let now = now_ms();
         self.pictures.frame(window, cx);
         // Within the lane, past a message's bar and its padding.
-        let lane = preferences::lane_within(self.list.viewport_bounds().size.width - MARGIN * 4., cx);
-        let room = (lane - UNIT * 8.).max(LINE);
+        let width = self.list.viewport_bounds().size.width - MARGIN * 4.;
+        let room = (preferences::lane_within(width, cx) - UNIT * 8.).max(LINE);
+        let lane = preferences::lane(cx);
         let row = cx.processor(move |conversation: &mut Self, at: usize, window, cx| {
             let Some(thread) = conversation.thread.clone() else { return div() };
             let drawing = Drawing {
