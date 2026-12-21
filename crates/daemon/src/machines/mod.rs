@@ -38,6 +38,7 @@ use lithium_protocol::machines::{
 use lithium_protocol::{Favorites, MachinesListed};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -56,6 +57,10 @@ const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 
 const PAIRED_WITHIN: Duration = Duration::from_secs(10);
+
+const HANDSHAKING_MOST: usize = 256;
+
+const HANDSHAKING_MOST_FROM_ONE: usize = 16;
 
 /// Tailscale may not have brought the address up yet.
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
@@ -239,7 +244,9 @@ impl Machines {
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
-            MachinesRequest::Pair { name, address, code } => self.pair_code(name, address, &code, false).await,
+            MachinesRequest::Pair { name, address, alternates, code } => {
+                self.pair_code(name, address, alternates, &code, false).await
+            }
             MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
                 MachinesAnswer::Machines { members, dialed_at, codes }
             }),
@@ -261,6 +268,7 @@ impl Machines {
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
+            MachinesRequest::SetLan { enabled } => self.set_lan(enabled).await,
             MachinesRequest::SetKind { machine, kind } => match self.set_kind(machine.as_deref(), kind).await {
                 Ok(answer) => return MachinesReply::Said(answer),
                 Err(why) => Err(why),
@@ -325,7 +333,7 @@ impl Machines {
         let id = self.coded.fetch_add(1, Ordering::Relaxed) + 1;
         lock(&self.codes).push(Code { id, psk: pre_shared_key(&code), name, expires });
         self.changed.send_replace(());
-        let listening = lock(&self.listening).clone();
+        let listening = self.published();
         Ok(MachinesAnswer::Code { id, code, seconds: self.lifetime.as_secs(), listening })
     }
 
@@ -377,21 +385,28 @@ impl Machines {
         &self,
         name: String,
         address: SocketAddr,
+        alternates: Vec<SocketAddr>,
         code: &PairingCode,
         replace: bool,
     ) -> Result<MachinesAnswer, String> {
         named(&name)?;
-        if address.port() == 0 {
-            return Err("an address needs a port other than 0".to_owned());
+        let addresses = std::iter::once(address).chain(alternates);
+        if addresses.clone().any(|address| address.port() == 0) {
+            return Err("a pairing needs an address, and each a port other than 0".to_owned());
         }
         if !replace && self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
-        let own = self.key()?;
-        tokio::time::timeout(PAIRED_WITHIN, self.call(address, &own, &pre_shared_key(code), name, replace))
-            .await
-            .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
-        Ok(MachinesAnswer::Done)
+        let (own, psk, mut failed) = (self.key()?, pre_shared_key(code), Vec::new());
+        for address in addresses {
+            let call = self.call(address, &own, &psk, name.clone(), replace);
+            match tokio::time::timeout(PAIRED_WITHIN, call).await {
+                Ok(Ok(())) => return Ok(MachinesAnswer::Done),
+                Ok(Err(why)) => failed.push(why),
+                Err(_) => failed.push(format!("the daemon at {address} did not finish pairing within ten seconds")),
+            }
+        }
+        Err(failed.join("\n"))
     }
 
     pub(crate) fn list(&self) -> Result<MachinesListed, String> {
@@ -527,7 +542,7 @@ impl Machines {
 
     /// Every connection accepted and not yet handed on is ended before this returns.
     async fn listen(self: Arc<Self>, place: ListenAddress, first: Bound, serve: mpsc::UnboundedSender<DuplexStream>) {
-        let mut accepted = JoinSet::new();
+        let (mut accepted, handshaking) = (JoinSet::new(), Handshaking::default());
         let listener = match first {
             Ok((listener, _)) => listener,
             Err(why) => {
@@ -544,11 +559,15 @@ impl Machines {
         loop {
             tokio::select! {
                 incoming = listener.accept() => match incoming {
+                    Ok((_, from)) if matches!(place, ListenAddress::Lan { .. }) && !nearby(from.ip()) => {}
                     Ok((stream, from)) => {
-                        let (machines, serve) = (self.clone(), serve.clone());
+                        let (machines, serve, handshaking) = (self.clone(), serve.clone(), handshaking.clone());
                         accepted.spawn(async move {
+                            let Some(held) = handshaking.hold(from.ip()) else { return };
+                            let heard = tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await;
+                            drop(held);
                             let from = from.ip().to_string();
-                            let failed = match tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await {
+                            let failed = match heard {
                                 Ok(Ok(Heard::Link(channel, caller))) => {
                                     return machines.serve_link(channel, caller, &serve);
                                 }
@@ -674,15 +693,52 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Connections yet to finish their handshake, by where they come from.
+#[derive(Clone, Default)]
+struct Handshaking(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct Held(Handshaking, IpAddr);
+
+impl Handshaking {
+    /// `None` once too many have yet to finish theirs, from `from` or in all.
+    fn hold(&self, from: IpAddr) -> Option<Held> {
+        let mut counts = lock(&self.0);
+        let held = counts.get(&from).copied().unwrap_or(0);
+        if held == HANDSHAKING_MOST_FROM_ONE || counts.values().sum::<usize>() == HANDSHAKING_MOST {
+            return None;
+        }
+        counts.insert(from, held + 1);
+        Some(Held(self.clone(), from))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut counts = lock(&self.0.0);
+        let held = counts.get_mut(&self.1).expect("a held connection is counted");
+        *held -= 1;
+        if *held == 0 {
+            counts.remove(&self.1);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListenAddress {
     At(SocketAddr),
-    Tailscale { port: u16 },
+    Tailscale {
+        port: u16,
+    },
     TailscaleAfterKind,
+    /// Every address of this machine, answering only nearby machines.
+    Lan {
+        port: u16,
+    },
 }
 
 pub(crate) const AFTER_KIND: &str = "tailscale-after-kind";
 pub(crate) const TAILSCALE: &str = "tailscale";
+const LAN: &str = "lan";
 
 impl From<SocketAddr> for ListenAddress {
     fn from(address: SocketAddr) -> Self {
@@ -701,9 +757,15 @@ impl ListenAddress {
             Self::Tailscale { .. } | Self::TailscaleAfterKind => format!(
                 "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
             ),
+            Self::Lan { port } => {
+                format!(
+                    "cannot listen for other machines at port {port} of this machine yet, and will try again: {why}"
+                )
+            }
         };
         let address = match self {
             Self::At(address) => address,
+            Self::Lan { port } => SocketAddr::from(([0, 0, 0, 0], port)),
             Self::Tailscale { .. } | Self::TailscaleAfterKind => {
                 let port = match self {
                     Self::Tailscale { port } => port,
@@ -730,18 +792,33 @@ pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
 }
 
 fn listen_place(place: &str) -> Result<ListenAddress, String> {
-    let port = match place.strip_prefix(TAILSCALE) {
-        Some("") => Some(Ok(SHARED_PORT)),
-        Some(port) => port.strip_prefix(':').map(str::parse),
+    let port = |name: &str| match place.strip_prefix(name) {
+        Some("") => Some(SHARED_PORT),
+        Some(port) => port.strip_prefix(':').and_then(|port| port.parse().ok()),
         None => None,
     };
-    match port {
-        Some(Ok(port)) => Ok(ListenAddress::Tailscale { port }),
-        _ => place.parse().map(ListenAddress::At).map_err(|_| {
-            format!(
-                "LITHIUM_LISTEN holds {place:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
-                 [2001:db8::7]:7300, nor {TAILSCALE} or {TAILSCALE}:<port>, for this machine's Tailscale address"
-            )
-        }),
+    if let Some(port) = port(TAILSCALE) {
+        return Ok(ListenAddress::Tailscale { port });
+    }
+    if let Some(port) = port(LAN) {
+        return Ok(ListenAddress::Lan { port });
+    }
+    place.parse().map(ListenAddress::At).map_err(|_| {
+        format!(
+            "LITHIUM_LISTEN holds {place:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
+             [2001:db8::7]:7300, nor {TAILSCALE} or {TAILSCALE}:<port>, for this machine's Tailscale address, nor \
+             {LAN} or {LAN}:<port>, for every address of this machine"
+        )
+    })
+}
+
+/// This machine, its local networks, and Tailscale's range.
+fn nearby(source: IpAddr) -> bool {
+    match source {
+        IpAddr::V4(ip) => {
+            let [first, second, ..] = ip.octets();
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || (first == 100 && second & 0xc0 == 64)
+        }
+        IpAddr::V6(_) => false,
     }
 }

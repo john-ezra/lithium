@@ -158,9 +158,9 @@ impl Daemons {
                     list.reporting(&listings, &self.machines);
                 });
             }
-            GroupUpdate::Reachability { needs_kind, kind, by, listening } => {
+            GroupUpdate::Reachability { needs_kind, kind, by, lan, listening } => {
                 self.machines.here_is(kind);
-                self.reachability = Some(Reachability { needs_kind, kind, by, listening });
+                self.reachability = Some(Reachability { needs_kind, kind, by, lan, listening });
                 self.group_told.1.bump();
             }
         }

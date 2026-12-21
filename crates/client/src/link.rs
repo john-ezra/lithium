@@ -4,7 +4,9 @@
 
 use crate::machine::Machine;
 use lithium_local::{LocalUser, Reader, Writer, connect, split};
-use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
+use lithium_protocol::machines::{
+    HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
+};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, PROTOCOL_VERSION, Project, ProjectId,
     Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
@@ -451,6 +453,31 @@ impl Link {
     }
 
     pub(crate) async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+        let mut legacy;
+        let request = if self.supports_machine(PAIRING_LINKS) {
+            request
+        } else {
+            match request {
+                MachinesRequest::SetLan { .. } => {
+                    return Ok(MachinesAnswer::Refused {
+                        reason: "Update this machine’s Lithium daemon to enable local network pairing.".into(),
+                    });
+                }
+                MachinesRequest::Pair { alternates, .. }
+                | MachinesRequest::Hub { action: HubAction::Rejoin { alternates, .. } }
+                    if !alternates.is_empty() =>
+                {
+                    legacy = request.clone();
+                    if let MachinesRequest::Pair { alternates, .. }
+                    | MachinesRequest::Hub { action: HubAction::Rejoin { alternates, .. } } = &mut legacy
+                    {
+                        alternates.clear();
+                    }
+                    &legacy
+                }
+                _ => request,
+            }
+        };
         self.writer.write_all(&encode(request)).await?;
         let line = next_line(&mut self.lines).await?;
         self.received += 1;

@@ -233,14 +233,24 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
         Err(why) => {
             return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
         }
-        Ok(None) if on_tailnet || !named => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
+        Ok(None) if on_tailnet || !named => {
+            return "This machine is local only. Choose Connect a machine when you want to share work.".to_owned();
+        }
         Ok(own) => own.unwrap_or_default(),
     };
     if own.closed {
         return "Listening is disabled. Use lithium pair --reachable-by to enable it.".to_owned();
     }
+    if own.lan == Some(true) && (on_tailnet || !named) {
+        return format!(
+            "It accepts connections on your local network at port {SHARED_PORT}. Use lithium pair --lan off to stop local network listening."
+        );
+    }
     let Some(by) = own.by else {
         return match (on_tailnet, named) {
+            (true, _) if own.lan == Some(false) => {
+                "This machine is local only. Choose Connect a machine to share work.".to_owned()
+            }
             (true, _) => format!(
                 "{defaulted}: it listens for other machines at {tailnet}. To have it listen elsewhere, install it with \
                  LITHIUM_LISTEN set; lithium pair --reachable-by sets how a machine pairs with it, and holds over \
@@ -249,9 +259,9 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
             (false, true) => "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by \
                               sets how a machine pairs with it, and holds over LITHIUM_LISTEN once set."
                 .to_owned(),
-            (false, false) => "Without LITHIUM_LISTEN, it listens nowhere, so no other machine can reach it; lithium \
-                               pair --reachable-by has it listen, and holds over LITHIUM_LISTEN once set."
-                .to_owned(),
+            (false, false) => {
+                "This machine is local only. Use lithium pair --lan on to listen on a trusted local network.".to_owned()
+            }
         };
     };
     let set = match by {

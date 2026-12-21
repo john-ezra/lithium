@@ -567,6 +567,8 @@ pub enum GroupUpdate {
         needs_kind: bool,
         kind: machines::MachineKind,
         by: Option<machines::ReachableBy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan: Option<bool>,
         listening: Vec<std::net::SocketAddr>,
     },
 }
