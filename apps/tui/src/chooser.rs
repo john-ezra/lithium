@@ -24,8 +24,6 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::sync::Arc;
 
-pub use lithium_client::chooser::{CURRENT_CHECKOUT, NEW_WORKTREE, favorite_hint};
-
 /// The cursor's mark and the mark of what is chosen.
 const MARKS: usize = 4;
 

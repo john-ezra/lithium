@@ -102,6 +102,8 @@ pub struct Settings {
     refreshed: HashMap<Machine, Result<(), String>>,
     /// The launch options, where they show in place of the providers' page.
     accounts: Option<accounts::Accounts>,
+    /// The page and row that put up a dialog in Settings' place, marked again when that dialog goes back to the page.
+    left_from: Option<(Section, Act)>,
     updates: updates::Updates,
     projects: projects::Projects,
     scroll: ScrollHandle,
@@ -336,7 +338,8 @@ impl Settings {
                 self.cursor = None;
             }
             Act::Chose(Choice::Writer) => {
-                self.said = Some("Choosing the text generation model is not in the desktop app yet.".to_owned());
+                self.left_from = self.page.map(|page| (page, act));
+                cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Writer)));
             }
             Act::Chose(Choice::Connect(machine)) => {
                 if let Some(client) = Daemons::global(cx).client() {
@@ -450,10 +453,14 @@ impl View for Settings {
         self.refreshed.clear();
         self.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.at = None;
+        let left_from = self.left_from.take();
         if let Opening::Settings(section) = opening {
             self.at = Some(Mark::Section(*section));
             if *section != Section::General {
                 self.enter(*section, window, cx);
+            }
+            if let Some((_, act)) = left_from.filter(|(page, _)| page == section) {
+                self.cursor = Some(act);
             }
             if *section == Section::Updates {
                 self.updates.look(cx);
@@ -683,6 +690,7 @@ impl Feature for Settings {
             asked: Asked::default(),
             refreshed: HashMap::new(),
             accounts: None,
+            left_from: None,
             updates: updates::Updates::default(),
             projects: projects::Projects::default(),
             scroll: ScrollHandle::new(),

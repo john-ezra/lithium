@@ -28,21 +28,25 @@ mod tabs;
 mod terminal;
 
 use gpui::App;
+use lithium_client::launch::Request;
 use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};
 use lithium_client::reopen::{Left, kept_in};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: lithium-gui [--version] [--resume <file>]
+const USAGE: &str = "\
+Usage: lithium-gui [options]
 
-Opens Lithium's desktop app.
+Opens Lithium's desktop app on a new thread in your last project.
 
 Options:
-  --resume <file>  Bring back what an update kept
-  -V, --version    Print the version";
+  --on <machine>  Open on a linked machine
+  --agent <name>  Choose the agent for a new thread
+  --thread <id>   Open an existing thread
+  --resume <file> Bring back what an update kept
+  -V, --version   Show the version
+  -h, --help      Show help";
 
-/// The user's own places: their home, by which folders are named as shown, and the state directory every app keeps
-/// what it keeps in.
 pub struct Places {
     pub home: Option<PathBuf>,
     pub state: Option<PathBuf>,
@@ -50,31 +54,37 @@ pub struct Places {
 
 fn main() -> ExitCode {
     log_panics_by_place_only("lithium-gui");
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut resume = None;
-    match args.first().map(String::as_str) {
-        None => {}
-        Some("--resume") => match &args[1..] {
-            [file] => resume = Some(PathBuf::from(file)),
-            [] => return refused("--resume requires a file"),
-            _ => return refused("--resume takes no other option"),
-        },
-        Some("--version" | "-V") => {
-            println!("lithium-gui {}", lithium_client::VERSION);
-            return ExitCode::SUCCESS;
-        }
-        Some("--help" | "-h") => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Some(other) => return refused(&format!("{other} is not an option")),
+    let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
+    let Ok(args) = args else {
+        eprintln!("lithium-gui: an argument is not UTF-8");
+        return ExitCode::FAILURE;
+    };
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
     }
+    if args.iter().any(|arg| matches!(*arg, "-V" | "--version")) {
+        println!("lithium-gui {}", lithium_client::VERSION);
+        return ExitCode::SUCCESS;
+    }
+    let (on, request) = match Request::from_args(&args) {
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("lithium-gui: {error}\n\nRun 'lithium-gui --help' for usage.");
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(unread) = refuse_unread_settings() {
         eprintln!("lithium-gui: {unread}");
         return ExitCode::FAILURE;
     }
     // What an update kept is read before anything opens, as the terminal interface reads it, and the file stays until
     // the app has taken it up.
+    let resume = match &request {
+        Request::Resume(file) => Some(file.clone()),
+        Request::Home { .. } | Request::Open(_) => None,
+    };
     let resumed = match resume.clone().map(Left::read).transpose() {
         Ok(resumed) => resumed,
         Err(error) => {
@@ -88,7 +98,7 @@ fn main() -> ExitCode {
         reopen::start(&places, resumed, cx);
         look::start(&places, cx);
         preferences::start(places.state.as_deref(), cx);
-        shell::open(places, cx);
+        shell::open(places, on, request, cx);
     });
     if let Some(failed) = reopen::replace_now() {
         eprintln!("lithium-gui: {failed}");
@@ -99,9 +109,4 @@ fn main() -> ExitCode {
         eprintln!("lithium-gui: {}", kept_in(reopen::PROGRAM, &file));
     }
     ExitCode::SUCCESS
-}
-
-fn refused(why: &str) -> ExitCode {
-    eprintln!("lithium-gui: {why}\n\n{USAGE}");
-    ExitCode::FAILURE
 }

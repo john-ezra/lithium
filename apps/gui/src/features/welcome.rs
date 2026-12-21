@@ -5,6 +5,7 @@
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
+use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
 use crate::keys::{DialogKind, Hint, Owner};
 use crate::look;
@@ -156,6 +157,7 @@ impl Render for Welcome {
             description: row.detail,
             chosen: row.checked == Some(true),
             on_cursor: at == cursor,
+            beside: None,
         });
         let clicked = |welcome: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| {
             let key = welcome.state.point(at);
@@ -163,7 +165,7 @@ impl Render for Welcome {
         };
         let rows = choices::rows(lines.collect(), &self.scroll, true, clicked, cx);
         let (said, tone) = self.state.said(&accounts, Daemons::global(cx).reaches(on), &host);
-        let said = look::note(said, cx).text_color(look::tone(tone, cx));
-        choices::panel(self.state.title(name.as_deref()), cx).child(rows).child(said)
+        let said = dialog::said(said, cx).text_color(look::tone(tone, cx));
+        dialog::frame(self.state.title(name.as_deref()), None::<&str>, cx).text_size(look::TEXT).child(rows).child(said)
     }
 }
