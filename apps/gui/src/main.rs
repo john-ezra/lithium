@@ -15,6 +15,7 @@ mod listing;
 mod look;
 mod shell;
 mod shown;
+mod tabs;
 
 use gpui::App;
 use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};

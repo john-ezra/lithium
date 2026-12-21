@@ -723,6 +723,7 @@ name = "lithium-client"
 version = "0.0.0"
 dependencies = [
  "inotify",
+ "jiff 1.0.3",
  "lithium-local",
  "lithium-protocol",
  "lithium-testing",

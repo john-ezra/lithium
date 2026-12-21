@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+jiff.workspace = true
 lithium-local.workspace = true
 lithium-protocol.workspace = true
 pulldown-cmark.workspace = true

@@ -913,7 +913,7 @@ The daemons are reached only through the client library's `Client`, which `apps/
 
 The conversation, `apps/gui/src/conversation.rs`, is a list with a row for each item of the thread, which lays out only the rows in sight. Each notice of its thread asks the library what changed since the revision it last drew, and only the rows those changes touched are measured again, so a reply streaming into a long thread costs no more than one into a short one. How a row folds, what its notes and cards say and what the activity line says all come from the client library, as the terminal interface's do.
 
-The text input, Markdown and diff views come from `gpui-component`, drawn in Lithium's palette (`look.rs`), with code in replies highlighted by the kit's tree-sitter grammars in Lithium's code colors; everything else the app draws is its own. `dialog.rs` holds what any dialog draws with: its frame and bar, the heading over a group of rows, and a row with what is said at its right. A dialog that lists choices, with headings, a cursor the arrow keys move and a mark on what is in force, draws them with `choices.rs`.
+The text input, Markdown and diff views come from `gpui-component`, drawn in Lithium's palette (`look.rs`), with code in replies highlighted by the kit's tree-sitter grammars in Lithium's code colors; everything else the app draws is its own. `dialog.rs` holds what any dialog draws with: its frame and bar, the heading over a group of rows, and a row with what is said at its right. A dialog that lists choices, with headings, a cursor the arrow keys move and a mark on what is in force, draws them with `choices.rs`. `tabs.rs` draws choices side by side, plain or boxed, as a dialog names its views.
 
 ### Measuring
 

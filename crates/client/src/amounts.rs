@@ -1,4 +1,4 @@
-//! How the numbers of what agents use read.
+//! How the numbers of what agents use read, and the times they are told at.
 
 pub fn tokens(count: u64) -> String {
     let tenths = |value: f64, unit: &str| format!("{}{unit}", format!("{value:.1}").trim_end_matches(".0"));
@@ -30,4 +30,11 @@ pub fn grouped(count: u64) -> String {
     let threes: Vec<&str> =
         digits.as_bytes().rchunks(3).rev().map(|digits| std::str::from_utf8(digits).unwrap_or_default()).collect();
     threes.join(",")
+}
+
+/// Seconds since the Unix epoch, as "2026-12-21 14:05" in this machine's time zone.
+pub fn clock(at: u64) -> String {
+    let at = i64::try_from(at).ok().and_then(|at| jiff::Timestamp::from_second(at).ok());
+    let at = at.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_zoned_datetime(jiff::tz::TimeZone::system());
+    at.strftime("%Y-%m-%d %H:%M").to_string()
 }
