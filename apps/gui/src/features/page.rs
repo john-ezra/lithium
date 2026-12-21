@@ -6,8 +6,9 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
-use crate::look::{self, LANE, MARGIN, UNIT};
+use crate::look::{self, LANE, Look, MARGIN, UNIT};
 use crate::shown::Showing;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
     MouseButton, ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
@@ -120,7 +121,8 @@ impl Render for Page {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (daemons, showing) = (Daemons::global(cx), Showing::global(cx));
         let machine = showing.machine();
-        let stands = match daemons.down_word(machine) {
+        let down = daemons.down_word(machine);
+        let stands = match down {
             Some((word, _)) => word.to_owned(),
             None if daemons.client().is_none() => "linking".to_owned(),
             None => {
@@ -135,7 +137,9 @@ impl Render for Page {
                 daemons.snapshot().thread(at).map_or_else(String::new, |of| of.thread().title().into_owned())
             }
         };
-        let bar = div().flex().flex_row().justify_between().child(look::heading(title)).child(look::note(stands, cx));
+        let bar = div().flex().flex_row().justify_between().child(look::heading(title)).child(
+            look::note(stands, cx).when(down.is_some(), |stands| stands.text_color(Look::global(cx).colors.warning)),
+        );
         let about =
             about::about(cx).into_iter().map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
         let notes = about.chain(showing.notes().iter().map(|note| look::note(note.clone(), cx)));
