@@ -1,15 +1,17 @@
-//! Where the page goes as the user moves about: Back and Forward through the threads it showed, and a project opening
-//! on the thread it last showed of it. The rules are the client library's ([`History`] and
-//! [`lithium_client::listing::resumed`]); this keeps them for the window, as the terminal's screen does. Stepping among
+//! Where the page goes as the user moves about: Back and Forward through the threads it showed, a project opening on
+//! the thread it last showed of it, and the page's thread marked seen as the user sees its turn end. The rules are the
+//! client library's ([`History`], [`Visited`] and [`lithium_client::listing::resumed`]); this keeps them for the
+//! window, as the terminal's screen does. Stepping among
 //! the list's rows and jumping by number are the projects list's, which knows its rows.
 
 use super::Shell;
+use crate::daemons::{Daemons, Link};
 use crate::keys::Command;
 use crate::listing::Listed;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::data::SendId;
-use lithium_client::history::History;
+use lithium_client::history::{History, Visited};
 use lithium_client::listing;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 
@@ -27,13 +29,16 @@ pub(super) struct Navigation {
     history: History,
     /// The thread last shown of each project, by what started it, most recent last. Kept while the app runs.
     last_threads: Vec<SendId>,
+    visited: Visited,
 }
 
 impl Navigation {
     /// The page arrived where it now shows.
-    pub(super) fn arrived(&mut self, cx: &App) {
+    pub(super) fn arrived(&mut self, window: &Window, cx: &App) {
         let shown = Showing::global(cx).page().thread();
         self.history.arrived(shown);
+        self.visited.left();
+        self.visit(window, cx);
         let Some(at) = shown else { return };
         let read = Listed::of(cx);
         let Some(thread) = read.list().threads.get(&at) else { return };
@@ -45,6 +50,22 @@ impl Navigation {
         if let Some(starts) = listing::project_starts(read.list(), read.family(), &group, at) {
             listing::remember(&mut self.last_threads, &starts, Some(start));
         }
+    }
+
+    /// The user sees the page's thread, as the window is in front and the daemon reached: a turn of it ended since is
+    /// marked seen.
+    pub(super) fn visit(&mut self, window: &Window, cx: &App) {
+        let Some(at) = Showing::global(cx).page().thread() else { return };
+        let daemons = Daemons::global(cx);
+        if !window.is_window_active() || daemons.link() != Link::Linked {
+            return;
+        }
+        let (Some(of), Some(client)) = (daemons.snapshot().thread(at), daemons.client()) else { return };
+        let thread = of.thread();
+        self.visited.visit(thread.ended, thread.unseen(), |turn| {
+            client.mark_seen(at, turn);
+            true
+        });
     }
 
     /// Where Back, or Forward, goes from the page.

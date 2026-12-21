@@ -326,7 +326,7 @@ impl Screen {
         self.page.fit_lane();
         self.on = machine;
         self.see_new();
-        self.visited = None;
+        self.visited.left();
         self.arrived(app);
         let changed = had_panes || self.panes.has_companions();
         if about || (changed && !self.stack().covered()) {

@@ -90,9 +90,10 @@ impl Shell {
             }
         });
         let appearance = cx.observe_window_appearance(window, |_, window, cx| look::appeared(window.appearance(), cx));
-        let activation = cx.observe_window_activation(window, |_, window, cx| {
+        let activation = cx.observe_window_activation(window, |shell: &mut Self, window, cx| {
             if window.is_window_active() {
                 keys::read_again(cx);
+                shell.navigation.visit(window, cx);
             }
         });
         let told = cx.subscribe_in(&Daemons::entity(cx), window, |shell: &mut Self, _, told, window, cx| {
@@ -138,6 +139,7 @@ impl Shell {
             }
             Told::Notice(notice) => {
                 self.page_hears(notice, window, cx);
+                self.navigation.visit(window, cx);
                 self.tell_all(Heard::Notice(notice), window, cx);
             }
         }

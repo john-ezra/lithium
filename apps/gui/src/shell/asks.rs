@@ -95,7 +95,7 @@ impl Shell {
     /// The library follows what the window shows, and every view hears that it moved.
     fn shown_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow(cx);
-        self.navigation.arrived(cx);
+        self.navigation.arrived(window, cx);
         self.tell_all(Heard::Shown, window, cx);
         cx.notify();
     }
