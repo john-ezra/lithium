@@ -2452,7 +2452,7 @@ impl Screen {
     }
 
     fn send_notice(&self, of: DraftOf, why: &str) -> String {
-        match crate::thread_edit::refused_goal(self.daemons.refused_action(of)) {
+        match lithium_client::goal::refused(self.daemons.refused_action(of)) {
             Some(_) => format!("{why} Reopen Goal to recover the objective."),
             None => why.to_owned(),
         }

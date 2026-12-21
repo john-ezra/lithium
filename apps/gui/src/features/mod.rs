@@ -7,6 +7,7 @@ mod chooser;
 mod details;
 mod fork;
 mod git_actions;
+mod goal;
 mod message_box;
 mod page;
 mod palette;
@@ -39,4 +40,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<git_actions::Actions, S>(window, cx);
     features.add::<rewind::Rewind, S>(window, cx);
     features.add::<fork::Fork, S>(window, cx);
+    features.add::<goal::Goal, S>(window, cx);
 }

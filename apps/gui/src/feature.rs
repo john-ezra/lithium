@@ -160,6 +160,9 @@ pub enum Word {
     Organize(ThreadAt, OrganizeAction),
     /// The projects list says the project, by the name it showed by, is removed.
     Removed(String),
+    /// The message box sends the `/goal` command the goal dialog made, to the page's thread or as the first message of
+    /// the new thread the page shows, where it still can.
+    Goal(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
@@ -281,9 +284,9 @@ pub enum Ask {
     Enter(ProjectAt),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },
-    /// The new thread the page shows starts, with what its box holds as its first message: `alone` in no project, and
-    /// with `then_new` a new thread's page follows once it has, in place of the thread it makes.
-    Start { alone: bool, then_new: bool },
+    /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in
+    /// no project, and with `then_new` a new thread's page follows once it has, in place of the thread it makes.
+    Start { alone: bool, then_new: bool, text: Option<String> },
     /// Said on the page, under its bar.
     Note(String),
     /// What is said on the page goes.

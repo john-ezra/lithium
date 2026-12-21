@@ -29,7 +29,7 @@ use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::{CommandList, OrganizeAction, Upload};
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{FolderAt, ThreadAt};
+use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::message_box::menu::{MOST_SHOWN, Menu, MenuContext, MenuKey, MenuKeyOutcome, Then};
 use lithium_client::message_box::recall::{self, Direction};
 use lithium_client::message_box::slash::{self, Here, Typed};
@@ -128,9 +128,7 @@ impl MessageBox {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
             }
             (Sending::Start { then_new }, Page::New(machine)) => {
-                let folder = daemons.snapshot().new_thread().choices.folder;
-                let alone = daemons.snapshot().offer(machine).and_then(|offer| offer.scratch) == Some(folder);
-                cx.emit(Ask::Start { alone, then_new });
+                cx.emit(Ask::Start { alone: alone(machine, cx), then_new, text: None });
             }
             (Sending::Resume, Page::Thread(at)) => _ = client.resume_thread(at),
             (Sending::Save, Page::Thread(at)) => {
@@ -257,7 +255,7 @@ impl MessageBox {
             }
             None => (new.choices.working_folder().to_owned(), new.agent),
         };
-        let commands = self.here(cx, slash::allowed).into_iter().filter(|&command| carried(command)).collect();
+        let commands = self.here(cx, slash::allowed);
         MenuContext { machine: Showing::global(cx).machine(), agent, folder, commands }
     }
 
@@ -335,9 +333,6 @@ impl MessageBox {
             Typed::Sent => {}
             Typed::Refused(name) => cx.emit(Ask::Note(format!("Lithium has no /{name} command"))),
             Typed::Unavailable(why) => cx.emit(Ask::Note(why.to_owned())),
-            Typed::Carried(command, _) if !carried(command) => {
-                cx.emit(Ask::Note(format!("/{} is not in the desktop app yet", slash::name(command).unwrap_or(""))));
-            }
             Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
                 let Some(at) = at else { return true };
                 cx.emit(Ask::Say(Word::Organize(at, OrganizeAction::Rename(title.to_owned()))));
@@ -352,7 +347,13 @@ impl MessageBox {
                     self.hold(String::new(), 0, window, cx);
                 }
             }
+            Typed::Carried(Command::Goal, rest) if !rest.is_empty() && !rest.eq_ignore_ascii_case("edit") => {
+                if self.goal(format!("/goal {rest}"), cx) {
+                    self.hold(String::new(), 0, window, cx);
+                }
+            }
             Typed::Carried(command, rest) => {
+                let rest = if command == Command::Goal { "" } else { rest };
                 self.hold(rest.to_owned(), rest.len(), window, cx);
                 cx.emit(Ask::Run(command));
             }
@@ -369,6 +370,21 @@ impl MessageBox {
         match command {
             Command::Handoff => self.handoffs.ask(at, client),
             _ => _ = client.send_command(at, "/compact".to_owned()),
+        }
+        true
+    }
+
+    /// A `/goal` command, sent to the page's thread or starting the page's new thread, where it still can. Whether it
+    /// went.
+    fn goal(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        if let Some(reason) = self.here(cx, |here| slash::reason(Command::Goal, here)) {
+            cx.emit(Ask::Note(reason.to_owned()));
+            return false;
+        }
+        let Some(client) = Daemons::global(cx).client() else { return false };
+        match Showing::global(cx).page() {
+            Page::Thread(at) => _ = client.send_command(at, text),
+            Page::New(machine) => cx.emit(Ask::Start { alone: alone(machine, cx), then_new: false, text: Some(text) }),
         }
         true
     }
@@ -705,9 +721,10 @@ fn chooser(
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(command))))
 }
 
-/// Whether the desktop app carries out the command typed as a slash line: the goal's dialog is not in it yet.
-fn carried(command: Command) -> bool {
-    command != Command::Goal
+/// Whether the new thread on the machine starts in no project: its folder is the machine's scratch folder.
+fn alone(machine: Machine, cx: &App) -> bool {
+    let snapshot = Daemons::global(cx).snapshot();
+    snapshot.offer(machine).and_then(|offer| offer.scratch) == Some(snapshot.new_thread().choices.folder)
 }
 
 /// Where the page's next message runs: the thread's folder, or where the new thread would start.
@@ -764,9 +781,7 @@ impl View for MessageBox {
 
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
-            command if slash::name(command).is_some() => {
-                carried(command) && self.here(cx, |here| slash::reason(command, here)).is_none()
-            }
+            command if slash::name(command).is_some() => self.here(cx, |here| slash::reason(command, here)).is_none(),
             command => self.stands(cx).available(command),
         }
     }
@@ -787,6 +802,7 @@ impl View for MessageBox {
             Command::NewLocal => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
             Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
+            Command::Goal => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
             Command::Compact | Command::Handoff => _ = self.direct(command, cx),
             _ => {}
@@ -867,6 +883,10 @@ impl View for MessageBox {
         let follows = match heard {
             Heard::Shown | Heard::Link => true,
             Heard::Notice(Notice::Thread(at)) => page.thread() == Some(*at),
+            Heard::Word(Word::Goal(text)) => {
+                self.goal(text.clone(), cx);
+                false
+            }
             Heard::Notice(Notice::Changed(Part::Commands)) => {
                 self.offer_commands(cx);
                 cx.notify();
