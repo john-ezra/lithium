@@ -1,5 +1,5 @@
-//! The desktop app's conversation, on a desktop of the check's own: the app opens a thread the test agent answers in,
-//! sends it a message and shows the reply, opens the thread's changes and a terminal, Settings and the usage dialog,
+//! The desktop app's conversation, on a desktop of the check's own: the app shows a thread, starts a new one on the test
+//! agent with a message and shows the reply, opens the thread's changes and a terminal, Settings and the usage dialog,
 //! and quits, while the observer watches it as it watches the terminal interface, and what it says on the buses is heard.
 
 use crate::conversation::{
@@ -16,8 +16,7 @@ use std::path::Path;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-const APP: &str =
-    "lithium-gui, opening a thread, sending a message, opening its changes, a terminal, Settings and usage";
+const APP: &str = "lithium-gui, showing a thread, starting one, opening its changes, a terminal, Settings and usage";
 
 /// Long enough for a dialog or a pane to have opened and asked the daemon for what it shows.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -99,14 +98,14 @@ fn converse(
     let folder = places.folder.to_str().ok_or("the project path is not UTF-8")?.to_owned();
     call(started.until_it_answers(&places.socket)?, request::AddProject { folder: folder.clone() })
         .map_err(|error| format!("cannot add the project: {error}"))?;
-    // The app cannot yet start a thread on the test agent, which no chooser offers. The thread's first turn ends before
-    // the app shows it, so that the app's showing it is kept in the thread's file.
+    // A thread whose turn has ended, so that the app's showing it is kept in its file, which tells the check the app has
+    // the keyboard.
     let send_id = SendId::new().map_err(|error| format!("cannot name the thread's start: {error}"))?;
     let start = request::Start { agent: Some("test".to_owned()), folder, worktree: None, first: None, send_id };
     call(started.until_it_answers(&places.socket)?, start)
         .map_err(|error| format!("cannot start a thread: {error}"))?;
-    let file = ThreadFile::new(&places.lithium.userdata(), &[]);
-    let (id, kept) = file.found()?;
+    let shown = ThreadFile::new(&places.lithium.userdata(), &[]);
+    let (id, kept) = shown.found()?;
     let thread = ThreadId(id.parse().map_err(|_| format!("{} is named for no thread", kept.display()))?);
     let send_id = SendId::new().map_err(|error| format!("cannot name the message: {error}"))?;
     let first = request::Send {
@@ -120,7 +119,8 @@ fn converse(
     };
     call(started.until_it_answers(&places.socket)?, first)
         .map_err(|error| format!("cannot send a message: {error}"))?;
-    file.wait_until("the end of its first turn", |thread| turns_ended(thread) == 1)?;
+    shown.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
+    shown.holds(&[Turn { message: MESSAGE, items: vec![said(lithiumd::REPLY)] }])?;
 
     let showing = RunRecorder::new(APP, start_app(scratch, screen, places, app)?, runs);
     // Typed again until the thread is shown, since keys typed before the window has the keyboard go nowhere; jumping to
@@ -133,12 +133,16 @@ fn converse(
         typed = Some(Instant::now());
         screen.type_keys(CONTROL_1)
     };
-    file.until("its turn seen in the app", jump, |thread| thread.ended.is_some() && thread.seen == thread.ended)?;
+    shown.until("its turn seen in the app", jump, |thread| thread.ended.is_some() && thread.seen == thread.ended)?;
+    // The new thread is on the agent the app was started with.
+    screen.type_keys(ALT_N)?;
+    std::thread::sleep(SETTLE);
     screen.type_keys(&[TYPED_IN_APP])?;
     screen.type_keys(&["-k", "Return"])?;
-    file.wait_until("the end of the turn the app began", |thread| turns_ended(thread) == 2)?;
-    let reply = || vec![said(lithiumd::REPLY)];
-    file.holds(&[Turn { message: MESSAGE, items: reply() }, Turn { message: TYPED_IN_APP, items: reply() }])?;
+    let started_in_app = ThreadFile::new(&places.lithium.userdata(), &[&id]);
+    started_in_app.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
+    started_in_app.holds(&[Turn { message: TYPED_IN_APP, items: vec![said(lithiumd::REPLY)] }])?;
+    let (_, kept) = started_in_app.found()?;
 
     screen.type_keys(ALT_C)?;
     std::thread::sleep(SETTLE);
@@ -180,6 +184,7 @@ const OPENTUI: &str = "libopentui.so";
 
 const CONTROL_1: &[&str] = &["-M", "ctrl", "1", "-m", "ctrl"];
 const ALT_C: &[&str] = &["-M", "alt", "c", "-m", "alt"];
+const ALT_N: &[&str] = &["-M", "alt", "n", "-m", "alt"];
 const ALT_T: &[&str] = &["-M", "alt", "t", "-m", "alt"];
 const ALT_U: &[&str] = &["-M", "alt", "u", "-m", "alt"];
 const ALT_COMMA: &[&str] = &["-M", "alt", ",", "-m", "alt"];
@@ -190,6 +195,6 @@ fn start_app(scratch: &Scratch, screen: &Screen, places: &Places, app: &Path) ->
     let log = File::create(scratch.0.join("app.log")).map_err(|error| format!("cannot keep the app's log: {error}"))?;
     let output = log.try_clone().map_err(|error| format!("cannot keep the app's log: {error}"))?;
     let mut showing = command(places, app, None);
-    showing.envs(screen.environment()).stdin(Stdio::null()).stdout(output).stderr(log);
+    showing.args(["--agent", "test"]).envs(screen.environment()).stdin(Stdio::null()).stdout(output).stderr(log);
     ObservedProcess::start(showing).map_err(|error| format!("cannot start the app: {error}"))
 }
