@@ -2,7 +2,7 @@
 //! key is offered down them once each, the table's commands a layer lets through running before it hears the key. The
 //! order of the layers is known here and nowhere else. `P` is how an app names the panes beside the thread's.
 
-use super::table::{Command, CommandEntry, CommandPlace, DialogKind, PageOrder, Reach, entry_of};
+use super::table::{Command, CommandEntry, CommandPlace, DialogKind, Owner, PageOrder, Reach, entry_of};
 
 /// The columns either side of the panes, which take the keys over them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,5 +269,76 @@ impl Reaches {
             && entry.page_order.is_some()
             && !entry.reach.holds(self.kind)
             && !command.sends()
+    }
+}
+
+/// Which view answers a command that one of an app's views owns, as the keys stand: whether it can run, and running it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answers<P> {
+    /// The view the table names by the command's owner, of the page's thread: its conversation, its message box, the
+    /// projects list, or the dialog.
+    Owner,
+    /// The pane beside the thread's with the keys, whose kind the command's key reaches: a file's find, or a
+    /// subagent's choosing among its steps.
+    Pane(P),
+}
+
+impl<P> Answers<P> {
+    /// `keyed` is the pane beside the thread's that has the keys, or has them again once the projects list goes
+    /// ([`Stack::keyed_companion`]), with what the keys need of it. `None` where no view answers: the pane keeps the
+    /// command from the page and does not do it itself, as a terminal keeps a conversation's keys for its shell.
+    pub fn of(command: Command, keyed: Option<(P, PaneKeys)>) -> Option<Self> {
+        let entry = entry_of(command);
+        let Some((pane, keys)) = keyed else { return (entry.owner != Owner::Pane).then_some(Self::Owner) };
+        let reaches = Reaches::of(keys);
+        let in_pane = reaches.pane(command).then_some(Self::Pane(pane));
+        match entry.owner {
+            Owner::Pane => in_pane,
+            Owner::Conversation if reaches.thread(command) => Some(Self::Owner),
+            Owner::Conversation => in_pane,
+            // A conversation beside the thread's has a message box and choosers of its own, for all but the commands
+            // of the workspace as a whole.
+            Owner::MessageBox | Owner::Dialog(DialogKind::Chooser)
+                if keys.kind.meets(Reach::CONVERSATIONS) && !entry.reach.holds(Reach::BUT_TERMINAL) =>
+            {
+                in_pane
+            }
+            _ => Some(Self::Owner),
+        }
+    }
+}
+
+/// Whether running the command, from its key or from search, first gives the keys back to the thread's pane: one of
+/// the thread's commands that the pane with the keys lets through to it. `keyed` is that pane's, as [`Answers::of`]
+/// takes it.
+pub fn returns_to_thread(command: Command, keyed: Option<PaneKeys>) -> bool {
+    keyed.is_some_and(|keys| Reaches::of(keys).thread(command))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keyed(kind: Reach) -> Option<((), PaneKeys)> {
+        Some(((), PaneKeys { kind, ending: None, holds_keys: false, running: false }))
+    }
+
+    fn returns(command: Command, kind: Reach) -> bool {
+        returns_to_thread(command, keyed(kind).map(|(_, keys)| keys))
+    }
+
+    /// A command run on the wrong view, or with the keys left where they were, leaves the user unable to use or leave
+    /// what it opened.
+    #[test]
+    fn a_command_goes_to_the_view_that_does_it_and_the_thread_takes_back_the_keys_for_its_own() {
+        assert_eq!(Answers::of(Command::Steps, keyed(Reach::CHANGES)), Some(Answers::Owner));
+        assert!(returns(Command::Steps, Reach::CHANGES));
+        assert_eq!(Answers::of(Command::Steps, keyed(Reach::CHILD)), Some(Answers::Pane(())));
+        assert_eq!(Answers::of(Command::Find, keyed(Reach::FILE)), Some(Answers::Pane(())));
+        assert_eq!(Answers::of(Command::Model, keyed(Reach::SIDE_CHAT)), Some(Answers::Pane(())));
+        assert!(!returns(Command::Find, Reach::FILE));
+        // A terminal keeps the conversation's keys for its shell.
+        assert_eq!(Answers::of(Command::Steps, keyed(Reach::TERMINAL)), None);
+        assert!(!returns(Command::Steps, Reach::TERMINAL));
     }
 }

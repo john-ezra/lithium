@@ -3,6 +3,7 @@ use crate::fit::{folder_as_shown, one_line, wrapped};
 use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};
 use lithium_client::data::{Project, ProjectId, SendId, ThreadId, ThreadSummary};
 use lithium_client::group::{self, Group, GroupKey, PickableProject};
+use lithium_client::home::{self, Finding, LastProject};
 use lithium_client::listing::{self, Row, cycle};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::Listing;
@@ -217,14 +218,30 @@ impl List {
         Some((at.machine, project.folder.clone()))
     }
 
-    /// The machine and folder of the project a new thread goes to by default, which is none on a machine of `avoided`.
-    pub fn home(&self, besides: Option<ProjectAt>, avoided: &[Machine]) -> Option<(Machine, String)> {
-        let list = self.copy.read();
-        self.groups(&list).into_iter().find_map(|group| {
-            let (at, project) =
-                group.members().find(|(at, _)| Some(*at) != besides && !avoided.contains(&at.machine))?;
-            Some((at.machine, project.folder.clone()))
-        })
+    /// Where a new thread goes by default, as [`home::home`] has it; never to `besides`, a project that is going.
+    pub fn home(
+        &self,
+        last: Option<&LastProject>,
+        besides: Option<ProjectAt>,
+        avoided: &[Machine],
+    ) -> Option<(Machine, String)> {
+        let (list, roster) = (self.copy.read(), self.machines.read());
+        home::home(&self.groups(&list), last.and_then(|last| last.at(&roster)), besides, avoided)
+    }
+
+    /// Where a new thread nothing placed goes now, as [`Finding::found`] has it.
+    pub fn found(
+        &self,
+        last: Option<&LastProject>,
+        avoided: &[Machine],
+        unlisted: bool,
+        alone: Option<(Machine, String)>,
+        placed: bool,
+    ) -> Option<(Machine, String)> {
+        let (list, roster) = (self.copy.read(), self.machines.read());
+        let groups = self.groups(&list);
+        let last = last.and_then(|last| last.at(&roster));
+        Finding { groups: &groups, last, avoided, unlisted, alone, placed }.found()
     }
 
     pub fn newest_in(&self, id: ProjectAt) -> Option<ThreadAt> {

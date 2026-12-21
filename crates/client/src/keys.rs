@@ -10,7 +10,9 @@ mod route;
 mod table;
 mod when;
 
-pub use focus::{Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, takes_keys_in_panes};
+pub use focus::{
+    Answers, Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, returns_to_thread, takes_keys_in_panes,
+};
 pub use key::{Key, KeyCode, Modifiers, Press};
 pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_shown, route, works};
 pub use table::{

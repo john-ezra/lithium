@@ -14,6 +14,7 @@ mod request;
 mod settings;
 mod threads;
 mod usage;
+mod welcome;
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
@@ -33,4 +34,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
     features.add::<large::Large, S>(window, cx);
+    features.add::<welcome::Welcome, S>(window, cx);
 }
