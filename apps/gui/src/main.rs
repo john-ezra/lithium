@@ -5,7 +5,6 @@
 mod daemons;
 mod feature;
 mod features;
-mod focus;
 mod fonts;
 mod frame;
 mod keys;

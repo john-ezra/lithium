@@ -3,12 +3,7 @@
 
 use gpui::{Pixels, px};
 use lithium_client::columns::{self, WantedColumns, Widths};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Column {
-    Threads,
-    Details,
-}
+use lithium_client::keys::Column;
 
 /// The terminal interface's 36 columns of the projects list, 40 of details and 80 of the page, at about the width of
 /// a monospace character at the reading size.
