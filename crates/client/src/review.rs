@@ -201,6 +201,27 @@ pub const NOT_ANSWERED: &str = "not answered";
 /// Opencode's name for the review's tab.
 pub const SUBMIT: &str = "Submit";
 
+/// Under the preview of an approval's details stored cut short, until they are read whole.
+pub const PREVIEW_ONLY: &str = "… preview";
+
+/// Under the preview while the details are read whole.
+pub const LOADING: &str = "Loading details…";
+
+/// Under the preview where reading the details whole failed, `why` in words for the user.
+pub fn load_failed(why: &str) -> String {
+    format!("Load failed: {why}")
+}
+
+/// After an approval's own keys, those of its details: Ctrl+PageDown reads them whole where they are stored cut short,
+/// and else pages through them, with Ctrl+PageUp, where they are longer than their room.
+pub fn paging_hints(cut_short: bool, longer: bool) -> Vec<Hint> {
+    match (cut_short, longer) {
+        (true, _) => vec![Hint::own("ctrl+pagedown", "load")],
+        (false, true) => vec![Hint::own("ctrl+pageup", "back"), Hint::own("ctrl+pagedown", "more")],
+        (false, false) => Vec::new(),
+    }
+}
+
 /// Where it is a task's, what asks is named by the task's title before this.
 pub fn waiting(kind: &Answering) -> &'static str {
     match kind {
@@ -301,6 +322,10 @@ pub enum Reviewed {
     Interrupts {
         thread: ThreadId,
         turn: ItemId,
+    },
+    /// The approval's details a page on, or back: where they are stored cut short, on reads them whole first.
+    Pages {
+        on: bool,
     },
 }
 
@@ -530,6 +555,13 @@ impl Review {
             return Reviewed::Taken;
         }
         let Some(request) = self.validated(thread) else { return Reviewed::Taken };
+        if let Answering::Approval(_) = request.answering
+            && let Some(on) = [("ctrl+pageup", false), ("ctrl+pagedown", true)]
+                .into_iter()
+                .find_map(|(key, on)| press.matches(key).then_some(on))
+        {
+            return Reviewed::Pages { on };
+        }
         let reviewed = match &request.answering {
             Answering::Approval(_) => self.approval_key(press, line),
             Answering::Question(call) => {

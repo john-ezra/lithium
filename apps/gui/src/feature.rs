@@ -109,6 +109,44 @@ pub struct KeyState {
     pub pane: Option<PaneKeys>,
 }
 
+/// What a pane's bar says beyond the pane's name, as the terminal interface's panes say it in their bars, given by
+/// [`View::bar`]. The shell draws it along the pane's top, in one line: on the left the title and, after a `·`, the
+/// detail, cut at its start where room runs short so that its end, as a file's name, still shows; on the right the
+/// parts in turn, a `·` between two, each in full where all of them fit beside the title and else each in its short
+/// form. The shell picks the colors, which follow whether the pane has the keys, as the terminal interface's do: the
+/// title in the bar's ink, the parts' words quieter and their keys lit.
+///
+/// ```ignore
+/// fn bar(&self, cx: &App) -> Option<PaneBar> {
+///     // The key the user's bindings give the command now, where the pane can run it.
+///     let close = keys::bindings(cx).key_of(Command::ClosePane, |command| command == Command::ClosePane);
+///     let part = |key| BarPart { key: Some((key, Command::ClosePane)), words: "close".into(), short: "close".into() };
+///     let parts = close.map(part).into_iter().collect();
+///     Some(PaneBar { title: None, detail: Some(self.path_as_shown.clone()), parts, asking: false })
+/// }
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaneBar {
+    /// In place of the pane's name, where the view names itself, as "terminal 2". `None` keeps the pane's name.
+    pub title: Option<String>,
+    /// What the pane shows, as a folder or a file's path, already shortened as the app shows paths.
+    pub detail: Option<String>,
+    pub parts: Vec<BarPart>,
+    /// Something waits on the user, as the thread's question, which fills the bar in the warning's color.
+    pub asking: bool,
+}
+
+/// One part on the right of a pane's bar: words alone, as a status, or a key and what it does. A click on a part with a
+/// key runs its command as the key would, where the command can run. Give the key as the user's bindings name it now,
+/// so that it follows a rule in `keybindings.json`, and leave the part out where no key runs the command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarPart {
+    pub key: Option<(String, Command)>,
+    pub words: String,
+    /// Said where the parts in full do not fit; the same as `words` where there is nothing shorter to say.
+    pub short: String,
+}
+
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -352,6 +390,13 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     fn heard(&mut self, _heard: Heard, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Of a view in a pane, what the pane's bar says beyond its name: the one way a pane says more there. The shell
+    /// asks each time it draws the pane, so read what is said from what the view holds, and keep it cheap. `None`, the
+    /// default, shows the pane's name alone. See [`PaneBar`].
+    fn bar(&self, _cx: &App) -> Option<PaneBar> {
+        None
+    }
+
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
@@ -391,6 +436,7 @@ trait Held {
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
+    fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
 }
 
@@ -433,6 +479,10 @@ impl<V: View> Held for Entity<V> {
 
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.heard(heard, window, cx));
+    }
+
+    fn bar(&self, cx: &App) -> Option<PaneBar> {
+        self.read(cx).bar(cx)
     }
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
@@ -493,6 +543,10 @@ impl Registered {
 
     pub fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
         self.held.heard(heard, window, cx);
+    }
+
+    pub fn bar(&self, cx: &App) -> Option<PaneBar> {
+        self.held.bar(cx)
     }
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
