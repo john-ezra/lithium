@@ -17,9 +17,9 @@
 //! page for the page's thread or a pane beside it, makes it, renders it as a child view, and hands it the shell's
 //! questions about the commands it owns. Panes are views of this kind kept by the shell, each found by what it shows,
 //! a [`crate::shown::PaneOf`], opened with [`Ask::OpenPane`], and made by the one line for its kind in
-//! [`crate::panes`], which says how to add one. So a view written for the page goes into a pane unchanged. The shell
-//! asks a view only through [`View`], and holds each by its own entity, never by its type, so that two of one kind can
-//! be held.
+//! [`crate::panes`], which says how to add one and what a pane's view answers that a view held by the page does not.
+//! The shell asks a view only through [`View`], and holds each by its own entity, never by its type, so that two of
+//! one kind can be held.
 //!
 //! # Reading
 //!

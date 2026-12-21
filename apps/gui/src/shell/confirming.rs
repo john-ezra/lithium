@@ -68,7 +68,7 @@ impl Shell {
             _ if choice == 0 => {}
             Asker::Quit => cx.quit(),
             Asker::View(by) => {
-                if let Some(asker) = self.features.get(by) {
+                if let Some(asker) = self.held(by) {
                     asker.heard(Heard::Confirmed(choice), window, cx);
                 }
             }
