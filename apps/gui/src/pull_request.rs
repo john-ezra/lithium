@@ -422,7 +422,7 @@ impl View for PullRequest {
 
     fn key_state(&self, _cx: &App) -> KeyState {
         let pane =
-            PaneKeys { kind: Reach::PULL_REQUEST, ending: None, holds_keys: self.state.holds_keys(), running: false };
+            PaneKeys { kind: Reach::PULL_REQUEST, over: None, holds_keys: self.state.holds_keys(), running: false };
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 

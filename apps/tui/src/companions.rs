@@ -19,7 +19,7 @@ use crate::terminal::TerminalPage;
 use crate::viewer::{self, FilePane};
 use lithium_client::daemons::Daemons;
 use lithium_client::data::TerminalNumber;
-use lithium_client::keys::{self, Command, Hint, Keys, Reach};
+use lithium_client::keys::{self, Command, Hint, Keys, PageLayer, Reach};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::panes::{Companion, FileId, PullRequestId};
 use opentui::input::KeyEvent;
@@ -40,8 +40,8 @@ pub trait CompanionPane: Feature {
     /// Which of the kinds of pane the table's rows name it is, for the commands whose keys reach it.
     fn kind(&self) -> Reach;
 
-    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing.
-    fn ending(&self) -> Option<Command> {
+    /// Of a conversation's pane, what is open over it that takes keys ahead of the pane's commands.
+    fn over(&self) -> Option<PageLayer> {
         None
     }
 

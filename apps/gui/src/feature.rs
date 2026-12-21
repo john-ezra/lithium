@@ -455,6 +455,13 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         false
     }
 
+    /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, as the message box
+    /// that would send it says. Search shows it where the command does not work. `None`, the default, leaves search
+    /// to say why.
+    fn why_not(&self, _command: Command, _cx: &App) -> Option<&'static str> {
+        None
+    }
+
     /// Of a view in a pane, what the pane's bar says beyond its name: the one way a pane says more there. The shell
     /// asks each time it draws the pane, so read what is said from what the view holds, and keep it cheap. `None`, the
     /// default, shows the pane's name alone. See [`PaneBar`].
@@ -476,7 +483,9 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     fn closed(&mut self, _cx: &mut Context<Self>) {}
 
     /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
-    /// here of what it held only while it showed, as something typed.
+    /// here of what it held only while it showed, as something typed. A view in a pane is put away as it goes, as its
+    /// pane closes or the page turns from it, before the library is told what the window shows: it keeps here what the
+    /// user began that outlives it, as GPUI tells of its going only later.
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
@@ -516,6 +525,7 @@ trait Held {
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn has_input(&self, cx: &App) -> bool;
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str>;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn files_named(&self, cx: &App) -> Vec<String>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
@@ -566,6 +576,10 @@ impl<V: View> Held for Entity<V> {
 
     fn has_input(&self, cx: &App) -> bool {
         self.read(cx).has_input(cx)
+    }
+
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        self.read(cx).why_not(command, cx)
     }
 
     fn bar(&self, cx: &App) -> Option<PaneBar> {
@@ -646,6 +660,10 @@ impl Registered {
 
     pub fn has_input(&self, cx: &App) -> bool {
         self.held.has_input(cx)
+    }
+
+    pub fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        self.held.why_not(command, cx)
     }
 
     pub fn bar(&self, cx: &App) -> Option<PaneBar> {
