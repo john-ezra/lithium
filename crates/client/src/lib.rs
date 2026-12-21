@@ -5,7 +5,9 @@
 //! key goes among what is shown, in [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and
 //! [`theme`]; which columns show beside the page, in [`columns`]; how a thread stands, on its page and in a list, with
 //! its word, color and mark, in [`standing`]; what a conversation shows of a thread and how it folds the agent's work,
-//! in [`conversation`]; and what a provider's limits and the group's usage come to, in [`limits`] and [`usage`].
+//! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; what the
+//! details column says beside the page, in [`details`]; and where a file or web address a thread names leads, in
+//! [`addresses`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
