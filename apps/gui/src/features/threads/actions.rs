@@ -4,7 +4,7 @@
 
 use super::{DRAFT, Threads};
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Confirmation};
+use crate::feature::{Ask, Confirmation, Opening};
 use crate::keys::Command;
 use crate::listing::Listed;
 use crate::look::one_line;
@@ -205,6 +205,13 @@ impl Threads {
             Command::ArchiveSettled => self.archive_settled(&read, cx),
             Command::Delete => self.ask_delete(&read, cx),
             Command::Rename => self.ask_rename(&read, window, cx),
+            // Settings' to choose, as from the project's row there, which it shows under the chooser.
+            Command::Defaults => {
+                let Some(Spot::Project(key)) = self.cursor else { return };
+                let Some(group) = read.group(key) else { return };
+                let (at, _) = group.acts_on(Showing::global(cx).machine());
+                cx.emit(Ask::PutUp(Opening::ProjectDefaults(at)));
+            }
             Command::AddProject => self.ask_to_add(&read, window, cx),
             Command::ThreadActions => self.open_menu(window, cx),
             // The shell gives the list the keys for it, which it hears of as it next draws.

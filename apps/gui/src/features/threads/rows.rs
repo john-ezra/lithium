@@ -32,7 +32,7 @@ impl Threads {
         let asking = listing::asking_besides(read.list(), read.family(), None);
         let title = if self.archive { "Archived threads" } else { "Projects" };
         let roster = read.snapshot().roster();
-        let down = Daemons::global(cx).down_words().into_iter().map(|(machine, word, tone)| {
+        let down = Daemons::global(cx).down_words(cx).into_iter().map(|(machine, word, tone)| {
             let said = roster.paired_name(machine).map_or_else(|| word.to_owned(), |name| format!("{name} {word}"));
             (said, look::tone(tone, cx))
         });

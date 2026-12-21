@@ -440,7 +440,7 @@ impl View for PullRequest {
         let title = self.state.title().or_else(|| synced.map(|snapshot| snapshot.title.as_str()));
         let title = words::bar_title(id.number(), title, &line);
         let standing = self.state.standing().or(linked.and_then(|link| link.standing()));
-        let down = Daemons::global(cx).down_word(Showing::global(cx).machine()).map(|(word, _)| word);
+        let down = Daemons::global(cx).down_word(Showing::global(cx).machine(), cx).map(|(word, _)| word);
         let status = words::bar_status(down, self.state.changes_status(), standing);
         let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
         Some(PaneBar { title: Some(title), detail: None, parts: parts.into_iter().collect(), asking: false })

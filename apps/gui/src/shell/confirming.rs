@@ -20,6 +20,8 @@ pub(super) enum Asker {
     View(EntityId),
     /// The pane menu, replacing a running terminal: the first, ended, by the second.
     EndTerminal(PaneOf, PaneOf),
+    /// The shell, before the app ends with unsent work.
+    Quit,
 }
 
 /// A confirmation asked by `by`, and the choice the user is on.
@@ -33,6 +35,10 @@ impl Confirming {
     pub(super) fn new(by: Asker, confirmation: Confirmation) -> Self {
         let choosing = Choosing::new(confirmation.choices.len());
         Self { by, confirmation, choosing }
+    }
+
+    pub(super) fn quits(&self) -> bool {
+        matches!(self.by, Asker::Quit)
     }
 }
 
@@ -80,6 +86,7 @@ impl Shell {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         match by {
             _ if choice == 0 => {}
+            Asker::Quit => cx.quit(),
             Asker::View(by) => {
                 if let Some(asker) = self.held(by) {
                     asker.heard(Heard::Confirmed(choice), window, cx);
