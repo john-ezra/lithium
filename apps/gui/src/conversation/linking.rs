@@ -41,6 +41,15 @@ impl Conversation {
         found
     }
 
+    /// The paths of the files the replies shown name, in the order they read.
+    pub(super) fn reply_files(&self) -> Vec<String> {
+        let files = self.reply_links().into_iter().filter_map(|link| match link.target {
+            Target::File { path, .. } => Some(path),
+            _ => None,
+        });
+        files.collect()
+    }
+
     pub(super) fn chooses_links(&self) -> bool {
         self.links.is_some()
     }
