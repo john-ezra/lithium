@@ -192,3 +192,27 @@ fn a_message_typed_while_the_daemon_is_down_is_sent_once_it_comes_back_and_every
     drop(app);
     daemon.stop();
 }
+
+#[test]
+fn a_stream_that_ends_with_nothing_to_say_still_gives_its_ticket_its_one_last_answer() {
+    let places = Places::new("client-stream");
+    let git = std::process::Command::new("git").args(["init", "--quiet"]).current_dir(places.work("alpha")).status();
+    assert!(git.unwrap().success());
+    let daemon = Daemon::start(&places);
+    let mut app = App::start(&places);
+    let added = app.client.add_project(Machine::HERE, places.work("alpha"));
+    app.answer(added);
+    app.client.open_new_thread(NewThread::named(Some("test".to_owned()), places.work("alpha")));
+    app.client.type_into(DraftOf::New, "first".to_owned());
+    app.client.start_new(Machine::HERE, false);
+    let Notice::Started(at) = app.until(|notice, _| matches!(notice, Notice::Started(_))) else { unreachable!() };
+
+    // Where the folder stands, and then the stream's end, which says nothing more.
+    let status = app.client.git_status(at);
+    app.until(|notice, _| matches!(notice, Notice::Answered { ticket, last: true, .. } if *ticket == status));
+
+    assert!(matches!(app.answers[&status][..], [.., (Outcome::Response(_), false), (Outcome::Ended, true)]));
+    assert_eq!(app.faults(), Vec::<String>::new());
+    drop(app);
+    daemon.stop();
+}

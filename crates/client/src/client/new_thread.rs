@@ -1,0 +1,115 @@
+//! The new thread the page would start, a handoff's included: the user's choices for it, where it could run, and starting
+//! it.
+
+use super::snapshot::{Read, moved};
+use super::{Client, Part, Snapshot, Ticket};
+use crate::daemons::{Daemons, Page, Shown};
+use crate::machine::{FolderAt, Machine};
+use crate::new_thread::NewThread;
+use crate::unsent::Draft;
+use lithium_protocol::{RuntimeMode, Selection};
+use std::sync::Arc;
+
+/// The commands, each as [`Daemons`]' own says.
+impl Client {
+    pub fn open_new_thread(&self, new: NewThread) {
+        self.change(move |daemons| daemons.open_new_thread(new));
+    }
+
+    pub fn move_new(&self, machine: Machine, folder: String) {
+        self.change(move |daemons| daemons.move_new(machine, folder));
+    }
+
+    pub fn choose_new_model(&self, agent: String, selection: Selection) {
+        self.change(move |daemons| daemons.choose_new_model(agent, selection));
+    }
+
+    pub fn choose_new_mode(&self, mode: RuntimeMode) {
+        self.change(move |daemons| daemons.choose_new_mode(mode));
+    }
+
+    pub fn choose_new_plan(&self, plan: bool) {
+        self.change(move |daemons| daemons.choose_new_plan(plan));
+    }
+
+    pub fn choose_new_base(&self, branch: String) {
+        self.change(move |daemons| daemons.choose_new_base(branch));
+    }
+
+    pub fn want_new_worktree(&self, worktree: bool) {
+        self.change(move |daemons| daemons.want_new_worktree(worktree));
+    }
+
+    pub fn name_new_branch(&self, branch: String) {
+        self.change(move |daemons| daemons.name_new_branch(branch));
+    }
+
+    /// Answered [`super::Outcome::Draft`] with what the new thread's box held, which `draft` replaces.
+    pub fn replace_new_draft(&self, draft: Arc<Draft>) -> Ticket {
+        self.ask(move |daemons| daemons.replace_new_draft(draft))
+    }
+
+    /// Starts the new thread on `machine` with what its box holds as its first message: [`super::Notice::Started`]
+    /// once made, or [`super::Notice::NotStarted`].
+    pub fn start_new(&self, machine: Machine, alone: bool) -> Ticket {
+        self.ask(move |daemons| daemons.start(machine, alone))
+    }
+
+    /// As [`Client::start_new`], with `text` as its first message in place of what the box holds.
+    pub fn start_command(&self, machine: Machine, alone: bool, text: String) -> Ticket {
+        self.ask(move |daemons| daemons.start_command(machine, alone, text))
+    }
+}
+
+impl Snapshot {
+    /// The new thread, on the machine the page shows.
+    pub fn new_thread(&self) -> Arc<NewThreadState> {
+        self.new_thread.clone()
+    }
+}
+
+/// The thread the page would start, and what it would start on, on the machine the page shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewThreadState {
+    /// Where it would start.
+    pub machine: Machine,
+    pub choices: Arc<NewThread>,
+    /// Whether it was sent and is not yet made.
+    pub starting: bool,
+    /// The agent it would start on.
+    pub agent: Option<String>,
+    pub selection: Option<Selection>,
+    /// Where it could run instead, with its folder on each machine, this machine first and then by name.
+    pub run_on: Vec<FolderAt>,
+    /// The machine a thread without a project would start on.
+    pub starts_alone: Option<Machine>,
+    /// Whether it can start in a new worktree.
+    pub offers_worktree: bool,
+    /// The branch its worktree would start from.
+    pub base: Option<String>,
+}
+
+/// Small, and compared by value.
+impl Read for NewThreadState {
+    const PART: Part = Part::NewThread;
+
+    fn read(daemons: &Daemons, shown: &Shown, before: &Self) -> Option<Self> {
+        let machine = match shown.page {
+            Page::New(machine) => machine,
+            Page::Thread(at) => at.machine,
+        };
+        let unsent = daemons.unsent();
+        let now = Self {
+            machine,
+            choices: unsent.new_thread(),
+            starting: unsent.starting(),
+            agent: daemons.new_agent(machine),
+            selection: daemons.new_selection(machine),
+            run_on: daemons.run_on(machine),
+            starts_alone: daemons.starts_alone(machine),
+            offers_worktree: daemons.offers_worktree(machine),
+            base: daemons.new_base(machine),
+        };
+        moved(now, before)
+    }
+}

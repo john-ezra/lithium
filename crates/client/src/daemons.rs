@@ -28,7 +28,8 @@ use lithium_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -44,6 +45,7 @@ mod untaken;
 mod workspace;
 
 pub use lithium_protocol::MachinesListed;
+pub(crate) use shown::delegated;
 pub use shown::{Page, Shown};
 pub use untaken::Untaken;
 
@@ -81,6 +83,8 @@ pub struct Daemons {
     /// Of the group's listing and of the reachability, each moving with every telling.
     group_told: (Revision, Revision),
     configuration_revision: Revision,
+    /// Of every machine's Git heads and branches.
+    git_revision: Revision,
     shown: Shown,
     /// What was shown, and the revision, as the library last followed it.
     followed: Option<(Shown, Revision)>,
@@ -492,6 +496,12 @@ impl DaemonOffer {
         account.map_or(agent, |account| account.name.as_str()).to_owned()
     }
 
+    /// The provider of the agent's account, or the agent itself where it has none listed.
+    pub fn provider_of(&self, agent: &str) -> String {
+        let account = self.accounts.iter().find(|account| account.id == agent);
+        account.map_or(agent, |account| account.provider.as_str()).to_owned()
+    }
+
     /// The accounts of the agent's provider, the agent's own among them.
     pub fn provider_accounts(&self, agent: &str) -> Vec<Account> {
         let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
@@ -540,12 +550,6 @@ impl Offers {
         self.0.borrow().of.get(&machine).is_some_and(|offer| offer.scratch.as_deref() == Some(folder))
     }
 
-    pub(crate) fn provider(&self, machine: Machine, agent: &str) -> String {
-        let held = self.0.borrow();
-        let account = held.of.get(&machine).and_then(|offer| offer.accounts.iter().find(|a| a.id == agent));
-        account.map_or(agent, |account| account.provider.as_str()).to_owned()
-    }
-
     /// Whether the machine's daemon lets the user choose the agent's model and settings.
     pub fn chooses(&self, machine: Machine, agent: &str) -> bool {
         self.0.borrow().of.get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
@@ -573,7 +577,11 @@ impl Offers {
 
     /// Known from here, with nothing offered until its daemon says.
     fn know(&self, machine: Machine) {
-        self.0.borrow_mut().of.entry(machine).or_default();
+        let held = &mut *self.0.borrow_mut();
+        if let Entry::Vacant(unknown) = held.of.entry(machine) {
+            unknown.insert(DaemonOffer::default());
+            held.revision.bump();
+        }
     }
 
     fn change<T>(&self, machine: Machine, change: impl FnOnce(&mut DaemonOffer) -> T) -> T {
@@ -655,6 +663,7 @@ impl Daemons {
             updating: HashMap::new(),
             group_told: Default::default(),
             configuration_revision: Revision::default(),
+            git_revision: Revision::default(),
             shown: Shown::default(),
             followed: None,
             revision: Revision::default(),
@@ -860,8 +869,8 @@ impl Daemons {
             }
             Awaited::Head(folder) => {
                 let standing: GitStanding = replied.read().ok()?;
-                let heads = &mut self.daemon(machine).heads;
-                heads.insert(folder, standing);
+                self.daemon(machine).heads.insert(folder, standing);
+                self.git_revision.bump();
                 None
             }
             Awaited::Branches(folder) => {
@@ -869,6 +878,7 @@ impl Daemons {
                 // it opens.
                 let listed = replied.read().unwrap_or_else(|refused| BranchList::Unsaid { reason: refused.message });
                 self.daemon(machine).branches.insert(folder, listed);
+                self.git_revision.bump();
                 None
             }
             Awaited::Models(agent) => {
@@ -893,6 +903,7 @@ impl Daemons {
             Awaited::Switch { folder, .. } => {
                 let switched = replied.read::<GitStanding>().map(|standing| {
                     self.daemon(machine).heads.insert(folder, standing);
+                    self.git_revision.bump();
                 });
                 let switched = switched.map_err(|refused| refused.message);
                 Some(Response::Git(response::git::GitResponse::Switched(switched)))
@@ -1251,6 +1262,11 @@ impl Daemons {
     /// Action input stays separate from the next message, even after refusal.
     pub fn refused_action(&self, of: DraftOf) -> Option<&str> {
         self.refused_actions.get(&of).map(String::as_str)
+    }
+
+    /// Of every box, as [`Self::refused_action`] says.
+    pub(crate) fn refused_actions(&self) -> &HashMap<DraftOf, String> {
+        &self.refused_actions
     }
 
     /// The agent the new thread would start on, on `machine`.
@@ -1812,6 +1828,7 @@ impl Daemons {
         self.unsent.forget_machine(machine);
         self.grouping.forget(machine);
         self.each.remove(&machine);
+        self.git_revision.bump();
         self.offers.forget(machine);
         self.models.forget(machine);
         self.commands.forget(machine);
@@ -1881,6 +1898,11 @@ impl Daemons {
     /// Of every agent's commands in every folder.
     pub fn commands_revision(&self) -> Revision {
         self.commands.revision()
+    }
+
+    /// As [`Self::agent_commands`] says, of every folder and agent.
+    pub(crate) fn every_agent_commands(&self) -> HashMap<(FolderAt, String), CommandList> {
+        self.commands.every()
     }
 
     /// Shared with whatever names a model.
@@ -1967,6 +1989,33 @@ impl Daemons {
         self.each.get(&machine)?.heads.get(folder).cloned()
     }
 
+    /// Of every machine's folders asked about, as [`Self::head`] says.
+    pub(crate) fn every_head(&self) -> HashMap<FolderAt, GitStanding> {
+        let heads = self.each.iter().flat_map(|(machine, daemon)| {
+            daemon
+                .heads
+                .iter()
+                .map(|(folder, head)| (FolderAt { machine: *machine, folder: folder.clone() }, head.clone()))
+        });
+        heads.collect()
+    }
+
+    /// As [`Self::every_head`], of [`Self::branches`].
+    pub(crate) fn every_branches(&self) -> HashMap<FolderAt, BranchList> {
+        let branches = self.each.iter().flat_map(|(machine, daemon)| {
+            let of = |(folder, listed): (&String, &BranchList)| {
+                (FolderAt { machine: *machine, folder: folder.clone() }, listed.clone())
+            };
+            daemon.branches.iter().map(of)
+        });
+        branches.collect()
+    }
+
+    /// Of every machine's heads and branches.
+    pub(crate) fn git_revision(&self) -> Revision {
+        self.git_revision
+    }
+
     pub fn head_unasked(&self) -> bool {
         !self.asked.borrow().values().flat_map(HashMap::values).any(|asked| matches!(asked.awaited, Awaited::Head(_)))
     }
@@ -1995,6 +2044,32 @@ impl Daemons {
             Awaited::Switch { folder: switching, to } if switching == folder => Some(to.clone()),
             _ => None,
         })
+    }
+
+    /// Every folder moving to a branch, as [`Self::switching`] says.
+    pub(crate) fn every_switching(&self) -> HashMap<FolderAt, String> {
+        let asked = self.asked.borrow();
+        let switching = asked.iter().flat_map(|(machine, asked)| {
+            asked.values().filter_map(|asked| match &asked.awaited {
+                Awaited::Switch { folder, to } => {
+                    Some((FolderAt { machine: *machine, folder: folder.clone() }, to.clone()))
+                }
+                _ => None,
+            })
+        });
+        switching.collect()
+    }
+
+    /// Every project being removed, as [`Self::removing`] says.
+    pub(crate) fn every_removing(&self) -> HashSet<ProjectAt> {
+        let asked = self.asked.borrow();
+        let removing = asked.iter().flat_map(|(machine, asked)| {
+            asked.values().filter_map(|asked| match asked.awaited {
+                Awaited::Removing(id) => Some(ProjectAt::new(*machine, id)),
+                _ => None,
+            })
+        });
+        removing.collect()
     }
 
     /// The project shows as being removed until the daemon replies, which is told under the ticket.

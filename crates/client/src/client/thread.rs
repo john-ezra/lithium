@@ -1,0 +1,191 @@
+//! A thread: following it, acting on it, answering what it asks, rewinding it, and the side chats beside it. What the
+//! library holds of each thread followed is read as [`OfThread`], which the library's thread publishes itself, as it
+//! keeps what a view needs to name what changed.
+
+use super::{Client, Snapshot, Ticket};
+use crate::daemons::{self, Since, ThreadSnapshot};
+use crate::machine::ThreadAt;
+use crate::revision::Revision;
+use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, SecretValue, Selection, SendId, Thread, ThreadId};
+use std::sync::Arc;
+
+/// The commands, each as [`daemons::Daemons`]' own says.
+impl Client {
+    pub fn open(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.open(at))
+    }
+
+    /// Of a thread that went or was not opened again, once the app is done with it.
+    pub fn let_go(&self, at: ThreadAt) {
+        self.change(move |daemons| _ = daemons.let_go(at));
+    }
+
+    pub fn resume_thread(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.resume_thread(at))
+    }
+
+    pub fn stop_thread(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.stop_thread(at))
+    }
+
+    pub fn interrupt_turn(&self, at: ThreadAt, turn: ItemId) -> Ticket {
+        self.ask(move |daemons| daemons.interrupt_turn(at, turn))
+    }
+
+    pub fn stop_subagent(&self, at: ThreadAt, task: u32) -> Ticket {
+        self.ask(move |daemons| daemons.stop_subagent(at, task))
+    }
+
+    pub fn answer_request(&self, at: ThreadAt, item: ItemId, answer: Answer) -> Ticket {
+        self.ask(move |daemons| daemons.answer_request(at, item, answer))
+    }
+
+    pub fn reply_to_questions(&self, at: ThreadAt, item: ItemId, first: u32, replies: Vec<Reply>) -> Ticket {
+        self.ask(move |daemons| daemons.reply_to_questions(at, item, first, replies))
+    }
+
+    pub fn reply_privately(&self, at: ThreadAt, request: SendId, value: Option<SecretValue>) -> Ticket {
+        self.ask(move |daemons| daemons.reply_privately(at, request, value))
+    }
+
+    /// What the thread's next message runs on.
+    pub fn choose(&self, at: ThreadAt, agent: String, selection: Selection) {
+        self.change(move |daemons| daemons.choose(at, agent, selection));
+    }
+
+    pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Ticket {
+        self.ask(move |daemons| daemons.organize_thread(at, change))
+    }
+
+    pub fn fork_thread(&self, at: ThreadAt, reply: ItemId) -> Ticket {
+        self.ask(move |daemons| daemons.fork_thread(at, reply))
+    }
+
+    pub fn delete_thread(&self, at: ThreadAt, remove_worktree: bool) -> Ticket {
+        self.ask(move |daemons| daemons.delete_thread(at, remove_worktree))
+    }
+
+    pub fn find_removable_worktree(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.find_removable_worktree(at))
+    }
+
+    pub fn mark_seen(&self, at: ThreadAt, turn: ItemId) -> Ticket {
+        self.ask(move |daemons| daemons.mark_seen(at, turn))
+    }
+
+    pub fn mark_unread(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.mark_unread(at))
+    }
+
+    pub fn regenerate_title(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.regenerate_title(at))
+    }
+
+    pub fn look_at_thread(&self, at: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.look_at_thread(at))
+    }
+
+    /// The thread shows as [`OfThread::rewinding`] until the daemon answers.
+    pub fn rewind(&self, at: ThreadAt, message: ItemId, files: bool) -> Ticket {
+        self.ask(move |daemons| daemons.rewind(at, message, files))
+    }
+
+    pub fn open_side_chat(&self, parent: ThreadAt) -> Ticket {
+        self.ask(move |daemons| daemons.open_side_chat(parent))
+    }
+
+    pub fn side_chat(&self, parent: ThreadAt, text: String) -> Ticket {
+        self.ask(move |daemons| daemons.side_chat(parent, &text))
+    }
+}
+
+impl Snapshot {
+    /// Of a thread the library holds a copy of: one shown, one under it, or one something sent or typed holds open.
+    pub fn thread(&self, at: ThreadAt) -> Option<Arc<OfThread>> {
+        self.threads.get(&at).cloned()
+    }
+
+    /// Every thread a copy is held of.
+    pub fn threads(&self) -> Vec<ThreadAt> {
+        self.threads.keys().copied().collect()
+    }
+
+    /// The threads of the unended tasks under the thread, on its machine, as far down as a copy is held of each.
+    pub fn delegated(&self, at: ThreadAt) -> Vec<ThreadId> {
+        daemons::delegated(at, |at| Some(self.thread(at)?.thread()))
+    }
+}
+
+/// A thread's copy as it stood, and what the library holds of it besides.
+#[derive(Clone, Debug)]
+pub struct OfThread {
+    copy: ThreadSnapshot,
+    /// Added to the copy's revisions, so that no revision of a copy that replaced another is one of the other's.
+    base: Revision,
+    /// The agent its next message would run on.
+    pub agent: Option<String>,
+    pub selection: Option<Selection>,
+    /// Whether the current connection follows it, and so whether anything can be done to it.
+    pub follows: bool,
+    /// Whether something sent to it has yet to show the daemon took it.
+    pub unsettled: bool,
+    /// Whether it is being rewound, asked from here.
+    pub rewinding: bool,
+    /// Whether a compaction asked from here has yet to show in the thread or be refused.
+    pub submitting_compaction: bool,
+}
+
+/// What the library holds of a thread besides its copy, as [`OfThread`] shows it.
+pub(super) struct Standing {
+    agent: Option<String>,
+    selection: Option<Selection>,
+    follows: bool,
+    unsettled: bool,
+    rewinding: bool,
+    submitting_compaction: bool,
+}
+
+impl Standing {
+    pub(super) fn read(daemons: &daemons::Daemons, at: ThreadAt) -> Self {
+        Self {
+            agent: daemons.agent(at),
+            selection: daemons.selection(at),
+            follows: daemons.follows(at),
+            unsettled: daemons.unsettled(at),
+            rewinding: daemons.rewinding(at),
+            submitting_compaction: daemons.submitting_compaction(at),
+        }
+    }
+}
+
+impl OfThread {
+    pub(super) fn new(copy: ThreadSnapshot, base: Revision, standing: Standing) -> Self {
+        let Standing { agent, selection, follows, unsettled, rewinding, submitting_compaction } = standing;
+        Self { copy, base, agent, selection, follows, unsettled, rewinding, submitting_compaction }
+    }
+
+    /// Whether the library holds of it what `standing` says.
+    pub(super) fn stands(&self, standing: &Standing) -> bool {
+        let Standing { agent, selection, follows, unsettled, rewinding, submitting_compaction } = standing;
+        (&self.agent, &self.selection, self.follows, self.unsettled, self.rewinding, self.submitting_compaction)
+            == (agent, selection, *follows, *unsettled, *rewinding, *submitting_compaction)
+    }
+
+    pub fn thread(&self) -> Arc<Thread> {
+        self.copy.thread()
+    }
+
+    /// What a view that draws from it keeps, to ask [`OfThread::since`] when next it draws.
+    pub fn revision(&self) -> Revision {
+        self.base.past(self.copy.revision())
+    }
+
+    /// What changed of the thread since a view drew it at `drawn`: every change is named, however many notices the
+    /// view let pass. A view that never drew it, or drew a copy this one replaced, draws it afresh.
+    pub fn since(&self, drawn: Revision) -> Since {
+        match drawn.beyond(self.base) {
+            Some(drawn) => self.copy.since(drawn),
+            None => Since::Afresh,
+        }
+    }
+}

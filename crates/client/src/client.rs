@@ -4,23 +4,39 @@
 //! owned [`Snapshot`] of what it holds, which never waits on the library; and hears through its [`Observer`] what moved
 //! and what came of what it asked.
 //!
-//! Carrying another of [`Daemons`]' commands across is a method here of a line or two: [`Client::ask`] of one that
-//! reaches a daemon, [`Client::change`] of one that only changes what the library holds. Carrying another read is a
-//! part of [`Snapshot`], filled where the library's thread publishes.
+//! The commands and the reads are laid out by area, a file to each, as [`crate::commands`] lays out [`Daemons`]' own:
+//! each file holds the area's commands, as [`Daemons`]' own say, the part of [`Snapshot`] they show with how it is read,
+//! and the methods of [`Snapshot`] that read it. Carrying another command across is a method of a line or two in its
+//! area's file: [`Client::ask`] of one that reaches a daemon, [`Client::change`] of one that only changes what the
+//! library holds. Carrying another read is a field of the area's part, filled where the part is read, and the method
+//! beside it that reads it, or a method that works it out from what the snapshot already holds.
 //!
 //! Everything public here is plain data, an object, or a trait the app implements, so that a binding tool can carry it
 //! to Swift and Kotlin.
 
+mod agent;
+mod drafts;
+mod files;
+mod git;
+mod linear;
+mod machines;
+mod new_thread;
 mod owner;
+mod project;
+mod pull_request;
+mod schedule;
+mod search;
 mod snapshot;
+mod terminal;
+mod thread;
+mod usage;
 
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
 use crate::link::Disconnected;
 use crate::machine::{Machine, ThreadAt};
-use crate::new_thread::NewThread;
 use crate::response::Response;
-use crate::unsent::DraftOf;
-use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, RuntimeMode, Selection, SendId, ThreadId};
+use crate::unsent::Draft;
+use lithium_protocol::{ItemId, SendId, ThreadId};
 use owner::{Owner, Post, Published, Sent};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +44,10 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-pub use snapshot::{MachineState, NewThreadState, OfThread, Snapshot};
+pub use machines::MachineState;
+pub use new_thread::NewThreadState;
+pub use snapshot::Snapshot;
+pub use thread::OfThread;
 
 /// Told on the library's own thread, holding nothing of the library's, so it may call anything of [`Client`]'s. It must
 /// return soon: the library tells nothing more, and takes nothing more the daemons say, until it does. An app that draws
@@ -108,14 +127,23 @@ pub enum Notice {
 pub enum Part {
     /// The group's machines, and how each link stands.
     Machines,
-    /// The projects and threads each daemon lists.
+    /// The projects and threads each daemon lists, which of them are one, and those being removed.
     List,
     /// What each daemon offers.
     Offers,
+    /// The models each agent lists, and the user's favorites among them.
     Models,
+    /// The commands and skills each agent offers in a folder.
+    Commands,
     Drafts,
     /// The new thread the page would start, and what it would start on.
     NewThread,
+    /// Where the folders asked about stand in Git, their branches, and those switching.
+    Git,
+    /// The scheduled tasks of the machines whose tasks are followed.
+    Schedules,
+    /// This machine's group as its daemon lists it, and how the group reaches it.
+    Group,
 }
 
 /// What came of a command.
@@ -126,9 +154,16 @@ pub enum Outcome {
     /// Taken by the library: handed to the link, or, of a message, held to be sent until the daemon shows it took it.
     /// What it does is read from the snapshot as the daemon tells it.
     Taken,
+    /// Taken as [`Outcome::Taken`] is, as the message named `send_id`, which a [`Notice::NotKept`] then names should
+    /// the daemon refuse it.
+    Sent(SendId),
+    /// The draft the command took out of the box, which is the app's to keep.
+    Draft(Arc<Draft>),
     NotSent(NotSent),
     /// The link dropped before the daemon answered.
     Dropped,
+    /// Nothing more comes of it: what it followed ended with nothing to say, or a newer asking of the same overtook it.
+    Ended,
 }
 
 /// Why the client did not start, in words for the user.
@@ -215,123 +250,6 @@ impl Client {
     fn post(&self, run: impl FnOnce(&mut Owner) + Send + 'static) {
         // Fails only once the library's thread has ended, which it does only as this ends.
         _ = self.posts.send(Post::Run(Box::new(run)));
-    }
-}
-
-/// The commands, each as [`Daemons`]' own says.
-impl Client {
-    pub fn open(&self, at: ThreadAt) -> Ticket {
-        self.ask(move |daemons| daemons.open(at))
-    }
-
-    /// Of a thread that went or was not opened again, once the app is done with it.
-    pub fn let_go(&self, at: ThreadAt) {
-        self.change(move |daemons| _ = daemons.let_go(at));
-    }
-
-    pub fn connect(&self, machine: Machine) {
-        self.change(move |daemons| daemons.connect(machine));
-    }
-
-    pub fn type_into(&self, of: DraftOf, text: String) {
-        self.change(move |daemons| daemons.type_into(of, text));
-    }
-
-    pub fn put_back(&self, of: DraftOf, text: String) {
-        self.change(move |daemons| daemons.put_back(of, text));
-    }
-
-    pub fn clear_draft(&self, of: DraftOf) {
-        self.change(move |daemons| daemons.clear_draft(of));
-    }
-
-    /// Sends `text` as the user's message, joining the running turn `steer`, or else waiting its own.
-    pub fn send(&self, at: ThreadAt, text: String, steer: Option<ItemId>) -> Ticket {
-        self.ask(move |daemons| daemons.send_typed(at, text, steer))
-    }
-
-    /// Sends what the thread's box holds.
-    pub fn send_draft(&self, at: ThreadAt, steer: Option<ItemId>) -> Ticket {
-        self.ask(move |daemons| daemons.send_draft(at, steer))
-    }
-
-    pub fn resume_thread(&self, at: ThreadAt) -> Ticket {
-        self.ask(move |daemons| daemons.resume_thread(at))
-    }
-
-    pub fn stop_thread(&self, at: ThreadAt) -> Ticket {
-        self.ask(move |daemons| daemons.stop_thread(at))
-    }
-
-    pub fn interrupt_turn(&self, at: ThreadAt, turn: ItemId) -> Ticket {
-        self.ask(move |daemons| daemons.interrupt_turn(at, turn))
-    }
-
-    pub fn stop_subagent(&self, at: ThreadAt, task: u32) -> Ticket {
-        self.ask(move |daemons| daemons.stop_subagent(at, task))
-    }
-
-    pub fn answer_request(&self, at: ThreadAt, item: ItemId, answer: Answer) -> Ticket {
-        self.ask(move |daemons| daemons.answer_request(at, item, answer))
-    }
-
-    pub fn reply_to_questions(&self, at: ThreadAt, item: ItemId, first: u32, replies: Vec<Reply>) -> Ticket {
-        self.ask(move |daemons| daemons.reply_to_questions(at, item, first, replies))
-    }
-
-    /// What the thread's next message runs on.
-    pub fn choose(&self, at: ThreadAt, agent: String, selection: Selection) {
-        self.change(move |daemons| daemons.choose(at, agent, selection));
-    }
-
-    pub fn open_new_thread(&self, new: NewThread) {
-        self.change(move |daemons| daemons.open_new_thread(new));
-    }
-
-    pub fn move_new(&self, machine: Machine, folder: String) {
-        self.change(move |daemons| daemons.move_new(machine, folder));
-    }
-
-    pub fn choose_new_model(&self, agent: String, selection: Selection) {
-        self.change(move |daemons| daemons.choose_new_model(agent, selection));
-    }
-
-    pub fn choose_new_mode(&self, mode: RuntimeMode) {
-        self.change(move |daemons| daemons.choose_new_mode(mode));
-    }
-
-    pub fn choose_new_plan(&self, plan: bool) {
-        self.change(move |daemons| daemons.choose_new_plan(plan));
-    }
-
-    /// Starts the new thread on `machine` with what its box holds as its first message: [`Notice::Started`] once made,
-    /// or [`Notice::NotStarted`].
-    pub fn start_new(&self, machine: Machine, alone: bool) -> Ticket {
-        self.ask(move |daemons| daemons.start(machine, alone))
-    }
-
-    pub fn refresh_models(&self, machine: Machine, agent: String) -> Ticket {
-        self.ask(move |daemons| daemons.refresh_models(machine, agent))
-    }
-
-    pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Ticket {
-        self.ask(move |daemons| daemons.organize_thread(at, change))
-    }
-
-    pub fn fork_thread(&self, at: ThreadAt, reply: ItemId) -> Ticket {
-        self.ask(move |daemons| daemons.fork_thread(at, reply))
-    }
-
-    pub fn delete_thread(&self, at: ThreadAt, remove_worktree: bool) -> Ticket {
-        self.ask(move |daemons| daemons.delete_thread(at, remove_worktree))
-    }
-
-    pub fn mark_seen(&self, at: ThreadAt, turn: ItemId) -> Ticket {
-        self.ask(move |daemons| daemons.mark_seen(at, turn))
-    }
-
-    pub fn add_project(&self, machine: Machine, folder: String) -> Ticket {
-        self.ask(move |daemons| daemons.add_project(machine, folder))
     }
 }
 

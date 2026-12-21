@@ -178,6 +178,11 @@ impl ListCopy {
         self.0.borrow().relisted.get(&machine).copied().unwrap_or_default()
     }
 
+    /// Of every machine, as [`Self::relisted`] says.
+    pub(crate) fn every_relisted(&self) -> HashMap<Machine, Revision> {
+        self.0.borrow().relisted.clone()
+    }
+
     pub(crate) fn change<R>(&self, change: impl FnOnce(&mut ThreadList) -> R) -> R {
         let mut held = self.0.borrow_mut();
         held.revision.bump();
