@@ -163,6 +163,7 @@ pub struct Reachability {
     pub needs_kind: bool,
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
+    pub lan: Option<bool>,
     pub listening: Vec<SocketAddr>,
 }
 

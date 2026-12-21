@@ -68,7 +68,9 @@ pub use git::SETTINGS as GIT_SETTINGS;
 use git::private_files;
 pub use lithium_local::LocalSocket;
 pub use machines::{ListenAddress, listen_addresses};
-pub use service::{COMMAND as SERVICE_COMMAND, LOGIN, command as service, take_login_environment};
+pub use service::{
+    COMMAND as SERVICE_COMMAND, LOGIN, command as service, restart_requested, start_if_enabled, take_login_environment,
+};
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};

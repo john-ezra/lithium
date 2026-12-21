@@ -114,6 +114,8 @@ pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
 pub(crate) struct Own {
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
+    // Absence preserves the Tailscale default of services configured before the LAN choice existed.
+    pub lan: Option<bool>,
     // An explicit opt-out in the old format overrides even a configured address until setup.
     pub closed: bool,
 }
@@ -128,6 +130,8 @@ struct ReachableFile {
     kind: MachineKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     by: Option<ReachableBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan: Option<bool>,
 }
 
 /// Machines that opted out before kinds existed keep that choice on upgrade.
@@ -150,10 +154,10 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
     match version {
         REACHABLE_VERSION => {
             let file: ReachableFile = decode(&text).map_err(read)?;
-            Ok(Some(Own { kind: file.kind, by: file.by, closed: false }))
+            Ok(Some(Own { kind: file.kind, by: file.by, lan: file.lan, closed: false }))
         }
         VERSION => Ok(Some(match decode::<ReachableBefore>(&text).map_err(read)?.by {
-            ReachedBefore::Nobody => Own { kind: MachineKind::Controller, by: None, closed: true },
+            ReachedBefore::Nobody => Own { kind: MachineKind::Controller, closed: true, ..Own::default() },
             ReachedBefore::Code => Own { by: Some(ReachableBy::Code), ..Own::default() },
             ReachedBefore::Tailscale => Own { by: Some(ReachableBy::Tailscale), ..Own::default() },
         })),
@@ -166,7 +170,7 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
 
 pub(super) fn write_reachable(directory: &Path, own: Own) -> io::Result<()> {
     let format = "lithium-reachable".to_owned();
-    let file = ReachableFile { format, version: REACHABLE_VERSION, kind: own.kind, by: own.by };
+    let file = ReachableFile { format, version: REACHABLE_VERSION, kind: own.kind, by: own.by, lan: own.lan };
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
 }
 

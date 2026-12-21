@@ -630,7 +630,7 @@ async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) ->
     let claude = start_daemon(path);
     crate::client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
     let (code, address) = code_from(far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
     let mut there = Client::join(&far.0).await;
     let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
@@ -666,7 +666,7 @@ async fn a_linked_checkout_keeps_the_source_machines_sign_in_out_of_the_clone() 
     let listening = "127.0.0.1:0".parse().unwrap();
     crate::client::start_daemon_listening_with(&far, worker, listening, lithiumd::Git::with_settings(settings));
     let (code, address) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&home.0, &pair).await, MachinesAnswer::Done);
     let folder = far.folder().join("clone");
 
@@ -701,7 +701,7 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     crate::client::start_daemon_listening(&here, agents_here, loopback);
     crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
     let (code, far_at) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
     let added = async |path: &SocketPath| {
         let project = Client::join(&path.0).await.call(request::AddProject { folder: temp_folder() }).await;
@@ -804,7 +804,7 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     let _claude = start_daemon(&path);
     for (member, name) in [(&far, "Mac mini"), (&path, "Framework")] {
         let (code, address) = code_from(&hub, name).await;
-        let pair = MachinesRequest::Pair { name: "Hub".to_owned(), address, code };
+        let pair = MachinesRequest::Pair { name: "Hub".to_owned(), address, alternates: vec![], code };
         assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
     }
     until("worker knows the controller", async || {
@@ -1914,7 +1914,7 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
         linear_ask(&mut client, LinearAsk::Bind { project, teams: vec![team.to_owned()] }).await;
     }
     let (code, address) = code_from(&home, "worker").await;
-    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
     let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
     assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
@@ -1963,7 +1963,7 @@ async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_te
     let connect = || LinearAsk::Connect { key: LINEAR_KEY.to_owned() };
     linear_ask(&mut here, connect()).await;
     let (code, address) = code_from(&home, "away").await;
-    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&away.0, &pair).await, MachinesAnswer::Done);
     let switch = |on| MachinesRequest::Switch { name: "home".to_owned(), on };
     let connected = async |client: &mut Client| {

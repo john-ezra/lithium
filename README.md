@@ -12,7 +12,7 @@ Switch computers in the middle of a task. Open the same conversation on another 
 
 A mobile app and native desktop apps are planned.
 
-[Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Privacy policy](PRIVACY.md)
+[Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy policy](PRIVACY.md)
 
 ## Put your machines to work together
 
@@ -39,7 +39,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 - **Follow running work.** See which commands an agent is waiting for and which keep running in the background, including on other machines.
 - **Watch pull requests.** Ask your agent to watch for failed checks and new reviews while you work on something else.
 
-A background service on each machine keeps work running when you close Lithium's terminal interface. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.
+Each machine keeps working when you close Lithium. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.
 
 ## Installing
 
@@ -128,21 +128,22 @@ lithium-gui launcher install
 
 ## First launch
 
-![Startup, providers and the first project or conversation on Linux](docs/FIRST-LAUNCH.png)
+![Choose where to work, then select an installed agent or skip setup](docs/FIRST-LAUNCH.png)
 
-Run `lithium`. On macOS, set your terminal to send Option as Alt.
+Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon automatically. On macOS, set your terminal to send Option as Alt.
 
-1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
-2. To [join an existing group](#connect-your-machines), press `J` in the provider picker, or `Enter` on an unpaired controller. For local agents, press `Space` to select providers and `Enter` to enable them. Sign in through each provider’s CLI. Press `Esc` to skip provider setup.
-3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
+1. Choose **Start working on this machine** or [**Connect to another machine**](#connect-your-machines). Connecting needs no local agent.
+2. To work here, select an installed agent and press `Enter` to enable it. You can start typing right away. If you need to sign in, use the agent’s own CLI.
+
+Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
+
+Agents keep working after you close the app. To make a machine available before you open Lithium, turn on **Start at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service).
 
 After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
 
-If you skipped providers, press `Alt+M` in an empty thread to [choose one](docs/TECHNICAL.md#choosing-providers).
-
 ## Your first project
 
-1. Choose **Open a project** during setup or press `Alt+L`, then `A`, and choose a folder.
+1. In a new conversation, press `Ctrl+Alt+K` to choose a folder for your project. You can also press `Alt+L`, then `A`.
 2. Pick an agent and model with `Alt+M`. Set permissions with `Alt+Y`.
 3. Ask “How do I run the tests for this project?” and press `Enter`.
 4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
@@ -165,15 +166,16 @@ For a private project request, press `Tab` to check the files and machines invol
 
 ## Connect your machines
 
-**Joining an existing group?** On the new machine, press `Alt+K`, search for **Join a group** and select the hub or another listening member on your Tailscale account. You can also [pair by code](docs/TECHNICAL.md#pairing-machines). If the group runs Dev, check the new machine’s version in **Settings > Updates**. A fresh install defaults to Stable. After switching to Dev, check for updates and install the offered build.
+Lithium starts on this machine alone. To share work, open **Connect a machine** on each computer. You can find it with `Alt+K` or in **Settings > Environments**. Once connected, the action is **Add machine**.
 
-For a new group, choose a machine that usually stays on as the **hub**. It shares the list of machines, projects and thread titles. If it goes offline, you can still open threads and delegate work on reachable machines.
+- **With Tailscale**, choose **Allow my Tailscale devices** on the computer you usually leave on. On the other computer, select that computer by name. Both must use the same Tailscale account.
+- **On the same local network**, choose **Connect over local network** on both computers and confirm. On the first, choose **Create a pairing link**, give the other computer a name or accept the suggestion, then choose **Copy pairing link**. On the second, choose **Paste a pairing link**, paste and confirm. The link works once for five minutes.
 
-Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Environments**. For the installer example above, choose these [roles](docs/TECHNICAL.md#what-a-machine-is-for).
+Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
 
-1. **Desktop.** Open this machine's details and set **Kind** to **Both** so it can run Codex and send work to the Mac. Check **Listening at**. Setup uses Tailscale by default where installed. Without it, [set a listening address](docs/TECHNICAL.md#how-a-machine-can-be-reached) on the desktop and Mac. Choose **Create a group** on the desktop to make it the hub.
-2. **Mac mini.** Choose **Join a group** and select the desktop under the same Tailscale account or [pair by code](docs/TECHNICAL.md#pairing-machines). Choose **Worker** to take delegated work. If no prompt appears, set **Kind** in the machine's details. Check that the Mac is listening too.
-3. **Laptop.** Join through the desktop and choose **Controller** to work from here while the other machines run the agents.
+Lithium creates the group automatically. The first computer manages membership and shared settings. To add a third, connect through either member while the first is available. Each computer can send and run work by default. You can [change that later](docs/TECHNICAL.md#what-a-machine-is-for).
+
+For the example above, start on the desktop, then connect the Mac mini and the laptop.
 
 Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first.
 

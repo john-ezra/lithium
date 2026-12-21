@@ -67,7 +67,7 @@ pub fn unavailable(command: Command, here: &Here) -> Option<&'static str> {
         }
         _ if !here.reachable => "Reconnect to the machine",
         _ if here.starting => "Wait for the thread to start",
-        Command::Goal if here.needs_provider => "Choose a provider first",
+        Command::Goal if here.needs_provider => "Choose an agent first",
         Command::Goal if !here.shown => return (!here.placed).then_some("Choose a project first"),
         _ if !here.shown => "Open a thread first",
         Command::RenameCurrent => return None,

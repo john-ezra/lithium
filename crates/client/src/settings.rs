@@ -152,6 +152,8 @@ impl Section {
                 "GEMINI.md",
             ],
             Section::Providers => &[
+                "agent setup",
+                "choose an agent",
                 "refresh providers",
                 "usage",
                 "enable",

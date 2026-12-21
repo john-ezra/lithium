@@ -1,7 +1,5 @@
-//! What a first launch offers, as the outline's provider and group setup asks: the providers this machine's daemon
-//! detects, each off until chosen, with joining a group offered in their place, and then what to do first. The same
-//! dialog, without what follows, chooses the providers of a machine whose new thread has none to start with. Each app
-//! draws it, turns its own keys into a [`Key`], and sends what [`Welcome::key`] asks to enable.
+//! First launch starts with where to work. The same agent picker also opens from a new thread or a linked
+//! machine, leaving the current draft in place. Only choosing an installed agent asks the daemon to enable it.
 
 use crate::data::{Account, AccountChange};
 use crate::keys::{Command, Hint};
@@ -9,29 +7,6 @@ use crate::link::DROPPED;
 use crate::machine::Machine;
 use crate::models::provider_name;
 use crate::palette::Tone;
-use std::collections::BTreeSet;
-
-/// What the user can do first, once providers are chosen.
-pub struct Action {
-    pub title: &'static str,
-    pub help: &'static str,
-    pub command: Command,
-}
-
-const CONNECT: Action = Action {
-    title: "Connect another machine",
-    help: "Join a group using Tailscale or a one-time code.",
-    command: Command::Pair,
-};
-const LOCAL_ACTIONS: [Action; 3] = [
-    Action { title: "Open a project", help: "Choose a folder to work in.", command: Command::AddProject },
-    Action {
-        title: "Start a conversation",
-        help: "Start a thread without a project.",
-        command: Command::NewWithoutProject,
-    },
-    CONNECT,
-];
 
 /// This machine, as its daemon first lists what it has on an app's first launch here.
 pub struct FirstLaunch<'a> {
@@ -61,8 +36,6 @@ pub enum Key {
     Up,
     Down,
     Enter,
-    Space,
-    Join,
     Escape,
 }
 
@@ -77,24 +50,55 @@ pub enum Step {
     Run(Command),
 }
 
-/// A row: a provider, with whether it is or is to be enabled, or what to do first.
 pub struct Row {
-    /// Of a provider: whether it is enabled or chosen.
-    pub checked: Option<bool>,
     pub name: String,
-    /// Muted beside the name.
     pub detail: String,
 }
 
-/// The dialog, open on a machine, with the tickets of the changes it asked for and has not heard answered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Welcome,
+    FirstAgent,
+    Agent,
+}
+
+#[derive(Clone, Copy)]
+enum Choice<'a> {
+    Here,
+    Connect,
+    Agent(&'a Account),
+    Skip,
+}
+
+impl Choice<'_> {
+    fn row(self, hosts_projects: bool) -> Row {
+        let plain = |name: &str| Row { name: name.to_owned(), detail: String::new() };
+        match self {
+            Self::Here if hosts_projects => plain("Start working on this machine"),
+            Self::Here => plain("Set up agents on this machine"),
+            Self::Connect => plain("Connect to another machine"),
+            Self::Skip => plain("Skip for now"),
+            Self::Agent(account) => {
+                let name = provider_name(&account.provider).to_owned();
+                let detail = if !account.missing_programs.is_empty() {
+                    format!("Missing {}", account.missing_programs.join(", "))
+                } else if account.enabled {
+                    "Enabled".to_owned()
+                } else {
+                    "Installed · Enable".to_owned()
+                };
+                Row { name, detail }
+            }
+        }
+    }
+}
+
 pub struct Welcome<T> {
     on: Machine,
-    actions: &'static [Action],
-    /// Whether it has gone on from the providers to what to do first.
-    next: bool,
+    hosts_projects: bool,
+    page: Page,
     cursor: usize,
-    chosen: BTreeSet<String>,
-    saving: Vec<T>,
+    saving: Option<T>,
     error: Option<String>,
 }
 
@@ -105,15 +109,9 @@ impl<T: Copy + PartialEq> Default for Welcome<T> {
 }
 
 impl<T: Copy + PartialEq> Welcome<T> {
-    /// Open on the machine: on a first launch, offering what to do first once its providers are chosen, opening a
-    /// project and starting a conversation only where it hosts projects.
     pub fn open(on: Machine, first: bool, hosts_projects: bool) -> Self {
-        let actions: &[Action] = match (first, hosts_projects) {
-            (false, _) => &[],
-            (true, true) => &LOCAL_ACTIONS,
-            (true, false) => &[CONNECT],
-        };
-        Self { on, actions, next: false, cursor: 0, chosen: BTreeSet::new(), saving: Vec::new(), error: None }
+        let page = if first { Page::Welcome } else { Page::Agent };
+        Self { on, hosts_projects, page, cursor: 0, saving: None, error: None }
     }
 
     pub fn on(&self) -> Machine {
@@ -121,16 +119,15 @@ impl<T: Copy + PartialEq> Welcome<T> {
     }
 
     pub fn first_launch(&self) -> bool {
-        !self.actions.is_empty()
+        self.page != Page::Agent
     }
 
     pub fn cursor(&self) -> usize {
         self.cursor
     }
 
-    /// Whether it waits for the daemon to answer what it asked, taking every key meanwhile.
     pub fn waiting(&self) -> bool {
-        !self.saving.is_empty()
+        self.saving.is_some()
     }
 
     /// Of what the machine's daemon offers, the providers listed: each one's first account.
@@ -138,27 +135,30 @@ impl<T: Copy + PartialEq> Welcome<T> {
         accounts.iter().filter(|account| account.is_first()).cloned().collect()
     }
 
-    /// As it shows: the cursor on the first provider that can be enabled.
     pub fn shown(&mut self, accounts: &[Account]) {
-        let enables = |account: &Account| !account.enabled && account.missing_programs.is_empty();
-        self.cursor = accounts.iter().position(enables).unwrap_or(0);
-    }
-
-    fn can_join(&self) -> bool {
-        self.first_launch() && !self.next && self.chosen.is_empty()
-    }
-
-    fn advance(&mut self) -> Step {
-        if !self.first_launch() {
-            return Step::Close;
+        if self.page != Page::Welcome {
+            let enables = |account: &Account| !account.enabled && account.missing_programs.is_empty();
+            self.cursor = accounts.iter().position(enables).unwrap_or(0);
         }
-        self.next = true;
-        self.cursor = 0;
-        Step::Took
     }
 
-    /// Of the listed `accounts`, on a machine whose link is `up` or not, with `send` asking the daemon for a change
-    /// and giving its ticket, or nothing where it could not be sent.
+    fn choices<'a>(&self, accounts: &'a [Account]) -> Vec<Choice<'a>> {
+        if self.page == Page::Welcome {
+            return vec![Choice::Here, Choice::Connect];
+        }
+        let mut choices: Vec<_> = accounts.iter().map(Choice::Agent).collect();
+        if self.first_launch() {
+            choices.push(Choice::Skip);
+        }
+        choices
+    }
+
+    pub fn point(&mut self, at: usize) {
+        if !self.waiting() {
+            self.cursor = at;
+        }
+    }
+
     pub fn key(
         &mut self,
         key: Key,
@@ -166,151 +166,123 @@ impl<T: Copy + PartialEq> Welcome<T> {
         up: bool,
         mut send: impl FnMut(AccountChange) -> Option<T>,
     ) -> Step {
-        if key == Key::Escape && self.saving.is_empty() {
-            self.error = None;
-            return if self.next { Step::Close } else { self.advance() };
-        }
-        if !self.saving.is_empty() {
+        if self.waiting() {
             return Step::Took;
         }
         self.error = None;
-        let count = if self.next { self.actions.len() } else { accounts.len() };
+        let choices = self.choices(accounts);
         match key {
+            Key::Escape if self.page == Page::FirstAgent => {
+                self.page = Page::Welcome;
+                self.cursor = 0;
+            }
+            Key::Escape => return Step::Close,
             Key::Up => self.cursor = self.cursor.saturating_sub(1),
-            Key::Down => self.cursor = (self.cursor + 1).min(count.saturating_sub(1)),
-            Key::Enter if self.next => return Step::Run(self.actions[self.cursor].command),
-            Key::Enter => return self.apply(accounts, up, &mut send),
-            Key::Join if self.can_join() => return Step::Run(Command::Pair),
-            Key::Space if !self.next => {
-                if let Some(account) = accounts.get(self.cursor)
-                    && !account.enabled
-                    && !self.chosen.remove(&account.provider)
-                    && account.missing_programs.is_empty()
-                {
-                    self.chosen.insert(account.provider.clone());
+            Key::Down => self.cursor = (self.cursor + 1).min(choices.len().saturating_sub(1)),
+            Key::Enter => match choices.get(self.cursor) {
+                Some(Choice::Here) => {
+                    self.page = Page::FirstAgent;
+                    self.shown(accounts);
                 }
-            }
-            Key::Join | Key::Space | Key::Escape => return Step::Passed,
+                Some(Choice::Connect) => return Step::Run(Command::Pair),
+                Some(Choice::Skip) => return Step::Close,
+                Some(Choice::Agent(account)) if up && account.missing_programs.is_empty() => {
+                    // Another interface may have enabled it while the picker was open.
+                    if account.enabled {
+                        return self.enabled();
+                    }
+                    let provider = account.provider.clone();
+                    self.saving = send(AccountChange::SetProviderEnabled { provider, enabled: true });
+                    if self.saving.is_none() {
+                        self.error = Some(DROPPED.into());
+                    }
+                }
+                _ => {}
+            },
         }
         Step::Took
     }
 
-    /// The row clicked takes the cursor, and the key a click is: choosing what to do first, or checking a provider.
-    pub fn point(&mut self, at: usize) -> Key {
-        self.cursor = at;
-        if self.next { Key::Enter } else { Key::Space }
+    fn enabled(&mut self) -> Step {
+        // Home already has a new conversation ready. A worker can only take work from another machine.
+        if self.first_launch() && !self.hosts_projects {
+            self.page = Page::Welcome;
+            self.cursor = 1;
+            Step::Took
+        } else {
+            Step::Close
+        }
     }
 
-    fn apply(&mut self, accounts: &[Account], up: bool, send: &mut impl FnMut(AccountChange) -> Option<T>) -> Step {
-        if self.chosen.is_empty() {
-            return self.advance();
-        }
-        if !up {
-            self.error = Some(DROPPED.into());
-            return Step::Took;
-        }
-        // Only what is newly chosen: another app may have enabled a provider meanwhile.
-        for account in accounts {
-            if account.enabled || !self.chosen.contains(&account.provider) {
-                continue;
-            }
-            let change = AccountChange::SetProviderEnabled { provider: account.provider.clone(), enabled: true };
-            match send(change) {
-                Some(ticket) => self.saving.push(ticket),
-                None => self.error = Some(DROPPED.into()),
-            }
-        }
-        if self.saving.is_empty() && self.error.is_none() {
-            return self.advance();
-        }
-        Step::Took
-    }
-
-    /// A change it asked for was answered: `refused` with why, as the app shows it, or with the link dropped.
     pub fn heard(&mut self, ticket: T, refused: Option<String>) -> Step {
-        let Some(index) = self.saving.iter().position(|&waiting| waiting == ticket) else { return Step::Passed };
-        self.saving.swap_remove(index);
-        if let Some(refused) = refused {
-            self.error = Some(refused);
+        if self.saving != Some(ticket) {
+            return Step::Passed;
         }
-        if self.saving.is_empty() && self.error.is_none() { self.advance() } else { Step::Took }
+        self.saving = None;
+        self.error = refused;
+        if self.error.is_some() { Step::Took } else { self.enabled() }
     }
 
-    /// Its title, with the machine's name where the app shows more than this one.
     pub fn title(&self, name: Option<&str>) -> String {
         match name {
-            _ if self.next => "Get started".to_owned(),
-            Some(name) => format!("Choose providers on {name}"),
-            None => "Choose your providers".to_owned(),
+            _ if self.page == Page::Welcome => "Welcome to Lithium".to_owned(),
+            Some(name) => format!("Choose an agent on {name}"),
+            None => "Choose an agent".to_owned(),
         }
     }
 
     pub fn rows(&self, accounts: &[Account]) -> Vec<Row> {
-        if self.next {
-            let action = |action: &Action| Row { checked: None, name: action.title.to_owned(), detail: String::new() };
-            return self.actions.iter().map(action).collect();
-        }
-        let row = |account: &Account| {
-            let detail = match () {
-                () if !account.missing_programs.is_empty() => {
-                    format!("Missing {}", account.missing_programs.join(", "))
-                }
-                () if account.enabled => "Enabled".to_owned(),
-                () => "Detected".to_owned(),
-            };
-            let checked = account.enabled || self.chosen.contains(&account.provider);
-            Row { checked: Some(checked), name: provider_name(&account.provider).to_owned(), detail }
-        };
-        accounts.iter().map(row).collect()
+        self.choices(accounts).into_iter().map(|choice| choice.row(self.hosts_projects)).collect()
     }
 
-    /// What is said under the rows, and its tone: help with the row under the cursor, what is being done, or why it
-    /// could not be. `host` is the machine's name, "this machine" for this one.
     pub fn said(&self, accounts: &[Account], up: bool, host: &str) -> (String, Tone) {
-        if !self.saving.is_empty() {
-            return ("Enabling providers…".to_owned(), Tone::Muted);
+        if self.waiting() {
+            return ("Enabling agent…".to_owned(), Tone::Muted);
         }
         if let Some(error) = &self.error {
             return (error.clone(), Tone::Error);
         }
-        if self.next {
-            return (self.actions[self.cursor].help.to_owned(), Tone::Muted);
-        }
-        let help = match accounts.get(self.cursor) {
+        let help = match self.choices(accounts).get(self.cursor) {
+            Some(Choice::Here) if self.hosts_projects => "Choose an agent to start a conversation.".to_owned(),
+            Some(Choice::Here) => "Choose an agent to run tasks from another machine.".to_owned(),
+            Some(Choice::Connect) => "Connect your machines without setting up a local agent.".to_owned(),
+            Some(Choice::Skip) => "You can enable agents later in Settings > Providers.".to_owned(),
             _ if !up => DROPPED.to_owned(),
-            None => "Waiting for providers…".to_owned(),
-            Some(account) => {
-                let cli = if account.provider == "antigravity" { "agy" } else { &account.provider };
-                if account.missing_programs.is_empty() {
-                    format!("Enable the agents you want to use. To sign in, run {cli} on {host}.")
-                } else {
-                    let guides = account.missing_programs.iter().map(|name| install_guide(name));
-                    let guides = guides.collect::<Vec<_>>().join(" · ");
-                    let missing = account.missing_programs.join(" and ");
-                    format!("Install {missing} on {host}, then run {cli} to sign in. {guides}")
-                }
-            }
+            None => "Waiting for agents…".to_owned(),
+            Some(Choice::Agent(account)) => agent_help(account, host),
         };
         (help, Tone::Muted)
     }
 
-    /// Its keys, none while it waits for the daemon.
-    pub fn hints(&self) -> Vec<Hint> {
-        if !self.saving.is_empty() {
+    pub fn hints(&self, accounts: &[Account]) -> Vec<Hint> {
+        if self.waiting() {
             return Vec::new();
         }
         let mut hints = vec![Hint::own("↑↓", "move")];
-        if self.next {
-            hints.push(Hint::own("enter", "choose"));
-        } else {
-            hints.push(Hint::own("space", "toggle"));
-            hints.push(Hint::own("enter", if self.first_launch() { "continue" } else { "done" }));
-            if self.can_join() {
-                hints.push(Hint::own("j", "join a group"));
-            }
+        match self.choices(accounts).get(self.cursor) {
+            Some(Choice::Agent(account)) if !account.missing_programs.is_empty() => {}
+            Some(Choice::Agent(account)) if !account.enabled => hints.push(Hint::own("enter", "enable")),
+            Some(_) => hints.push(Hint::own("enter", "choose")),
+            None => {}
         }
-        hints.push(Hint::own("esc", if self.first_launch() { "skip" } else { "cancel" }));
+        let escape = match self.page {
+            Page::Welcome => "skip",
+            Page::FirstAgent => "back",
+            Page::Agent => "cancel",
+        };
+        hints.push(Hint::own("esc", escape));
         hints
+    }
+}
+
+fn agent_help(account: &Account, host: &str) -> String {
+    let cli = if account.provider == "antigravity" { "agy" } else { &account.provider };
+    if account.missing_programs.is_empty() {
+        format!("If you need to sign in, run {cli} in a terminal on {host}.")
+    } else {
+        let guides = account.missing_programs.iter().map(|name| install_guide(name)).collect::<Vec<_>>().join(" · ");
+        let missing = account.missing_programs.join(" and ");
+        format!("Install {missing} on {host}, then run {cli} to sign in.\n{guides}")
     }
 }
 
@@ -322,5 +294,36 @@ fn install_guide(program: &str) -> &'static str {
         "node" => "nodejs.org/en/download",
         "agy" => "antigravity.google/download",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::Limits;
+
+    #[test]
+    fn first_launch_waits_for_an_agent_choice_even_when_only_one_is_installed() {
+        let accounts = [Account {
+            id: "codex".into(),
+            provider: "codex".into(),
+            name: "Codex".into(),
+            enabled: false,
+            missing_programs: Vec::new(),
+            arguments: None,
+            limits: Limits::NoSource,
+        }];
+        let mut setup = Welcome::open(Machine::HERE, true, true);
+        setup.shown(&accounts);
+        let mut choose = || {
+            let mut requests = Vec::new();
+            setup.key(Key::Enter, &accounts, true, |change| {
+                requests.push(change);
+                Some(())
+            });
+            requests
+        };
+        assert!(choose().is_empty());
+        assert_eq!(choose(), [AccountChange::SetProviderEnabled { provider: "codex".into(), enabled: true }]);
     }
 }
