@@ -14,7 +14,7 @@ libc.workspace = true
 lithiumd = { path = "../daemon" }
 # For the daemon's hello, and the thread a thread's file holds.
 lithium-protocol = { path = "../protocol" }
-# For the lines of JSON the stand-in for `claude` reads and writes, and the SDK's version the check reads.
+# For the lines of JSON the stand-in for `claude` reads and writes.
 serde_json.workspace = true
 # For the screen the interface shows, which the check reads where the interface redraws only what changed.
 vt100.workspace = true

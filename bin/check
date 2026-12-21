@@ -113,7 +113,7 @@ async function main() {
   const { tests, daemonTests, program } = artifacts(built.stdout);
   const [reach, schema] = await Promise.all([
     run("lithium-reach", program("lithium-reach"), ["lithiumd", "lithium", "reach-claude", "reach-shell"].map(program),
-      { allowed: [0, 2, 3] }),
+      { allowed: [0, 2] }),
     // The same commit must check the same whichever codex is installed.
     run("codex-schema", "bin/codex-schema", ["--check"], {
       advisory: true,
@@ -123,7 +123,6 @@ async function main() {
     run("cargo clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--locked", "--", "--deny", "warnings"]),
     run("doctests", "cargo", ["test", "--workspace", "--locked", "--doc"]),
     checkPrograms(),
-    run("Claude adapter", process.execPath, ["--test", "adapters/claude/test/"]),
     rustTests(tests),
   ]);
   if (process.exitCode) return;
@@ -131,13 +130,8 @@ async function main() {
     "bin/check: the comparison with the installed codex ended without a word");
   if (reach.code === 2) {
     console.log("bin/check: passed, but what the programs reach was NOT observed on this system; only Linux checks it");
-  } else if (reach.code === 3) {
-    console.log(
-      "bin/check: passed, and everything the daemon and the interface reached was observed and allowed, but what " +
-      "the Claude adapter reaches was NOT observed, since the Agent SDK is not installed: (cd adapters/claude && npm ci)",
-    );
   } else {
-    console.log("bin/check: passed, and everything the programs reached was observed and allowed, the Claude adapter's included");
+    console.log("bin/check: passed, and everything the programs reached was observed and allowed");
   }
 }
 

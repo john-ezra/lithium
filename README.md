@@ -43,14 +43,14 @@ Each machine keeps working when you close Lithium. Your machines connect directl
 
 ## Installing
 
-Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). Windows (x86-64) is experimental: it is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). The release needs no compiler or npm.
+Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The experimental Windows build (x86-64) is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). The release needs no compiler, Node.js or npm.
 
 You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs). Install only the tools you use on each machine. If you only control other machines from here, skip this table.
 
 | To use | You'll need |
 | --- | --- |
 | Codex | Signed-in `codex` |
-| Claude Code | Signed-in `claude` and Node.js (`node`) |
+| Claude Code | Signed-in `claude` |
 | Antigravity | Signed-in `agy` |
 | Git repositories | `git` on each machine with a checkout |
 | GitHub pull requests and checks | Signed-in `gh` where the thread runs |
@@ -95,7 +95,7 @@ No release carries the desktop app yet. Until one does, [build its archive](docs
 <details>
 <summary>Install with mise instead</summary>
 
-Add this to `~/.config/mise/config.toml` and run `mise install`.
+Add this to `~/.config/mise/config.toml` and run `mise install`. If an older Lithium entry has a `postinstall` that runs `npm ci`, remove that option first.
 
 ```toml
 [settings]

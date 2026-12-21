@@ -1,4 +1,4 @@
-//! The adapter stays thin: everything Lithium decides about Claude is decided here.
+//! Claude Code's streaming JSON protocol. Control requests and turns share the same pair of pipes.
 
 mod attach;
 mod commands;
@@ -9,8 +9,6 @@ mod subagents;
 mod translate;
 mod usage;
 
-pub use translate::takes_up;
-
 use crate::account::Account;
 use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_program};
 use crate::agent::item::{self, Key};
@@ -20,27 +18,25 @@ use crate::agent::{
 };
 use crate::attachments;
 use crate::child::group::Groups;
-use crate::child::{Adapter, LineWait};
+use crate::child::{ANSWER_WITHIN, Adapter};
 use crate::goal::{self, Plan};
 use crate::guidance::{Guidance, Tools};
 use crate::subagents::Subagents;
-use crate::tools::{Bridge, Server, ToolToken};
+use crate::tools::{Bridge, Server};
 use lithium_protocol::{
-    AcceptedAnswers, Answer, CommandList, ContextUsage, Goal, GoalStatus, ItemId, ItemKind, Limit, ModelList,
-    RuntimeMode, Selection, ThreadId,
+    AcceptedAnswers, Answer, CommandList, ContextUsage, Goal, GoalStatus, ItemId, ItemKind, ModelList, RuntimeMode,
+    Selection, ThreadId,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
-use translate::{BetweenTurns, CallAnswer, GoalSaid, NamelessFailure, Startup, Step, Taking, Todos, Translator};
+use tokio::time::timeout;
+use translate::{BetweenTurns, CallAnswer, GoalSaid, NamelessFailure, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
 
@@ -54,8 +50,16 @@ fn denied_with(words: &str) -> String {
     format!("The user declined this tool call and said:\n{}", words.trim())
 }
 
-fn denial(id: u64, why: &str) -> Value {
-    json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": why}})
+fn response(id: &str, result: Value) -> Value {
+    json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":result}})
+}
+
+fn denial(id: &str, why: &str) -> Value {
+    response(id, json!({"behavior":"deny","message":why}))
+}
+
+fn control(id: impl ToString, request: Value) -> Value {
+    json!({"type":"control_request","request_id":id.to_string(),"request":request})
 }
 
 const PLAN_SHOWN: &str = "Lithium showed the user your proposed plan. Stop here and wait for the user's feedback or \
@@ -80,8 +84,7 @@ const FLAGS_REFUSED: &str = "Claude Code would not change to the reasoning or th
 const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or commands, and this change of mode would \
                                  end them. Wait for them to finish, then send the message again.";
 
-/// The SDK leaves `initializationResult()` unbounded, and a prompt shown only on Claude Code's own machine can hold it
-/// for ever.
+/// Startup hooks and prompts on the machine running Claude Code can block initialization indefinitely.
 const STARTS_WITHIN: Duration = Duration::from_secs(5 * 60);
 const REGISTERS_WITHIN: Duration = Duration::from_secs(90);
 
@@ -141,19 +144,19 @@ impl SessionSettings {
     }
 }
 
-fn allowing(id: u64, input: Value) -> Value {
-    json!({"type": "permission_result", "id": id, "result": {"behavior": "allow", "updatedInput": input}})
+fn allowing(id: &str, input: Value) -> Value {
+    response(id, json!({"behavior": "allow", "updatedInput": input}))
 }
 
-fn allowing_for_session(id: u64, input: Value, updates: Value) -> Value {
+fn allowing_for_session(id: &str, input: Value, updates: Value) -> Value {
     let mut allowing = allowing(id, input);
-    allowing["result"]["updatedPermissions"] = updates;
+    allowing["response"]["response"]["updatedPermissions"] = updates;
     allowing
 }
 
 /// `for_session` holds the permission updates that allow it for the session, where Claude Code offers them.
 struct OpenRequest {
-    request: u64,
+    request: String,
     input: Value,
     for_session: Option<Value>,
     /// Asked with Claude's question tool, rather than a request for permission.
@@ -162,65 +165,23 @@ struct OpenRequest {
 
 impl OpenRequest {
     fn unaskable(&self) -> Value {
-        denial(self.request, if self.questions { UNASKABLE_QUESTIONS } else { UNASKABLE })
+        denial(&self.request, if self.questions { UNASKABLE_QUESTIONS } else { UNASKABLE })
     }
 }
 
-/// Absolute for a build that runs where it was built, and relative to the program's folder for an install.
-const ADAPTER_DIR: &str = env!(
-    "LITHIUM_CLAUDE_ADAPTER_DIR",
-    "the repository's .cargo/config.toml sets LITHIUM_CLAUDE_ADAPTER_DIR, for a build run in the repository"
-);
-
-/// Every link in the program's path is resolved, since a tool manager may start it through a link.
-pub fn adapter() -> io::Result<PathBuf> {
-    let program = lithium_protocol::canonical(std::env::current_exe()?)?;
-    // An absolute folder takes the place of the program's in the join.
-    Ok(program.parent().expect("a program is a file in a folder").join(ADAPTER_DIR).join("main.js"))
-}
-
-/// No switch of Node's or the SDK's that would have the adapter write what it handles somewhere may ever be in it.
-/// `claude` is given the daemon's whole environment instead, through the SDK's `env` option.
-const ADAPTER_ENVIRONMENT: &[&str] = &[
-    // By which `node` is found: without it, a `node` outside the system's own folders, as mise installs it, is not.
-    "PATH",
-    // Without it `node` cannot start on Windows.
-    #[cfg(windows)]
-    "SystemRoot",
-];
-
-/// Windows names variables without regard to case, and calls `PATH` `Path`.
-fn same_variable(name: &OsStr, kept: &str) -> bool {
-    if cfg!(windows) { name.eq_ignore_ascii_case(kept) } else { name == kept }
-}
-
-/// How the SDK has an app name itself to Anthropic. It goes beside `claude`'s own label for having been started by the
-/// SDK, which some of what `claude` does depends on.
 pub(crate) const CLIENT_APP: (&str, &str) =
     ("CLAUDE_AGENT_SDK_CLIENT_APP", concat!("lithium/", env!("CARGO_PKG_VERSION")));
 
-/// Holds what it is handed for as long as the adapter's program runs.
-type Launch = dyn Fn(Option<ThreadId>, Option<ToolToken>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
-    + Send
-    + Sync;
+type Pipes = dyn Fn(&Command) -> io::Result<Adapter> + Send + Sync;
 
 #[derive(Clone)]
 pub struct Claude {
-    launch: Arc<Launch>,
-    program: Program,
-    environment: Option<Map<String, Value>>,
+    command: Arc<dyn Fn() -> io::Result<Command> + Send + Sync>,
+    pipes: Option<Arc<Pipes>>,
     groups: Groups,
     bridge: Option<Bridge>,
     launching: LaunchSetup,
     starts_within: Duration,
-}
-
-#[derive(Clone)]
-enum Program {
-    /// Or the SDK's own copy if `None`.
-    Given(Option<String>),
-    /// The packaged SDK omits its own copy of Claude Code.
-    OnPath,
 }
 
 impl Claude {
@@ -228,60 +189,16 @@ impl Claude {
         options::standard_speed()
     }
 
-    pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        // An adapter with no process of its own has no program to hold a token for, so any it is handed is dead at
-        // once.
-        let launch = move |_, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
-            let adapter = launch();
-            Box::pin(async { adapter })
-        };
-        Self {
-            launch: Arc::new(launch),
-            program: Program::Given(program),
-            environment: None,
-            groups: Groups::default(),
-            bridge: None,
-            launching: LaunchSetup::default(),
-            starts_within: STARTS_WITHIN,
-        }
+    /// A recording supplies the pipes in place of a child process.
+    pub fn new(launch: impl Fn(&Command) -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
+        Self { pipes: Some(Arc::new(launch)), ..Self::spawning(|| Ok(Command::new("claude"))) }
     }
 
-    pub fn spawning(
-        command: impl Fn() -> io::Result<Command> + Send + Sync + 'static,
-        environment: impl IntoIterator<Item = (OsString, OsString)>,
-        program: Option<String>,
-    ) -> Self {
-        let environment: Vec<(OsString, OsString)> = environment.into_iter().collect();
-        let adapters: Vec<_> = environment
-            .iter()
-            .filter(|(name, _)| ADAPTER_ENVIRONMENT.iter().any(|kept| same_variable(name, kept)))
-            .cloned()
-            .collect();
-        let groups = Groups::default();
-        let launch = {
-            let groups = groups.clone();
-            move |thread, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
-                let groups = groups.clone();
-                let command = command().map(|mut command| {
-                    command.env_clear().envs(adapters.iter().cloned());
-                    command
-                });
-                Box::pin(async move {
-                    let mut command = command?;
-                    Adapter::spawn(&mut command, "Claude's adapter", thread, &groups, issued).await
-                })
-            }
-        };
-        // As Node reads an environment that is not UTF-8.
-        let claudes =
-            environment.iter().map(|(name, value)| (name.to_string_lossy().into(), value.to_string_lossy().into()));
-        // Last, over the name of an app the daemon was itself started by.
-        let claudes = claudes.chain([(CLIENT_APP.0.to_owned(), json!(CLIENT_APP.1))]);
+    pub fn spawning(command: impl Fn() -> io::Result<Command> + Send + Sync + 'static) -> Self {
         Self {
-            launch: Arc::new(launch),
-            program: Program::Given(program),
-            environment: Some(claudes.collect()),
-            groups,
+            command: Arc::new(command),
+            pipes: None,
+            groups: Groups::default(),
             bridge: None,
             launching: LaunchSetup::default(),
             starts_within: STARTS_WITHIN,
@@ -297,7 +214,7 @@ impl Claude {
         Self { starts_within: within, ..self }
     }
 
-    /// `launching` is read as each adapter starts, the account's variables over the environment it has.
+    /// Read the account's launch arguments at the start of each process.
     pub fn on(&self, launching: LaunchSetup) -> Self {
         Self { launching, ..self.clone() }
     }
@@ -310,16 +227,11 @@ impl Claude {
         self.groups.kill_all();
     }
 
-    /// The adapter is found once, here, since a program whose file a build has since replaced can no longer say where
-    /// it is.
     pub fn installed() -> Self {
-        let adapter = adapter().map_err(|error| error.kind());
-        let node = move || {
-            let mut node = Command::new(lithium_protocol::program_named("node", None));
-            node.arg(adapter.clone()?);
-            Ok(node)
-        };
-        Self { program: Program::OnPath, ..Self::spawning(node, std::env::vars_os(), None) }
+        Self::spawning(|| {
+            let program = required_program("Claude Code", "claude").map_err(io::Error::other)?;
+            Ok(Command::new(program))
+        })
     }
 
     pub fn lister(&self) -> Lister {
@@ -327,61 +239,30 @@ impl Claude {
         Arc::new(move || {
             let claude = claude.clone();
             Box::pin(async move {
-                let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
-                let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some());
-                let Some(here) = here else {
-                    return unlisted("Claude's adapter would not start to say which models Claude offers.");
-                };
-                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-                let options = match claude.agent(&here, Conversation::New).options(&on, None) {
-                    Ok(options) => options,
-                    Err(reason) => return unlisted(&reason),
-                };
-                let Ok(adapter) = (claude.launch)(None, None).await else {
-                    return unlisted("Claude's adapter would not start to say which models Claude offers.");
-                };
-                let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
-                kept.adapter.send(&options);
-                let call = json!({"type": "supported_models", "fields": options::MODEL_FIELDS});
-                match kept.call(call).await {
-                    Some(CallAnswer::With(listed)) => options::models(listed)
-                        .unwrap_or_else(|| unlisted("Claude did not say which models it offers.")),
-                    Some(CallAnswer::Refused) => unlisted("Claude did not say which models it offers."),
-                    None => unlisted("Claude's adapter stopped before saying which models Claude offers."),
+                match claude.inspect(None, false).await {
+                    Ok((_, mut init)) => options::models(init.get_mut("models").map(Value::take).unwrap_or_default())
+                        .unwrap_or_else(|| ModelList::Unavailable {
+                            reason: "Claude did not say which models it offers.".to_owned(),
+                        }),
+                    Err(reason) => ModelList::Unavailable { reason },
                 }
             })
         })
     }
 
-    /// Its session runs none of the user's hooks or tool servers and is not kept, since it is started again every few
-    /// minutes and is no conversation.
+    /// A limits query starts no conversation, user hooks or tool servers.
     pub fn asker(&self) -> Asker {
         let claude = self.clone();
         Arc::new(move || {
             let claude = claude.clone();
-            Box::pin(async move { claude.limits().await })
+            Box::pin(async move {
+                let (mut kept, _) = claude.inspect(None, true).await.ok()?;
+                match kept.call(usage::request()).await? {
+                    CallAnswer::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
+                    CallAnswer::Refused => None,
+                }
+            })
         })
-    }
-
-    async fn limits(&self) -> Option<Vec<Limit>> {
-        let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some())?;
-        let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-        let mut options = self.agent(&here, Conversation::New).options(&on, None).ok()?;
-        options["persistSession"] = json!(false);
-        options["settings"] = json!({"disableAllHooks": true});
-        options["mcpServers"] = json!({});
-        options["strictMcpConfig"] = json!(true);
-        if let Some(environment) = options["env"].as_object_mut() {
-            // Claude Code finds the claude.ai account's tool servers apart from any setting.
-            environment.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), json!("false"));
-        }
-        let adapter = (self.launch)(None, None).await.ok()?;
-        let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
-        kept.adapter.send(&options);
-        match kept.call(json!({"type": "usage", "fields": usage::fields()})).await? {
-            CallAnswer::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
-            CallAnswer::Refused => None,
-        }
     }
 
     pub fn commander(&self) -> Commander {
@@ -389,22 +270,21 @@ impl Claude {
         Arc::new(move |folder: &Path| {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
-                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-                let options = match claude.agent(&folder, Conversation::New).options(&on, None) {
-                    Ok(options) => options,
-                    Err(reason) => return CommandList::Unavailable { reason },
-                };
-                let Ok(adapter) = (claude.launch)(None, None).await else {
-                    let reason = "Claude's adapter would not start to say which commands Claude offers.";
-                    return CommandList::Unavailable { reason: reason.to_owned() };
-                };
-                let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
-                kept.adapter.send(&options);
-                let commands = kept.listed("supported_commands", &commands::COMMAND_FIELDS).await;
-                let skills = kept.listed("skills", &commands::SKILL_FIELDS).await;
-                commands::listed(commands, skills)
+                match claude.inspect(Some(folder), false).await {
+                    Ok((mut kept, mut init)) => {
+                        commands::listed(init.get_mut("commands").map(Value::take), kept.skills().await)
+                    }
+                    Err(reason) => CommandList::Unavailable { reason },
+                }
             })
         })
+    }
+
+    async fn inspect(&self, folder: Option<PathBuf>, limits: bool) -> Result<(Session, Value), String> {
+        let folder = folder.map_or_else(std::env::current_dir, Ok).map_err(|error| error.to_string())?;
+        let on = SessionSettings { mode: "default", ..SessionSettings::default() };
+        let purpose = if limits { Purpose::Limits } else { Purpose::Catalog };
+        self.agent(&folder, Conversation::New).start(on, purpose).await.map_err(|err| err.0)
     }
 
     /// `folder` must be absolute and valid UTF-8.
@@ -451,7 +331,7 @@ pub struct ClaudeAgent {
     /// A fork's [`crate::agent::Fork::preface`], given ahead of the first message until this thread keeps a session.
     history: Option<String>,
     /// Kept only when the last turn ended as Claude said it did, or was set aside.
-    kept: Option<LiveAdapter>,
+    kept: Option<Session>,
     /// The message whose turn was set aside, as Claude began a turn of its own before taking it up. Its turn comes
     /// next, and the message is not written again: if the adapter it went to has gone, no one knows whether Claude took
     /// it.
@@ -475,6 +355,12 @@ pub struct ClaudeAgent {
     goal_command: Option<Option<Goal>>,
 }
 
+enum Purpose<'a> {
+    Conversation(&'a mut Turn),
+    Catalog,
+    Limits,
+}
+
 struct TurnHandles {
     subagents: Subagents,
     account: (Account, ProviderGeneration),
@@ -483,7 +369,7 @@ struct TurnHandles {
 }
 
 /// What it wrote that is still to be read goes with it.
-struct LiveAdapter {
+struct Session {
     adapter: Adapter,
     /// What it was started on, or set to since.
     on: SessionSettings,
@@ -508,11 +394,8 @@ struct LiveAdapter {
     starting: StartPhase,
 }
 
-/// Claude Code's hooks can take most of its startup time, so the tools get a separate deadline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum StartPhase {
-    Launching { since: Instant },
-    Registering { since: Instant },
     Started,
     Connecting,
     Over,
@@ -521,16 +404,6 @@ enum StartPhase {
 impl StartPhase {
     fn after(self, line: &str) -> Self {
         match self {
-            Self::Launching { .. } | Self::Registering { .. } => match serde_json::from_str(line) {
-                Ok(Startup::RegisteringTools) => Self::Registering { since: Instant::now() },
-                Ok(Startup::Initialized { tools_unavailable }) => {
-                    if tools_unavailable {
-                        eprintln!("lithiumd: Claude Code could not connect to Lithium's tools");
-                    }
-                    Self::Started
-                }
-                Err(_) => self,
-            },
             Self::Started if translate::requests(line) => Self::Connecting,
             Self::Connecting if !translate::requests(line) => Self::Over,
             starting => starting,
@@ -539,24 +412,13 @@ impl StartPhase {
 
     fn words(self) -> Option<&'static str> {
         match self {
-            Self::Launching { .. } => Some(LAUNCHING),
-            Self::Registering { .. } => Some("Connecting Lithium's tools"),
             Self::Connecting => Some(CONNECTING),
             Self::Started | Self::Over => None,
         }
     }
-
-    /// Never, once it has started.
-    async fn overdue(self, within: Duration) {
-        match self {
-            Self::Launching { since } => tokio::time::sleep_until(since + within).await,
-            Self::Registering { since } => tokio::time::sleep_until(since + REGISTERS_WITHIN).await,
-            _ => std::future::pending().await,
-        }
-    }
 }
 
-impl LiveAdapter {
+impl Session {
     fn new(adapter: Adapter, on: SessionSettings, told: Option<TurnHandles>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
         let (subagents, account, commands, meter) = match told {
@@ -580,7 +442,7 @@ impl LiveAdapter {
             totals: meter::Totals::new(),
             meter,
             stopping,
-            starting: StartPhase::Launching { since: Instant::now() },
+            starting: StartPhase::Started,
         }
     }
 
@@ -616,7 +478,7 @@ impl LiveAdapter {
     fn stop_task(&mut self, task: String) {
         self.natives.stopping(&task);
         self.calls += 1;
-        self.adapter.send(&json!({"type": "stop_task", "id": self.calls, "task_id": task, "fields": []}));
+        self.adapter.send(&control(self.calls, json!({"subtype": "stop_task", "task_id": task})));
     }
 
     /// The subagents Claude waits for go on in the background, so that it can take up a message sent to it, as T3 Code
@@ -624,8 +486,7 @@ impl LiveAdapter {
     fn stop_awaiting(&mut self) {
         for call in self.natives.awaited() {
             self.calls += 1;
-            let id = self.calls;
-            self.adapter.send(&json!({"type": "background_task", "id": id, "tool_use_id": call, "fields": []}));
+            self.adapter.send(&control(self.calls, json!({"subtype": "background_tasks", "tool_use_id": call})));
         }
     }
 
@@ -634,9 +495,11 @@ impl LiveAdapter {
     fn interrupt(&mut self, unread: &[String]) {
         for message in unread {
             self.calls += 1;
-            self.adapter.send(&json!({"type": "withdraw", "id": self.calls, "message_uuid": message, "fields": []}));
+            self.adapter
+                .send(&control(self.calls, json!({"subtype": "cancel_async_message", "message_uuid": message})));
         }
-        self.adapter.send(&json!({"type": "interrupt"}));
+        self.calls += 1;
+        self.adapter.send(&control(self.calls, json!({"subtype": "interrupt"})));
     }
 
     /// Whether the adapter still runs and has not reported its own failure in what is yet to be read.
@@ -645,9 +508,6 @@ impl LiveAdapter {
         // Each list Claude Code gives is the whole of it, so the last is all that counts.
         let mut background = None;
         for line in written {
-            if translate::reports_failure(line) {
-                return false;
-            }
             if let BetweenTurns::Background(now) = translate::between(line) {
                 background = Some(now);
             }
@@ -684,11 +544,11 @@ impl LiveAdapter {
         if self.on.model == *model {
             return Some(true);
         }
-        match self.call(json!({"type": "set_model", "model": model, "fields": []})).await {
+        match self.call(json!({"subtype": "set_model", "model": model})).await {
             Some(CallAnswer::With(_)) => self.on.model.clone_from(model),
             Some(CallAnswer::Refused) => return Some(false),
             None => {
-                eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of model");
+                eprintln!("lithiumd: let go of Claude Code, which did not answer a change of model");
                 return None;
             }
         }
@@ -699,11 +559,11 @@ impl LiveAdapter {
         if (&self.on.effort, self.on.fast) == (&on.effort, on.fast) {
             return Some(true);
         }
-        match self.call(json!({"type": "apply_flag_settings", "settings": on.flags(), "fields": []})).await {
+        match self.call(json!({"subtype": "apply_flag_settings", "settings": on.flags()})).await {
             Some(CallAnswer::With(_)) => (self.on.effort, self.on.fast) = (on.effort.clone(), on.fast),
             Some(CallAnswer::Refused) => return Some(false),
             None => {
-                eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of its settings");
+                eprintln!("lithiumd: let go of Claude Code, which did not answer a change of its settings");
                 return None;
             }
         }
@@ -711,10 +571,10 @@ impl LiveAdapter {
     }
 
     /// `None` if it did not answer or was refused.
-    async fn listed(&mut self, call: &str, fields: &[&str]) -> Option<Value> {
-        match self.call(json!({"type": call, "fields": fields})).await {
-            Some(CallAnswer::With(listed)) => Some(listed),
-            Some(CallAnswer::Refused) | None => None,
+    async fn skills(&mut self) -> Option<Value> {
+        match self.call(json!({"subtype":"reload_skills"})).await? {
+            CallAnswer::With(mut result) => result.get_mut("skills").map(Value::take),
+            CallAnswer::Refused => None,
         }
     }
 
@@ -722,7 +582,7 @@ impl LiveAdapter {
         if !crate::skills::names_skills(text) {
             return json!(text);
         }
-        let skills = match commands::listed(Some(json!([])), self.listed("skills", &commands::SKILL_FIELDS).await) {
+        let skills = match commands::listed(Some(json!([])), self.skills().await) {
             CommandList::Listed { skills, .. } => skills.into_iter().map(|skill| skill.name).collect(),
             CommandList::Unavailable { .. } => HashSet::new(),
         };
@@ -731,22 +591,32 @@ impl LiveAdapter {
 
     /// `None` if it does not answer. What the adapter writes meanwhile is read as between turns, but a turn Claude
     /// begins, or a request, is held for the turn.
-    async fn call(&mut self, mut call: Value) -> Option<CallAnswer> {
+    async fn call(&mut self, request: Value) -> Option<CallAnswer> {
         self.calls += 1;
-        let id = self.calls;
-        call["id"] = json!(id);
-        let owed = self.adapter.ask(&call);
+        timeout(ANSWER_WITHIN, self.exchange(&self.calls.to_string(), request)).await.ok()?.ok()
+    }
+
+    async fn exchange(&mut self, id: &str, request: Value) -> Result<CallAnswer, TurnFailed> {
+        self.adapter.send(&control(id, request));
         loop {
-            let line = match self.adapter.awaiting(Some(&owed)).await {
-                LineWait::Line(line) => match translate::answer(&line, id) {
-                    Some(answered) => return Some(answered),
-                    None => {
-                        self.observe(&line);
-                        line
-                    }
-                },
-                LineWait::Ended | LineWait::Late => return None,
+            let Ok(Some(line)) = self.adapter.line().await else {
+                return Err(TurnFailed(self.adapter.stopped(None).await));
             };
+            if let Some(answer) = translate::answer(&line, id) {
+                return Ok(answer);
+            }
+            if let Some(reason) = translate::startup_failure(&line) {
+                return Err(TurnFailed(format!("{REFUSED}\n\n{reason}")));
+            }
+            self.observe(&line);
+            // A server can wait for an elicitation reply before it finishes connecting.
+            if line.contains("\"control_request\"")
+                && let Some(step) = translate::request(&line)
+                && let Some(answer) = self.answers(&step)
+            {
+                self.adapter.send(&answer);
+                continue;
+            }
             // A turn's lines are all held once its first is.
             if !self.held.is_empty() {
                 self.held.push_back(line);
@@ -754,7 +624,6 @@ impl LiveAdapter {
             }
             match translate::between(&line) {
                 BetweenTurns::Turn | BetweenTurns::Asked => self.held.push_back(line),
-                BetweenTurns::Failed => return None,
                 between => self.hear(between),
             }
         }
@@ -765,7 +634,7 @@ impl LiveAdapter {
         match between {
             BetweenTurns::Notified(why) => self.notified.push(why),
             BetweenTurns::Background(background) => self.backgrounded(background),
-            BetweenTurns::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter between turns"),
+            BetweenTurns::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude Code between turns"),
             BetweenTurns::Turn
             | BetweenTurns::Asked
             | BetweenTurns::Withdrawn
@@ -779,30 +648,31 @@ impl LiveAdapter {
         match step {
             Step::Ask { request, removal: Some(warning), .. } if self.mode() == BYPASS => {
                 eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
-                Some(denial(*request, &removal_denied(warning)))
+                Some(denial(request, &removal_denied(warning)))
             }
+            Step::Decline(id) => Some(response(id, json!({"action":"decline"}))),
+            Step::Unsupported(id) => Some(json!({"type":"control_response","response":{
+                "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
+            }})),
             Step::Refuse { request, why } => {
-                eprintln!("lithiumd: refused a request from Claude's adapter that it could not put to the user");
-                Some(denial(*request, why))
+                eprintln!("lithiumd: refused a request from Claude Code that it could not put to the user");
+                Some(denial(request, why))
             }
             _ => None,
         }
     }
 
     /// Shows how far Claude Code has come in starting before anything of the line is reported.
-    async fn line(&mut self, turn: &mut Turn, reading: &mut TurnReader, within: Duration) -> Next {
+    async fn line(&mut self, turn: &mut Turn, reading: &mut TurnReader) -> Next {
         turn.starting(self.starting.words());
         if let Some(line) = self.held.pop_front() {
             return Next::Line(line);
         }
-        let overdue = self.starting.overdue(within);
-        tokio::pin!(overdue);
         loop {
             let line = tokio::select! {
                 // What the adapter has written is read first, however late, as it may say Claude Code has started.
                 biased;
                 line = self.adapter.line() => line,
-                () = &mut overdue => return Next::NotStarted,
                 () = self.totals.due() => {
                     self.refresh_totals();
                     continue;
@@ -832,17 +702,17 @@ impl LiveAdapter {
                                 continue;
                             };
                             match (answer, for_session) {
-                                (Answer::AllowForSession, Some(updates)) => allowing_for_session(id, input, updates),
-                                (Answer::Allow | Answer::AllowForSession, _) => allowing(id, input),
-                                (Answer::Deny, _) => denial(id, DENIED),
-                                (Answer::DenyWith(words), _) => denial(id, &denied_with(&words)),
+                                (Answer::AllowForSession, Some(updates)) => allowing_for_session(&id, input, updates),
+                                (Answer::Allow | Answer::AllowForSession, _) => allowing(&id, input),
+                                (Answer::Deny, _) => denial(&id, DENIED),
+                                (Answer::DenyWith(words), _) => denial(&id, &denied_with(&words)),
                             }
                         }
                         FromUser::Reply { questions, replies } => {
                             let Some(OpenRequest { request: id, input, .. }) = reading.asked.remove(&questions) else {
                                 continue;
                             };
-                            allowing(id, translate::replied(input, &replies))
+                            allowing(&id, translate::replied(input, &replies))
                         }
                     };
                     self.adapter.send(&line);
@@ -906,13 +776,11 @@ enum Next {
     /// The last of what the turn asked, once Claude had ended it, has its answer.
     Settled,
     Steer(ItemId),
-    NotStarted,
 }
 
 enum Read {
     On,
     Ended(Result<(), String>),
-    AdapterFailed(String),
 }
 
 /// Claude names the turn that answers a message by this. A UUID of version 8, whose maker chooses its bits, made of the
@@ -948,76 +816,82 @@ impl ClaudeAgent {
         }
     }
 
-    /// The adapter passes the tools to `setMcpServers` and the other options to `query()`. The error is for the user.
-    fn options(&self, on: &SessionSettings, tools: Option<&Server>) -> Result<Value, String> {
-        let setup = self.claude.launching.now();
-        // Claude Code holds a tool server's tools back until Claude loads them by its ToolSearch.
-        let held_back = if tools.is_some() { Tools::Deferred } else { Tools::Absent };
-        // The model and effort can change within the session after these options are sent, so Claude is told of
-        // neither.
-        let guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools: held_back }.text();
-        let appended = match launch::appended(&setup.arguments, &self.folder)? {
-            Some(text) => format!("{guidance}\n\n{text}"),
-            None => guidance,
+    /// Only initialization and tool registration can be retried. No user message has reached the process yet.
+    async fn start(&mut self, on: SessionSettings, purpose: Purpose<'_>) -> Result<(Session, Value), TurnFailed> {
+        let provider = self.claude.launching.generation();
+        let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
+        let arguments = self.claude.launching.now().arguments;
+        let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
+        let mut turn = match purpose {
+            Purpose::Conversation(turn) => Some(turn),
+            Purpose::Catalog | Purpose::Limits => None,
         };
-        let mut options = json!({
-            "cwd": self.folder,
-            "includePartialMessages": true,
-            // As `claude` itself behaves in the folder.
-            "systemPrompt": {"type": "preset", "preset": "claude_code", "append": appended},
-            "settingSources": ["user", "project", "local"],
-            // Claude Code asks, through the adapter's permission callback, before whatever its settings and its mode do
-            // not allow, and puts its questions to the user there too.
-            "permissionMode": on.mode,
-        });
-        if on.mode == BYPASS {
-            options["allowDangerouslySkipPermissions"] = json!(true);
+        let thread = turn.as_ref().map(|turn| turn.thread());
+        let would_not_start = |error: io::Error| TurnFailed(format!("Claude Code would not start: {error}"));
+        let bridge = thread.zip(self.claude.bridge.as_ref());
+        let tools = if bridge.is_some() { Tools::Deferred } else { Tools::Absent };
+        let mut guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools }.text();
+        if let Some(text) = launch::appended(&arguments, &self.folder).map_err(TurnFailed)? {
+            guidance.push_str("\n\n");
+            guidance.push_str(&text);
         }
-        if let Some(model) = &on.model {
-            options["model"] = json!(model);
-        }
-        if let Some(effort) = &on.effort {
-            options["effort"] = json!(effort);
-        }
-        if let Some(fast) = on.fast {
-            options["settings"] = json!({"fastMode": fast});
-        }
-        let program = match &self.claude.program {
-            Program::Given(program) => program.clone(),
-            Program::OnPath => {
-                required_program("Claude Code", "node")?;
-                let claude = required_program("Claude Code", "claude")?;
-                Some(claude.into_os_string().into_string().map_err(|_| "The path to Claude Code is not UTF-8.")?)
-            }
-        };
-        if let Some(program) = program {
-            options["pathToClaudeCodeExecutable"] = json!(program);
-        }
-        if let Some(session) = &self.session {
-            options["resume"] = json!(session);
-        }
-        if let Some(message) = &self.resume_at {
-            options["resumeSessionAt"] = json!(message);
-        }
-        if self.forking {
-            options["forkSession"] = json!(true);
-        }
-        if let Some(environment) = &self.claude.environment {
-            options["env"] = Value::Object(environment.clone());
-        }
-        launch::add(&mut options, &setup.arguments);
-        if let Some(Server { command, args, env }) = tools {
-            let env: Map<String, Value> = env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
-            options["mcpServers"] = json!({"lithium": {"type": "stdio", "command": command, "args": args, "env": env}});
-            // Only those that read, so that Claude Code asks about one that acts as its mode asks about any tool that acts.
+        if bridge.is_some() {
             let reading: Vec<String> = crate::tools::reading().map(|tool| format!("mcp__lithium__{tool}")).collect();
-            options["allowedTools"] = json!(reading);
+            command.arg("--allowedTools").arg(reading.join(","));
         }
-        Ok(options)
+        for attempt in 0..=1 {
+            let issued = bridge.map(|(id, bridge)| bridge.issue(id)).transpose();
+            let (server, token) = issued.map_err(would_not_start)?.unzip();
+            let told = turn.as_mut().map(|turn| TurnHandles {
+                subagents: turn.subagents(),
+                account: (turn.account().clone(), provider.clone()),
+                commands: turn.background(),
+                meter: turn.meter("claude"),
+            });
+            let adapter = match &self.claude.pipes {
+                Some(pipes) => pipes(&command),
+                None => Adapter::spawn(&mut command, "Claude Code", thread, &self.claude.groups, token).await,
+            }
+            .map_err(would_not_start)?;
+            let mut kept = Session::new(adapter, on.clone(), told);
+            if let Some(turn) = turn.as_mut() {
+                turn.starting(Some(LAUNCHING));
+            }
+            let within = if thread.is_some() { self.claude.starts_within } else { ANSWER_WITHIN };
+            let initialize = json!({"subtype":"initialize", "appendSystemPrompt":guidance});
+            let result = timeout(within, kept.exchange("initialize", initialize)).await;
+            let init = match result {
+                Ok(Ok(CallAnswer::With(init))) => init,
+                // Automatic lookups can become tool results on another machine. Keep Claude's diagnostics local.
+                Ok(_) if thread.is_none() => return Err(TurnFailed("Claude Code could not start.".to_owned())),
+                Ok(Ok(CallAnswer::Refused)) => return Err(TurnFailed(REFUSED.to_owned())),
+                Ok(Err(error)) => return Err(error),
+                Err(_) if attempt == 0 && thread.is_some() => continue,
+                Err(_) => break,
+            };
+            if let Some(Server { command, args, env }) = server {
+                if let Some(turn) = turn.as_mut() {
+                    turn.starting(Some("Connecting Lithium's tools"));
+                }
+                // The tool token belongs on the private pipe, never in Claude's arguments or environment.
+                let env: std::collections::BTreeMap<_, _> = env.into_iter().collect();
+                let server = json!({"type":"stdio","command":command,"args":args,"env":env});
+                let register = json!({"subtype":"mcp_set_servers","servers":{"lithium":server}});
+                match timeout(REGISTERS_WITHIN, kept.exchange("tools", register)).await {
+                    Ok(Ok(CallAnswer::With(reply))) if reply["errors"].as_object().is_some_and(|e| e.is_empty()) => {}
+                    Ok(Ok(_)) => eprintln!("lithiumd: Claude Code could not connect to Lithium's tools"),
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) if attempt == 0 => continue,
+                    Err(_) => break,
+                }
+            }
+            return Ok((kept, init));
+        }
+        Err(TurnFailed(NOT_STARTED.to_owned()))
     }
 
     /// The message is written once, whichever adapter it goes to.
-    async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<LiveAdapter, TurnFailed> {
+    async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Session, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
         let prompt = attachments::with_paths(prompt, turn.attachments());
         let prompt = &turn.prompt(&prompt, self.history.as_deref())?;
@@ -1059,21 +933,7 @@ impl ClaudeAgent {
                 }
             }
         }
-        let would_not_start = |error: io::Error| TurnFailed(format!("Claude's adapter would not start: {error}"));
-        let issued = self.claude.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
-        let (tools, issued) = issued.map_err(would_not_start)?.unzip();
-        let mut options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
-        launch::summaries(&mut options);
-        let provider = self.claude.launching.generation();
-        let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
-        adapter.send(&options);
-        let told = TurnHandles {
-            subagents: turn.subagents(),
-            account: (turn.account().clone(), provider),
-            commands: turn.background(),
-            meter: turn.meter("claude"),
-        };
-        let mut kept = LiveAdapter::new(adapter, on, Some(told));
+        let (mut kept, _) = self.start(on, Purpose::Conversation(turn)).await?;
         if self.session.is_some() {
             kept.calls += 1;
             kept.adapter.send(&kept.totals.resume(kept.calls));
@@ -1093,7 +953,7 @@ impl ClaudeAgent {
     /// line says whose it is.
     async fn follow(
         &mut self,
-        mut kept: LiveAdapter,
+        mut kept: Session,
         turn: &mut Turn,
         answering: Option<String>,
     ) -> Result<(), Unfinished> {
@@ -1113,12 +973,8 @@ impl ClaudeAgent {
         // whose it is.
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
         loop {
-            let (lines, ended) = match kept.line(turn, &mut reading, self.claude.starts_within).await {
+            let (lines, ended) = match kept.line(turn, &mut reading).await {
                 Next::Interrupted | Next::Settled => return self.ended(kept, reading, Ok(())),
-                Next::NotStarted => {
-                    eprintln!("lithiumd: let go of Claude's adapter, whose Claude Code did not start in time");
-                    return Err(Unfinished::NotStarted);
-                }
                 Next::Steer(message) => {
                     self.steer(&mut kept, &mut reading, turn, message).await;
                     continue;
@@ -1195,9 +1051,6 @@ impl ClaudeAgent {
                         reading.translator.outlast();
                     }
                     Read::Ended(outcome) => return self.ended(kept, reading, outcome),
-                    Read::AdapterFailed(reason) => {
-                        return Err(Unfinished::stopped(kept.adapter.stopped(Some(reason)).await, &reading.translator));
-                    }
                 }
             }
             if ended {
@@ -1211,7 +1064,7 @@ impl ClaudeAgent {
 
     /// With the priority `next`, for Claude Code to take up at its next chance, ahead of its queue. A skill it names is
     /// not run, since only the adapter can say which skills Claude has, and it answers that only between turns.
-    async fn steer(&mut self, kept: &mut LiveAdapter, reading: &mut TurnReader, turn: &mut Turn, message: ItemId) {
+    async fn steer(&mut self, kept: &mut Session, reading: &mut TurnReader, turn: &mut Turn, message: ItemId) {
         let Some(steer) = turn.steer(message) else { return };
         let attached = turn.attached(&steer.attachments);
         let text = attachments::with_paths(&steer.text, &attached);
@@ -1235,15 +1088,10 @@ impl ClaudeAgent {
     /// Asks for the account's limits, which the turn's own lines cannot all name. With a message sent into the turn
     /// still in Claude Code's queue, as one could not be taken back from it, the adapter is let go instead: Claude would
     /// answer it next, and the thread is to give it again in a turn of its own.
-    fn ended(
-        &mut self,
-        mut kept: LiveAdapter,
-        reading: TurnReader,
-        outcome: Result<(), String>,
-    ) -> Result<(), Unfinished> {
+    fn ended(&mut self, mut kept: Session, reading: TurnReader, outcome: Result<(), String>) -> Result<(), Unfinished> {
         deny_open(&mut kept.adapter, reading.asked);
         if !reading.translator.unread().is_empty() {
-            eprintln!("lithiumd: let go of Claude's adapter, which holds unread a message sent into a turn that ended");
+            eprintln!("lithiumd: let go of Claude Code, which holds unread a message sent into a turn that ended");
         } else {
             kept.ask_usage();
             self.kept = Some(kept);
@@ -1251,9 +1099,9 @@ impl ClaudeAgent {
         outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)))
     }
 
-    async fn read(&mut self, reading: &mut TurnReader, kept: &mut LiveAdapter, turn: &mut Turn, line: &str) -> Read {
+    async fn read(&mut self, reading: &mut TurnReader, kept: &mut Session, turn: &mut Turn, line: &str) -> Read {
         let steps = reading.translator.read(line).unwrap_or_else(|error| {
-            eprintln!("lithiumd: skipped a line from Claude's adapter, which is {error}");
+            eprintln!("lithiumd: skipped a line from Claude Code, which is {error}");
             Vec::new()
         });
         let TurnReader { translator, items, asked, steers, then, .. } = reading;
@@ -1289,10 +1137,10 @@ impl ClaudeAgent {
                     if let Some(plan) = plan {
                         turn.say(ItemKind::AssistantText, &plan);
                     }
-                    kept.adapter.send(&denial(request, PLAN_SHOWN));
+                    kept.adapter.send(&denial(&request, PLAN_SHOWN));
                 }
                 // Answered above.
-                Step::Refuse { .. } => {}
+                Step::Refuse { .. } | Step::Decline(_) | Step::Unsupported(_) => {}
                 Step::Session(session) => {
                     if self.session.as_ref() != Some(&session) {
                         turn.keep(&session);
@@ -1358,8 +1206,7 @@ impl ClaudeAgent {
                     }
                     return Read::Ended(outcome);
                 }
-                Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
-                Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter"),
+                Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude Code"),
                 Step::Todos(listed) => {
                     if let Some(todos) = self.todos.apply(listed) {
                         turn.todos(todos);
@@ -1391,10 +1238,9 @@ enum Unfinished {
         why: TurnFailed,
         nameless: Option<NamelessFailure>,
     },
-    NotStarted,
 }
 
-const STOPPED: &str = "Claude's adapter stopped before the turn finished.";
+const STOPPED: &str = "Claude Code stopped before the turn finished.";
 
 /// Claude Code refuses before it reads a message.
 const REFUSED: &str = "Claude Code did not start, so this message did not reach Claude.";
@@ -1408,7 +1254,6 @@ impl Unfinished {
     fn reason(self) -> TurnFailed {
         match self {
             Self::Failed(why) | Self::Stopped { why, nameless: None } => why,
-            Self::NotStarted => TurnFailed(NOT_STARTED.to_owned()),
             Self::Stopped { nameless: Some(NamelessFailure { reason, refused: true }), .. } => {
                 TurnFailed(format!("{REFUSED}\n\n{reason}"))
             }
@@ -1419,7 +1264,6 @@ impl Unfinished {
     fn why(self) -> TurnFailed {
         match self {
             Self::Failed(why) | Self::Stopped { why, .. } => why,
-            Self::NotStarted => TurnFailed(NOT_STARTED.to_owned()),
         }
     }
 }
@@ -1470,7 +1314,6 @@ impl Agent for ClaudeAgent {
                 }
             };
             let uuid = message_uuid(turn.thread(), turn.opening(), turn.opening());
-            let sent = self.sent;
             let kept = match self.handed.take() {
                 // Claude began a turn of its own before taking the message up, and has the message still, unless its
                 // adapter has stopped since.
@@ -1480,17 +1323,7 @@ impl Agent for ClaudeAgent {
                 },
                 _ => self.deliver(turn, prompt, &uuid).await?,
             };
-            match self.follow(kept, turn, Some(uuid.clone())).await {
-                // Opened once more, resuming the same session, so that nothing of the conversation is lost. Claude Code
-                // that never started never read the message, so a new adapter is handed it again.
-                Err(Unfinished::NotStarted) => {
-                    self.sent = sent;
-                    let kept = self.deliver(turn, prompt, &uuid).await?;
-                    self.follow(kept, turn, Some(uuid)).await
-                }
-                followed => followed,
-            }
-            .map_err(Unfinished::reason)
+            self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
         })
     }
 
@@ -1600,62 +1433,6 @@ const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// From a daemon whose environment holds `PATH`, a variable no one reads, and a switch of the SDK's.
-    fn printing_its_environment() -> Claude {
-        #[cfg_attr(unix, expect(unused_mut, reason = "only Windows adds one"))]
-        let mut environment = vec![
-            ("PATH".into(), std::env::var_os("PATH").unwrap()),
-            ("LITHIUM_TEST_MADE_UP".into(), "made up".into()),
-            ("DEBUG_CLAUDE_AGENT_SDK".into(), "1".into()),
-        ];
-        #[cfg(windows)]
-        environment.push(("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap()));
-        Claude::spawning(|| Ok(Command::new(lithium_testing::tool("env"))), environment, None)
-    }
-
-    #[tokio::test]
-    async fn an_adapter_sees_only_its_own_variables_and_claude_is_given_them_all() {
-        let claude = printing_its_environment();
-
-        let mut adapter = (claude.launch)(Some(ThreadId(1)), None).await.unwrap();
-        let mut names = Vec::new();
-        while let Some(line) = adapter.line().await.unwrap() {
-            names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));
-        }
-        // Git's env sets these itself, and writes each name the system gave it in capitals.
-        #[cfg(windows)]
-        names.retain(|name| !["TERM", "HOME"].contains(&name.as_str()));
-        let expected =
-            ADAPTER_ENVIRONMENT.iter().map(|name| if cfg!(windows) { name.to_uppercase() } else { name.to_string() });
-        assert_eq!(names, expected.collect::<Vec<_>>());
-
-        let options =
-            claude.agent(Path::new("/"), Conversation::New).options(&SessionSettings::default(), None).unwrap();
-        let given = &options["env"];
-        assert_eq!(
-            (&given["LITHIUM_TEST_MADE_UP"], &given["DEBUG_CLAUDE_AGENT_SDK"]),
-            (&json!("made up"), &json!("1"))
-        );
-        assert_eq!(given["PATH"], json!(std::env::var("PATH").unwrap()));
-    }
-
-    /// Options of `query()` that turn on the SDK's or `claude`'s debug output, or pass flags that could. `stderr` and
-    /// `spawnClaudeCodeProcess` take functions, which a line of JSON cannot carry, and are listed so that nothing ever
-    /// tries.
-    const DEBUGGING: &[&str] =
-        &["debug", "debugFile", "extraArgs", "executableArgs", "stderr", "spawnClaudeCodeProcess"];
-
-    #[test]
-    fn no_option_that_would_turn_on_debug_output_is_set() {
-        let options = printing_its_environment()
-            .agent(Path::new("/"), Conversation::Kept("session".to_owned()))
-            .options(&SessionSettings::default(), None)
-            .unwrap();
-
-        let set: Vec<_> = DEBUGGING.iter().filter(|&&option| options.get(option).is_some()).collect();
-        assert!(set.is_empty(), "set {set:?}");
-    }
 
     #[test]
     fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_its_turn_and_its_own_id() {

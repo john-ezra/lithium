@@ -1,13 +1,18 @@
+use super::{BYPASS, CLIENT_APP, ClaudeAgent, Purpose, SessionSettings};
 use crate::accounts::from_home;
+use crate::git::actions::Scratch;
+use lithium_protocol::private_file;
 use serde_json::{Map, Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use tokio::process::Command;
 
 /// Its value is the next word even when that begins with `--`, as `claude` reads it.
 const TAKING_ANY_VALUE: &[&str] = &["append-system-prompt"];
 
-/// The folders go as the SDK's own options, the text added to the prompt goes in the SDK's prompt, which `claude` would
-/// put in place of its own, and the permission mode is the thread's.
+/// The thread owns the permission mode. Guidance goes in initialize, and repeated directories stay separate.
 const NOT_PASSED_ON: &[&str] = &[
+    "settings",
     "add-dir",
     "plugin-dir",
     "permission-mode",
@@ -16,8 +21,7 @@ const NOT_PASSED_ON: &[&str] = &[
     "append-system-prompt-file",
 ];
 
-/// Claude Code puts the SDK's prompt text in place of what its command line adds, so the file is read here. The error
-/// is for the user.
+/// Merge the user's additions with Lithium's guidance without exposing either on the command line.
 pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<String>, String> {
     let mut flags = flags(arguments);
     let missing = |flag: &str, what: &str| {
@@ -50,55 +54,100 @@ pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<Str
     Ok((!texts.is_empty()).then(|| texts.join("\n\n")))
 }
 
-pub(super) fn add(options: &mut Value, arguments: &[String]) {
-    if arguments.is_empty() {
-        return;
+pub(super) fn configure(
+    command: &mut Command,
+    agent: &ClaudeAgent,
+    on: &SessionSettings,
+    arguments: &[String],
+    purpose: &Purpose<'_>,
+) -> Result<Option<Scratch>, String> {
+    command.current_dir(&agent.folder).env("PWD", &agent.folder).env(CLIENT_APP.0, CLIENT_APP.1).args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        "--setting-sources",
+        "user,project,local",
+        "--permission-mode",
+        on.mode,
+    ]);
+    if on.mode == BYPASS {
+        command.arg("--allow-dangerously-skip-permissions");
+    }
+    if let Some(model) = &on.model {
+        command.arg("--model").arg(model);
+    }
+    if let Some(effort) = &on.effort {
+        command.arg("--effort").arg(effort);
+    }
+    if let Some(session) = &agent.session {
+        command.arg("--resume").arg(session);
+    }
+    if let Some(message) = &agent.resume_at {
+        command.arg("--resume-session-at").arg(message);
+    }
+    if agent.forking {
+        command.arg("--fork-session");
+    }
+    for directory in added_directories(arguments) {
+        command.arg("--add-dir").arg(directory);
+    }
+    for directory in plugin_directories(arguments) {
+        command.arg("--plugin-dir").arg(directory);
     }
     let flags = flags(arguments);
-    let directories = added_directories(arguments);
-    if !directories.is_empty() {
-        options["additionalDirectories"] = json!(directories);
+    for (name, value) in &flags {
+        if NOT_PASSED_ON.contains(&name.as_str()) && !(name == "plugin-dir" && value.is_null()) {
+            continue;
+        }
+        command.arg(format!("--{name}"));
+        if let Some(value) = value.as_str() {
+            command.arg(value);
+        }
     }
-    let plugins = plugin_directories(arguments);
-    if !plugins.is_empty() {
-        options["plugins"] = plugins.iter().map(|path| json!({"type": "local", "path": path})).collect();
+    let preset = settings(arguments, &agent.folder)?;
+    let custom = preset.is_some();
+    let mut settings = Value::Object(preset.unwrap_or_default());
+    if let Some(fast) = on.fast {
+        settings["fastMode"] = json!(fast);
     }
-    let passed_on = flags.iter().filter(|(name, _)| !NOT_PASSED_ON.contains(&name.as_str()));
-    let mut extra: Map<String, Value> = passed_on.map(|(name, value)| (name.clone(), value.clone())).collect();
-    // A bare `--plugin-dir` still reaches `claude`, which says what is missing.
-    if flags.get("plugin-dir").is_some_and(Value::is_null) {
-        extra.insert("plugin-dir".to_owned(), Value::Null);
+    if matches!(purpose, Purpose::Limits) {
+        command.args(["--no-session-persistence", "--strict-mcp-config"]).env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
+        settings["disableAllHooks"] = json!(true);
     }
-    if !extra.is_empty() {
-        options["extraArgs"] = Value::Object(extra);
+    if matches!(purpose, Purpose::Conversation(_))
+        && !flags.contains_key("thinking-display")
+        && flags.get("thinking").is_none_or(|v| v != "disabled")
+        && settings["alwaysThinkingEnabled"] != false
+        && settings["showThinkingSummaries"] != false
+    {
+        command.args(["--thinking-display", "summarized"]);
+        settings["showThinkingSummaries"] = json!(true);
     }
+    // Only Lithium's own settings may be visible in the process list.
+    if custom {
+        let scratch = Scratch::new().map_err(|error| format!("Cannot prepare Claude's settings: {error}"))?;
+        command.arg("--settings").arg(settings_file(&scratch.0, &settings.to_string())?);
+        return Ok(Some(scratch));
+    }
+    if settings != json!({}) {
+        command.arg("--settings").arg(settings.to_string());
+    }
+    Ok(None)
 }
 
-/// The SDK sets --thinking-display itself unless the launch arguments choose the thinking mode.
-pub(super) fn summaries(options: &mut Value) {
-    let extra = &options["extraArgs"];
-    if extra.get("thinking-display").is_some() || extra["thinking"] == "disabled" {
-        return;
-    }
-    let settings = extra.get("settings");
-    let inline = settings.and_then(Value::as_str).and_then(object);
-    if inline.is_some_and(|settings| {
-        ["alwaysThinkingEnabled", "showThinkingSummaries"]
-            .iter()
-            .any(|key| settings.get(*key) == Some(&Value::Bool(false)))
-    }) {
-        return;
-    }
-    // Never put a second --settings over the user's, or expand a settings file onto the command line.
-    let default_settings = settings.is_none();
-    if extra.get("thinking").is_some() {
-        options["extraArgs"]["thinking-display"] = json!("summarized");
-    } else {
-        options["thinking"] = json!({"type": "adaptive", "display": "summarized"});
-    }
-    if default_settings {
-        options["settings"]["showThinkingSummaries"] = json!(true);
-    }
+pub(crate) fn settings_file(scratch: &Path, settings: &str) -> Result<String, String> {
+    let cannot = |error: std::io::Error| format!("the daemon cannot write Claude's private settings file: {error}");
+    let path = std::path::absolute(scratch.join("settings.json")).map_err(cannot)?;
+    let path = path.to_str().ok_or("The temporary path for Claude's settings is not UTF-8.")?;
+    let mut file = private_file().write(true).create_new(true).open(path).map_err(cannot)?;
+    file.write_all(settings.as_bytes()).map_err(cannot)?;
+    Ok(path.to_owned())
 }
 
 pub(crate) fn settings(arguments: &[String], folder: &Path) -> Result<Option<Map<String, Value>>, String> {

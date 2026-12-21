@@ -74,9 +74,3 @@ jobs:
           foreach ($i in 1..30) { & $lithium pair --list 2>$null; if ($LASTEXITCODE -ne 0) { break }; Start-Sleep 1 }
           if ($LASTEXITCODE -eq 0) { throw 'the daemon still answers after the uninstall' }
           exit 0
-
-      - name: Install the Agent SDK
-        run: npm ci
-        working-directory: adapters/claude
-
-      - run: node --test adapters/claude/test/

@@ -1,4 +1,4 @@
-//! Small shell scripts stand in for Claude's adapter, Codex's app-server, and `agy acp`, so that each program the
+//! Small shell scripts stand in for Claude Code, Codex's app-server, and `agy acp`, so that each program the
 //! daemon starts is a process whose group it ends.
 
 use crate::client::{Client, HUNG, Run, SocketPath, code_from, temp_folder, until};
@@ -33,11 +33,23 @@ const LISTED_AS: &str = "stand-in";
 const STAND_IN: &str = r#"
 OPTIONS=$1
 until_made() { while [ ! -e "$1" ] && [ -d "${1%/*}" ]; do sleep 0.05; done; }
-read -r options || exit 0
-printf '%s\n' "$options" > "$OPTIONS.part"
+read -r init || exit 0
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}'
+read -r tools || exit 0
+allowed= effort= settings='{}'
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --allowedTools) allowed=$2 ;;
+        --effort) effort=$2 ;;
+        --settings) settings=$2 ;;
+    esac
+    shift
+done
+printf '%s\n' "$tools" "$allowed" "$effort" "$settings" > "$OPTIONS.part"
 mv "$OPTIONS.part" "$OPTIONS"
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"tools","response":{"errors":{}}}}'
 while read -r message; do
-    case "$message" in '{"type":"usage",'*) continue ;; esac
+    case "$message" in *'"subtype":"get_usage"'*) continue ;; esac
     uuid=${message#*\"uuid\":\"}
     uuid=${uuid%%\"*}
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"
@@ -123,7 +135,7 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let command = stand_in(STAND_IN, path);
-    let claude = Claude::spawning(move || Ok(command()), [path_variable()], None).offering(bridge);
+    let claude = Claude::spawning(move || Ok(command())).offering(bridge);
     let registered = claude.clone();
     let listed: lithiumd::Lister = Arc::new(|| {
         let values = vec![effort("low"), effort("high")];
@@ -154,7 +166,16 @@ fn start_daemon(path: &SocketPath) -> Claude {
 
 async fn options(path: &SocketPath) -> Value {
     let options = until("started an adapter", async || std::fs::read_to_string(options_file(path)).ok()).await;
-    serde_json::from_str(options.trim_end()).unwrap()
+    let mut lines = options.lines();
+    let mut request: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    if request["request"]["subtype"] == "mcp_set_servers" {
+        let allowed = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        let effort = lines.next().unwrap();
+        let settings: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        return json!({"mcpServers":request["request"]["servers"].take(), "allowedTools":allowed,
+            "effort":effort,"settings":settings});
+    }
+    request
 }
 
 async fn server(path: &SocketPath) -> Value {
