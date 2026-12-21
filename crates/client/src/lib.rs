@@ -25,6 +25,7 @@ pub mod comments;
 pub mod conversation;
 pub mod daemons;
 pub mod data;
+pub mod down;
 pub mod family;
 pub mod files;
 pub mod find;

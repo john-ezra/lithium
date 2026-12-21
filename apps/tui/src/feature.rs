@@ -18,10 +18,11 @@ use lithium_client::data::{
     BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
     ThreadId,
 };
+use lithium_client::down;
+pub use lithium_client::down::{Tone, apart as apart_said};
 use lithium_client::group::GroupKey;
 use lithium_client::home;
 use lithium_client::keys::{Command, DialogKind, entry_of};
-use lithium_client::link::Outage;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
@@ -30,40 +31,14 @@ use std::sync::Arc;
 
 /// What a view of what the machine's daemon has says of it while the link is down.
 pub fn down_word(daemons: &Daemons, machine: Machine) -> Option<(&'static str, Tone)> {
-    Some(match daemons.down(machine)?.outage {
-        _ if daemons.updating(machine) => ("updating", Tone::News),
-        Outage::Newer if machine == Machine::HERE => ("reopening", Tone::News),
-        Outage::Older | Outage::Newer => ("needs update", Tone::Wanting),
-        Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Fault),
-        Outage::Refused => ("disconnected", Tone::Fault),
-    })
+    Some(down::word(machine, daemons.down(machine)?.outage, daemons.updating(machine)))
 }
 
-/// How what is said is meant, which its color shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    News,
-    /// Something is the user's to do.
-    Wanting,
-    Fault,
-}
-
-impl Tone {
-    pub fn color(self, theme: &Theme) -> Color {
-        match self {
-            Self::News => theme.muted,
-            Self::Wanting => theme.warning,
-            Self::Fault => theme.error,
-        }
-    }
-}
-
-/// What parts this machine from one whose Lithium speaks another protocol, and what brings the two level.
-pub fn apart_said(name: &str, outage: Outage) -> Option<String> {
-    match outage {
-        Outage::Older => Some(format!("{name} is on an older Lithium. Update it to continue")),
-        Outage::Newer => Some(format!("{name} is on a newer Lithium. Update this machine to continue")),
-        Outage::Untried | Outage::Retrying | Outage::Refused => None,
+pub fn tone_color(tone: Tone, theme: &Theme) -> Color {
+    match tone {
+        Tone::News => theme.muted,
+        Tone::Wanting => theme.warning,
+        Tone::Fault => theme.error,
     }
 }
 

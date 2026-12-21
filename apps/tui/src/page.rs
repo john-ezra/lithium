@@ -25,12 +25,13 @@ use lithium_client::daemons::Daemons;
 use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState,
 };
+use lithium_client::down::{CATCHING_UP, Down, choose_provider};
 use lithium_client::group::NO_PROJECT;
 use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
 use lithium_client::keys::PageLayer;
 use lithium_client::keys::{Command, Hint};
 use lithium_client::limits::{Form, LimitsText};
-use lithium_client::link::{Disconnected, Outage};
+use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
 use lithium_client::message_box::{Primary, RunSettings, Stands};
@@ -971,13 +972,8 @@ impl Page {
                 let tone = model.down_tone(model.on()).unwrap_or(Tone::Fault);
                 Some(Note { said: down_said(app, model, facts, disconnected), tone })
             }
-            None if !model.reachable() => {
-                Some("Catching up with the daemon; nothing is sent until then.".to_owned().into())
-            }
-            None if model.needs_provider() => {
-                let key = facts.key(Command::Model).map(|key| format!(" ({key})")).unwrap_or_default();
-                Some(format!("Choose a provider{key} to start a conversation.").into())
-            }
+            None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
+            None if model.needs_provider() => Some(choose_provider(facts.key(Command::Model).as_deref()).into()),
             None => None,
         };
         let not_listed = facts.not_listed.iter().cloned().map(Note::from);
@@ -1447,32 +1443,23 @@ fn about_shown(app: &App, mut lines: Vec<(String, Tone)>, room: usize, rows: usi
     let count = lines.len();
     let ended = |(at, (line, tone)): (usize, (String, Tone))| {
         let end = if at + 1 < count { "\n" } else { "" };
-        format!("{line}{end}").fg(tone.color(&theme))
+        format!("{line}{end}").fg(feature::tone_color(tone, &theme))
     };
     lines.into_iter().enumerate().map(ended).collect()
 }
 
-fn down_said(app: &App, model: &Model, facts: &PageFacts, Disconnected { reason, outage }: &Disconnected) -> String {
+fn down_said(app: &App, model: &Model, facts: &PageFacts, disconnected: &Disconnected) -> String {
     let on = model.on();
     let name = one_line(app, &model.machine_name(on));
-    if model.updating(on) {
-        return format!("Updating {name}… Nothing is sent until it is back, and what you type stays in the box.");
-    }
-    if on != Machine::HERE
-        && let Some(apart) = feature::apart_said(&name, *outage)
-    {
-        let key = facts.key(Command::Updates).map(|key| format!(" ({key})")).unwrap_or_default();
-        return format!("{apart}{key}. What you type stays in the box.");
-    }
-    let reason = shown_reason(app, reason);
-    match outage {
-        Outage::Newer => "Lithium was updated. Reopening…".to_owned(),
-        Outage::Untried | Outage::Retrying | Outage::Older => format!(
-            "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in the box."
-        ),
-        Outage::Refused => format!(
-            "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
-             stays in the box."
-        ),
-    }
+    let (reason, updates_key) = (shown_reason(app, &disconnected.reason), facts.key(Command::Updates));
+    let down = Down {
+        machine: on,
+        name: &name,
+        disconnected,
+        reason: &reason,
+        updating: model.updating(on),
+        updates_key: updates_key.as_deref(),
+        reopens: true,
+    };
+    down.said()
 }

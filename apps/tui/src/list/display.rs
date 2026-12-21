@@ -97,8 +97,8 @@ impl List {
         let mut down: Vec<_> = self.down.iter().collect();
         down.sort_unstable_by_key(|(machine, _)| **machine);
         let down = down.into_iter().map(|(machine, (down, tone))| match self.machines.paired_name(*machine) {
-            Some(name) => format!("{} {down}", one_line(app, &name)).fg(tone.color(&theme)),
-            None => (*down).to_owned().fg(tone.color(&theme)),
+            Some(name) => format!("{} {down}", one_line(app, &name)).fg(crate::feature::tone_color(*tone, &theme)),
+            None => (*down).to_owned().fg(crate::feature::tone_color(*tone, &theme)),
         });
         let asking = (asking > 0).then(|| format!("{asking} asking").fg(asks));
         let mut status: Vec<Span<'static>> = Vec::new();
