@@ -307,6 +307,9 @@ pub enum Opening {
     Defaults(ProjectAt),
     /// Settings, open at the projects page on the project's row for its new threads.
     Project(ProjectAt),
+    /// Settings as [`Opening::Project`] opens it, choosing the project's defaults there at once, as setting a project's
+    /// defaults from the projects column does.
+    ProjectDefaults(ProjectAt),
     /// Pictures shown large, one at a time.
     Large(Enlarged),
 }
@@ -327,7 +330,7 @@ impl Opening {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::Project(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::Startup => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
