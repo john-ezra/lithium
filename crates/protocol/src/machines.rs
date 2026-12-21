@@ -90,7 +90,8 @@ pub const MACHINES_VERSION: u32 = 16;
 
 /// Only the update exchange keeps the same meaning across incompatible versions.
 const RELEASE: &str = "release_v1";
-pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE];
+pub const PAIRING_LINKS: &str = "pairing_links";
+pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

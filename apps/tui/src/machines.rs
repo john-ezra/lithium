@@ -18,13 +18,13 @@ pub const HELP: &str = "\
 Usage: lithium pair <action>
 
 Join a group:
-  --allow <name>               Create a one-use code valid for five minutes
+  --allow <name>               Create a one-use link valid for five minutes
   <name> <ip:port> <code>      Pair by code
   <name> <link>                Pair by link
   --tailscale                  List your Tailscale devices
   --tailscale <device> [<name>] [--port <port>]
 
-Append --kind <kind> when pairing to set this machine's role first.
+First pairing defaults to both. Append --kind <kind> to choose another role.
 
 Manage the group:
   --hub                        Show the current hub
@@ -38,6 +38,7 @@ Manage machines:
   --list                       Show machines, connections and unused codes
   --kind                       Show machine roles
   --kind <kind> [--of <name>]  Set the role here or on another machine
+  --lan on|off                 Remember whether to listen on the local network
   --reachable-by <mode>        Choose how machines can pair with this one
   --revoke <number>            Revoke an unused code from --list
   --switch-off <name>          Unlink locally and stop work sent from here
@@ -46,7 +47,8 @@ Manage machines:
 
 Kinds: controller (send), worker (receive), both
 Modes: code, tailscale
-By default, all kinds let your Tailscale devices pair without a code.";
+Use --lan on for links on a trusted network without Tailscale.
+Tailscale lets devices signed in as you pair without a code by default.";
 
 /// What `lithium pair` asks, each as its arguments name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +73,7 @@ pub enum PairCommand {
         port: Option<u16>,
     },
     SetReachability(ReachableBy),
+    SetLan(bool),
     /// Of every machine in the group.
     Kinds,
     SetKind {
@@ -95,6 +98,7 @@ impl PairCommand {
             Self::Revoke(code) => link.revoke_pairing_code(code).await,
             Self::Tailnet => link.list_tailnet().await,
             Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port).await,
+            Self::SetLan(on) => link.set_lan(on).await,
             Self::SetReachability(by) => link.set_reachability(by).await,
             Self::Kinds => link.list_machines().await,
             Self::SetKind { machine, kind } => link.set_kind(machine, kind).await,
@@ -150,6 +154,9 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
         ["--list"] => Ok(PairCommand::List),
         ["--forget", removed] => Ok(PairCommand::Forget(removed.to_owned())),
+        ["--lan", "on"] => Ok(PairCommand::SetLan(true)),
+        ["--lan", "off"] => Ok(PairCommand::SetLan(false)),
+        ["--lan", ..] => Err("lithium pair --lan takes on or off".to_owned()),
         ["--reachable-by", by] => Ok(PairCommand::SetReachability(reachable_by(by)?)),
         ["--kind"] => Ok(PairCommand::Kinds),
         ["--kind", kind] => Ok(PairCommand::SetKind { machine: None, kind: kind.parse()? }),
@@ -210,7 +217,7 @@ pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[Soc
     });
     match pairing {
         None => format!(
-            "This machine is {}. To accept connections, set lithium pair --reachable-by code or tailscale.",
+            "This machine is {}. To accept connections, use lithium pair --reachable-by tailscale or lithium pair --lan on.",
             a_kind(kind)
         ),
         Some(pairing) => format!("This machine is {} and {pairing}. {listens}", a_kind(kind)),
@@ -240,37 +247,19 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
     Ok(PairCommand::PairTailnet { device: device.to_owned(), name, port })
 }
 
-fn prompt_kind() -> Result<MachineKind, String> {
-    use std::io::IsTerminal;
-    let choices = "controller, worker or both";
-    if !std::io::stdin().is_terminal() {
-        return Err(format!("choose this machine's kind with --kind followed by {choices}"));
-    }
-    eprintln!("How will you use this machine?");
-    eprintln!("  controller   Send work only");
-    eprintln!("  worker       Receive delegated work only");
-    eprintln!("  both         Send and receive work");
-    eprintln!("All kinds allow your Tailscale devices to pair without a code by default.");
-    eprint!("This machine ({choices}): ");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).map_err(|error| error.to_string())?;
-    Ok(line.trim().parse()?)
-}
-
 async fn prepare_pairing(link: &mut Link, requested: Option<MachineKind>) -> Result<(), String> {
     let MachinesResponse::Reachability { needs_kind, kind, .. } = answered(link.read_reachability().await)? else {
         return Err(NOT_ASKED.to_owned());
     };
-    let chosen = match requested {
-        Some(kind) => kind,
-        None if needs_kind => prompt_kind()?,
-        None => kind,
-    };
     if requested.is_some() || needs_kind {
+        let chosen = requested.unwrap_or(kind);
         let MachinesResponse::Kind { machine: None, kind: now } = answered(link.set_kind(None, chosen).await)? else {
             return Err(NOT_ASKED.to_owned());
         };
-        eprintln!("{}", kind_set(None, chosen, now)?);
+        let set = kind_set(None, chosen, now)?;
+        if requested.is_some() {
+            eprintln!("{set}");
+        }
     }
     Ok(())
 }
@@ -288,11 +277,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
             let mut said =
                 format!("Code {id} for {name}, good once and for {minutes} minutes:\n\n    {}\n\n", code.written());
             if listening.is_empty() {
-                said += &format!(
-                    "On {name}, run lithium pair with the name it is to know this machine by, an address of this \
-                     machine's, and the code.\nThis daemon listens at no address yet: lithium pair --list says why, \
-                     with this machine's kind and how it can be reached."
-                );
+                said += "No address to share. Start Tailscale or use lithium pair --lan on for a trusted local network, then create a new link.";
             } else {
                 let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
                 said += &format!(
@@ -311,6 +296,18 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
             Ok(switched(&printable_line(&name), on, told, not_told))
         }
         (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, .. }) => Ok(paired(&printable_line(&name))),
+        (PairCommand::SetLan(on), MachinesResponse::Reachability { lan: Some(lan), listening, .. }) if lan == on => {
+            Ok(match (lan, listening.is_empty()) {
+                (false, _) => "Local network listening is off.".to_owned(),
+                (true, true) => {
+                    "Local network listening is enabled, but no address is available. Check the network and daemon log."
+                        .to_owned()
+                }
+                (true, false) => {
+                    "Local network listening is on. Create a link with lithium pair --allow <name>.".to_owned()
+                }
+            })
+        }
         (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
             Ok(reachability(kind, by, &listening))
         }
@@ -331,7 +328,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::Kinds, MachinesResponse::Machines { members, .. }) => {
             match answered(link.read_reachability().await)? {
                 MachinesResponse::Reachability { needs_kind: true, .. } if members.is_empty() => {
-                    Ok("This machine is local only. Choose its kind when pairing.".to_owned())
+                    Ok("This machine is local only. Use lithium pair --help to connect another machine.".to_owned())
                 }
                 MachinesResponse::Reachability { kind, needs_kind, .. } => Ok(kinds_listed(kind, needs_kind, &members)),
                 _ => Err(NOT_ASKED.to_owned()),
@@ -341,7 +338,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::List, MachinesResponse::Machines { members, dialed_at, codes }) => {
             match answered(link.read_reachability().await)? {
                 MachinesResponse::Reachability { needs_kind: true, .. } if members.is_empty() => {
-                    Ok("This machine is local only. Choose its kind when pairing.".to_owned())
+                    Ok("This machine is local only. Use lithium pair --help to connect another machine.".to_owned())
                 }
                 MachinesResponse::Reachability { kind, by, listening, .. } => {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());

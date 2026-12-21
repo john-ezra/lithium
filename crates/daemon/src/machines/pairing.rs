@@ -12,25 +12,17 @@ use tokio::net::TcpStream;
 
 const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
 
-/// A machine that is up refuses at once, so silence is most often a firewall dropping the connection.
 pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
-    let Ok(connected) = tokio::time::timeout(ANSWERED_WITHIN, TcpStream::connect(address)).await else {
-        let from = super::reachable::leaves_from(address.ip())
-            .map_or_else(|| "this machine's address".to_owned(), |ip| ip.to_string());
-        return Err(format!(
-            "Nothing at {address} answered within {} seconds, so a firewall there may be dropping connections to port \
-             {port}. With ufw on Linux, allow this machine there with: sudo ufw allow proto tcp from {from} to any \
-             port {port}",
-            ANSWERED_WITHIN.as_secs(),
-            port = address.port(),
-        ));
+    let why = match tokio::time::timeout(ANSWERED_WITHIN, TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "no answer after five seconds".into(),
     };
-    connected.map_err(|error| {
-        format!(
-            "Cannot reach {address} ({error}). On the other machine, open Settings > Environments, \
-             select the first row and check Listening at."
-        )
-    })
+    Err(format!(
+        "Cannot reach {address} ({why}). Check that Lithium is running on the other machine and both use the same \
+         Tailscale account or local network. Check its firewall allows TCP port {} from this machine.",
+        address.port(),
+    ))
 }
 
 // A peer that speaks an older pairing protocol also closes without a reply.

@@ -38,6 +38,8 @@ Pair only machines you trust. Members connect directly over encrypted links. The
 
 Members exchange addresses, public keys and available Tailscale device IDs. With Tailscale installed, group setup lets devices on the same Tailscale account pair without a code by default. You can require a code.
 
+Lithium starts locally. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can use it within five minutes, so share it privately. Copying a link places it on your clipboard.
+
 You choose where to share skills, instructions and private project files. Turning off sharing leaves existing copies in place. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
 
 The masked secret field saves the value in a file Git ignores and keeps it out of chat. Agents and commands with file access can read it. Selected files also go to new worktrees.

@@ -488,7 +488,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     fn reached(&mut self, reachable: Reachability) {
-        self.reachable = Some(reachable);
+        self.keeping_cursor(|page| page.reachable = Some(reachable));
         (self.reached_since_asked, self.settling) = (true, false);
     }
 
@@ -571,8 +571,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
             let initial = self.tailnet.is_none() && self.cursor == Some(Row::MakeLink) && self.asking.is_none();
             self.keeping_cursor(|page| {
                 page.tailnet = Some(listed);
-                if initial && page.offer_tailnet() {
-                    page.cursor = Some(Row::Tailnet);
+                if initial && page.opened == Some(Destination::Add) {
+                    page.cursor = page.rows_in_order().into_iter().next();
                 }
             });
             return;
@@ -582,15 +582,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
             let pairing = self.pairing.take();
             let reason = match answer {
                 Ok(MachinesResponse::Reachability { listening, .. }) => {
-                    if let Some(pairing) = pairing {
-                        if listening.is_empty() && matches!(pairing, Asked::Allow(_)) {
-                            self.said = Some((
-                                "No address to share yet. Check your connection, then create a link.".into(),
-                                true,
-                            ));
-                        } else {
-                            self.ask(pairing, asking);
-                        }
+                    if listening.is_empty() && !matches!(asked, Asked::SetLan(false)) {
+                        self.said = Some(("No listening address yet. Check your network and that port 7300 is available, then refresh.".into(), true));
+                    } else if let Some(pairing) = pairing {
+                        self.ask(pairing, asking);
                     } else {
                         self.settling = !self.reached_since_asked;
                         self.said = match asked {
@@ -803,6 +798,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
             () if press.matches("p") || press.matches("a") => {
                 if matches!(self.opened, Some(Destination::Member(_))) {
                     self.back();
+                }
+                if self.tailnet.is_none() && self.listing.is_none() {
+                    self.send(Asked::Devices, asking);
                 }
                 let prompt = if press.matches("p") { Prompt::Address } else { Prompt::Allowed };
                 self.asking = Some((prompt, String::new()));
@@ -1036,27 +1034,43 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     fn confirmation(&self, prompt: &Prompt, fit: &dyn Fit) -> Option<Confirming> {
+        let peer = |pairing: &Asked| match pairing {
+            Asked::Pair { name, .. } => Some(fit.one_line(name)),
+            Asked::PairTailnet(device) => {
+                let name = self
+                    .tailnet
+                    .as_ref()?
+                    .as_ref()
+                    .ok()?
+                    .iter()
+                    .find(|other| other.addresses.first().is_some_and(|ip| ip.to_string() == *device))
+                    .map_or(device, |other| &other.name);
+                Some(fit.one_line(name))
+            }
+            _ => None,
+        };
         let (question, says, go) = match prompt {
-            Prompt::Lan(_) => (
-                "Connect over local network?".to_owned(),
-                "Lithium will keep listening on your local networks, including after restart. New machines need a private link or code. Only connect machines you trust with files and terminals.".into(),
+            Prompt::Lan(pairing) => (
+                pairing.as_ref().and_then(peer).map_or_else(
+                    || "Connect over local network?".to_owned(),
+                    |name| format!("Connect to {name} over the local network?"),
+                ),
+                "Lithium will keep listening on local networks, even after restart. Pair only machines you trust with files and terminals.".into(),
                 "Enable local network",
             ),
-            Prompt::Tailnet(_) => (
-                "Allow your Tailscale devices?".to_owned(),
+            Prompt::Tailnet(pairing) => (
+                pairing.as_ref().and_then(peer).map_or_else(
+                    || "Allow your Tailscale devices?".to_owned(),
+                    |name| format!("Connect to {name} and allow your Tailscale devices?"),
+                ),
                 "Lithium will keep listening on Tailscale. Devices signed in as you can pair without a code and access files and terminals.".into(),
                 "Allow",
             ),
-            Prompt::Connect(pairing) => {
-                let other = match pairing {
-                    Asked::Pair { name, .. } => fit.one_line(name),
-                    Asked::PairTailnet(device) => fit.one_line(device),
-                    _ => return None,
-                };
-                (format!("Connect to {other}?"),
-                 "Only connect your own trusted machines. Group members can open conversations, files and terminals on each other.".into(),
-                 "Connect")
-            }
+            Prompt::Connect(pairing) => (
+                format!("Connect to {}?", peer(pairing)?),
+                "Only connect your own trusted machines. Group members can open conversations, files and terminals on each other.".into(),
+                "Connect",
+            ),
             Prompt::CreateGroup => (
                 "Create a group with this machine as its hub?".to_owned(),
                 "It will manage membership, shared settings and projects.".to_owned(),
@@ -1201,10 +1215,16 @@ impl<T: Copy + Eq> MachinesPage<T> {
     fn pair(&mut self, asked: Asked, asking: &mut impl Asking<Ticket = T>) {
         let Some(here) = &self.reachable else { return };
         let tailscale = matches!(asked, Asked::PairTailnet(_)) || matches!(self.tailnet, Some(Ok(_)));
-        if here.listening.is_empty() && here.lan == Some(false) && !tailscale {
+        let local_link = matches!(&asked, Asked::Pair { link, .. } if matches!(link.address.ip(), IpAddr::V4(ip) if ip.is_private() || ip.is_link_local()));
+        if here.lan == Some(false) && (local_link || here.listening.is_empty() && !tailscale) {
             self.confirm(Prompt::Lan(Some(asked)));
-        } else if here.needs_kind || here.by.is_none() && tailscale {
+        } else if here.by.is_none() && tailscale {
             self.confirm(Prompt::Tailnet(Some(asked)));
+        } else if here.needs_kind && here.lan.is_none() {
+            self.said = Some((
+                "Update this machine’s Lithium daemon to connect over a local network, or start Tailscale.".into(),
+                true,
+            ));
         } else if matches!(asked, Asked::Allow(_)) {
             self.ask(asked, asking);
         } else {
@@ -1547,10 +1567,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         match &self.tailnet {
             None => lines.said("Asking Tailscale for this machine's devices.", 4),
-            Some(Err(reason)) => lines.said(&shown_reason(fit, reason), 4),
+            Some(Err(_)) => {}
             Some(Ok(available)) => {
                 if !available.is_empty() {
-                    lines.said("Choose a device running Lithium under your Tailscale account.", 4);
+                    lines.said("Select a device that already allows connections.", 4);
                 }
                 for device in available {
                     let addresses = device.addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
@@ -1568,20 +1588,25 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     });
                 }
                 if available.is_empty() {
-                    lines
-                        .said("No new devices found. Check the Tailscale account on both machines or pair by code.", 4);
+                    lines.said("No other devices found on this Tailscale account.", 4);
                 }
             }
         }
-        lines.drawn.push(Line::Gap);
+        if !matches!(self.tailnet, Some(Err(_))) {
+            lines.drawn.push(Line::Gap);
+        }
         lines.action(Row::MakeLink, "Create a pairing link");
-        lines.said("Copy a private link to your other machine. It works once for five minutes.", 4);
+        lines.said("Copy a private link. It works once for five minutes.", 4);
         lines.action(Row::ByCode, "Paste a pairing link");
         lines.said("Use a link from your other machine, or enter its address and code.", 4);
         if self.reachable.as_ref().is_some_and(|here| here.lan == Some(false)) {
             lines.drawn.push(Line::Gap);
             lines.action(Row::Lan, "Connect over local network");
             lines.said("Use a link on the same network without Tailscale.", 4);
+        }
+        if let Some(Err(reason)) = &self.tailnet {
+            lines.drawn.push(Line::Gap);
+            lines.said(&shown_reason(fit, reason), 0);
         }
     }
 

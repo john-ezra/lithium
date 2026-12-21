@@ -150,15 +150,16 @@ For a private project request, press `Tab` to check the files and machines invol
 
 ## Connect your machines
 
-**Joining an existing group?** On the new machine, press `Alt+K`, search for **Join a group** and select the hub or another listening member on your Tailscale account. You can also [pair by code](docs/TECHNICAL.md#pairing-machines). If the group runs Dev, check the new machine’s version in **Settings > Updates**. A fresh install defaults to Stable. After switching to Dev, check for updates and install the offered build.
+Lithium starts on this machine alone. To share work, open **Connect a machine** on each computer. You can find it with `Alt+K` or in **Settings > Environments**. Once connected, the action is **Add machine**.
 
-For a new group, choose a machine that usually stays on as the **hub**. It shares the list of machines, projects and thread titles. If it goes offline, you can still open threads and delegate work on reachable machines.
+- **With Tailscale**, choose **Allow my Tailscale devices** on the computer you usually leave on. On the other computer, choose the first from the list. Both must use the same Tailscale account.
+- **On the same local network**, choose **Connect over local network** on both computers and confirm. On the first, choose **Create a pairing link**, give the other computer a name or accept the suggestion, then choose **Copy pairing link**. On the second, choose **Paste a pairing link**, paste and confirm. The link works once for five minutes.
 
-Install and run Lithium on each machine. Press `Alt+,` and open **Settings > Environments**. For the installer example above, choose these [roles](docs/TECHNICAL.md#what-a-machine-is-for).
+Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
 
-1. **Desktop.** Open this machine's details and set **Kind** to **Both** so it can run Codex and send work to the Mac. Check **Listening at**. Setup listens on your local network, and on Tailscale where installed, so two machines on one network need nothing more. Choose **Create a group** on the desktop to make it the hub.
-2. **Mac mini.** Choose **Join a group** and select the desktop under the same Tailscale account or [pair by code](docs/TECHNICAL.md#pairing-machines). Choose **Worker** to take delegated work. If no prompt appears, set **Kind** in the machine's details. Check that the Mac is listening too.
-3. **Laptop.** Join through the desktop and choose **Controller** to work from here while the other machines run the agents.
+Lithium creates the group automatically. The first computer manages membership and shared settings. To add a third, connect through either member while the first is available. Each computer can send and run work by default. You can [change that later](docs/TECHNICAL.md#what-a-machine-is-for).
+
+For the example above, start on the desktop, then connect the Mac mini and the laptop.
 
 Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first.
 

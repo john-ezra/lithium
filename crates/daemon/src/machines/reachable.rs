@@ -69,17 +69,19 @@ struct Listeners {
 }
 
 impl Listeners {
-    /// With no way to be reached kept, naming places in `LITHIUM_LISTEN` means [`ReachableBy::Tailscale`], and naming
-    /// none leaves this machine with none.
+    /// Explicit addresses and services set up before the LAN option keep their default Tailscale policy.
+    /// Choosing local networking alone never authorizes pairing without a code.
     fn standing(&self, kept: Own, needs_kind: bool) -> Standing {
-        let lan = configurable(&self.named).then_some(kept.lan);
+        let lan = configurable(&self.named).then_some(kept.lan.unwrap_or(false));
         let by = kept.by.or_else(|| {
             if kept.closed || needs_kind {
                 None
             } else if lan == Some(true) {
                 Some(ReachableBy::Code)
+            } else if lan.is_none() || kept.lan.is_none() && !self.named.is_empty() {
+                Some(ReachableBy::Tailscale)
             } else {
-                (!self.named.is_empty()).then_some(ReachableBy::Tailscale)
+                None
             }
         });
         Standing { needs_kind, kind: kept.kind, by, lan }
@@ -166,7 +168,7 @@ impl Machines {
         async move {
             let Some(mut asked) = asked else { return };
             if standing.by.is_some() {
-                let places = places(&listeners.named, kept.lan);
+                let places = places(&listeners.named, kept.lan.unwrap_or(false));
                 machines.open(&mut listeners, places).await;
                 machines.reachable.standing.send_modify(|_| ());
             }
@@ -294,18 +296,18 @@ impl Machines {
                 if !configurable(&listeners.named) {
                     return Err("LITHIUM_LISTEN sets the listening addresses for this machine.".into());
                 }
-                if listeners.kept.lan == lan {
+                if listeners.kept.lan.unwrap_or(false) == lan {
                     self.reachable.standing.send_modify(|_| ());
                     return Ok(());
                 }
-                let kind = if self.standing().needs_kind { MachineKind::Both } else { listeners.kept.kind };
-                Own { lan, kind, closed: false, ..listeners.kept }
+                let by = if lan { self.standing().by } else { listeners.kept.by };
+                Own { lan: Some(lan), by, closed: false, ..listeners.kept }
             }
         };
         let standing = listeners.standing(kept, false);
         let rebind = listeners.kept.lan != kept.lan;
         let places = (standing.by.is_some() && (rebind || listeners.running.is_empty()))
-            .then(|| places(&listeners.named, kept.lan));
+            .then(|| places(&listeners.named, kept.lan.unwrap_or(false)));
         if matches!(change, Change::By(_)) && places.as_ref().is_some_and(Vec::is_empty) {
             return Err("No address to listen on. Enable the local network or start Tailscale first.".into());
         }

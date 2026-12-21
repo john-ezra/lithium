@@ -114,7 +114,8 @@ pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
 pub(crate) struct Own {
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
-    pub lan: bool,
+    // Absence preserves the Tailscale default of services configured before the LAN choice existed.
+    pub lan: Option<bool>,
     // An explicit opt-out in the old format overrides even a configured address until setup.
     pub closed: bool,
 }
@@ -129,8 +130,8 @@ struct ReachableFile {
     kind: MachineKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     by: Option<ReachableBy>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    lan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan: Option<bool>,
 }
 
 /// Machines that opted out before kinds existed keep that choice on upgrade.

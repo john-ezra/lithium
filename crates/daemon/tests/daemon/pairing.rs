@@ -486,16 +486,25 @@ fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename(
 }
 
 #[test]
-fn a_fresh_service_on_tailscale_is_local_until_the_user_chooses_a_kind() {
+fn a_fresh_service_never_grants_tailscale_pairing_for_local_network_consent() {
     let path = SocketPath::new();
     let tailnet = tailscale(&path, "laptop", Some(1), &[("desktop", 1, false)]);
-    let daemon = Daemon::start_asking(&path, "tailscale-after-kind", Some(&tailnet));
-    let answer = daemon.ask(&MachinesRequest::Reachability);
-    assert!(
-        matches!(&answer, MachinesAnswer::Reachability { needs_kind: true, by: None, listening, .. }
-        if listening.is_empty()),
-        "{answer:?}"
-    );
+    let start = || Daemon::start_asking(&path, "tailscale-after-kind", Some(&tailnet));
+    let daemon = start();
+    let local = |answer: MachinesAnswer| {
+        assert!(
+            matches!(&answer, MachinesAnswer::Reachability { by: None, listening, .. } if listening.is_empty()),
+            "{answer:?}"
+        );
+    };
+    let fresh = daemon.ask(&MachinesRequest::Reachability);
+    assert!(matches!(fresh, MachinesAnswer::Reachability { needs_kind: true, .. }));
+    local(fresh);
+    let enabled = daemon.ask(&MachinesRequest::SetLan { enabled: true });
+    assert!(matches!(enabled, MachinesAnswer::Reachability { by: Some(ReachableBy::Code), .. }));
+    local(daemon.ask(&MachinesRequest::SetLan { enabled: false }));
+    daemon.stop();
+    local(start().ask(&MachinesRequest::Reachability));
 }
 
 #[tokio::test]
