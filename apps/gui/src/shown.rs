@@ -53,10 +53,7 @@ impl Showing {
 
     /// The machine of the page: its thread's, or the one its new thread would start on.
     pub fn machine(&self) -> Machine {
-        match self.page {
-            Page::Thread(at) => at.machine,
-            Page::New(machine) => machine,
-        }
+        self.page.machine()
     }
 
     pub fn panes(&self) -> &Panes {

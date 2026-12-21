@@ -16,6 +16,10 @@ mod threads;
 mod usage;
 mod welcome;
 
+pub use chooser::chooses;
+pub use message_box::MessageBox;
+pub use request::Request;
+
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
 

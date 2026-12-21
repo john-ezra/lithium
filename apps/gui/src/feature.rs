@@ -399,6 +399,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Of a view in a pane, its pane closed, as the user closed it or another took its place, and not as the page
+    /// turned to another thread, which drops the view too. A side chat never used is deleted here.
+    fn closed(&mut self, _cx: &mut Context<Self>) {}
 }
 
 /// A view the window has one of, in one place, made once as the window opens.
@@ -438,6 +442,7 @@ trait Held {
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
+    fn closed(&self, cx: &mut App);
 }
 
 impl<V: View> Held for Entity<V> {
@@ -487,6 +492,10 @@ impl<V: View> Held for Entity<V> {
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.opened(opening, window, cx));
+    }
+
+    fn closed(&self, cx: &mut App) {
+        self.update(cx, |view, cx| view.closed(cx));
     }
 }
 
@@ -551,6 +560,10 @@ impl Registered {
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.held.opened(opening, window, cx);
+    }
+
+    pub fn closed(&self, cx: &mut App) {
+        self.held.closed(cx);
     }
 
     pub fn owns(&self, owner: Owner) -> bool {

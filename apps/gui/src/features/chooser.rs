@@ -35,6 +35,11 @@ pub struct Chooser {
     setting: Vec<Ticket>,
 }
 
+/// Whether the command chooses for the thread now, as a side chat's pane asks of its own.
+pub fn chooses(thread: ThreadAt, command: Command, cx: &App) -> bool {
+    chooser::can_choose(&Page::of(Some(thread), cx), command)
+}
+
 /// What the chooser reads of the page: the thread named, or else the page's thread or new thread.
 pub(super) struct Page<'a> {
     snapshot: &'a Snapshot,
