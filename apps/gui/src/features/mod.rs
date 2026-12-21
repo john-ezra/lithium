@@ -10,6 +10,7 @@ mod page;
 mod palette;
 mod settings;
 mod threads;
+mod usage;
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
@@ -21,6 +22,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<message_box::MessageBox, S>(window, cx);
     features.add::<details::Details, S>(window, cx);
     features.add::<settings::Settings, S>(window, cx);
+    features.add::<usage::Usage, S>(window, cx);
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
     features.add::<palette::Palette, S>(window, cx);

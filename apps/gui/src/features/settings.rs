@@ -606,7 +606,7 @@ impl Render for Settings {
             .pb(UNIT * 2.)
             .children(rows);
         let said = self.said.clone().map(|said| dialog::said(said, cx).text_color(colors.warning));
-        dialog::frame(self.title(), None, cx)
+        dialog::frame(self.title(), None::<gpui::SharedString>, cx)
             .track_focus(&self.focus)
             .text_size(TEXT)
             .children(search)

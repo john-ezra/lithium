@@ -342,18 +342,6 @@ impl Choice {
     }
 }
 
-/// Each provider's accounts together, its first account first, so that a view heads each provider once.
-pub fn by_provider(mut accounts: Vec<crate::data::Account>) -> Vec<crate::data::Account> {
-    let mut providers: Vec<String> = Vec::new();
-    for account in &accounts {
-        if !providers.contains(&account.provider) {
-            providers.push(account.provider.clone());
-        }
-    }
-    accounts.sort_by_key(|account| (providers.iter().position(|kind| *kind == account.provider), !account.is_first()));
-    accounts
-}
-
 /// What launch options ask to be typed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchAsk {

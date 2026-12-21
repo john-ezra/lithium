@@ -13,7 +13,7 @@ use gpui::{
 pub const WIDE: Pixels = px(640.);
 
 /// The panel, with its bar: the title, and what is said at the right of it. What the dialog shows goes under it.
-pub fn frame(title: impl Into<SharedString>, status: Option<SharedString>, cx: &App) -> Div {
+pub fn frame(title: impl IntoElement, status: Option<impl IntoElement>, cx: &App) -> Div {
     let colors = Look::global(cx).colors;
     let status = status.map(|status| div().min_w_0().truncate().text_color(colors.muted).child(status));
     let bar = div()
@@ -23,7 +23,7 @@ pub fn frame(title: impl Into<SharedString>, status: Option<SharedString>, cx: &
         .flex()
         .justify_between()
         .gap(UNIT * 4.)
-        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(title.into()))
+        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(title))
         .children(status);
     div()
         .w(WIDE)

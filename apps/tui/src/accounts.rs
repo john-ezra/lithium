@@ -11,6 +11,7 @@ use crate::window::Window;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::keys::Hint;
+pub use lithium_client::limits::by_provider;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 pub use lithium_client::models::provider_name;
@@ -58,7 +59,6 @@ enum AccountPrompt {
     },
 }
 
-pub(crate) use lithium_client::settings::by_provider;
 use lithium_client::settings::{LaunchAsk, removal_question};
 
 pub struct Accounts {
@@ -363,13 +363,16 @@ impl Accounts {
     fn account_line(&self, app: &App, account: &Account, row: &Row, inside: usize) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
-        let said = limits::text(&account.limits, (self.now)(), &theme);
+        let said = lithium_client::limits::text(&account.limits, (self.now)());
         let name = one_line(app, &account.name);
         let room = inside.saturating_sub(4);
-        let fits =
-            said.fuller.iter().chain(&said.kept).find(|form| columns(app, &name) + 2 + form.columns(app) <= room);
-        let right: Vec<Span<'static>> = fits.map(|form| form.0.clone()).unwrap_or_default();
-        let taken = fits.map_or(0, |form| form.columns(app) + 2);
+        let fits = said
+            .fuller
+            .iter()
+            .chain(&said.kept)
+            .find(|form| columns(app, &name) + 2 + limits::width(app, form) <= room);
+        let right: Vec<Span<'static>> = fits.map(|form| limits::spans(form, &theme)).unwrap_or_default();
+        let taken = fits.map_or(0, |form| limits::width(app, form) + 2);
         view.add(&Text::new(app, cut_end(app, &name, room.saturating_sub(taken))).grow(1.0).wrap(WrapMode::None));
         view.add(&Text::new(app, right).wrap(WrapMode::None));
         view

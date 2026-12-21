@@ -10,10 +10,11 @@ use gpui::{App, AppContext, Entity, FocusHandle, Focusable, Keystroke, Window};
 use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
+use lithium_client::limits;
 use lithium_client::machine::Machine;
 use lithium_client::models::provider_name;
 use lithium_client::response::Response;
-use lithium_client::settings::{self, LaunchAsk, removal_question};
+use lithium_client::settings::{LaunchAsk, removal_question};
 
 /// A row of the page: an account, or its launch arguments, by the account's place as listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +38,7 @@ pub struct Accounts {
 /// This machine's accounts, in the order shown.
 fn accounts(cx: &App) -> Vec<Account> {
     let offer = Daemons::global(cx).snapshot().offer(Machine::HERE);
-    settings::by_provider(offer.map(|offer| offer.accounts).unwrap_or_default())
+    limits::by_provider(offer.map(|offer| offer.accounts).unwrap_or_default())
 }
 
 impl Accounts {

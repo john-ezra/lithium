@@ -2,7 +2,7 @@
 //! [`syntax`], where they draw, and keep no copy of either.
 
 use crate::frame::Room;
-use lithium_client::palette::{CODE, Given, Palette, RAISED, Rgb};
+use lithium_client::palette::{CODE, Given, Palette, RAISED, Rgb, Tone};
 pub use lithium_client::theme::{Look, ThemeChoice};
 use opentui::native::CursorStyle;
 use opentui::prelude::*;
@@ -143,6 +143,20 @@ pub fn in_room(theme: Theme, room: &Room) -> Theme {
     match room.filled() {
         true => Theme { surface: mixed(painted(&theme).background, theme.foreground, RAISED), ..theme },
         false => theme,
+    }
+}
+
+/// The color the library names by its job.
+pub fn toned(theme: &Theme, tone: Tone) -> Color {
+    match tone {
+        Tone::Foreground => theme.foreground,
+        Tone::Muted => theme.muted,
+        Tone::Accent => theme.accent,
+        Tone::Border => theme.border,
+        Tone::Track => theme.track,
+        Tone::Warning => theme.warning,
+        Tone::Error => theme.error,
+        Tone::Shade(hundredths) => mixed(theme.surface, theme.foreground, f32::from(hundredths) / 100.0),
     }
 }
 
