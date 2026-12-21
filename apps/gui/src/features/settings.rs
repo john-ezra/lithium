@@ -647,7 +647,9 @@ impl View for Settings {
     /// What is typed for a launch option, or a project's setup or environment not yet saved, as the terminal's
     /// Settings counts it.
     fn has_input(&self, cx: &App) -> bool {
-        self.accounts.as_ref().is_some_and(|accounts| accounts.has_input(cx)) || self.projects.has_input(cx)
+        self.accounts.as_ref().is_some_and(|accounts| accounts.has_input(cx))
+            || self.configuration.typing()
+            || self.projects.has_input(cx)
     }
 
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
