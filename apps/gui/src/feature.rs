@@ -78,7 +78,6 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Place {
     /// The projects and their threads, in the column on the left.
     Threads,
@@ -153,7 +152,6 @@ pub struct Confirmation {
 /// How a dialog is put up: its kind, and what it is to show where the kind alone does not say. A dialog slice whose
 /// dialog opens on something adds its variant here.
 #[derive(Clone, Debug, PartialEq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Opening {
     /// A dialog its kind says all of.
     Plain(DialogKind),

@@ -3,6 +3,7 @@
 
 use super::snapshot::Read;
 use super::{Client, Part, Snapshot, Ticket};
+use crate::chooser;
 use crate::daemons::{DaemonOffer, Daemons, Shown};
 use crate::machine::{FolderAt, Machine};
 use crate::models;
@@ -136,5 +137,24 @@ impl Read for Commands {
     fn read(daemons: &Daemons, _: &Shown, before: &Self) -> Option<Self> {
         let revision = daemons.commands_revision();
         (revision != before.revision).then(|| Self { revision, lists: daemons.every_agent_commands() })
+    }
+}
+
+/// The chooser reads the models as the snapshot holds them.
+impl chooser::Models for Snapshot {
+    fn revision(&self) -> Revision {
+        self.models.revision
+    }
+
+    fn list(&self, machine: Machine, agent: &str) -> Option<ModelList> {
+        self.models.lists.get(&(machine, agent.to_owned())).cloned()
+    }
+
+    fn listed_at(&self, machine: Machine, agent: &str) -> Option<Revision> {
+        self.models.listed_at.get(&(machine, agent.to_owned())).copied()
+    }
+
+    fn favorite(&self, machine: Machine, agent: &str, id: &str) -> bool {
+        models::favorite_in(&self.models.favorites, self.offers.of.get(&machine), agent, id)
     }
 }

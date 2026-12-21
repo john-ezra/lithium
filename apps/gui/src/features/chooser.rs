@@ -1,0 +1,347 @@
+//! The chooser: one dialog shown as several kinds, choosing the model and provider, the reasoning effort, the
+//! permission mode, and the machine and workspace of a new thread, for the thread the page shows or its new thread.
+//! What it lists and what a choice takes are the client library's, in [`lithium_client::chooser`]; this draws its rows,
+//! takes its keys and clicks, and carries out what was taken.
+
+use crate::choices::{self, Line};
+use crate::daemons::Daemons;
+use crate::feature::{Ask, Feature, Heard, Opening, Place, SaidIn, View, Word};
+use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::shown::Showing;
+use gpui::{
+    App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
+    ScrollHandle, Window,
+};
+use lithium_client::chooser::{self, Facts, Models, Part, Row, Taken};
+use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
+use lithium_client::daemons::DaemonOffer;
+use lithium_client::data::{GitStanding, Selection, Thread};
+use lithium_client::link::DROPPED;
+use lithium_client::machine::{FolderAt, Machine, ThreadAt};
+use lithium_client::new_thread::NewThread;
+use lithium_client::response::Response;
+use lithium_client::revision::Revision;
+use std::sync::Arc;
+
+pub struct Chooser {
+    focus: FocusHandle,
+    choosing: chooser::Chooser,
+    /// Where the models stood as it last placed its cursor.
+    drawn: Revision,
+    scroll: ScrollHandle,
+    /// Whether the row under the cursor is to scroll into view when next drawn, as after a key moved it.
+    follow: bool,
+    /// The tickets that a project's defaults set come back under.
+    setting: Vec<Ticket>,
+}
+
+/// What the chooser reads of the page: the thread named, or else the page's thread or new thread.
+struct Page<'a> {
+    snapshot: &'a Snapshot,
+    on: Machine,
+    shown: Option<ThreadAt>,
+}
+
+impl<'a> Page<'a> {
+    fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
+        let showing = Showing::global(cx);
+        let shown = thread.or(showing.page().thread());
+        let on = shown.map_or(showing.machine(), |at| at.machine);
+        Self { snapshot: Daemons::global(cx).snapshot(), on, shown }
+    }
+
+    fn up(&self, machine: Machine) -> bool {
+        self.snapshot
+            .machines()
+            .into_iter()
+            .find(|state| state.machine == machine)
+            .is_none_or(|state| state.down.is_none())
+    }
+}
+
+impl Facts for Page<'_> {
+    fn on(&self) -> Machine {
+        self.on
+    }
+
+    fn shown(&self) -> Option<ThreadAt> {
+        self.shown
+    }
+
+    fn reachable(&self) -> bool {
+        self.up(self.on) && self.shown.is_none_or(|at| self.snapshot.thread(at).is_some_and(|of| of.follows()))
+    }
+
+    fn starting(&self) -> bool {
+        self.snapshot.new_thread().starting
+    }
+
+    fn agent(&self) -> Option<String> {
+        match self.shown {
+            Some(at) => self.snapshot.thread(at)?.agent(),
+            None => self.snapshot.new_thread().agent,
+        }
+    }
+
+    fn selection(&self) -> Option<Selection> {
+        match self.shown {
+            Some(at) => self.snapshot.thread(at)?.selection(),
+            None => self.snapshot.new_thread().selection,
+        }
+    }
+
+    fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
+        self.snapshot.offer(machine)
+    }
+
+    fn new_thread(&self) -> Arc<NewThread> {
+        Arc::new(self.snapshot.new_thread().choices)
+    }
+
+    fn thread_shown(&self) -> Option<Arc<Thread>> {
+        Some(self.snapshot.thread(self.shown?)?.thread())
+    }
+
+    fn run_on(&self) -> Vec<FolderAt> {
+        if self.shown.is_some() {
+            return Vec::new();
+        }
+        self.snapshot.new_thread().run_on
+    }
+
+    fn offers_worktree(&self) -> bool {
+        self.shown.is_none() && self.snapshot.new_thread().offers_worktree
+    }
+
+    fn avoided(&self) -> Vec<Machine> {
+        self.snapshot.avoided()
+    }
+
+    fn head(&self, at: &FolderAt) -> Option<GitStanding> {
+        self.snapshot.head(at.clone())
+    }
+
+    fn machine_name(&self, machine: Machine) -> String {
+        let machines = self.snapshot.machines();
+        machines.into_iter().find(|state| state.machine == machine).map(|state| state.name).unwrap_or_default()
+    }
+}
+
+impl Chooser {
+    fn models(cx: &App) -> &Snapshot {
+        Daemons::global(cx).snapshot()
+    }
+
+    /// The new thread starts in a new worktree, or in its folder's own checkout.
+    fn want_worktree(wants: bool, cx: &App) {
+        if let Some(client) = Daemons::global(cx).client() {
+            client.want_new_worktree(wants);
+        }
+    }
+
+    /// What the cursor is on is taken, and carried out.
+    fn choose(&mut self, cx: &mut Context<Self>) {
+        let Some(taken) = self.choosing.choose(Self::models(cx)) else { return };
+        let client = Daemons::global(cx).client();
+        match taken {
+            Taken::Took { agent, selection, part } => {
+                if let Some(client) = client {
+                    client.apply_choice(self.choosing.thread(), agent, selection, part);
+                }
+                cx.emit(Ask::Close);
+            }
+            Taken::Picked { agent, selection } => {
+                if let Some(client) = client {
+                    client.apply_choice(self.choosing.thread(), agent, selection, Part::Model);
+                }
+                self.scroll = ScrollHandle::new();
+                self.follow = true;
+            }
+            Taken::Machine(machine) => {
+                cx.emit(Ask::Close);
+                let run_on = Page::of(None, cx).run_on();
+                if let Some(FolderAt { machine, folder }) = run_on.into_iter().find(|at| at.machine == machine) {
+                    cx.emit(Ask::MoveNew { machine, folder });
+                }
+            }
+            Taken::Worktree(worktree) => {
+                cx.emit(Ask::Close);
+                let page = Page::of(None, cx);
+                if chooser::wants_worktree(&page) != worktree && chooser::available(&page, Command::Worktree) {
+                    Self::want_worktree(worktree, cx);
+                }
+            }
+            Taken::Defaults(project, defaults) => {
+                if let Some(client) = client {
+                    self.setting.push(client.set_project_defaults(project, defaults));
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl EventEmitter<Ask> for Chooser {}
+
+impl View for Chooser {
+    const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Chooser)];
+
+    fn available(&self, command: Command, cx: &App) -> bool {
+        chooser::available(&Page::of(None, cx), command)
+    }
+
+    fn title(&self, command: Command, cx: &App) -> &'static str {
+        chooser::title(&Page::of(None, cx), command)
+    }
+
+    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+        let page = Page::of(None, cx);
+        match command {
+            Command::Model if chooser::needs_provider(&page) => {
+                cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Accounts)));
+            }
+            Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
+            Command::CycleHost => {
+                if let Some(FolderAt { machine, folder }) = chooser::next_host(&page) {
+                    cx.emit(Ask::MoveNew { machine, folder });
+                }
+            }
+            Command::Host | Command::Model | Command::Effort | Command::Mode => {
+                cx.emit(Ask::PutUp(Opening::Chooser(command, page.shown)));
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if keystroke.modifiers.modified() {
+            return false;
+        }
+        match keystroke.key.as_str() {
+            "escape" => cx.emit(Ask::Close),
+            "up" | "down" => {
+                let by = if keystroke.key == "up" { -1 } else { 1 };
+                self.choosing.step(Self::models(cx), by);
+                self.follow = true;
+                cx.notify();
+            }
+            "enter" => self.choose(cx),
+            "f" => {
+                let Some((on, agent, id)) = self.choosing.starring() else { return false };
+                if let Some(client) = Daemons::global(cx).client() {
+                    client.toggle_favorite(on, agent, id);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn hints(&self, cx: &App) -> Vec<Hint> {
+        self.choosing.hints(Self::models(cx))
+    }
+
+    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.focus.clone())
+    }
+
+    /// Drawn again as the agents' models are listed and the checkouts' branches are told, and as a project's defaults
+    /// are refused.
+    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+        let Heard::Notice(notice) = heard else { return };
+        match notice {
+            Notice::Changed(Moved::Git | Moved::Machines) if self.choosing.runs_on() => {
+                if self.choosing.checkouts_moved(chooser::checkouts(&Page::of(None, cx))) {
+                    cx.notify();
+                }
+            }
+            Notice::Changed(Moved::Models) => {
+                let models = Self::models(cx);
+                if models.revision() != self.drawn {
+                    self.drawn = models.revision();
+                    self.choosing.listed(models);
+                    self.follow = true;
+                    cx.notify();
+                }
+            }
+            Notice::Answered { ticket, outcome, .. } if self.setting.contains(ticket) => {
+                self.setting.retain(|asked| asked != ticket);
+                let reason = match outcome {
+                    Outcome::Response(Response::Refused(reason)) => reason.clone(),
+                    Outcome::Dropped => DROPPED.to_owned(),
+                    _ => return,
+                };
+                let said = format!("Cannot set its defaults: {reason}");
+                cx.emit(Ask::Say(Word::Say(SaidIn::List, said)));
+            }
+            _ => {}
+        }
+    }
+
+    fn opened(&mut self, opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
+        let Opening::Chooser(command, thread) = opening else { return };
+        let page = Page::of(*thread, cx);
+        let models = Self::models(cx);
+        if !self.choosing.open(&page, models, *command, *thread) {
+            cx.emit(Ask::Close);
+            return;
+        }
+        self.drawn = models.revision();
+        (self.scroll, self.follow) = (ScrollHandle::new(), true);
+        let Some(client) = Daemons::global(cx).client() else { return };
+        if self.choosing.runs_on() {
+            for at in page.run_on() {
+                client.ask_head(at.machine, at.folder);
+            }
+        }
+        for agent in self.choosing.agents() {
+            client.refresh_models(self.choosing.on(), agent.clone());
+        }
+        cx.notify();
+    }
+}
+
+impl Feature for Chooser {
+    const PLACE: Place = Place::Dialog;
+
+    fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            choosing: chooser::Chooser::default(),
+            drawn: Revision::default(),
+            scroll: ScrollHandle::new(),
+            follow: false,
+            setting: Vec::new(),
+        }
+    }
+}
+
+impl Render for Chooser {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let models = Self::models(cx);
+        let choosing = &self.choosing;
+        let lines: Vec<Line> = choosing
+            .rows(models)
+            .into_iter()
+            .map(|row| match row {
+                Row::Heading(heading) => Line::Heading(heading),
+                Row::Agent(name) => Line::Under(name),
+                Row::Said(said) => Line::Said(said),
+                Row::Choice(choice) => {
+                    let (name, description) = choosing.named(models, &choice);
+                    let chosen = choosing.chosen(models, &choice);
+                    Line::Choice { name, description, chosen, on_cursor: choosing.on_cursor(&choice) }
+                }
+            })
+            .collect();
+        let title = choosing.title(models);
+        let follow = std::mem::take(&mut self.follow);
+        let clicked = |chooser: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| {
+            let Some(choice) = chooser.choosing.choices(Self::models(cx)).into_iter().nth(at) else { return };
+            chooser.choosing.point(choice);
+            chooser.choose(cx);
+        };
+        let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
+        choices::panel(title, cx).track_focus(&self.focus).child(rows)
+    }
+}
