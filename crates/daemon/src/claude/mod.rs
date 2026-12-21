@@ -94,6 +94,8 @@ const CONNECTING: &str = "Connecting to Claude";
 const NOT_STARTED: &str =
     "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.";
 
+const INTERRUPTED: &str = "Interrupted before Claude had started.";
+
 const NOT_BYPASSING: &str =
     "Lithium could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
 
@@ -651,9 +653,12 @@ impl Session {
                 Some(denial(request, &removal_denied(warning)))
             }
             Step::Decline(id) => Some(response(id, json!({"action":"decline"}))),
-            Step::Unsupported(id) => Some(json!({"type":"control_response","response":{
-                "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
-            }})),
+            Step::Unsupported(id) => {
+                eprintln!("lithiumd: refused a request from Claude Code of a subtype the daemon does not know");
+                Some(json!({"type":"control_response","response":{
+                    "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
+                }}))
+            }
             Step::Refuse { request, why } => {
                 eprintln!("lithiumd: refused a request from Claude Code that it could not put to the user");
                 Some(denial(request, why))
@@ -859,7 +864,8 @@ impl ClaudeAgent {
             }
             let within = if thread.is_some() { self.claude.starts_within } else { ANSWER_WITHIN };
             let initialize = json!({"subtype":"initialize", "appendSystemPrompt":guidance});
-            let result = timeout(within, kept.exchange("initialize", initialize)).await;
+            let initialized = timeout(within, kept.exchange("initialize", initialize));
+            let result = unless_stopped(turn.as_deref_mut(), initialized).await?;
             let init = match result {
                 Ok(Ok(CallAnswer::With(init))) => init,
                 // Automatic lookups can become tool results on another machine. Keep Claude's diagnostics local.
@@ -877,7 +883,8 @@ impl ClaudeAgent {
                 let env: std::collections::BTreeMap<_, _> = env.into_iter().collect();
                 let server = json!({"type":"stdio","command":command,"args":args,"env":env});
                 let register = json!({"subtype":"mcp_set_servers","servers":{"lithium":server}});
-                match timeout(REGISTERS_WITHIN, kept.exchange("tools", register)).await {
+                let registered = timeout(REGISTERS_WITHIN, kept.exchange("tools", register));
+                match unless_stopped(turn.as_deref_mut(), registered).await? {
                     Ok(Ok(CallAnswer::With(reply))) if reply["errors"].as_object().is_some_and(|e| e.is_empty()) => {}
                     Ok(Ok(_)) => eprintln!("lithiumd: Claude Code could not connect to Lithium's tools"),
                     Ok(Err(error)) => return Err(error),
@@ -1430,9 +1437,32 @@ impl Agent for ClaudeAgent {
 const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before that message, as there is none for a \
                          turn before the daemon started";
 
+/// Claude Code reads no interrupt before it has started. Dropping `starting` ends it.
+async fn unless_stopped<T>(turn: Option<&mut Turn>, starting: impl Future<Output = T>) -> Result<T, TurnFailed> {
+    let Some(turn) = turn else { return Ok(starting.await) };
+    let stopped = async { while turn.from_user().await != FromUser::Interrupt {} };
+    tokio::select! {
+        () = stopped => Err(TurnFailed(INTERRUPTED.to_owned())),
+        started = starting => Ok(started),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn claude_is_started_without_the_shells_debug_switch_and_reports_no_crashes() {
+        let agent = Claude::installed().agent(Path::new("/"), Conversation::New);
+        let mut command = Command::new("claude");
+        command.env("DEBUG", "1");
+        launch::configure(&mut command, &agent, &SessionSettings::default(), &[], &Purpose::Catalog).unwrap();
+
+        let given: HashMap<_, _> = command.as_std().get_envs().collect();
+        let value = |name: &str| given[OsStr::new(name)];
+        assert_eq!((value("DEBUG"), value("BUN_ENABLE_CRASH_REPORTING")), (None, Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_its_turn_and_its_own_id() {

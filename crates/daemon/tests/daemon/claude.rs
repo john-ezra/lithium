@@ -984,6 +984,27 @@ async fn a_claude_process_that_does_not_stop_when_interrupted_is_ended_and_the_n
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_turn_interrupted_while_claude_starts_ends_at_once() {
+    let path = SocketPath::new();
+    let starting = || {
+        let mut command = Command::new(lithium_testing::tool("sh"));
+        command.env("PATH", lithium_testing::tools_path()).args(["-c", "cat > /dev/null"]);
+        Ok(command)
+    };
+    start_daemon(&path, Claude::spawning(starting));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.say(thread.id, "First").await;
+    client.follow_until(&mut thread, |thread| thread.starting.is_some()).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.follow_until(&mut thread, |thread| !thread.turns.is_empty() && thread.running_turn.is_none()).await;
+
+    // One Claude had not stopped for in five seconds says so.
+    let expected = [(UserMessage, "First", false), (Interruption, "You interrupted this turn.", false)];
+    assert_eq!(conversation(&thread), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_thread_rewound_to_before_a_message_resumes_the_session_at_the_turn_before_it() {
     let at = |text: &str, uuid: &str| {
         let mut lines = reply(text);
