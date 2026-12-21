@@ -3,6 +3,7 @@
 
 use crate::amounts::tokens;
 use crate::data::{Account, ContextUsage, LimitReading, Limits, Models};
+use crate::models::provider_name;
 use crate::palette::Tone;
 use std::cmp::Reverse;
 
@@ -173,16 +174,6 @@ pub fn of_accounts(accounts: Vec<Account>, now: u64) -> Vec<AccountLimits> {
             AccountLimits { heading, shows }
         })
         .collect()
-}
-
-/// The provider's name as the user reads it, from the kind the daemon names it by.
-pub fn provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
 }
 
 /// Each provider's together, its first account first, so that a view heads each provider once.

@@ -4,7 +4,7 @@ use super::chart::Chart;
 use super::figures::{Figures, Past, Sum};
 use super::{Breakdown, Measure};
 use crate::amounts::{dollars, grouped, tokens};
-use crate::limits::provider_name;
+use crate::models::provider_name;
 use crate::palette::Tone;
 use jiff::{ToSpan, ZonedDateTime};
 

@@ -13,6 +13,7 @@ use lithium_client::data::{Account, AccountChange};
 use lithium_client::keys::Hint;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+pub use lithium_client::models::provider_name;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -57,7 +58,7 @@ enum AccountPrompt {
     },
 }
 
-pub use lithium_client::limits::{by_provider, provider_name};
+pub use lithium_client::limits::by_provider;
 
 pub struct Accounts {
     pub view: View,
