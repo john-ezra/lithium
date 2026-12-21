@@ -227,55 +227,40 @@ fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Ow
 }
 
 fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
-    let tailnet = format!("this machine's Tailscale address, port {SHARED_PORT}");
-    let defaulted = "Tailscale is installed here and LITHIUM_LISTEN is not set";
+    let everywhere = format!("port {SHARED_PORT} of each of this machine's addresses, answering only its own networks");
+    let defaulted = on_tailnet || !named;
     let own = match stored {
         Err(why) => {
             return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
         }
-        Ok(None) if on_tailnet || !named => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
+        Ok(None) if defaulted => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
         Ok(own) => own.unwrap_or_default(),
     };
     if own.closed {
         return "Listening is disabled. Use lithium pair --reachable-by to enable it.".to_owned();
     }
     let Some(by) = own.by else {
-        return match (on_tailnet, named) {
-            (true, _) => format!(
-                "{defaulted}: it listens for other machines at {tailnet}. To have it listen elsewhere, install it with \
-                 LITHIUM_LISTEN set; lithium pair --reachable-by sets how a machine pairs with it, and holds over \
-                 LITHIUM_LISTEN once set."
-            ),
-            (false, true) => "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by \
-                              sets how a machine pairs with it, and holds over LITHIUM_LISTEN once set."
-                .to_owned(),
-            (false, false) => "Without LITHIUM_LISTEN, it listens nowhere, so no other machine can reach it; lithium \
-                               pair --reachable-by has it listen, and holds over LITHIUM_LISTEN once set."
-                .to_owned(),
+        return if defaulted {
+            format!(
+                "LITHIUM_LISTEN names no place: it listens for other machines at {everywhere}. To have it listen \
+                 elsewhere, install it with LITHIUM_LISTEN set; lithium pair --reachable-by sets how a machine pairs \
+                 with it, and holds over LITHIUM_LISTEN once set."
+            )
+        } else {
+            "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by sets how a machine \
+             pairs with it, and holds over LITHIUM_LISTEN once set."
+                .to_owned()
         };
     };
     let set = match by {
         ReachableBy::Code => "set to be reached by code only",
         ReachableBy::Tailscale => "set to be reached by your devices on Tailscale and by code",
     };
-    match (on_tailnet, named) {
-        (true, _) => format!(
-            "{defaulted}: this machine is {set}, so it listens for other machines at {tailnet}. lithium pair \
-             --reachable-by changes how a machine pairs with it."
-        ),
-        (false, true) => format!(
-            "This machine is {set}, so it listens for other machines where LITHIUM_LISTEN names. lithium pair \
-             --reachable-by changes how a machine pairs with it."
-        ),
-        (false, false) if crate::tailscale::installed() => format!(
-            "LITHIUM_LISTEN names no place, but this machine is {set}, which wins, so it listens for other machines \
-             at {tailnet}."
-        ),
-        (false, false) => format!(
-            "This machine is {set}, but LITHIUM_LISTEN names no place and Tailscale is not installed here, so it has \
-             nowhere to listen, and no other machine can reach it."
-        ),
-    }
+    let at = if defaulted { format!("at {everywhere}") } else { "where LITHIUM_LISTEN names".to_owned() };
+    format!(
+        "This machine is {set}, so it listens for other machines {at}. lithium pair --reachable-by changes how a \
+             machine pairs with it."
+    )
 }
 
 fn shell_quoted(value: &str) -> String {

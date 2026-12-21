@@ -38,6 +38,7 @@ use lithium_protocol::machines::{
 use lithium_protocol::{Favorites, MachinesListed};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -56,6 +57,10 @@ const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 
 const PAIRED_WITHIN: Duration = Duration::from_secs(10);
+
+const HANDSHAKING_MOST: usize = 256;
+
+const HANDSHAKING_MOST_FROM_ONE: usize = 16;
 
 /// Tailscale may not have brought the address up yet.
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
@@ -527,7 +532,7 @@ impl Machines {
 
     /// Every connection accepted and not yet handed on is ended before this returns.
     async fn listen(self: Arc<Self>, place: ListenAddress, first: Bound, serve: mpsc::UnboundedSender<DuplexStream>) {
-        let mut accepted = JoinSet::new();
+        let (mut accepted, handshaking) = (JoinSet::new(), Handshaking::default());
         let listener = match first {
             Ok((listener, _)) => listener,
             Err(why) => {
@@ -546,10 +551,13 @@ impl Machines {
                 incoming = listener.accept() => match incoming {
                     Ok((_, from)) if matches!(place, ListenAddress::Lan { .. }) && !nearby(from.ip()) => {}
                     Ok((stream, from)) => {
-                        let (machines, serve) = (self.clone(), serve.clone());
+                        let (machines, serve, handshaking) = (self.clone(), serve.clone(), handshaking.clone());
                         accepted.spawn(async move {
+                            let Some(held) = handshaking.hold(from.ip()) else { return };
+                            let heard = tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await;
+                            drop(held);
                             let from = from.ip().to_string();
-                            let failed = match tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await {
+                            let failed = match heard {
                                 Ok(Ok(Heard::Link(channel, caller))) => {
                                     return machines.serve_link(channel, caller, &serve);
                                 }
@@ -673,6 +681,36 @@ fn since_epoch(time: SystemTime) -> u64 {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Connections yet to finish their handshake, by where they come from.
+#[derive(Clone, Default)]
+struct Handshaking(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct Held(Handshaking, IpAddr);
+
+impl Handshaking {
+    /// `None` once too many have yet to finish theirs, from `from` or in all.
+    fn hold(&self, from: IpAddr) -> Option<Held> {
+        let mut counts = lock(&self.0);
+        let held = counts.get(&from).copied().unwrap_or(0);
+        if held == HANDSHAKING_MOST_FROM_ONE || counts.values().sum::<usize>() == HANDSHAKING_MOST {
+            return None;
+        }
+        counts.insert(from, held + 1);
+        Some(Held(self.clone(), from))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut counts = lock(&self.0.0);
+        let held = counts.get_mut(&self.1).expect("a held connection is counted");
+        *held -= 1;
+        if *held == 0 {
+            counts.remove(&self.1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

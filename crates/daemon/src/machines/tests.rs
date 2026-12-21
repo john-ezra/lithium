@@ -416,6 +416,27 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
 }
 
 #[test]
+fn a_machine_listens_at_every_address_unless_listen_names_places_of_its_own() {
+    let lan = vec![ListenAddress::Lan { port: SHARED_PORT }];
+    assert_eq!(reachable::places(&[]), lan);
+    assert_eq!(reachable::places(&[ListenAddress::TailscaleAfterKind]), lan);
+    let named = [ListenAddress::Tailscale { port: 7301 }, ListenAddress::At("192.0.2.7:7300".parse().unwrap())];
+    assert_eq!(reachable::places(&named), named);
+}
+
+#[test]
+fn connections_in_their_handshake_are_capped_from_one_source_and_in_all_and_freed_as_each_ends() {
+    let (handshaking, one) = (Handshaking::default(), IpAddr::from([192, 168, 1, 2]));
+    let held: Vec<_> = (0..16).map(|_| handshaking.hold(one).unwrap()).collect();
+    assert!(handshaking.hold(one).is_none());
+    drop(held);
+    let many: Vec<_> = (0..=255).map(|last| handshaking.hold(IpAddr::from([10, 0, 0, last])).unwrap()).collect();
+    assert!(handshaking.hold(one).is_none());
+    drop(many);
+    assert!(lock(&handshaking.0).is_empty());
+}
+
+#[test]
 fn a_lan_place_takes_a_port_and_answers_only_nearby_machines() {
     assert_eq!(listen_place("lan"), Ok(ListenAddress::Lan { port: SHARED_PORT }));
     assert_eq!(listen_place("lan:0"), Ok(ListenAddress::Lan { port: 0 }));

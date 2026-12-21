@@ -14,10 +14,6 @@ use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-const NOWHERE: &str = "this machine has nowhere to listen for other machines: LITHIUM_LISTEN names no place, and \
-                       Tailscale is not installed here. Install Tailscale, or start the daemon with LITHIUM_LISTEN \
-                       naming an IP address and a port where other machines reach it";
-
 const NOT_SERVING: &str = "the daemon does not serve other machines";
 
 /// A laptop moves between networks, and its address with it.
@@ -71,16 +67,6 @@ struct Listeners {
 }
 
 impl Listeners {
-    fn places(&self) -> Result<Vec<ListenAddress>, String> {
-        if !self.named.is_empty() {
-            Ok(self.named.clone())
-        } else if tailscale::installed() {
-            Ok(vec![ListenAddress::Tailscale { port: SHARED_PORT }])
-        } else {
-            Err(NOWHERE.to_owned())
-        }
-    }
-
     /// With no way to be reached kept, naming places in `LITHIUM_LISTEN` means [`ReachableBy::Tailscale`], and naming
     /// none leaves this machine with none.
     fn standing(&self, kept: Own, needs_kind: bool) -> Standing {
@@ -95,11 +81,19 @@ impl Own {
         self.kind = kind;
         if setup {
             self.closed = false;
-            if self.by.is_none() && tailscale::installed() {
-                self.by = Some(ReachableBy::Tailscale);
+            if self.by.is_none() {
+                self.by = Some(if tailscale::installed() { ReachableBy::Tailscale } else { ReachableBy::Code });
             }
         }
         self
+    }
+}
+
+/// Where `LITHIUM_LISTEN` names, or else every address of this machine.
+pub(super) fn places(named: &[ListenAddress]) -> Vec<ListenAddress> {
+    match named {
+        [] | [ListenAddress::TailscaleAfterKind] => vec![ListenAddress::Lan { port: SHARED_PORT }],
+        named => named.to_vec(),
     }
 }
 
@@ -154,10 +148,8 @@ impl Machines {
         async move {
             let Some(mut asked) = asked else { return };
             if standing.by.is_some() {
-                match listeners.places() {
-                    Ok(places) => machines.open(&mut listeners, places).await,
-                    Err(why) => eprintln!("lithiumd: {why}"),
-                }
+                let places = places(&listeners.named);
+                machines.open(&mut listeners, places).await;
                 machines.reachable.standing.send_modify(|_| ());
             }
             machines.publish();
@@ -278,11 +270,7 @@ impl Machines {
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
         };
         let standing = listeners.standing(kept, false);
-        let places = match change {
-            _ if standing.by.is_none() || !listeners.running.is_empty() => None,
-            Change::By(_) => Some(listeners.places()?),
-            Change::Kind(_) => listeners.places().map_err(|why| eprintln!("lithiumd: {why}")).ok(),
-        };
+        let places = (standing.by.is_some() && listeners.running.is_empty()).then(|| places(&listeners.named));
         files::write_reachable(&self.directory, kept)
             .map_err(|error| format!("cannot keep this machine's kind and how it can be reached: {error}"))?;
         listeners.kept = kept;
