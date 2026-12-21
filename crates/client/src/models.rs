@@ -91,6 +91,12 @@ impl Catalog {
         list.and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
     }
 
+    /// Every list answered, by machine and agent, as it stands.
+    pub(crate) fn every(&self) -> BTreeMap<(Machine, String), ModelList> {
+        let held = self.0.borrow();
+        held.lists.iter().filter_map(|(at, list)| Some((at.clone(), list.clone()?))).collect()
+    }
+
     pub fn revision(&self) -> Revision {
         self.0.borrow().revision
     }

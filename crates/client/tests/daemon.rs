@@ -15,78 +15,14 @@ use lithium_protocol::{
     Item, ItemId, ItemKind, ItemState, NewSchedule, OrganizeAction, Project, Schedule, ScheduleAct, Thread, ThreadId,
     ThreadSummary,
 };
-use lithium_testing::TestFolder;
-use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
+
+mod served;
+use lithiumd::{Agents, TestAgent};
+use served::{Daemon, Places, WAIT};
 use std::collections::HashMap;
-use std::convert::Infallible;
-use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::runtime::Runtime;
-use tokio::task::JoinHandle;
-
-const WAIT: Duration = Duration::from_secs(20);
-
-const SOCKET: &str = "lithiumd.sock";
-
-struct Places {
-    folder: TestFolder,
-}
-
-impl Places {
-    fn new(name: &str) -> Self {
-        let folder = TestFolder::new(&format!("lithium-client-{name}"), "/".len() + SOCKET.len());
-        for work in ["alpha", "beta"] {
-            std::fs::create_dir_all(folder.path().join(work)).unwrap();
-        }
-        Self { folder }
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.folder.socket(SOCKET)
-    }
-
-    fn work(&self, name: &str) -> String {
-        self.folder.path().join(name).into_os_string().into_string().unwrap()
-    }
-}
-
-/// In a runtime of its own, so that stopping it ends its connections as the end of its process would.
-struct Daemon {
-    runtime: Runtime,
-    store: Store,
-    git: Git,
-    terminals: Terminals,
-    serving: JoinHandle<io::Result<Infallible>>,
-}
-
-impl Daemon {
-    fn start(places: &Places) -> Self {
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_millis(1))));
-        Self::with_agents(places, agents)
-    }
-
-    fn with_agents(places: &Places, agents: Agents) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let store = Store::open(&places.folder.path().join("lithium")).unwrap();
-        let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
-        let git = Git::with_settings("/dev/null");
-        let home = places.folder.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let terminals = Terminals::with_shell(lithium_testing::shell(&home, ""));
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
-        Self { runtime, store, git, terminals, serving }
-    }
-
-    fn stop(self) {
-        self.serving.abort();
-        let _ = self.runtime.block_on(self.serving);
-        self.store.close();
-        self.runtime.block_on(async { tokio::join!(self.git.stop(), self.terminals.stop()) });
-    }
-}
 
 struct Woken(Mutex<Sender<()>>);
 
