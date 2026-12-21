@@ -280,17 +280,11 @@ impl Claude {
         })
     }
 
-    async fn inspect(&self, folder: Option<PathBuf>, limits: bool) -> Result<(LiveAdapter, Value), String> {
+    async fn inspect(&self, folder: Option<PathBuf>, limits: bool) -> Result<(Session, Value), String> {
         let folder = folder.map_or_else(std::env::current_dir, Ok).map_err(|error| error.to_string())?;
         let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-        // Discovery failures can become tool results for an agent on another machine.
-        self.agent(&folder, Conversation::New).start(on, None, limits).await.map_err(|err| {
-            if crate::child::holds_stderr(&err.0) || err.0.starts_with(REFUSED) {
-                "Claude Code could not start.".to_owned()
-            } else {
-                err.0
-            }
-        })
+        let purpose = if limits { Purpose::Limits } else { Purpose::Catalog };
+        self.agent(&folder, Conversation::New).start(on, purpose).await.map_err(|err| err.0)
     }
 
     /// `folder` must be absolute and valid UTF-8.
@@ -337,7 +331,7 @@ pub struct ClaudeAgent {
     /// A fork's [`crate::agent::Fork::preface`], given ahead of the first message until this thread keeps a session.
     history: Option<String>,
     /// Kept only when the last turn ended as Claude said it did, or was set aside.
-    kept: Option<LiveAdapter>,
+    kept: Option<Session>,
     /// The message whose turn was set aside, as Claude began a turn of its own before taking it up. Its turn comes
     /// next, and the message is not written again: if the adapter it went to has gone, no one knows whether Claude took
     /// it.
@@ -361,6 +355,12 @@ pub struct ClaudeAgent {
     goal_command: Option<Option<Goal>>,
 }
 
+enum Purpose<'a> {
+    Conversation(&'a mut Turn),
+    Catalog,
+    Limits,
+}
+
 struct TurnHandles {
     subagents: Subagents,
     account: (Account, ProviderGeneration),
@@ -369,7 +369,7 @@ struct TurnHandles {
 }
 
 /// What it wrote that is still to be read goes with it.
-struct LiveAdapter {
+struct Session {
     adapter: Adapter,
     /// What it was started on, or set to since.
     on: SessionSettings,
@@ -418,7 +418,7 @@ impl StartPhase {
     }
 }
 
-impl LiveAdapter {
+impl Session {
     fn new(adapter: Adapter, on: SessionSettings, told: Option<TurnHandles>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
         let (subagents, account, commands, meter) = match told {
@@ -817,31 +817,30 @@ impl ClaudeAgent {
     }
 
     /// Only initialization and tool registration can be retried. No user message has reached the process yet.
-    async fn start(
-        &mut self,
-        on: SessionSettings,
-        mut turn: Option<&mut Turn>,
-        limits: bool,
-    ) -> Result<(LiveAdapter, Value), TurnFailed> {
+    async fn start(&mut self, on: SessionSettings, purpose: Purpose<'_>) -> Result<(Session, Value), TurnFailed> {
+        let provider = self.claude.launching.generation();
+        let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
+        let arguments = self.claude.launching.now().arguments;
+        let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
+        let mut turn = match purpose {
+            Purpose::Conversation(turn) => Some(turn),
+            Purpose::Catalog | Purpose::Limits => None,
+        };
         let thread = turn.as_ref().map(|turn| turn.thread());
         let would_not_start = |error: io::Error| TurnFailed(format!("Claude Code would not start: {error}"));
-        let provider = self.claude.launching.generation();
-        let arguments = self.claude.launching.now().arguments;
-        let tools = if thread.is_some() && self.claude.bridge.is_some() { Tools::Deferred } else { Tools::Absent };
+        let bridge = thread.zip(self.claude.bridge.as_ref());
+        let tools = if bridge.is_some() { Tools::Deferred } else { Tools::Absent };
         let mut guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools }.text();
         if let Some(text) = launch::appended(&arguments, &self.folder).map_err(TurnFailed)? {
             guidance.push_str("\n\n");
             guidance.push_str(&text);
         }
-        let mut command = (self.claude.command)().map_err(would_not_start)?;
-        let _settings =
-            launch::configure(&mut command, self, &on, &arguments, limits, thread.is_some()).map_err(TurnFailed)?;
-        if thread.is_some() && self.claude.bridge.is_some() {
+        if bridge.is_some() {
             let reading: Vec<String> = crate::tools::reading().map(|tool| format!("mcp__lithium__{tool}")).collect();
             command.arg("--allowedTools").arg(reading.join(","));
         }
         for attempt in 0..=1 {
-            let issued = thread.zip(self.claude.bridge.as_ref()).map(|(id, bridge)| bridge.issue(id)).transpose();
+            let issued = bridge.map(|(id, bridge)| bridge.issue(id)).transpose();
             let (server, token) = issued.map_err(would_not_start)?.unzip();
             let told = turn.as_mut().map(|turn| TurnHandles {
                 subagents: turn.subagents(),
@@ -854,7 +853,7 @@ impl ClaudeAgent {
                 None => Adapter::spawn(&mut command, "Claude Code", thread, &self.claude.groups, token).await,
             }
             .map_err(would_not_start)?;
-            let mut kept = LiveAdapter::new(adapter, on.clone(), told);
+            let mut kept = Session::new(adapter, on.clone(), told);
             if let Some(turn) = turn.as_mut() {
                 turn.starting(Some(LAUNCHING));
             }
@@ -863,6 +862,8 @@ impl ClaudeAgent {
             let result = timeout(within, kept.exchange("initialize", initialize)).await;
             let init = match result {
                 Ok(Ok(CallAnswer::With(init))) => init,
+                // Automatic lookups can become tool results on another machine. Keep Claude's diagnostics local.
+                Ok(_) if thread.is_none() => return Err(TurnFailed("Claude Code could not start.".to_owned())),
                 Ok(Ok(CallAnswer::Refused)) => return Err(TurnFailed(REFUSED.to_owned())),
                 Ok(Err(error)) => return Err(error),
                 Err(_) if attempt == 0 && thread.is_some() => continue,
@@ -890,7 +891,7 @@ impl ClaudeAgent {
     }
 
     /// The message is written once, whichever adapter it goes to.
-    async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<LiveAdapter, TurnFailed> {
+    async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Session, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
         let prompt = attachments::with_paths(prompt, turn.attachments());
         let prompt = &turn.prompt(&prompt, self.history.as_deref())?;
@@ -932,7 +933,7 @@ impl ClaudeAgent {
                 }
             }
         }
-        let (mut kept, _) = self.start(on, Some(turn), false).await?;
+        let (mut kept, _) = self.start(on, Purpose::Conversation(turn)).await?;
         if self.session.is_some() {
             kept.calls += 1;
             kept.adapter.send(&kept.totals.resume(kept.calls));
@@ -952,7 +953,7 @@ impl ClaudeAgent {
     /// line says whose it is.
     async fn follow(
         &mut self,
-        mut kept: LiveAdapter,
+        mut kept: Session,
         turn: &mut Turn,
         answering: Option<String>,
     ) -> Result<(), Unfinished> {
@@ -1063,7 +1064,7 @@ impl ClaudeAgent {
 
     /// With the priority `next`, for Claude Code to take up at its next chance, ahead of its queue. A skill it names is
     /// not run, since only the adapter can say which skills Claude has, and it answers that only between turns.
-    async fn steer(&mut self, kept: &mut LiveAdapter, reading: &mut TurnReader, turn: &mut Turn, message: ItemId) {
+    async fn steer(&mut self, kept: &mut Session, reading: &mut TurnReader, turn: &mut Turn, message: ItemId) {
         let Some(steer) = turn.steer(message) else { return };
         let attached = turn.attached(&steer.attachments);
         let text = attachments::with_paths(&steer.text, &attached);
@@ -1087,12 +1088,7 @@ impl ClaudeAgent {
     /// Asks for the account's limits, which the turn's own lines cannot all name. With a message sent into the turn
     /// still in Claude Code's queue, as one could not be taken back from it, the adapter is let go instead: Claude would
     /// answer it next, and the thread is to give it again in a turn of its own.
-    fn ended(
-        &mut self,
-        mut kept: LiveAdapter,
-        reading: TurnReader,
-        outcome: Result<(), String>,
-    ) -> Result<(), Unfinished> {
+    fn ended(&mut self, mut kept: Session, reading: TurnReader, outcome: Result<(), String>) -> Result<(), Unfinished> {
         deny_open(&mut kept.adapter, reading.asked);
         if !reading.translator.unread().is_empty() {
             eprintln!("lithiumd: let go of Claude Code, which holds unread a message sent into a turn that ended");
@@ -1103,7 +1099,7 @@ impl ClaudeAgent {
         outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)))
     }
 
-    async fn read(&mut self, reading: &mut TurnReader, kept: &mut LiveAdapter, turn: &mut Turn, line: &str) -> Read {
+    async fn read(&mut self, reading: &mut TurnReader, kept: &mut Session, turn: &mut Turn, line: &str) -> Read {
         let steps = reading.translator.read(line).unwrap_or_else(|error| {
             eprintln!("lithiumd: skipped a line from Claude Code, which is {error}");
             Vec::new()

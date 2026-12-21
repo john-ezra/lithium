@@ -1,4 +1,4 @@
-use super::{BYPASS, CLIENT_APP, ClaudeAgent, SessionSettings};
+use super::{BYPASS, CLIENT_APP, ClaudeAgent, Purpose, SessionSettings};
 use crate::accounts::from_home;
 use crate::git::actions::Scratch;
 use lithium_protocol::private_file;
@@ -59,8 +59,7 @@ pub(super) fn configure(
     agent: &ClaudeAgent,
     on: &SessionSettings,
     arguments: &[String],
-    limits: bool,
-    conversation: bool,
+    purpose: &Purpose<'_>,
 ) -> Result<Option<Scratch>, String> {
     command.current_dir(&agent.folder).env("PWD", &agent.folder).env(CLIENT_APP.0, CLIENT_APP.1).args([
         "-p",
@@ -117,11 +116,11 @@ pub(super) fn configure(
     if let Some(fast) = on.fast {
         settings["fastMode"] = json!(fast);
     }
-    if limits {
+    if matches!(purpose, Purpose::Limits) {
         command.args(["--no-session-persistence", "--strict-mcp-config"]).env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
         settings["disableAllHooks"] = json!(true);
     }
-    if conversation
+    if matches!(purpose, Purpose::Conversation(_))
         && !flags.contains_key("thinking-display")
         && flags.get("thinking").is_none_or(|v| v != "disabled")
         && settings["alwaysThinkingEnabled"] != false
