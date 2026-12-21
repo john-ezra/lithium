@@ -7,8 +7,9 @@
 //! its word, color and mark, in [`standing`]; what a conversation shows of a thread and how it folds the agent's work,
 //! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; each
 //! thread's workspace of panes, in [`panes`]; what the details column says beside the page, in [`details`]; where a
-//! file or web address a thread names leads, in [`addresses`]; how a file shows in the read-only viewer, in [`viewer`];
-//! and which program opens a file or an address for the user, in [`opener`].
+//! file or web address a thread names leads, in [`addresses`]; which images show as pictures, how large, and how they
+//! are looked through large, in [`pictures`]; how a file shows in the read-only viewer, in [`viewer`]; and which
+//! program opens a file or an address for the user, in [`opener`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
@@ -57,6 +58,7 @@ pub mod page_bar;
 pub mod pairing;
 pub mod palette;
 pub mod panes;
+pub mod pictures;
 pub mod response;
 pub mod review;
 pub mod revision;

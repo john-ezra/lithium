@@ -16,6 +16,18 @@ pub struct Measures {
     /// How many times taller than wide one unit looks: about two for a terminal's cell, one for a pixel. A pane opened
     /// beside another is split across the longer side as it looks.
     pub aspect: u16,
+    /// How far a key moves an edge at a time, across and down: a column or a row of a terminal, and in a window as far
+    /// as one of those comes to.
+    pub step: (u16, u16),
+}
+
+impl Measures {
+    pub fn step_along(self, axis: Axis) -> u16 {
+        match axis {
+            Axis::Across => self.step.0,
+            Axis::Down => self.step.1,
+        }
+    }
 }
 
 /// The space the panes are laid out in, and what they need in it.
@@ -93,12 +105,16 @@ pub struct PaneLayout {
     pub alone: bool,
     /// The line between two panes, by which panes are beside each other.
     pub rule: u16,
+    /// Where each line between two panes runs, and the axis of the split it divides: what a pointer grabs to move it.
+    pub rules: Vec<(Axis, Area)>,
 }
 
 impl PaneLayout {
     /// Every pane where the tree places it.
     pub fn of(node: &Node, space: Space) -> Self {
-        Self { panes: placed(node, space), alone: false, rule: space.measures.rule }
+        let (mut panes, mut rules) = (Vec::new(), Vec::new());
+        place(node, space.whole(), &space.measures, &mut panes, &mut rules);
+        Self { panes, alone: false, rule: space.measures.rule, rules }
     }
 
     pub fn area(&self, pane: Pane) -> Option<Area> {
@@ -165,7 +181,7 @@ pub fn lay_out(panes: &Panes, space: Space, over: u16) -> PaneLayout {
             ]
         }
     };
-    PaneLayout { panes, alone: true, rule: space.measures.rule }
+    PaneLayout { panes, alone: true, rule: space.measures.rule, rules: Vec::new() }
 }
 
 pub fn fits(node: &Node, space: Space) -> bool {
@@ -174,23 +190,31 @@ pub fn fits(node: &Node, space: Space) -> bool {
 }
 
 pub fn placed(node: &Node, space: Space) -> Vec<(Pane, Area)> {
-    let mut placed = Vec::new();
-    place(node, space.whole(), &space.measures, &mut placed);
-    placed
+    PaneLayout::of(node, space).panes
 }
 
-fn place(node: &Node, area: Area, measures: &Measures, placed: &mut Vec<(Pane, Area)>) {
+fn place(node: &Node, area: Area, measures: &Measures, placed: &mut Vec<(Pane, Area)>, rules: &mut Vec<(Axis, Area)>) {
     match node {
         Node::Pane(pane) => placed.push((*pane, area)),
         Node::Split(axis, parts) => {
             let space = Space { width: area.width, height: area.height, measures: *measures };
             let mut at = 0;
-            for ((part, _), size) in parts.iter().zip(sizes(*axis, parts, space)) {
-                let part_area = match axis {
-                    Axis::Across => Area { x: area.x + at, width: size, ..area },
-                    Axis::Down => Area { y: area.y + at, height: size, ..area },
+            let last = parts.len() - 1;
+            for (index, ((part, _), size)) in parts.iter().zip(sizes(*axis, parts, space)).enumerate() {
+                let (part_area, rule) = match axis {
+                    Axis::Across => (
+                        Area { x: area.x + at, width: size, ..area },
+                        Area { x: area.x + at + size, width: measures.rule, ..area },
+                    ),
+                    Axis::Down => (
+                        Area { y: area.y + at, height: size, ..area },
+                        Area { y: area.y + at + size, height: measures.rule, ..area },
+                    ),
                 };
-                place(part, part_area, measures, placed);
+                place(part, part_area, measures, placed, rules);
+                if index < last {
+                    rules.push((*axis, rule));
+                }
                 at += size + measures.rule;
             }
         }

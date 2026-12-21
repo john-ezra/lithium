@@ -2,7 +2,7 @@
 //! through its inline hook, so that what is chosen is what shows. A file becomes a link the terminal itself can follow
 //! where it is on this machine, and one a click follows wherever it is.
 
-pub use lithium_client::conversation::links::{Target, address, local, picture_path, within};
+pub use lithium_client::conversation::links::{Target, address, local, within};
 use lithium_client::data::ItemId;
 use opentui::style::Style;
 use opentui::widget::InlineSpan;
