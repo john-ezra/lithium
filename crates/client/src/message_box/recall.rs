@@ -1,4 +1,6 @@
-use lithium_client::data::{ItemId, ItemKind, Thread};
+//! The prompts sent earlier that Up and Down bring back into an empty box, newest first.
+
+use lithium_protocol::{ItemId, ItemKind, Thread};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -34,7 +36,7 @@ pub fn entries(thread: &Thread) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let typed = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
     for item in typed.filter(|item| Some(item.id) != task && !thread.is_wake(item.id)) {
-        let typed = lithium_client::comments::typed(&item.text);
+        let typed = crate::comments::typed(&item.text);
         let prompt = typed.trim();
         if prompt.is_empty() {
             continue;

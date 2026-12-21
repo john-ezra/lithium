@@ -19,7 +19,6 @@ use crate::limits::{self, Form, LimitsText};
 use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
 use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
-use crate::recall::Direction;
 use crate::shown::{LeavePermit, PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::tray::Tray;
@@ -31,6 +30,7 @@ use lithium_client::data::{
 use lithium_client::keys::{Command, Hint};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::message_box::recall::Direction;
 use lithium_client::message_box::{Primary, RunSettings, Stands};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
@@ -760,7 +760,7 @@ impl Page {
         let headline_key =
             if pair { key_named("enter") } else { facts.key(Command::Project).and_then(|key| key_named(&key)) };
         let menu = self.message_box.menu_shown();
-        let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
+        let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.rules.takes(&hint.key));
         let finding = matches!(&*self.shown, PageContents::Thread(conversation) if conversation.borrow().finding());
         let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
             (_, true) => {

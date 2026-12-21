@@ -30,6 +30,7 @@ use lithium_client::data::{
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::message_box;
+pub(crate) use lithium_client::message_box::attach::size_in_words;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
@@ -1432,22 +1433,6 @@ fn attachment_text(attachment: &Attachment) -> String {
             attach::label(&printable_line(name), media_type, *size, *pasted)
         }
     }
-}
-
-/// Decimal units, as `812 B` or `48.2 kB`.
-pub(crate) fn size_in_words(bytes: u64) -> String {
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    let mut size = bytes as f64 / 1000.0;
-    for unit in ["kB", "MB", "GB"] {
-        // Rounded to one place, anything from 999.95 up would read as 1000.0.
-        if size < 999.95 {
-            return format!("{size:.1} {unit}");
-        }
-        size /= 1000.0;
-    }
-    format!("{size:.1} TB")
 }
 
 /// One command by its opening line, as [`Thread::wait_reason`] names the one waited for, and more by their number.

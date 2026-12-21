@@ -56,7 +56,6 @@ mod program_status;
 mod projects;
 mod pull_request;
 mod question;
-mod recall;
 #[cfg(test)]
 mod reconnecting;
 mod reopen;

@@ -2752,7 +2752,7 @@ impl Screen {
     /// The terminal shown is followed again once its thread is opened again, not here.
     fn reconnect(&mut self, app: &App, machine: Machine) {
         if self.on == machine {
-            self.page.message_box.menu.unasked();
+            self.page.message_box.menu.rules.unasked();
         }
         self.reconnect_panes(app, machine);
         self.redraw(app);

@@ -8,10 +8,9 @@ use crate::conversation::Conversation;
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
-use crate::menu::{self, Menu, MenuKeyOutcome, Then};
+use crate::menu::{self, Menu, Then};
 use crate::page::{self, Note};
 use crate::panes::Companion;
-use crate::recall::{self, Direction};
 use crate::slash::{self, Typed};
 use crate::theme::{self, Themed};
 use crate::tray::Tray;
@@ -20,6 +19,8 @@ use lithium_client::data::ItemId;
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
+use lithium_client::message_box::menu::MenuKeyOutcome;
+use lithium_client::message_box::recall::{self, Direction};
 pub use lithium_client::message_box::{PLACEHOLDER, SendMode};
 use lithium_client::message_box::{Sending, Stands};
 use lithium_client::response::Response;
@@ -169,11 +170,11 @@ impl MessageBox {
 
     /// An open menu goes with the page to the machine, folder, or agent it now shows, keeping what was typed.
     fn follow_page(&mut self, cx: &mut dyn Context) -> bool {
-        if !self.menu.is_open() {
+        if !self.menu.rules.is_open() {
             return false;
         }
         let Some(context) = menu_context(&cx.model()) else { return false };
-        if *self.menu.context() == context {
+        if *self.menu.rules.context() == context {
             return false;
         }
         self.follow_menu_on(false, Some(context), cx);
@@ -187,11 +188,11 @@ impl MessageBox {
             Some(context) => (text, cursor, context),
             None => (String::new(), 0, menu::MenuContext::default()),
         };
-        let asked = self.menu.files_asked();
+        let asked = self.menu.rules.files_asked();
         let daemons = cx.daemons();
         let find_files = |folder, query| daemons.find_files(folder, query).ok();
-        self.menu.follow(&text, cursor, edited, context, find_files);
-        let asking = self.menu.files_asked();
+        self.menu.rules.follow(&text, cursor, edited, context, find_files);
+        let asking = self.menu.rules.files_asked();
         if asking != asked {
             asked.into_iter().for_each(|asked| cx.stop_hearing(asked));
             asking.into_iter().for_each(|asking| cx.hear(asking));
@@ -203,7 +204,7 @@ impl MessageBox {
     /// The menu's entries worked out again where the commands it opens on, or the library's of them, moved, and those
     /// commands asked for where they are due. Whether the entries were worked out again.
     fn offer_commands(&mut self, daemons: &mut Daemons) -> bool {
-        let wanted = self.menu.wants_commands();
+        let wanted = self.menu.rules.wants_commands();
         if let Some((at, agent)) = &wanted {
             daemons.ask_commands(at.clone(), agent.clone());
         }
@@ -211,18 +212,18 @@ impl MessageBox {
         if self.offered.as_ref() == Some(&from) {
             return false;
         }
-        self.menu.offer(from.1.as_ref().and_then(|(at, agent)| daemons.agent_commands(at, agent)));
+        self.menu.rules.offer(from.1.as_ref().and_then(|(at, agent)| daemons.agent_commands(at, agent)));
         self.offered = Some(from);
         true
     }
 
     /// The menu while it shows.
     pub fn menu_shown(&self) -> Option<&Menu> {
-        (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu)
+        (self.menu.rules.is_open() && self.menu_rows.get() > 0).then_some(&self.menu)
     }
 
     pub fn menu_hints(&self) -> &'static [Hint] {
-        self.menu_shown().map_or(&[][..], Menu::hints)
+        self.menu_shown().map_or(&[][..], |menu| menu.rules.hints())
     }
 
     /// Rows the box's text would take `inside` the box's sides, as few as one, with the placeholder cut to one line so
@@ -491,7 +492,7 @@ impl Feature for MessageBox {
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
             if let Answer::Response(Response::Files(FilesResponse::Files { entries, .. })) = answer {
-                self.menu.found(ticket, entries);
+                self.menu.rules.found(ticket, entries);
             }
             return;
         };
@@ -532,11 +533,7 @@ pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn 
 /// that are Lithium's own. `None` while the thread shown is not yet held.
 fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let machine = model.on();
-    let commands = slash::OWN
-        .iter()
-        .map(|own| own.command)
-        .filter(|&command| slash::unavailable(command, model).is_none())
-        .collect();
+    let commands = slash::allowed(model);
     let folder = match model.shown() {
         Some(_) => model.thread_shown()?.folder.clone(),
         None => model.unsent().new_thread().working_folder().to_owned(),

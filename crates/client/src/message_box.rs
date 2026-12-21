@@ -1,6 +1,12 @@
 //! The page's message box apart from drawing it: what Enter and the box's own commands do as the page stands, what its
-//! button says, what stops the thread from it, and what the line under it says the next message runs on. Each app reads
-//! [`Stands`] from what it holds, acts on what these say, and draws.
+//! button says, what stops the thread from it, and what the line under it says the next message runs on; and, in its
+//! modules, Lithium's slash commands, the menu that completes the box, the prompts it recalls and the files it attaches.
+//! Each app reads [`Stands`] from what it holds, acts on what these say, and draws.
+
+pub mod attach;
+pub mod menu;
+pub mod recall;
+pub mod slash;
 
 use crate::keys::{Command, entry_of};
 use crate::unsent::Draft;
