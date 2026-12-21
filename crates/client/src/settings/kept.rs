@@ -210,6 +210,12 @@ impl StoredToolCalls {
     }
 }
 
+/// Whether a page keeps its conversation and what is under it to a readable line, rather than running them across the
+/// whole pane: as the thread width in force says, and always on a new thread's page, whose words sit in the lane.
+pub fn keeps_lane(readable: bool, new_thread: bool) -> bool {
+    readable || new_thread
+}
+
 /// The value in force of each shared preference: this machine's override, else the preset it follows, else the group's
 /// default, where the daemon lists the group's preferences, and else what this machine keeps.
 pub fn in_force(group: Option<&Profile>, kept: &Kept, tool_calls: &StoredToolCalls) -> Values {

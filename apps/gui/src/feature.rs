@@ -201,6 +201,9 @@ pub enum Word {
     Organize(ThreadAt, OrganizeAction),
     /// The projects list says the project, by the name it showed by, is removed.
     Removed(String),
+    /// The message box sends the `/goal` command the goal dialog made, to the page's thread or as the first message of
+    /// the new thread the page shows, where it still can.
+    Goal(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
@@ -208,6 +211,8 @@ pub enum Word {
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
+    /// The check for updates as the app opened found one for so many machines, which the page tells of.
+    UpdatesFound(usize),
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
@@ -314,7 +319,6 @@ impl Opening {
 /// What a view wants of the shell, carried out in the order asked once the view has returned, as the terminal
 /// interface's features ask of its screen.
 #[derive(Clone, Debug, PartialEq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Ask {
     /// The view asking goes: its dialog is put away, or its pane closes; of a column, the keys go back to the page.
     Close,
@@ -336,13 +340,15 @@ pub enum Ask {
     New { machine: Machine, folder: String, text: Option<String> },
     /// The page shows the new thread put aside, putting aside the one it showed.
     OpenDraft(DraftId),
+    /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
+    ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },
-    /// The new thread the page shows starts, with what its box holds as its first message: `alone` in no project, and
-    /// with `then_new` a new thread's page follows once it has, in place of the thread it makes.
-    Start { alone: bool, then_new: bool },
+    /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in
+    /// no project, and with `then_new` a new thread's page follows once it has, in place of the thread it makes.
+    Start { alone: bool, then_new: bool, text: Option<String> },
     /// Said on the page, under its bar.
     Note(String),
     /// What is said on the page goes.

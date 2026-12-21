@@ -15,6 +15,7 @@ use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::keys::{self, Command, Hint};
 use crate::listing::Listed;
 use crate::look::{self, MARGIN, UNIT};
+use crate::preferences;
 use crate::shown::Showing;
 use actions::Awaiting;
 use gpui::{
@@ -113,7 +114,8 @@ impl Threads {
     fn ordered<'a>(&self, read: &'a Listed, listing: Listing, cx: &App) -> Vec<Row<'a>> {
         let drafting = self.drafting(read, cx);
         let drafts = read.snapshot().new_thread().aside.rows(read.list(), self.drafted(read, cx));
-        let beside = Beside { drafts: &drafts, drafting, every_project: false };
+        let every_project = preferences::in_force(cx).every_project.unwrap_or(false);
+        let beside = Beside { drafts: &drafts, drafting, every_project };
         listing::ordered(read.list(), read.family(), read.groups(), listing, beside)
     }
 
@@ -333,6 +335,11 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Notice(Notice::Changed(Part::List)) => {
+                self.rows_moved(cx);
+                cx.notify();
+            }
+            // Which projects it lists follows "Projects in the list".
+            heard if preferences::moved(heard) => {
                 self.rows_moved(cx);
                 cx.notify();
             }
