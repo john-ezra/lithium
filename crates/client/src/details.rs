@@ -7,6 +7,7 @@
 //! them where they show, and an app that has none of them yet draws nothing there.
 
 use crate::addresses;
+use crate::agents::{Agent, AgentGroup};
 use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
@@ -14,6 +15,7 @@ use crate::data::{Account, BackgroundCommand, ContextUsage, IssueLink, Limits, P
 use crate::data::{Thread, Todo};
 use crate::keys::Command;
 use crate::limits::{Fill, Gauge, LimitGauges, NOT_YET_KNOWN, fill, gauges};
+use crate::machine::ThreadAt;
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
 
@@ -152,6 +154,20 @@ pub enum Choice {
     /// The skill's file opens beside the thread, by its path on the thread's machine, spelled as
     /// [`addresses::file`] spells it.
     Skill(FileId),
+    /// The thread delegated or forked from shows on the page.
+    Parent(ThreadAt),
+    /// The agent's conversation opens beside the thread.
+    Child(ThreadAt),
+    /// The agents' view shows the group whole.
+    MoreAgents(AgentGroup),
+}
+
+impl Choice {
+    /// Of an agent's entry, by whether it is the thread delegated or forked from. One on a machine the app does not
+    /// reach opens nothing.
+    pub fn agent(agent: &Agent, related: bool) -> Option<Self> {
+        agent.thread.map(if related { Choice::Parent } else { Choice::Child })
+    }
 }
 
 pub struct Issue {

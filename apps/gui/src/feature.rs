@@ -83,6 +83,7 @@ use gpui::{
     AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Keystroke, Render, Subscription,
     Window,
 };
+use lithium_client::agents::AgentGroup;
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction, SendId};
 use lithium_client::keys::PaneKeys;
@@ -277,6 +278,8 @@ pub enum Opening {
     Welcome { on: Machine, first: bool },
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
+    /// The agents' view, the group shown whole, as the details column's row that counts the rest opens it.
+    Agents(AgentGroup),
 }
 
 impl Opening {
@@ -287,6 +290,7 @@ impl Opening {
             Self::Settings(_) => DialogKind::Settings,
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Private(..) => DialogKind::Private,
+            Self::Agents(_) => DialogKind::Agents,
         }
     }
 }

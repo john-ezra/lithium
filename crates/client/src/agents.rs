@@ -123,6 +123,22 @@ impl Agent {
                 "unknown" | "waiting" | "background" | "asking" | "terminal blocked" | "terminal running"
             )
     }
+
+    /// What its entry in the details column says right of its title: how long it ran, or that it failed.
+    pub fn ending(&self) -> Option<(String, Tone)> {
+        match self.ran_for() {
+            Some(ran) => Some((ran, Tone::Muted)),
+            None if self.state == "failed" => Some((self.state.to_owned(), Tone::Error)),
+            None => None,
+        }
+    }
+
+    /// The line under its title in the details column: how it stands, where [`Agent::says_state`] says so, and
+    /// where it runs.
+    pub fn beneath(&self, related: bool) -> String {
+        let word = self.says_state(related).then_some(self.state);
+        word.into_iter().chain([self.runs_on.as_str()]).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
 }
 
 /// The color a state is said in, in the agents' view.
@@ -211,6 +227,27 @@ impl Lineage {
         }
     }
 
+    /// The details column's agents: the threads delegated or forked from, then those delegated to that still run,
+    /// each told by whether it is related.
+    pub fn listed(&self) -> impl Iterator<Item = (&Agent, bool)> + Clone {
+        let related = self.related.iter().map(|agent| (agent, true));
+        related.chain(self.active.iter().map(|agent| (agent, false)))
+    }
+
+    /// How many of [`Lineage::listed`] the details column shows before a row counts the rest.
+    pub fn most_listed(&self) -> usize {
+        self.related.len() + FIRST_SHOWN
+    }
+
+    /// What the details column's heading for the previous agents says at its right: how many failed, and while their
+    /// entries are hidden, how many there are.
+    pub fn previous_said(&self, open: bool) -> Vec<(String, Tone)> {
+        let failed = self.failed();
+        let failed = (failed > 0).then(|| (format!("{failed} failed"), Tone::Error));
+        let count = (!open).then(|| (self.previous.len().to_string(), Tone::Muted));
+        failed.into_iter().chain(count).collect()
+    }
+
     pub fn of(&self, group: AgentGroup) -> &[Agent] {
         match group {
             AgentGroup::Related => &self.related,
@@ -227,6 +264,9 @@ pub const FIRST_SHOWN: usize = 6;
 const MORE_SHOWN: usize = 12;
 
 pub const PREVIOUS: &str = "Previous agents";
+
+/// What the command that shows the previous agents is called while they show.
+pub const HIDE_PREVIOUS: &str = "Hide previous agents";
 
 /// Said in the agents' view while the thread has none.
 pub const NONE: &str = "No agents yet.";

@@ -214,8 +214,11 @@ impl View for Agents {
         }
     }
 
-    fn opened(&mut self, _opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
+    fn opened(&mut self, opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
         self.list.show(Self::lineage(cx).map(|(_, lineage)| lineage).unwrap_or_default());
+        if let Opening::Agents(group) = opening {
+            self.list.show_whole(*group);
+        }
         (self.scroll, self.follow) = (ScrollHandle::new(), true);
         self.tick(cx);
         cx.notify();

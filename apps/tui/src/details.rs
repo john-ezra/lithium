@@ -197,6 +197,9 @@ fn action(choice: Choice) -> Option<DetailsAction> {
         Choice::PullRequest(id) => DetailsAction::PullRequest(id),
         Choice::Issue(address) => DetailsAction::Issue(Rc::new(links::address(&address)?)),
         Choice::Skill(id) => DetailsAction::Skill(id),
+        Choice::Parent(thread) => DetailsAction::Parent(thread),
+        Choice::Child(thread) => DetailsAction::Child(thread),
+        Choice::MoreAgents(group) => DetailsAction::MoreAgents(group),
     })
 }
 
@@ -453,44 +456,31 @@ impl Pen<'_> {
         let entry = |(agent, related): (&Agent, bool)| {
             let stands = agent.stands();
             let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.drawn(theme).1);
-            let end = match agent.ran_for() {
-                Some(ran) => ran.fg(theme.muted),
-                None if agent.state == "failed" => agent.state.fg(theme.error),
-                None => "".into(),
-            };
+            let end =
+                agent.ending().map_or_else(|| "".into(), |(said, tone)| said.fg(crate::theme::toned(theme, tone)));
             let beside = columns(self.app, &end.content);
             let title = cut_end(self.app, &one_line(self.app, &agent.title), room.saturating_sub(beside + 1));
             let gap = room.saturating_sub(columns(self.app, &title) + beside);
             let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
-            // The thread delegated or forked from is told from the tasks by the word the agents' view gives it.
-            let word = agent.says_state(related).then_some(agent.state);
-            let runs_on = one_line(self.app, &agent.runs_on);
-            let under = word.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
-            let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
+            let under = cut_end(self.app, &one_line(self.app, &agent.beneath(related)), room);
             vec![first, vec![format!("{:MARK_COLUMNS$}{under}", "").fg(theme.muted)]]
         };
-        // An agent on a machine this interface does not reach opens nothing.
-        let press = |(agent, related): (&Agent, bool)| {
-            let press = if related { DetailsAction::Parent } else { DetailsAction::Child };
-            agent.thread.map(press)
-        };
+        let press = |(agent, related): (&Agent, bool)| Choice::agent(agent, related).and_then(action);
         let mut sections = Vec::new();
-        let related = lineage.related.iter().map(|agent| (agent, true));
-        let shown = || related.clone().chain(lineage.active.iter().map(|agent| (agent, false)));
+        let shown = || lineage.listed();
         let entries: Vec<Vec<Line>> = shown().map(entry).collect();
         if !entries.is_empty() {
             let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
-            let most = lineage.related.len() + agents::FIRST_SHOWN;
+            let most = lineage.most_listed();
             let presses = shown().map(press).collect();
             let more_press = Some(DetailsAction::MoreAgents(agents::AgentGroup::Active));
             let listed = Section::listed(head, entries, most);
             sections.push(Section { indent: MARK_COLUMNS, presses, more_press, ..listed });
         }
         if !lineage.previous.is_empty() {
-            let failed = lineage.failed();
-            let failed = (failed > 0).then(|| format!("{failed} failed").fg(theme.error));
-            let count = (!previous_open).then(|| format!("{}", lineage.previous.len()).fg(theme.muted));
-            let right: Line = failed.into_iter().chain(count).flat_map(|part| [" ".into(), part]).skip(1).collect();
+            let said = lineage.previous_said(previous_open).into_iter();
+            let said = said.map(|(said, tone)| said.fg(crate::theme::toned(theme, tone)));
+            let right: Line = said.flat_map(|part| [" ".into(), part]).skip(1).collect();
             let mark = if previous_open { "▾" } else { "▸" };
             let name = format!("{mark} {}", agents::PREVIOUS);
             let head = vec![self.spread(name.fg(theme.muted), right)];
