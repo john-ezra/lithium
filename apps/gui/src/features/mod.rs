@@ -5,12 +5,14 @@ mod activity;
 mod branches;
 mod chooser;
 mod details;
+mod fork;
 mod git_actions;
 mod message_box;
 mod page;
 mod palette;
 mod private;
 mod request;
+mod rewind;
 mod settings;
 mod threads;
 mod usage;
@@ -33,4 +35,6 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
     features.add::<git_actions::Actions, S>(window, cx);
+    features.add::<rewind::Rewind, S>(window, cx);
+    features.add::<fork::Fork, S>(window, cx);
 }

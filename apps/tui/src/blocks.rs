@@ -68,8 +68,6 @@ pub fn starts(markdown: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-pub use lithium_client::conversation::words::preview;
-
 /// A reply still being written reads as what it holds so far: an image counts once its address has closed.
 pub fn read(markdown: &str) -> Reply<'_> {
     let (mut code_blocks, mut galleries) = (Vec::new(), Vec::new());

@@ -246,7 +246,6 @@ impl Opening {
 /// What a view wants of the shell, carried out in the order asked once the view has returned, as the terminal
 /// interface's features ask of its screen.
 #[derive(Clone, Debug, PartialEq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Ask {
     /// The view asking goes: its dialog is put away, or its pane closes; of a column, the keys go back to the page.
     Close,
