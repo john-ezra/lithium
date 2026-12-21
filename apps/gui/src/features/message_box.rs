@@ -29,7 +29,9 @@ use lithium_client::machine::{FolderAt, ThreadAt};
 use lithium_client::message_box::menu::{MOST_SHOWN, Menu, MenuContext, MenuKey, MenuKeyOutcome, Then};
 use lithium_client::message_box::recall::{self, Direction};
 use lithium_client::message_box::slash::{self, Here, Typed};
-use lithium_client::message_box::{self, PLACEHOLDER, Primary, RunSettings, SendMode, Sending, Stands, attach};
+use lithium_client::message_box::{
+    self, PLACEHOLDER, Primary, RunSettings, SendMode, Sending, Stands, Stopping, attach,
+};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
@@ -88,11 +90,23 @@ impl MessageBox {
         }
     }
 
-    /// The command the button runs while nothing is typed: Stop, while the page's thread can be stopped.
-    fn halts(&self, stands: &Stands, cx: &App) -> Option<Command> {
+    /// How the button stops the page's thread while nothing is typed, where it can: the whole thread, or its turn.
+    fn stopping(&self, stands: &Stands, cx: &App) -> Option<(ThreadAt, Stopping)> {
         let at = Showing::global(cx).page().thread()?;
         let thread = Daemons::global(cx).snapshot().thread(at)?.thread();
-        message_box::stopping(&thread, stands.reachable, stands.editing).map(|_| Command::Stop)
+        message_box::stopping(&thread, stands.reachable, stands.editing).map(|stopping| (at, stopping))
+    }
+
+    /// The button stops the thread, or ends its turn, as the conversation's Stop does.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        let (Some((at, stopping)), Some(client)) = (self.stopping(&self.stands(cx), cx), Daemons::global(cx).client())
+        else {
+            return;
+        };
+        match stopping {
+            Stopping::Stop => _ = client.stop_thread(at),
+            Stopping::Interrupt(turn) => _ = client.interrupt_turn(at, turn),
+        }
     }
 
     /// What the box holds goes as `how` says, to the page's thread or as the first message of its new thread.
@@ -602,7 +616,7 @@ impl MessageBox {
                 named = named.child(chooser(("runs-on", at), part.to_owned(), color, command, cx));
             }
         }
-        let primary = stands.primary(self.halts(stands, cx));
+        let primary = stands.primary(self.stopping(stands, cx).map(|_| Command::Stop));
         // From where the text area sets its text, so that the line starts under the text.
         let inset = gpui_component::Size::Medium.input_px();
         div()
@@ -631,9 +645,7 @@ impl MessageBox {
             .child(primary.word());
         match primary {
             Primary::Idle => button.opacity(IDLE),
-            Primary::Halt(command) => {
-                button.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(command))))
-            }
+            Primary::Halt(_) => button.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
             _ => button
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.send(SendMode::Steering, window, cx))),
