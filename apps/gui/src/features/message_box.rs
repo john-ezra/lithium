@@ -14,8 +14,9 @@ use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
-use crate::look::{LANE, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::look::{LINE, Look, MARGIN, SMALL, UNIT};
 use crate::pictures::Standing;
+use crate::preferences;
 use crate::shown::PaneOf;
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
@@ -987,6 +988,11 @@ impl View for MessageBox {
                 true
             }
             Heard::Notice(Notice::Reconnected(_) | Notice::NotStarted { .. } | Notice::NotChanged { .. }) => true,
+            // It keeps to the lane in force.
+            heard if preferences::moved(heard) => {
+                cx.notify();
+                false
+            }
             _ => false,
         };
         if follows {
@@ -1033,7 +1039,7 @@ impl Render for MessageBox {
         let stands = self.stands(cx);
         let block = div()
             .w_full()
-            .max_w(LANE)
+            .max_w(preferences::lane(cx))
             .flex()
             .flex_col()
             .gap(UNIT * 2.)
