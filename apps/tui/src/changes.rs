@@ -94,7 +94,8 @@ impl Changes {
         DiffView::unanswered(app, &mut self.state.diff, why);
     }
 
-    /// Whether a comment is written where it can be seen, which a pane not shown is not.
+    /// Whether a comment is being written, which holds the changes still while the pane is hidden behind a zoomed one,
+    /// so that the field still works when it shows again.
     pub fn writes(&self) -> bool {
         self.state.writes()
     }

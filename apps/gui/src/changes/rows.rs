@@ -27,6 +27,7 @@ pub type OnPress = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 /// change.
 pub struct Laid {
     pub file: usize,
+    pub path: String,
     pub side_by_side: bool,
     pub comments: Vec<Comment>,
     code: Arc<HighlightTheme>,
@@ -50,7 +51,16 @@ impl Laid {
             Contents::Hunks(hunks) if diff::said(file).is_none() => color(&diff::hunked(hunks), &file.path, &code),
             _ => Vec::new(),
         };
-        Self { file: number, side_by_side, comments, code, digits: laid_out.digits, rows: laid_out.rows, colors }
+        Self {
+            file: number,
+            path: file.path.clone(),
+            side_by_side,
+            comments,
+            code,
+            digits: laid_out.digits,
+            rows: laid_out.rows,
+            colors,
+        }
     }
 
     /// Whether it still shows the file as it is to show now.
@@ -59,9 +69,10 @@ impl Laid {
             && Arc::ptr_eq(&self.code, &cx.theme().highlight_theme)
     }
 
-    /// The first line among the rows from `row` on.
-    pub fn line_from(&self, row: usize) -> Option<usize> {
-        self.rows.get(row..)?.iter().find_map(|row| row.lines().next())
+    /// The first line among the rows from `top` on that are in sight, as the terminal looks among those on screen.
+    pub fn line_in_sight(&self, top: usize, in_sight: impl Fn(usize) -> bool) -> Option<usize> {
+        let rows = self.rows.get(top..)?.iter().zip(top..);
+        rows.take_while(|(_, at)| in_sight(*at)).find_map(|(row, _)| row.lines().next())
     }
 
     /// The row that shows the line.

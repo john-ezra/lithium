@@ -255,7 +255,7 @@ impl ChangesState {
             }
             self.turn = chosen;
             self.diff.forget();
-            return Pressed { took: true, scroll: Some(Scrolled::ToFirst), asks: Some(ChangesRequest::Read) };
+            return Pressed { took: true, scroll: Some(Scrolled::Afresh), asks: Some(ChangesRequest::Read) };
         }
         match self.diff.key(press, wide) {
             Moved::Not => Pressed::default(),

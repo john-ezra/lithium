@@ -209,6 +209,10 @@ impl DiffView {
         let page = isize::try_from(self.parts(app, diff).change).unwrap_or(1).max(1);
         let by = match scrolled {
             Scrolled::ToFirst => return self.change.to_first(),
+            Scrolled::Afresh => {
+                self.change.to_first();
+                return self.listed.to_first();
+            }
             Scrolled::Up => -1,
             Scrolled::Down => 1,
             Scrolled::PageUp => -page,

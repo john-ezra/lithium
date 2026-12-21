@@ -56,6 +56,10 @@ pub struct Changes {
     column: Pixels,
     /// Whether the chosen file's change ran past its room as the pane last drew.
     scrolls: bool,
+    /// The change was read again, so it is laid out again even where it shows the same file the same way.
+    reread: bool,
+    /// The file last laid out and where it was scrolled to, kept while a read shows no file.
+    kept: Option<(String, ListOffset)>,
 }
 
 impl EventEmitter<Ask> for Changes {}
@@ -98,6 +102,8 @@ impl Changes {
             room: Bounds::default(),
             column: px(8.),
             scrolls: false,
+            reread: false,
+            kept: None,
         };
         // It reads as it opens, as the terminal's does.
         if let Some(thread) = shown(cx) {
@@ -117,11 +123,12 @@ impl Changes {
         if !quietly {
             self.close_writing(window, cx);
             if self.state.thread() != Some(thread) {
+                self.kept = None;
                 self.scroll_to_first();
             }
         }
         let turn = self.state.reading(thread, turns, mutations(thread, cx), quietly);
-        self.laid = None;
+        self.reread = true;
         // The daemon answers only the latest, so an earlier read is no longer waited on.
         self.asked = match Daemons::global(cx).client() {
             Some(client) => Some(Asked { ticket: client.diff_thread(thread, turn), quietly }),
@@ -158,7 +165,8 @@ impl Changes {
                 return;
             }
         }
-        self.laid = None;
+        self.reread = true;
+        self.reveal_file();
         cx.notify();
         self.refresh(window, cx);
     }
@@ -175,26 +183,32 @@ impl Changes {
         self.files.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    /// The chosen file's change laid out, again only where what it shows has changed.
+    /// The chosen file's change laid out, again only where what it shows has changed. The same file read again stays
+    /// where it was scrolled to, as the terminal's does, even through a read that showed no file while it was waited on.
     fn lay_out(&mut self, cx: &App) {
         let diff = &self.state.diff;
         let Some(file) = diff.chosen_file() else {
-            self.laid = None;
+            if let Some(before) = self.laid.take() {
+                self.kept = Some((before.path, self.change.logical_scroll_top()));
+            }
             if self.change.item_count() > 0 {
                 self.change.reset(0);
             }
             return;
         };
         let (side_by_side, comments) = (diff.shows_side_by_side(self.wide()), diff.chosen_comments());
-        if self.laid.as_ref().is_some_and(|laid| laid.fresh(diff.chosen(), side_by_side, &comments, cx)) {
+        let fresh = self.laid.as_ref().is_some_and(|laid| laid.fresh(diff.chosen(), side_by_side, &comments, cx));
+        if fresh && !self.reread {
             return;
         }
+        self.reread = false;
         let laid = Laid::of(file, diff.chosen(), side_by_side, comments, cx);
-        let same_file = self.laid.as_ref().is_some_and(|before| before.file == laid.file);
-        let top = self.change.logical_scroll_top();
+        let before = self.laid.take().map(|before| (before.path, self.change.logical_scroll_top()));
+        let kept = before.or_else(|| self.kept.take());
         self.change.reset(laid.rows.len());
-        // The same file read again stays where it was scrolled to.
-        if same_file {
+        if let Some((path, top)) = kept
+            && path == laid.path
+        {
             self.change.scroll_to(top);
         }
         self.laid = Some(laid);
@@ -212,13 +226,16 @@ impl Changes {
                 self.change.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
             }
             Scrolled::End => self.change.scroll_to_reveal_item(last),
+            Scrolled::Afresh => self.scroll_to_first(),
         }
     }
 
     /// What the pane's key needs of where it shows: how many lines a page is, and the line at the top.
     fn key_room(&self) -> Room {
         let page = (self.change.viewport_bounds().size.height / LINE).floor().max(1.) as usize;
-        let top = self.laid.as_ref().and_then(|laid| laid.line_from(self.change.logical_scroll_top().item_ix));
+        let in_sight = |row: usize| self.change.item_is_below_viewport(row) != Some(true);
+        let top =
+            self.laid.as_ref().and_then(|laid| laid.line_in_sight(self.change.logical_scroll_top().item_ix, in_sight));
         Room { wide: self.wide(), page, top }
     }
 

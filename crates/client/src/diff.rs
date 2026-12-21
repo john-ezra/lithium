@@ -66,6 +66,8 @@ pub enum Scrolled {
     End,
     /// Back to its first row, as a file newly chosen shows.
     ToFirst,
+    /// The change and the list of files both back to their start, as other changes are read.
+    Afresh,
 }
 
 /// What a key did to the diff.
