@@ -10,18 +10,18 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
 use crate::feature::{Ask, Context, Feature, Keyed, Model};
 use crate::frame::Room;
-use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, Offer};
 use crate::list::List;
-use crate::panes::Companion;
-use crate::pull_request::{PullRequestId, PullRequestPane};
+use crate::pull_request::PullRequestPane;
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
-use crate::viewer::{self, FileId, FilePane};
+use crate::viewer::{self, FilePane};
 use lithium_client::daemons::Daemons;
 use lithium_client::data::TerminalNumber;
+use lithium_client::keys::{self, Command, Hint, Keys, PageLayer, Reach};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::panes::{Companion, FileId, PullRequestId};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::RefCell;
@@ -40,13 +40,18 @@ pub trait CompanionPane: Feature {
     /// Which of the kinds of pane the table's rows name it is, for the commands whose keys reach it.
     fn kind(&self) -> Reach;
 
-    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing.
-    fn ending(&self) -> Option<Command> {
+    /// Of a conversation's pane, what is open over it that takes keys ahead of the pane's commands.
+    fn over(&self) -> Option<PageLayer> {
         None
     }
 
     /// An input or confirmation keeps even keys it leaves to its widget.
     fn holds_keys(&self) -> bool {
+        false
+    }
+
+    /// A terminal whose program may be running, which then has the keys that quit.
+    fn running(&self) -> bool {
         false
     }
 
@@ -202,7 +207,7 @@ pub struct Companions {
     kept: HashMap<Companion, u64>,
     openings: u64,
     changes: Changes,
-    launchers: HashMap<crate::panes::Slot, Launcher>,
+    launchers: HashMap<lithium_client::panes::Slot, Launcher>,
     /// One for each terminal's pane open.
     terminals: BTreeMap<TerminalNumber, TerminalPage>,
     /// One for each child's pane open.

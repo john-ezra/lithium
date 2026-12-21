@@ -1,11 +1,11 @@
-//! Records a conversation with Claude, as the daemon has it with its adapter, for the daemon's tests to replay. Run it
+//! Records a conversation with Claude, as the daemon has it with Claude Code, for the daemon's tests to replay. Run it
 //! for a throwaway conversation in a scratch folder about nothing real.
 //!
 //! ```sh
 //! cargo run --example record_claude -- <recording> <folder> <prompt> [<seconds>] [--supervised] [--turns <count>]
 //! ```
 //!
-//! The adapter in this repository drives the `claude` on `PATH`. The turn has every permission request allowed and
+//! The daemon drives the `claude` on `PATH`. The turn has every permission request allowed and
 //! every question answered with its first choice, or its first two where it takes several; given `<seconds>`, it is
 //! interrupted that long after the first request or questions are answered. The recording ends with the first turn, or
 //! with the last of `<count>`, the rest being turns that begin without a message. The thread runs with full access, or,
@@ -28,7 +28,7 @@ use tokio::process::Command;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        // The daemon starts each adapter through this program, which passes each line on and records it.
+        // The daemon starts Claude Code through this program, which passes each line on and records it.
         [tee, recording, command @ ..] if tee == "--tee" => tee_through(Path::new(recording), command),
         [recording, folder, prompt, rest @ ..] => {
             let (rest, turns) = match rest {
@@ -94,13 +94,12 @@ async fn converse(directory: &Path, recording: &Path, session: Session<'_>) -> R
     let me = std::env::current_exe().map_err(|error| error.to_string())?;
     let recording = std::path::absolute(recording).map_err(|error| error.to_string())?;
     let program = find_on_path("claude").ok_or("there is no claude on PATH")?;
-    let adapter = lithiumd::claude_adapter().map_err(|error| format!("cannot find Claude's adapter: {error}"))?;
     let tee = move || {
         let mut command = Command::new(&me);
-        command.arg("--tee").arg(&recording).arg("node").arg(&adapter);
+        command.arg("--tee").arg(&recording).arg(&program);
         Ok(command)
     };
-    let claude = Claude::spawning(tee, std::env::vars_os(), Some(program));
+    let claude = Claude::spawning(tee);
     let agents = {
         let claude = claude.clone();
         // A thread takes a message's mode only where its agent offers choices.
@@ -227,14 +226,31 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     }
 }
 
-/// The first line passed on, the options, is not recorded: it holds the whole environment.
+/// Record user messages, permission exchanges and turns. Initialization, tool setup and usage queries may
+/// include account information and credentials.
 fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
     use std::io::BufRead;
     let [program, args @ ..] = command else { return Err("--tee needs a command".to_owned()) };
     let file = std::fs::OpenOptions::new().append(true).open(recording).map_err(|error| error.to_string())?;
-    let file = Arc::new(Mutex::new(file));
-    let note = |file: &Mutex<std::fs::File>, side: &str, line: &str| {
-        let mut file = file.lock().expect("the recording");
+    let file = Arc::new(Mutex::new((file, false)));
+    let note = |file: &Mutex<(std::fs::File, bool)>, side: &str, line: &str| {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        let keep = match (side, message["type"].as_str()) {
+            ("sent", Some("user" | "control_response")) => true,
+            ("sent", Some("control_request")) => message["request"]["subtype"] == "interrupt",
+            ("written", Some("control_response" | "auth_status")) => false,
+            ("written", Some(_)) => true,
+            _ => false,
+        };
+        if !keep {
+            return;
+        }
+        let mut recording = file.lock().expect("the recording");
+        let (file, started) = &mut *recording;
+        *started |= side == "sent" && message["type"] == "user";
+        if !*started {
+            return;
+        }
         let _ = writeln!(file, "{{\"{side}\":{line}}}");
     };
     let mut child = std::process::Command::new(program)
@@ -247,10 +263,8 @@ fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
     {
         let file = file.clone();
         std::thread::spawn(move || {
-            for (at, line) in std::io::stdin().lock().lines().map_while(Result::ok).enumerate() {
-                if at > 0 {
-                    note(&file, "sent", &line);
-                }
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                note(&file, "sent", &line);
                 if writeln!(into, "{line}").and_then(|()| into.flush()).is_err() {
                     break;
                 }

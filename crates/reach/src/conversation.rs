@@ -21,22 +21,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
-const MESSAGE: &str = "Hello";
+pub(crate) const MESSAGE: &str = "Hello";
 
 /// The daemon titles the project by the folder's name.
 const NEW_THREAD: &str = "new thread · folder";
 
-struct Run {
-    name: &'static str,
-    observation: Observation,
-    expected: Vec<Expected>,
+pub(crate) struct Run {
+    pub(crate) name: &'static str,
+    pub(crate) observation: Observation,
+    pub(crate) expected: Vec<Expected>,
 }
 
 /// So that an observer that sees nothing cannot pass.
 #[derive(Debug, PartialEq, Eq)]
-enum Expected {
+pub(crate) enum Expected {
     Connect(PathBuf),
     Open(PathBuf),
     Start(PathBuf),
@@ -67,11 +67,11 @@ fn missing(run: &Run) -> Vec<&Expected> {
     run.expected.iter().filter(|expected| !expected.seen_in(&run.observation.reaches)).collect()
 }
 
-struct SessionReport {
-    conversation: Result<(), String>,
-    log: String,
-    runs: Vec<Run>,
-    allowed: ReachPolicy,
+pub(crate) struct SessionReport {
+    pub(crate) conversation: Result<(), String>,
+    pub(crate) log: String,
+    pub(crate) runs: Vec<Run>,
+    pub(crate) allowed: ReachPolicy,
 }
 
 fn run_session(
@@ -83,58 +83,43 @@ fn run_session(
     let suffix = if stand_in.is_some() { "claude" } else { "test" };
     let scratch = Scratch::new(suffix).map_err(|error| format!("cannot make a directory to run in: {error}"))?;
     let places = places(&scratch, daemon, interface)?;
-    let daemon_runs = DaemonRuns::new(&scratch, &places, shell)?;
-    let claude = stand_in.map(|program| Claude::new(&daemon_runs, program)).transpose()?;
-    let allowed = allowed(&places, &daemon_runs, claude.as_ref())?;
+    let daemon_runs = DaemonRuns::new(&scratch, &places, shell, stand_in)?;
+    let allowed = allowed(&places, &daemon_runs)?;
     let log_path = scratch.0.join("daemon.log");
     let runs = RefCell::new(Vec::new());
-    let conversation = match &claude {
+    let conversation = match &daemon_runs.claude {
         Some(claude) => converse_with_claude(&places, &daemon_runs, claude, &log_path, &runs),
-        None => {
-            // A launch before opt-in must be seen without ever running the user's programs.
-            for name in ["node", "claude"] {
-                daemon_runs.put(&daemon_runs.silent, name)?;
-            }
-            converse_with_the_test_agent(&places, &daemon_runs, &log_path, &runs)
-        }
-    };
-    let conversation = conversation.and_then(|()| daemon_runs.require_idle(&runs.borrow(), &DISABLED));
+        None => converse_with_the_test_agent(&places, &daemon_runs, &log_path, &runs),
+    }
+    .and_then(|()| daemon_runs.require_idle(&runs.borrow()));
     let log =
         if conversation.is_err() { std::fs::read_to_string(&log_path).unwrap_or_default() } else { String::new() };
     Ok(SessionReport { conversation, log, runs: runs.into_inner(), allowed })
 }
 
 pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> ExitCode {
-    let sdk_installed = match pinned_sdk(&adapter_directory()) {
-        Ok(installed) => installed.is_some(),
-        Err(error) => return failed(error),
-    };
-    let (test_result, claude_result) = std::thread::scope(|scope| {
-        let test_handle = scope.spawn(|| run_session(daemon, interface, shell, None));
-        let claude_handle =
-            sdk_installed.then(|| scope.spawn(|| run_session(daemon, interface, shell, Some(stand_in))));
-        let test_result = test_handle.join().expect("test conversation thread panicked");
-        let claude_result = claude_handle.map(|h| h.join().expect("claude conversation thread panicked"));
-        (test_result, claude_result)
+    let (test, claude) = std::thread::scope(|scope| {
+        let test = scope.spawn(|| run_session(daemon, interface, shell, None));
+        let claude = run_session(daemon, interface, shell, Some(stand_in));
+        (test.join().expect("test conversation thread panicked"), claude)
     });
-
-    let mut reports = Vec::new();
-    match test_result {
-        Ok(report) => reports.push(report),
-        Err(error) => return failed(error),
+    let reports = match (test, claude) {
+        (Ok(test), Ok(claude)) => [test, claude],
+        (Err(error), _) | (_, Err(error)) => return failed(error),
+    };
+    match judged(&reports) {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
     }
-    if let Some(claude_result) = claude_result {
-        match claude_result {
-            Ok(report) => reports.push(report),
-            Err(error) => return failed(error),
-        }
-    }
+}
 
+/// Prints what each program reached, and says what was not allowed or not seen; true where nothing was.
+pub(crate) fn judged(reports: &[SessionReport]) -> bool {
     println!("lithium-reach: what each program reached in the conversations, in the order first reached:");
     let mut all_ok = true;
     let mut breaches = Vec::new();
     let mut unseen = Vec::new();
-    for report in &reports {
+    for report in reports {
         if report.conversation.is_err() {
             all_ok = false;
         }
@@ -165,15 +150,7 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
     }
     if all_ok && breaches.is_empty() && unseen.is_empty() {
         println!("lithium-reach: every file opened, every socket made, and every address reached is allowed");
-        if !sdk_installed {
-            println!(
-                "lithium-reach: NOT OBSERVED: what Claude's adapter reaches, since the Agent SDK is not installed \
-                 in {}; `(cd adapters/claude && npm ci)` installs it",
-                adapter_directory().display()
-            );
-            return ExitCode::from(3);
-        }
-        return ExitCode::SUCCESS;
+        return true;
     }
     if !unseen.is_empty() {
         eprintln!("lithium-reach: FAILED: the observer did not see what the programs must have done:");
@@ -188,21 +165,21 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         }
         eprintln!("The rules are in crates/reach/src/allowed.rs.");
     }
-    ExitCode::FAILURE
+    false
 }
 
-fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<ReachPolicy, String> {
+pub(crate) fn allowed(places: &Places, daemon_runs: &DaemonRuns) -> Result<ReachPolicy, String> {
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let mut programs = places.programs.clone();
     programs.extend([canonical(&daemon_runs.shell)?, canonical(&daemon_runs.silent)?]);
-    if let Some(claude) = claude {
-        programs.extend([canonical(&claude.node)?, canonical(&claude.claude)?, adapter_directory()]);
+    if let Some(claude) = &daemon_runs.claude {
+        programs.push(canonical(claude)?);
     }
     let git = vec![canonical(&daemon_runs.git)?, daemon_runs.git_programs.clone()];
     Ok(ReachPolicy::new(Places { programs, git, ..places.clone() }))
 }
 
-fn by_program(reaches: &[ProgramReach]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
+pub(crate) fn by_program(reaches: &[ProgramReach]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
     let mut index: HashMap<Option<&Path>, usize> = HashMap::new();
     let mut programs: Vec<(Option<&Path>, Vec<&Reach>, HashSet<&Reach>)> = Vec::new();
     for ProgramReach { by, reach } in reaches {
@@ -219,16 +196,16 @@ fn by_program(reaches: &[ProgramReach]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
     programs.into_iter().map(|(by, reaches, _)| (by, reaches)).collect()
 }
 
-fn program(by: Option<&Path>) -> String {
+pub(crate) fn program(by: Option<&Path>) -> String {
     by.map_or_else(|| "a program the observer could not name".to_owned(), |by| by.display().to_string())
 }
 
-fn failed(error: String) -> ExitCode {
+pub(crate) fn failed(error: String) -> ExitCode {
     eprintln!("lithium-reach: FAILED: {error}");
     ExitCode::FAILURE
 }
 
-fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, String> {
+pub(crate) fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set, so the home directory is unknown")?;
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let folder = scratch.0.join("folder");
@@ -246,6 +223,7 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
         programs: vec![canonical(daemon)?, canonical(interface)?],
         libraries: vec![opentui_library(interface)?],
         git: Vec::new(),
+        desktop: None,
     })
 }
 
@@ -357,14 +335,13 @@ fn converse_with_the_test_agent(
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
-    second.finish(keeps())?;
-    daemon_runs.require_idle(&runs.borrow(), &["node", "claude"])
+    second.finish(keeps())
 }
 
 fn converse_with_claude(
     places: &Places,
     daemon_runs: &DaemonRuns,
-    claude: &Claude,
+    claude: &Path,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
 ) -> Result<(), String> {
@@ -406,15 +383,8 @@ fn converse_with_claude(
     starting.finish(connects())?;
     started.signal(libc::SIGTERM)?;
     let (thread, kept) = file.found()?;
-    let adapter = || {
-        vec![
-            Expected::Start(claude.node.clone()),
-            Expected::Open(claude.sdk.clone()),
-            Expected::Start(claude.claude.clone()),
-            Expected::Open(kept.clone()),
-        ]
-    };
-    started.finish(adapter())?;
+    let expected = || vec![Expected::Start(claude.to_owned()), Expected::Open(kept.clone())];
+    started.finish(expected())?;
 
     let resumed =
         RunRecorder::new("lithiumd, with Claude, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
@@ -427,13 +397,12 @@ fn converse_with_claude(
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     resumed.signal(libc::SIGTERM)?;
-    resumed.finish(adapter())?;
+    resumed.finish(expected())?;
     let woken = woken(&file.read()?)?;
     file.holds(&[
         Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Complete), asked(Answer::Allow), said(RAN)] },
         Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Failed), asked(Answer::Deny), said(REFUSED)] },
-        // The stand-in says it stopped only once the SDK's request to stop reaches it, which an interrupt the daemon
-        // gave up waiting on never does.
+        // Only the interrupt can produce STOPPED. Ending the process by force is not enough.
         Turn { message: WAIT_TO_BE_INTERRUPTED, items: vec![said(WAITING), said(STOPPED), interrupted()] },
         Turn { message: ASK_WHAT_TO_DELEGATE_TO, items: vec![called(ItemState::Complete), said(DELEGATES_TO)] },
         Turn { message: DELEGATE, items: vec![called(ItemState::Complete), said(DELEGATED)] },
@@ -468,7 +437,7 @@ fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
     terminal.type_keys(format!("{message}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))
 }
 
-fn turns_ended(thread: &Thread) -> usize {
+pub(crate) fn turns_ended(thread: &Thread) -> usize {
     let opened = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).count();
     opened.saturating_sub(usize::from(thread.running_turn.is_some()))
 }
@@ -495,24 +464,27 @@ const CHANGED: &str = "Changed in the worktree\n";
 const NOTES: &str = "notes.txt";
 const LINK: &str = "notes-link";
 
-/// Installed throughout both conversations but never enabled, even for background requests.
-const DISABLED: [&str; 2] = ["codex", "agy"];
-
 /// `git` is given the check's own settings in place of the user's and the system's, so that what it reaches, and so the
 /// check, is the same whatever the user's settings are. `false` stands in for disabled programs to keep the user's
 /// own programs out of reach even if the daemon starts one by mistake.
-struct DaemonRuns {
+pub(crate) struct DaemonRuns {
     bin: PathBuf,
     path: OsString,
     git: PathBuf,
     git_programs: PathBuf,
     silent: PathBuf,
+    claude: Option<PathBuf>,
     settings: PathBuf,
-    shell: PathBuf,
+    pub(crate) shell: PathBuf,
 }
 
 impl DaemonRuns {
-    fn new(scratch: &Scratch, places: &Places, shell: &Path) -> Result<Self, String> {
+    pub(crate) fn new(
+        scratch: &Scratch,
+        places: &Places,
+        shell: &Path,
+        stand_in: Option<&Path>,
+    ) -> Result<Self, String> {
         let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
         let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "git", &here));
         let found = found.ok_or("no `git` is on PATH, and the daemon runs it")?;
@@ -546,18 +518,26 @@ impl DaemonRuns {
         chosen.map_err(|error| format!("cannot choose who writes for the daemon: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
         let (git, git_programs) = (PathBuf::new(), PathBuf::new());
-        let mut runs = Self { bin, path, git, git_programs, silent: silent.clone(), settings, shell };
+        let mut runs = Self { bin, path, git, git_programs, silent, claude: None, settings, shell };
         runs.git = runs.put(&found, "git")?;
-        for provider in DISABLED {
-            runs.put(&silent, provider)?;
+        if let Some(program) = stand_in {
+            let program = std::fs::canonicalize(program).map_err(|error| format!("{}: {error}", program.display()))?;
+            runs.claude = Some(runs.put(&program, "claude")?);
+        }
+        for provider in runs.disabled() {
+            runs.put(&runs.silent, provider)?;
         }
         runs.git_programs = PathBuf::from(runs.git_says(&places.folder, &["--exec-path"])?.trim_end());
         repository(&runs, &places.folder)?;
         Ok(runs)
     }
 
-    fn require_idle(&self, runs: &[Run], names: &[&str]) -> Result<(), String> {
-        for name in names {
+    fn disabled(&self) -> impl Iterator<Item = &'static str> {
+        ["codex", "agy"].into_iter().chain(self.claude.is_none().then_some("claude"))
+    }
+
+    pub(crate) fn require_idle(&self, runs: &[Run]) -> Result<(), String> {
+        for name in self.disabled() {
             let start = Expected::Start(self.bin.join(name));
             if let Some(run) = runs.iter().find(|run| start.seen_in(&run.observation.reaches)) {
                 return Err(format!("{}: attempted to start `{name}` while its provider was disabled", run.name));
@@ -601,63 +581,8 @@ fn repository(runs: &DaemonRuns, folder: &Path) -> Result<(), String> {
     runs.git_says(folder, &["commit", "--quiet", "--message", "Begin"]).map(drop)
 }
 
-struct Claude {
-    node: PathBuf,
-    claude: PathBuf,
-    /// Node must be seen to open it.
-    sdk: PathBuf,
-}
-
-const SDK: &str = "node_modules/@anthropic-ai/claude-agent-sdk";
-
-fn adapter_directory() -> PathBuf {
-    let adapter = lithiumd::claude_adapter().expect("the check can learn where its own program is");
-    let directory = adapter.parent().expect("the adapter is a file in a directory");
-    std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned())
-}
-
-impl Claude {
-    fn new(runs: &DaemonRuns, stand_in: &Path) -> Result<Self, String> {
-        let directory = adapter_directory();
-        let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
-        let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "node", &here));
-        let node = found.ok_or("the Agent SDK is installed, but no `node` is on PATH to run its adapter")?;
-        let canonical =
-            |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
-        let (node, claude) = (runs.put(&node, "node")?, runs.put(&canonical(stand_in)?, "claude")?);
-        Ok(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") })
-    }
-}
-
-/// Without the lockfile, which installing the SDK needs, the check fails whatever is installed.
-fn pinned_sdk(directory: &Path) -> Result<Option<String>, String> {
-    let lock = directory.join("package-lock.json");
-    let locked = std::fs::read_to_string(&lock).map_err(|error| format!("cannot read {}: {error}", lock.display()))?;
-    let locked = version(&locked, &["packages", SDK, "version"])
-        .ok_or_else(|| format!("{} pins no version of the Agent SDK", lock.display()))?;
-    let package = directory.join(SDK).join("package.json");
-    let installed = match std::fs::read_to_string(&package) {
-        Ok(text) => version(&text, &["version"]),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read {}: {error}", package.display())),
-    };
-    if installed.as_ref() != Some(&locked) {
-        return Err(format!(
-            "the Agent SDK installed in {} is not the version its lockfile pins, {locked}; \
-             `(cd adapters/claude && npm ci)` installs that",
-            directory.display(),
-        ));
-    }
-    Ok(installed)
-}
-
-fn version(text: &str, at: &[&str]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    at.iter().try_fold(&value, |value, key| value.get(key))?.as_str().map(str::to_owned)
-}
-
 /// A relative folder on `path` is taken from `here`.
-fn first_on(path: &OsStr, name: &str, here: &Path) -> Option<PathBuf> {
+pub(crate) fn first_on(path: &OsStr, name: &str, here: &Path) -> Option<PathBuf> {
     std::env::split_paths(path).map(|folder| here.join(folder).join(name)).find(|program| is_executable(program))
 }
 
@@ -673,13 +598,13 @@ fn drawn_words(text: &str) -> Vec<String> {
 
 /// Items in any order, since a tool's call and the request to use it may come either way round.
 #[derive(Debug)]
-struct Turn<'a> {
-    message: &'a str,
-    items: Vec<Expect>,
+pub(crate) struct Turn<'a> {
+    pub(crate) message: &'a str,
+    pub(crate) items: Vec<Expect>,
 }
 
 #[derive(Debug)]
-struct Expect {
+pub(crate) struct Expect {
     kind: ItemKind,
     text: Option<&'static str>,
     state: ItemState,
@@ -694,7 +619,7 @@ impl Expect {
     }
 }
 
-fn said(text: &'static str) -> Expect {
+pub(crate) fn said(text: &'static str) -> Expect {
     Expect { kind: ItemKind::AssistantText, text: Some(text), state: ItemState::Complete, answer: None }
 }
 
@@ -710,7 +635,7 @@ fn interrupted() -> Expect {
     Expect { kind: ItemKind::Interruption, text: None, state: ItemState::Complete, answer: None }
 }
 
-struct ThreadFile {
+pub(crate) struct ThreadFile {
     state: PathBuf,
     others: Vec<String>,
     /// Stays the one as the threads it delegates to are made.
@@ -722,12 +647,12 @@ struct ThreadFile {
 const PRESS_AGAIN: Duration = Duration::from_millis(600);
 
 impl ThreadFile {
-    fn new(state: &Path, others: &[&str]) -> Self {
+    pub(crate) fn new(state: &Path, others: &[&str]) -> Self {
         let others = others.iter().map(|other| (*other).to_owned()).collect();
         Self { state: state.to_owned(), others, found: OnceCell::new() }
     }
 
-    fn found(&self) -> Result<(String, PathBuf), String> {
+    pub(crate) fn found(&self) -> Result<(String, PathBuf), String> {
         if let Some(found) = self.found.get() {
             return Ok(found.clone());
         }
@@ -735,18 +660,18 @@ impl ThreadFile {
         Ok(self.found.get_or_init(|| found).clone())
     }
 
-    fn read(&self) -> Result<Thread, String> {
+    pub(crate) fn read(&self) -> Result<Thread, String> {
         let (id, file) = self.found()?;
         let id = id.parse().map(ThreadId).map_err(|_| format!("{} is named for no thread id", file.display()))?;
         let contents = std::fs::read(&file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
         lithiumd::read_thread(id, &contents).map_err(|error| format!("{}: {error}", file.display()))
     }
 
-    fn holds(&self, turns: &[Turn]) -> Result<(), String> {
+    pub(crate) fn holds(&self, turns: &[Turn]) -> Result<(), String> {
         holds(&self.read()?, turns).map_err(|error| format!("the thread: {error}"))
     }
 
-    fn wait_until(&self, what: &str, holds: impl Fn(&Thread) -> bool) -> Result<(), String> {
+    pub(crate) fn wait_until(&self, what: &str, holds: impl Fn(&Thread) -> bool) -> Result<(), String> {
         self.until(what, || Ok(()), holds)
     }
 
@@ -768,7 +693,7 @@ impl ThreadFile {
         self.until(what, press, holds)
     }
 
-    fn until(
+    pub(crate) fn until(
         &self,
         what: &str,
         mut press: impl FnMut() -> Result<(), String>,
@@ -826,24 +751,24 @@ fn holds(thread: &Thread, turns: &[Turn]) -> Result<(), String> {
 }
 
 /// Ended, and its run recorded with nothing expected of it, if the conversation fails before it is finished.
-struct RunRecorder<'r> {
+pub(crate) struct RunRecorder<'r> {
     name: &'static str,
     program: Option<ObservedProcess>,
     runs: &'r RefCell<Vec<Run>>,
 }
 
 impl<'r> RunRecorder<'r> {
-    fn new(name: &'static str, program: ObservedProcess, runs: &'r RefCell<Vec<Run>>) -> Self {
+    pub(crate) fn new(name: &'static str, program: ObservedProcess, runs: &'r RefCell<Vec<Run>>) -> Self {
         Self { name, program: Some(program), runs }
     }
 
-    fn signal(&self, signal: libc::c_int) -> Result<(), String> {
+    pub(crate) fn signal(&self, signal: libc::c_int) -> Result<(), String> {
         let program = self.program.as_ref().expect("a program is running until it is finished");
         program.signal(signal).map_err(|error| format!("{}: cannot signal it: {error}", self.name))
     }
 
     /// The daemon sends its hello first on every connection, once it is listening.
-    fn until_it_answers(&self, socket: &Path) -> Result<BufReader<UnixStream>, String> {
+    pub(crate) fn until_it_answers(&self, socket: &Path) -> Result<BufReader<UnixStream>, String> {
         let deadline = Instant::now() + WAIT;
         loop {
             if let Some(connection) = answers(socket, deadline) {
@@ -856,7 +781,16 @@ impl<'r> RunRecorder<'r> {
         }
     }
 
-    fn finish(mut self, expected: Vec<Expected>) -> Result<(), String> {
+    /// Waits, as the program runs, until it reaches what `sought` looks for.
+    pub(crate) fn wait_until(&self, what: &str, sought: impl Fn(&Reach) -> bool) -> Result<(), String> {
+        let program = self.program.as_ref().expect("a program is running until it is finished");
+        match program.wait_until(WAIT, |reached| sought(&reached.reach)) {
+            true => Ok(()),
+            false => Err(format!("{}: did not {what} within {WAIT:?}", self.name)),
+        }
+    }
+
+    pub(crate) fn finish(mut self, expected: Vec<Expected>) -> Result<(), String> {
         let program = self.program.take().expect("a program is finished once");
         let observation =
             program.finish(WAIT).map_err(|error| format!("{}: cannot observe its end: {error}", self.name))?;
@@ -880,7 +814,7 @@ impl Drop for RunRecorder<'_> {
 }
 
 /// With the user's own home directory, so that whatever a program would read there is reached for where it really is.
-fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
+pub(crate) fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
@@ -894,7 +828,12 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
     command
 }
 
-fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) -> Result<ObservedProcess, String> {
+pub(crate) fn start_daemon(
+    places: &Places,
+    program: &Path,
+    runs: &DaemonRuns,
+    log: &Path,
+) -> Result<ObservedProcess, String> {
     let log = File::options().create(true).append(true).open(log).map_err(|error| format!("cannot log: {error}"))?;
     let mut daemon = command(places, program, Some(&runs.path));
     daemon.envs(runs.git_settings()).env("SHELL", &runs.shell);
@@ -913,7 +852,7 @@ fn answers(socket: &Path, deadline: Instant) -> Option<BufReader<UnixStream>> {
     decode::<Hello>(&hello).ok()?.is_compatible().then_some(connection)
 }
 
-fn call<C: Call>(mut connection: BufReader<UnixStream>, request: C) -> Result<(), String> {
+pub(crate) fn call<C: Call>(mut connection: BufReader<UnixStream>, request: C) -> Result<(), String> {
     let ask = ClientLine { id: RequestId(1), message: request.into() };
     let mut line = String::new();
     let stream = connection.get_mut();
@@ -957,10 +896,10 @@ fn stored_thread(state: &Path, others: &[String]) -> Result<(String, PathBuf), S
 const SOCKET: &str = "run/lithiumd.sock";
 
 /// Where the daemon's [`SOCKET`] fits.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new(suffix: &str) -> std::io::Result<Self> {
+    pub(crate) fn new(suffix: &str) -> std::io::Result<Self> {
         let name = format!("lithium-reach-{suffix}-{}", std::process::id());
         let path = temporary_path_for_sockets(&name, "/".len() + SOCKET.len())?;
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -1000,58 +939,5 @@ mod tests {
         let open = [&Expected::Open("/state/threads/1.jsonl".into())];
         assert_eq!(missing(&run(vec![connected.clone()])), open);
         assert!(missing(&run(vec![connected, opened])).is_empty());
-    }
-
-    struct AdapterDirectory(PathBuf);
-
-    impl AdapterDirectory {
-        fn new(test: &str) -> Self {
-            let directory = std::env::temp_dir().join(format!("lithium-reach-sdk-{test}-{}", std::process::id()));
-            std::fs::create_dir_all(&directory).unwrap();
-            Self(directory)
-        }
-
-        fn lock(&self, version: &str) {
-            let lock = serde_json::json!({"packages": {SDK: {"version": version}}});
-            std::fs::write(self.0.join("package-lock.json"), lock.to_string()).unwrap();
-        }
-
-        fn install(&self, version: &str) {
-            std::fs::create_dir_all(self.0.join(SDK)).unwrap();
-            let package = serde_json::json!({"version": version});
-            std::fs::write(self.0.join(SDK).join("package.json"), package.to_string()).unwrap();
-        }
-    }
-
-    impl Drop for AdapterDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn the_sdk_is_observed_only_at_the_version_its_lockfile_pins_and_without_a_lockfile_the_check_fails() {
-        let (pinned, absent, other, unlocked, bare) = (
-            AdapterDirectory::new("pinned"),
-            AdapterDirectory::new("absent"),
-            AdapterDirectory::new("other"),
-            AdapterDirectory::new("unlocked"),
-            AdapterDirectory::new("bare"),
-        );
-        let unpinned = AdapterDirectory::new("unpinned");
-        std::fs::write(unpinned.0.join("package-lock.json"), "{\"packages\": {}}").unwrap();
-        pinned.lock("0.3.332");
-        pinned.install("0.3.332");
-        absent.lock("0.3.332");
-        other.lock("0.3.332");
-        other.install("0.3.331");
-        unlocked.install("0.3.332");
-
-        assert_eq!(pinned_sdk(&pinned.0), Ok(Some("0.3.332".to_owned())));
-        assert_eq!(pinned_sdk(&absent.0), Ok(None), "an SDK not installed");
-        assert!(pinned_sdk(&other.0).is_err(), "an SDK of another version");
-        assert!(pinned_sdk(&unlocked.0).is_err(), "an SDK installed with no lockfile");
-        assert!(pinned_sdk(&bare.0).is_err(), "no SDK and no lockfile, which `npm ci` needs");
-        assert!(pinned_sdk(&unpinned.0).is_err(), "no SDK and a lockfile that pins none");
     }
 }

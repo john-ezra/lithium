@@ -1,0 +1,59 @@
+# Lithium Privacy Policy
+
+Pre-release draft · December 21, 2026
+
+Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
+
+Lithium collects no telemetry or analytics and sends us no usage or crash reports. It never tracks or fingerprints you, sells your data or uses your work for advertising or model training.
+
+## Who receives your messages
+
+You choose which providers to enable on each machine. Lithium runs Claude Code from Anthropic, Codex from OpenAI and Antigravity from Google under your existing sign-ins. It asks these programs for sign-in status, models and usage limits without reading their credential files. Where supported, Lithium identifies itself by name and version.
+
+Providers can receive messages, images, instructions, code and command output. Agents can read threads in other projects. Switching providers, forking a thread or delegating work can pass earlier messages or results to another provider. Scheduled tasks can run while the interface is closed.
+
+**A second provider can receive your first message.** Lithium defaults to Codex for automatic titles. If you enable Codex and start a conversation with Claude, Lithium can send Codex your first message, attached images and project name to write the title. Asking for a new title can send later messages and images too.
+
+Choose the model in **Settings > Providers > Text generation model**. It can also receive your first message and images to name a branch. Generating commit messages and pull requests can send code changes, commit history and conversation excerpts.
+
+Turning off a provider stops new work and usage checks. A running turn can finish. Check the terms and settings of each provider for what it keeps and whether it uses your data for training.
+
+## What Lithium saves
+
+The machine running a thread saves messages, attachments and tool results so you can reopen it. These files live in `~/.lithium/userdata` by default, alongside settings, scheduled prompts and usage records. Lithium relies on file permissions and adds no encryption on disk. Programs running as you can read these files and talk to Lithium.
+
+Lithium reads files to show their contents and changes. Local Git snapshots for diffs and rewinds include untracked files unless Git ignores them.
+
+Lithium keeps conversations out of diagnostic logs. Terminal history can include secrets printed on screen. Lithium clears that history when you end the terminal, its shell exits or you archive or delete the thread.
+
+## What deletion removes
+
+Archiving keeps the conversation. Editing or rewinding can leave earlier text on disk. Deleting a thread removes its record and its local side chats and subagent threads. Lithium also removes attachments and tool results no other thread uses. Offline machines can retain the title until they reconnect.
+
+Hourly token counts and costs remain without message text or thread IDs. Deleting a thread leaves forks, remote subagent threads, results in other conversations and copies providers keep. Project and scratch folders stay on disk. You can choose to remove a worktree. Uninstalling the background service leaves your data in place.
+
+## What paired machines share
+
+Pair only machines you trust. Members connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+
+Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
+
+Lithium starts locally. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can use it within five minutes, so share it privately. Copying a link places it on your clipboard.
+
+You choose where to share skills, instructions and private project files. Turning off sharing leaves existing copies in place. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
+
+The masked secret field saves the value in a file Git ignores and keeps it out of chat. Agents and commands with file access can read it. Selected files also go to new worktrees.
+
+## Git, GitHub and Linear
+
+Git uses your settings to fetch changes and push commits to your remotes. Lithium can fetch and check GitHub for pull requests and build results in the background. Reviews and pull requests go to GitHub through your `gh` account.
+
+Update checks can tell [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) your installed version. Startup checks are off by default. Downloads identify the release and platform.
+
+Connecting Linear gives every group member a copy of your API key. Each sends queries and changes directly to Linear. Disconnecting clears the key as members reconnect. To invalidate copies on removed machines, revoke the key in Linear.
+
+## When you visit lithium.space
+
+Our pages use no analytics, tracking cookies or third-party embeds. [Vercel](https://vercel.com/legal/privacy-notice) hosts the site and receives your IP address, browser information and requested page. We can see [request logs](https://vercel.com/docs/observability) to diagnose problems. Vercel uses a [sign-in cookie](https://vercel.com/docs/deployment-protection/methods-to-protect-deployments/vercel-authentication) on protected pages.
+
+For general questions, [open a GitHub issue](https://github.com/john-ezra/lithium/issues). Issues are public. Leave out private code, conversations, logs and credentials.

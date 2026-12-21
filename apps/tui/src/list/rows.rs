@@ -1,53 +1,23 @@
-use super::{DraftId, List, ListChoice, Page, PageContext, Parked};
+use super::{List, ListChoice, Page, PageContext, Parked};
 use crate::click::RowClick;
-use crate::group::Group;
-use lithium_client::data::{ThreadPlace, ThreadState, ThreadSummary};
-use lithium_client::family::{ActivityKind, Family};
+use lithium_client::data::{ThreadPlace, ThreadSummary};
+use lithium_client::family::Family;
 use lithium_client::group::GroupKey;
+use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot, first, row_shown};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::ThreadList;
+use lithium_client::unsent::Aside;
 use opentui::prelude::App;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Spot {
-    Draft(DraftId),
-    Project(GroupKey),
-    Thread(ThreadAt),
-    Settled,
-}
-
-impl Spot {
-    pub fn jump(rows: &[Self], number: u8) -> Option<Self> {
-        rows.get(usize::from(number).checked_sub(1)?).copied()
-    }
-
-    pub fn choice(self) -> Option<ListChoice> {
-        match self {
-            Self::Thread(id) => Some(ListChoice::Open(id)),
-            Self::Draft(id) => Some(ListChoice::Draft(id)),
-            Self::Project(key) => Some(ListChoice::Resume(key)),
-            Self::Settled => None,
-        }
-    }
-}
-
-pub(super) enum Row<'a> {
-    Draft(DraftId),
-    Project(Group<'a>),
-    Thread { machine: Machine, thread: &'a ThreadSummary, project: Option<&'a str> },
-    Settled { count: usize, open: bool },
-}
-
-impl Row<'_> {
-    pub(super) fn spot(&self) -> Spot {
-        match self {
-            Row::Draft(id) => Spot::Draft(*id),
-            Row::Project(group) => Spot::Project(group.key),
-            Row::Thread { machine, thread, .. } => Spot::Thread(ThreadAt::new(*machine, thread.id)),
-            Row::Settled { .. } => Spot::Settled,
-        }
+pub(crate) fn choice(spot: Spot) -> Option<ListChoice> {
+    match spot {
+        Spot::Thread(id) => Some(ListChoice::Open(id)),
+        Spot::Draft(id) => Some(ListChoice::Draft(id)),
+        Spot::Project(key) => Some(ListChoice::Resume(key)),
+        Spot::Settled => None,
     }
 }
 
@@ -64,8 +34,7 @@ pub(super) struct Rows {
     here: Option<ThreadAt>,
     drafting: Option<ProjectAt>,
     show_draft: bool,
-    current: DraftId,
-    parked: Vec<(DraftId, Parked)>,
+    aside: Arc<Aside>,
 }
 
 pub(super) enum Change {
@@ -102,46 +71,9 @@ enum Chosen {
     Thread(ThreadAt, ThreadPlace),
 }
 
-/// A closed shelf still counts every settled thread and shows the open thread's row.
-#[derive(Clone, Copy)]
-enum Listing {
-    Archive,
-    Projects { here: Option<ThreadAt>, open: bool },
-}
-
-pub(crate) fn listed_thread(family: &Family, at: ThreadAt, thread: &ThreadSummary) -> bool {
-    thread.place.archived.is_none() && family.parent(at).is_none()
-}
-
-impl Listing {
-    /// A thread can count towards the shelf without having a visible row.
-    fn members<'a>(self, list: &'a ThreadList, family: &Family) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> {
-        list.threads.iter().filter_map(move |(&at, thread)| {
-            let member = match self {
-                Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
-                Self::Projects { .. } => listed_thread(family, at, thread),
-            };
-            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project))).then_some((at, thread))
-        })
-    }
-
-    fn visible(self, at: ThreadAt, thread: &ThreadSummary) -> bool {
-        match self {
-            Self::Projects { here, open: false } => thread.place.settled.is_none() || Some(at) == here,
-            _ => true,
-        }
-    }
-}
-
 impl Rows {
-    fn drafts<'a>(&'a self, list: &'a ThreadList) -> impl Iterator<Item = (ProjectAt, DraftId)> {
-        let current =
-            self.drafting.filter(|at| self.show_draft && list.projects.contains_key(at)).map(|at| (at, self.current));
-        let parked = self.parked.iter().rev().filter_map(|(id, draft)| {
-            let project = list.project_in(draft.machine, &draft.new.folder)?;
-            Some((ProjectAt::new(draft.machine, project.id), *id))
-        });
-        current.into_iter().chain(parked)
+    fn drafts(&self, list: &ThreadList) -> Vec<(ProjectAt, DraftId)> {
+        self.aside.rows(list, self.drafting.filter(|_| self.show_draft))
     }
 
     fn jumps(&self, list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> Listing {
@@ -166,98 +98,16 @@ impl Rows {
     }
 }
 
-fn row_shown(list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> Option<ThreadAt> {
-    here.filter(|here| list.threads.contains_key(here)).map(|here| family.top(here))
-}
-
-fn first(rows: &[Row]) -> Option<Spot> {
-    let thread = rows.iter().find(|row| matches!(row, Row::Thread { .. }));
-    thread.or(rows.first()).map(Row::spot)
-}
-
 impl List {
     fn ordered<'a>(&self, list: &'a ThreadList, family: &Family, listing: Listing) -> Vec<Row<'a>> {
-        let archive = matches!(listing, Listing::Archive);
-        let mut under: HashMap<ProjectAt, Vec<(Machine, &ThreadSummary)>> = HashMap::new();
-        let mut count = 0;
-        for (at, thread) in listing.members(list, family) {
-            if !archive && thread.place.settled.is_some() {
-                count += 1;
-            }
-            if listing.visible(at, thread) {
-                under.entry(ProjectAt::new(at.machine, thread.project)).or_default().push((at.machine, thread));
-            }
-        }
-        let mut folders = Vec::with_capacity(list.projects.len() + list.threads.len());
-        let (mut pinned, mut settled) = (Vec::new(), Vec::new());
-        let drafts: Vec<_> = self.rows.drafts(list).filter(|_| !archive).collect();
-        for group in self.groups(list) {
-            let title = group.title();
-            let in_folder = |(machine, thread)| Row::Thread { machine, thread, project: None };
-            let own = group.members().filter_map(|(at, _)| under.remove(&at));
-            let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
-            if archive {
-                if !threads.is_empty() {
-                    folders.push(Row::Project(group));
-                    threads.sort_unstable_by_key(|(machine, thread)| {
-                        (std::cmp::Reverse((thread.place.archived, thread.id.0)), *machine)
-                    });
-                    folders.extend(threads.into_iter().map(in_folder));
-                }
-                continue;
-            }
-            let mut active = Vec::new();
-            for (machine, thread) in threads {
-                let apart = (machine, thread, title);
-                match thread.place {
-                    place if place.settled.is_some() => settled.push(apart),
-                    place if place.pinned.is_some() => pinned.push(apart),
-                    _ => active.push((machine, thread)),
-                }
-            }
-            let drafted = group.members().any(|(at, _)| Some(at) == self.rows.drafting);
-            let mut in_group = drafts
-                .iter()
-                .filter_map(|(project, id)| group.members().any(|(at, _)| at == *project).then_some(Row::Draft(*id)))
-                .peekable();
-            if active.is_empty() && !drafted && in_group.peek().is_none() && !self.rows.every_project {
-                continue;
-            }
-            let at = folders.len();
-            folders.extend(in_group);
-            folders.insert(at, Row::Project(group));
-            // A thread's number says which is newer only among its own daemon's, so those of a daemon that gives no time
-            // show together, last.
-            active.sort_unstable_by_key(|(machine, thread)| {
-                (std::cmp::Reverse(thread.active), *machine, std::cmp::Reverse(thread.id.0))
-            });
-            folders.extend(active.into_iter().map(in_folder));
-        }
-        let apart = |(machine, thread, title): (Machine, &'a ThreadSummary, &'a str)| Row::Thread {
-            machine,
-            thread,
-            project: Some(title),
-        };
-        pinned.sort_unstable_by_key(|(machine, thread, ..)| {
-            (std::cmp::Reverse((thread.place.pinned, thread.id.0)), *machine)
-        });
-        let mut rows: Vec<Row> = pinned.into_iter().map(apart).chain(folders).collect();
-        if let Listing::Projects { open, .. } = listing
-            && count > 0
-        {
-            rows.push(Row::Settled { count, open });
-            settled.sort_unstable_by_key(|(machine, thread, ..)| {
-                (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine)
-            });
-            rows.extend(settled.into_iter().map(apart));
-        }
-        rows
+        let drafts = self.rows.drafts(list);
+        let beside = Beside { drafts: &drafts, drafting: self.rows.drafting, every_project: self.rows.every_project };
+        listing::ordered(list, family, self.groups(list), listing, beside)
     }
 
     pub fn jump_rows(&self, here: Option<ThreadAt>) -> Vec<Spot> {
         let (list, family) = (self.copy.read(), self.family());
-        let rows = self.ordered(&list, &family, self.rows.jumps(&list, &family, here));
-        rows.iter().map(Row::spot).filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_))).collect()
+        listing::jump_rows(&self.ordered(&list, &family, self.rows.jumps(&list, &family, here)))
     }
 
     /// Whether a jump exists is asked on every key. Stop at that many eligible rows without sorting them.
@@ -266,20 +116,13 @@ impl List {
         let (list, family) = (self.copy.read(), self.family());
         let jumps = self.rows.jumps(&list, &family, here);
         let threads = jumps.members(&list, &family).filter(|(at, thread)| jumps.visible(*at, thread));
-        self.rows.drafts(&list).map(|_| ()).chain(threads.map(|_| ())).nth(nth).is_some()
+        self.rows.drafts(&list).into_iter().map(|_| ()).chain(threads.map(|_| ())).nth(nth).is_some()
     }
 
     /// Every thread the Settled shelf counts, whether it is open or shut.
     pub(super) fn on_shelf(&self) -> Vec<ThreadAt> {
         let list = self.copy.read();
-        let rows = self.ordered(&list, &self.family(), Listing::Projects { open: true, here: None });
-        let shelf = rows.iter().skip_while(|row| !matches!(row, Row::Settled { .. }));
-        shelf
-            .filter_map(|row| match row.spot() {
-                Spot::Thread(at) => Some(at),
-                _ => None,
-            })
-            .collect()
+        listing::on_shelf(&self.ordered(&list, &self.family(), Listing::Projects { open: true, here: None }))
     }
 
     pub(super) fn row_change(&mut self) -> Change {
@@ -296,8 +139,7 @@ impl List {
         if anew { Change::Relisted } else { Change::Changed }
     }
 
-    pub(super) fn forget_rows(&mut self, machine: Machine, shown: Option<ThreadAt>) {
-        self.rows.parked.retain(|(_, draft)| draft.machine != machine);
+    pub(super) fn forget_rows(&mut self, shown: Option<ThreadAt>) {
         self.restore_cursor(shown);
         self.see();
     }
@@ -325,7 +167,7 @@ impl List {
         self.rows.remember(list, &rows);
         let open = row_shown(list, family, self.rows.here)
             .map(Spot::Thread)
-            .or_else(|| self.rows.drafting.map(|_| Spot::Draft(self.rows.current)));
+            .or_else(|| self.rows.drafting.map(|_| Spot::Draft(self.rows.aside.current)));
         Visible { rows, open, marked: self.rows.cursor.filter(|_| keyboard) }
     }
 
@@ -355,11 +197,11 @@ impl List {
     }
 
     pub(super) fn current_draft(&self) -> DraftId {
-        self.rows.current
+        self.rows.aside.current
     }
 
     pub(super) fn mark_current_draft(&mut self) {
-        self.rows.cursor = Some(Spot::Draft(self.rows.current));
+        self.rows.cursor = Some(Spot::Draft(self.rows.aside.current));
     }
 
     pub(super) fn enter(&mut self, app: &App) -> Option<ListChoice> {
@@ -367,7 +209,7 @@ impl List {
         if chosen == Some(Spot::Settled) {
             self.rows.settled_open = !self.rows.settled_open;
         }
-        chosen.and_then(Spot::choice)
+        chosen.and_then(choice)
     }
 
     pub(super) fn enter_hint(&self) -> Option<&'static str> {
@@ -386,30 +228,13 @@ impl List {
         true
     }
 
-    pub fn park(&mut self, draft: Parked) -> DraftId {
-        let id = self.rows.current;
-        self.rows.parked.push((id, draft));
-        self.rows.current.0 += 1;
-        id
-    }
-
-    pub fn parked(&self) -> impl Iterator<Item = &Parked> {
-        self.rows.parked.iter().map(|(_, draft)| draft)
-    }
-
-    pub fn take_draft(&mut self, id: DraftId) -> Option<Parked> {
-        let at = self.rows.parked.iter().position(|(key, _)| *key == id)?;
-        Some(self.rows.parked.remove(at).1)
-    }
-
-    pub fn empty_in(&self, machine: Machine, folder: &str) -> Option<DraftId> {
-        self.rows.parked.iter().find_map(|(id, draft)| {
-            (draft.machine == machine && draft.new.folder == folder && draft.input.is_empty()).then_some(*id)
-        })
+    /// The new threads put aside, as the library last said, which a change to them says again.
+    pub fn see_aside(&mut self, aside: Arc<Aside>) {
+        self.rows.aside = aside;
     }
 
     pub(super) fn draft(&self, id: DraftId) -> Option<&Parked> {
-        self.rows.parked.iter().find(|(key, _)| *key == id).map(|(_, draft)| draft)
+        self.rows.aside.get(id)
     }
 
     pub fn list_every_project(&mut self, every: bool) {
@@ -433,41 +258,15 @@ impl List {
             _ => false,
         };
         let (before, after) = (std::mem::take(&mut self.rows.seen.rows), self.order());
-        if !parked && after.contains(&cursor) {
-            return;
-        }
-        let Some(at) = before.iter().position(|row| *row == cursor) else { return };
-        let shown = |row: &&Spot| **row != cursor && after.contains(row);
-        if !parked {
-            self.rows.cursor = before[at + 1..].iter().chain(before[..at].iter().rev()).find(shown).copied();
-            return;
-        }
-        let in_section = |row: &&Spot| matches!(row, Spot::Thread(_));
-        let active = |row: &&Spot| matches!(row, Spot::Thread(other) if list.threads[other].place.settled.is_none());
-        let next = before[at + 1..].iter().take_while(in_section).filter(shown).find(active);
-        self.rows.cursor = next.or_else(|| before[..at].iter().rev().find(shown)).copied();
+        self.rows.cursor = listing::chosen_after(cursor, &before, &after, parked, &list);
     }
 
     pub fn asking_besides(&self, besides: Option<ThreadAt>, family: &Family) -> usize {
-        let list = self.copy.read();
-        let on_page = |mut at: ThreadAt| loop {
-            match family.parent(at) {
-                _ if Some(at) == besides => break true,
-                Some(parent) if parent.machine == at.machine => at = parent,
-                _ => break false,
-            }
-        };
-        let asks = |at: &ThreadAt| {
-            !on_page(*at)
-                && list.activity_current(at.machine)
-                && list.threads.get(at).is_some_and(|thread| thread.state == ThreadState::Asking)
-        };
-        let rows = list.threads.keys().filter(|at| family.parent(**at).is_none());
-        rows.filter(|row| family.members(**row).iter().any(asks)).count()
+        listing::asking_besides(&self.copy.read(), family, besides)
     }
 
     pub fn family(&self) -> Family {
-        Family::of(&self.copy.read().threads, &self.machines)
+        Family::of(&self.copy.read().threads, &self.machines.read())
     }
 
     pub fn choose_project(&mut self, id: ProjectAt) {
@@ -491,6 +290,7 @@ impl List {
 
     pub fn take_here(&mut self, here: &PageContext) {
         self.rows.here = here.thread;
+        self.rows.aside = here.aside.clone();
         let list = self.copy.read();
         let drafting = here.thread.is_none().then(|| list.project_in(here.machine, here.folder)).flatten();
         self.rows.show_draft = here.draft;
@@ -524,12 +324,8 @@ impl List {
 
     /// The threads listed after `thread`'s row, on round from the top, for the page to go on to once it settles.
     pub(super) fn after(&self, thread: ThreadAt) -> Vec<ThreadAt> {
-        let mut threads = self.thread_rows(Some(thread));
         let row = row_shown(&self.copy.read(), &self.family(), Some(thread));
-        let Some(at) = threads.iter().position(|listed| Some(*listed) == row) else { return Vec::new() };
-        threads.rotate_left(at + 1);
-        threads.pop();
-        threads
+        listing::after(&self.jump_rows(Some(thread)), row)
     }
 
     /// The thread listed after the page's row or before it, whichever project's it is, and round from the other end.
@@ -538,51 +334,18 @@ impl List {
     pub fn adjacent_thread(&self, here: Option<ThreadAt>, previous: bool) -> Option<ThreadAt> {
         let rows = self.jump_rows(here);
         let shown = row_shown(&self.copy.read(), &self.family(), here);
-        let open = shown.map_or(Spot::Draft(self.rows.current), Spot::Thread);
-        let at = rows.iter().position(|row| *row == open);
-        let (before, after) = at.map_or((&rows[..], &rows[..0]), |at| (&rows[..at], &rows[at + 1..]));
-        let thread = |row: &Spot| match row {
-            Spot::Thread(thread) => Some(*thread),
-            _ => None,
-        };
-        match previous {
-            true => before.iter().rev().chain(after.iter().rev()).find_map(thread),
-            false => after.iter().chain(before).find_map(thread),
-        }
+        let open = shown.map_or(Spot::Draft(self.rows.aside.current), Spot::Thread);
+        listing::adjacent_thread(&rows, open, previous)
     }
 
     pub(super) fn first_open(&self, among: &[ThreadAt]) -> Option<ThreadAt> {
-        let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
-        let list = self.copy.read();
-        among.iter().copied().find(|at| list.threads.get(at).is_some_and(open))
-    }
-
-    fn thread_rows(&self, here: Option<ThreadAt>) -> Vec<ThreadAt> {
-        self.jump_rows(here)
-            .into_iter()
-            .filter_map(|spot| match spot {
-                Spot::Thread(thread) => Some(thread),
-                _ => None,
-            })
-            .collect()
+        listing::first_open(&self.copy.read(), among)
     }
 
     fn choose_for(&mut self, shown: Option<ThreadAt>) {
         let (list, family) = (self.copy.read(), self.family());
-        let shown = row_shown(&list, &family, shown).map(Spot::Thread);
         let rows = self.ordered(&list, &family, self.rows.listing(&list, &family));
-        let asking = rows.iter().find_map(|row| match row.spot() {
-            Spot::Thread(at)
-                if Some(Spot::Thread(at)) != shown
-                    && family.activity(&list, at).kind() == Some(ActivityKind::Asking) =>
-            {
-                Some(Spot::Thread(at))
-            }
-            _ => None,
-        });
-        let before = self.rows.cursor.filter(|cursor| rows.iter().any(|row| row.spot() == *cursor));
-        let chosen = asking.or(shown).or(before).or_else(|| first(&rows));
-        self.rows.cursor = chosen;
+        self.rows.cursor = listing::chosen_on_showing(&rows, &list, &family, shown, self.rows.cursor);
     }
 
     /// Search includes settled threads and threads whose project is missing.
@@ -591,15 +354,12 @@ impl List {
         list: &'a ThreadList,
     ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
         let family = self.family();
-        list.threads.iter().filter_map(move |(&at, thread)| listed_thread(&family, at, thread).then_some((at, thread)))
+        list.threads.iter().filter_map(move |(&at, thread)| family.lists(at, thread).then_some((at, thread)))
     }
 
     /// Marks a thread or draft for its actions menu.
     pub fn mark_thread(&mut self, row: RowClick) -> bool {
-        let thread = self
-            .window
-            .pointed(row)
-            .filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_)) && !self.asks_the_user());
+        let thread = self.window.pointed(row).filter(|spot| spot.has_actions() && !self.asks_the_user());
         self.rows.cursor = thread.or(self.rows.cursor);
         thread.is_some()
     }
@@ -640,9 +400,8 @@ impl List {
     }
 
     pub(super) fn step(&mut self, by: isize) {
-        let order = self.order();
-        let Some(last) = order.len().checked_sub(1) else { return };
-        let at = self.rows.cursor.and_then(|cursor| order.iter().position(|row| *row == cursor)).unwrap_or(0);
-        self.rows.cursor = Some(order[at.saturating_add_signed(by).min(last)]);
+        if let Some(stepped) = listing::stepped(&self.order(), self.rows.cursor, by) {
+            self.rows.cursor = Some(stepped);
+        }
     }
 }

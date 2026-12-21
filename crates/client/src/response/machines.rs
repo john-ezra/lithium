@@ -52,6 +52,7 @@ pub enum MachinesResponse {
         needs_kind: bool,
         kind: MachineKind,
         by: Option<ReachableBy>,
+        lan: Option<bool>,
         listening: Vec<SocketAddr>,
     },
     /// Of the machine asked to set its own, as it then stands; `None` is this machine.
@@ -87,8 +88,8 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
         }
         Ok(MachinesAnswer::Tailnet { devices }) => MachinesResponse::Tailnet(devices),
         Ok(MachinesAnswer::Paired { name, address }) => MachinesResponse::Paired { name, address },
-        Ok(MachinesAnswer::Reachability { needs_kind, kind, by, listening }) => {
-            MachinesResponse::Reachability { needs_kind, kind, by, listening }
+        Ok(MachinesAnswer::Reachability { needs_kind, kind, by, lan, listening }) => {
+            MachinesResponse::Reachability { needs_kind, kind, by, lan, listening }
         }
         Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,

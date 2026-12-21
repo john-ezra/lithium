@@ -1,0 +1,793 @@
+//! The rows of the projects list and their order, as every app lists them: pinned threads first, then each project
+//! the most lately active first with its new threads and its active threads under it, then the Settled shelf; or, in
+//! the archive, each project with its archived threads. Which row a key steps to, jumps to, or goes on to after a
+//! thread leaves its row is worked out here too, so that an app keeps only which row is chosen and draws.
+
+use crate::family::{ActivityKind, Family};
+use crate::group::{self, Group, GroupKey};
+use crate::keys::{Command, entry_of};
+use crate::limits::duration;
+use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::thread_list::ThreadList;
+use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
+use lithium_protocol::{Project, RemovableWorktree, SendId, ThreadSummary, UncommittedCounts};
+use std::collections::HashMap;
+
+/// What the archive says with nothing in it: a line, and a muted line under it.
+pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
+pub const NO_THREADS: &str = "No threads yet";
+pub const NO_PROJECTS: &str = "No projects yet";
+
+/// What keeps a thread where its row is, as `archived 3h ago` or `pinned`, or nothing. `now` is seconds since the Unix
+/// epoch.
+pub fn kept(place: &ThreadPlace, now: u64) -> String {
+    match place.archived {
+        Some(at) => match now.saturating_sub(at / 1000) {
+            seconds if seconds < 60 => "archived just now".to_owned(),
+            seconds => format!("archived {} ago", duration(seconds)),
+        },
+        None if place.pinned.is_some() => "pinned".to_owned(),
+        None => String::new(),
+    }
+}
+
+/// A new thread the list shows a row for, before it has started: the page's, or one put aside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DraftId(u64);
+
+impl DraftId {
+    pub const FIRST: Self = Self(0);
+
+    /// The one after it, for the next draft.
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+/// What a row stands for, by which it is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Draft(DraftId),
+    Project(GroupKey),
+    Thread(ThreadAt),
+    Settled,
+}
+
+impl Spot {
+    /// The row a number jumps to among `rows`, as [`jump_rows`] gives them, counting from one.
+    pub fn jump(rows: &[Self], number: u8) -> Option<Self> {
+        rows.get(usize::from(number).checked_sub(1)?).copied()
+    }
+
+    /// Whether the row has an actions menu, which a right click on it opens: a thread's or a new thread's.
+    pub fn has_actions(self) -> bool {
+        matches!(self, Self::Thread(_) | Self::Draft(_))
+    }
+}
+
+pub enum Row<'a> {
+    Draft(DraftId),
+    Project(Group<'a>),
+    /// With the title of its project where it is listed apart from it, pinned or settled.
+    Thread {
+        machine: Machine,
+        thread: &'a ThreadSummary,
+        project: Option<&'a str>,
+    },
+    /// The shelf of settled threads, which counts every one of them whether it is open or shut.
+    Settled {
+        count: usize,
+        open: bool,
+    },
+}
+
+impl Row<'_> {
+    pub fn spot(&self) -> Spot {
+        match self {
+            Row::Draft(id) => Spot::Draft(*id),
+            Row::Project(group) => Spot::Project(group.key),
+            Row::Thread { machine, thread, .. } => Spot::Thread(ThreadAt::new(*machine, thread.id)),
+            Row::Settled { .. } => Spot::Settled,
+        }
+    }
+}
+
+/// Which threads the list shows. A shut shelf still counts every settled thread, and the page's thread keeps its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    Archive,
+    /// `here` is the row of the thread the page shows, as [`row_shown`] gives it, and `open` whether the shelf is.
+    Projects {
+        here: Option<ThreadAt>,
+        open: bool,
+    },
+}
+
+impl Listing {
+    /// Every thread it lists or counts, whether or not it has a row of its own.
+    pub fn members<'a>(
+        self,
+        list: &'a ThreadList,
+        family: &Family,
+    ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> {
+        list.threads.iter().filter_map(move |(&at, thread)| {
+            let member = match self {
+                Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
+                Self::Projects { .. } => family.lists(at, thread),
+            };
+            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project))).then_some((at, thread))
+        })
+    }
+
+    /// Whether a member has a row: a settled thread only while the shelf is open, or while the page shows it.
+    pub fn visible(self, at: ThreadAt, thread: &ThreadSummary) -> bool {
+        match self {
+            Self::Projects { here, open: false } => thread.place.settled.is_none() || Some(at) == here,
+            _ => true,
+        }
+    }
+}
+
+/// What the list shows beside the threads the daemons list: the new threads not yet started, each in its project,
+/// the project the page's new thread is in, and whether a project with nothing active shows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Beside<'a> {
+    pub drafts: &'a [(ProjectAt, DraftId)],
+    /// The project of the new thread the page shows, which shows even with nothing active in it.
+    pub drafting: Option<ProjectAt>,
+    /// Otherwise a project shows only when it has active threads or a new thread is being started in it.
+    pub every_project: bool,
+}
+
+/// The row that stands for the thread the page shows: its own, or that of the thread it was delegated from.
+pub fn row_shown(list: &ThreadList, family: &Family, here: Option<ThreadAt>) -> Option<ThreadAt> {
+    here.filter(|here| list.threads.contains_key(here)).map(|here| family.top(here))
+}
+
+/// The row chosen where none was: the first thread's, or else the first.
+pub fn first(rows: &[Row]) -> Option<Spot> {
+    let thread = rows.iter().find(|row| matches!(row, Row::Thread { .. }));
+    thread.or(rows.first()).map(Row::spot)
+}
+
+/// The rows in order, with `groups` as [`crate::group::groups`] orders them.
+pub fn ordered<'a>(
+    list: &'a ThreadList,
+    family: &Family,
+    groups: Vec<Group<'a>>,
+    listing: Listing,
+    beside: Beside,
+) -> Vec<Row<'a>> {
+    let archive = matches!(listing, Listing::Archive);
+    let mut under: HashMap<ProjectAt, Vec<(Machine, &ThreadSummary)>> = HashMap::new();
+    let mut count = 0;
+    for (at, thread) in listing.members(list, family) {
+        if !archive && thread.place.settled.is_some() {
+            count += 1;
+        }
+        if listing.visible(at, thread) {
+            under.entry(ProjectAt::new(at.machine, thread.project)).or_default().push((at.machine, thread));
+        }
+    }
+    let mut folders = Vec::with_capacity(list.projects.len() + list.threads.len());
+    let (mut pinned, mut settled) = (Vec::new(), Vec::new());
+    let drafts = if archive { &[][..] } else { beside.drafts };
+    for group in groups {
+        let title = group.title();
+        let in_folder = |(machine, thread)| Row::Thread { machine, thread, project: None };
+        let own = group.members().filter_map(|(at, _)| under.remove(&at));
+        let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
+        if archive {
+            if !threads.is_empty() {
+                folders.push(Row::Project(group));
+                threads.sort_unstable_by_key(|(machine, thread)| {
+                    (std::cmp::Reverse((thread.place.archived, thread.id.0)), *machine)
+                });
+                folders.extend(threads.into_iter().map(in_folder));
+            }
+            continue;
+        }
+        let mut active = Vec::new();
+        for (machine, thread) in threads {
+            let apart = (machine, thread, title);
+            match thread.place {
+                place if place.settled.is_some() => settled.push(apart),
+                place if place.pinned.is_some() => pinned.push(apart),
+                _ => active.push((machine, thread)),
+            }
+        }
+        let drafted = group.members().any(|(at, _)| Some(at) == beside.drafting);
+        let mut in_group = drafts
+            .iter()
+            .filter_map(|(project, id)| group.members().any(|(at, _)| at == *project).then_some(Row::Draft(*id)))
+            .peekable();
+        if active.is_empty() && !drafted && in_group.peek().is_none() && !beside.every_project {
+            continue;
+        }
+        let at = folders.len();
+        folders.extend(in_group);
+        folders.insert(at, Row::Project(group));
+        // A thread's number says which is newer only among its own daemon's, so those of a daemon that gives no time
+        // show together, last.
+        active.sort_unstable_by_key(|(machine, thread)| {
+            (std::cmp::Reverse(thread.active), *machine, std::cmp::Reverse(thread.id.0))
+        });
+        folders.extend(active.into_iter().map(in_folder));
+    }
+    let apart = |(machine, thread, title): (Machine, &'a ThreadSummary, &'a str)| Row::Thread {
+        machine,
+        thread,
+        project: Some(title),
+    };
+    pinned.sort_unstable_by_key(|(machine, thread, ..)| {
+        (std::cmp::Reverse((thread.place.pinned, thread.id.0)), *machine)
+    });
+    let mut rows: Vec<Row> = pinned.into_iter().map(apart).chain(folders).collect();
+    if let Listing::Projects { open, .. } = listing
+        && count > 0
+    {
+        rows.push(Row::Settled { count, open });
+        settled.sort_unstable_by_key(|(machine, thread, ..)| {
+            (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine)
+        });
+        rows.extend(settled.into_iter().map(apart));
+    }
+    rows
+}
+
+/// The rows a number jumps to and the cycling keys step through: the threads and new threads, in order.
+pub fn jump_rows(rows: &[Row]) -> Vec<Spot> {
+    rows.iter().map(Row::spot).filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_))).collect()
+}
+
+/// Every thread the Settled shelf counts, of rows ordered with the shelf open.
+pub fn on_shelf(rows: &[Row]) -> Vec<ThreadAt> {
+    let shelf = rows.iter().skip_while(|row| !matches!(row, Row::Settled { .. }));
+    shelf
+        .filter_map(|row| match row.spot() {
+            Spot::Thread(at) => Some(at),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The thread listed after the page's row or before it, whichever project's it is, and round from the other end,
+/// among `rows` as [`jump_rows`] gives them. The page's row is `open`: one to step from, and never one to open, since
+/// a draft opened moves to the top of its project's, and stepping on would turn between two of them.
+pub fn adjacent_thread(rows: &[Spot], open: Spot, previous: bool) -> Option<ThreadAt> {
+    let at = rows.iter().position(|row| *row == open);
+    let (before, after) = at.map_or((rows, &rows[..0]), |at| (&rows[..at], &rows[at + 1..]));
+    let thread = |row: &Spot| match row {
+        Spot::Thread(thread) => Some(*thread),
+        _ => None,
+    };
+    match previous {
+        true => before.iter().rev().chain(after.iter().rev()).find_map(thread),
+        false => after.iter().chain(before).find_map(thread),
+    }
+}
+
+/// The threads listed after `row`, on round from the top, for the page to go on to once it settles.
+pub fn after(rows: &[Spot], row: Option<ThreadAt>) -> Vec<ThreadAt> {
+    let mut threads: Vec<ThreadAt> = rows
+        .iter()
+        .filter_map(|spot| match spot {
+            Spot::Thread(thread) => Some(*thread),
+            _ => None,
+        })
+        .collect();
+    let Some(at) = threads.iter().position(|listed| Some(*listed) == row) else { return Vec::new() };
+    threads.rotate_left(at + 1);
+    threads.pop();
+    threads
+}
+
+/// The first of `among` that is neither settled nor archived.
+pub fn first_open(list: &ThreadList, among: &[ThreadAt]) -> Option<ThreadAt> {
+    let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
+    among.iter().copied().find(|at| list.threads.get(at).is_some_and(open))
+}
+
+/// The next of `len` after `current`, or before it, round from the other end; none where there is nowhere to go.
+pub fn cycle(len: usize, current: Option<usize>, previous: bool) -> Option<usize> {
+    match (len, current, previous) {
+        (0, _, _) | (1, Some(_), _) => None,
+        (_, None, true) => Some(len - 1),
+        (_, None, false) => Some(0),
+        (_, Some(i), true) => Some((i + len - 1) % len),
+        (_, Some(i), false) => Some((i + 1) % len),
+    }
+}
+
+/// The project's active threads with their rows, the most lately active first, with what started each.
+pub fn project_threads(list: &ThreadList, family: &Family, group: &Group) -> Vec<(ThreadAt, Option<SendId>)> {
+    let mut threads: Vec<_> = list
+        .threads
+        .iter()
+        .filter(|(at, thread)| {
+            let project = ProjectAt::new(at.machine, thread.project);
+            group.members().any(|(member, _)| member == project)
+                && thread.place.settled.is_none()
+                && family.lists(**at, thread)
+        })
+        .collect();
+    threads.sort_unstable_by_key(|(at, t)| std::cmp::Reverse((t.active, at.machine, at.id.0)));
+    threads.into_iter().map(|(at, t)| (*at, t.started_by)).collect()
+}
+
+/// The thread a project opens on: of `threads`, as [`project_threads`] gives them, the one last shown of those
+/// `remembered`, oldest first, and else the most lately active. None where it has no thread, so a new one starts.
+pub fn resumed(threads: &[(ThreadAt, Option<SendId>)], remembered: &[SendId]) -> Option<ThreadAt> {
+    // Two machines may have listed their threads before the repository identity grouped them.
+    let last = remembered.iter().rev().find_map(|id| threads.iter().find(|(_, start)| *start == Some(*id)));
+    last.or_else(|| threads.first()).map(|(at, _)| *at)
+}
+
+/// The row chosen as the list takes the keys: a thread asking that the page does not show, else the page's, else the
+/// row chosen before, else the first, each only where its row shows: the archive may list neither the page's thread
+/// nor the row chosen in the list.
+pub fn chosen_on_showing(
+    rows: &[Row],
+    list: &ThreadList,
+    family: &Family,
+    shown: Option<ThreadAt>,
+    before: Option<Spot>,
+) -> Option<Spot> {
+    let shown = row_shown(list, family, shown).map(Spot::Thread);
+    let asking = rows.iter().find_map(|row| match row.spot() {
+        Spot::Thread(at)
+            if Some(Spot::Thread(at)) != shown && family.activity(list, at).kind() == Some(ActivityKind::Asking) =>
+        {
+            Some(Spot::Thread(at))
+        }
+        _ => None,
+    });
+    let shows = |spot: &Spot| rows.iter().any(|row| row.spot() == *spot);
+    asking.or(shown.filter(shows)).or(before.filter(shows)).or_else(|| first(rows))
+}
+
+/// Where the row chosen goes once the rows moved from `before` to `after`: it stays on a row that still shows, and
+/// else goes to the nearest that does, after it first. A thread settled or archived since, which `left` says, gives
+/// way to the next active thread of its section.
+pub fn chosen_after(cursor: Spot, before: &[Spot], after: &[Spot], left: bool, list: &ThreadList) -> Option<Spot> {
+    if !left && after.contains(&cursor) {
+        return Some(cursor);
+    }
+    let Some(at) = before.iter().position(|row| *row == cursor) else { return Some(cursor) };
+    let shown = |row: &&Spot| **row != cursor && after.contains(row);
+    if !left {
+        return before[at + 1..].iter().chain(before[..at].iter().rev()).find(shown).copied();
+    }
+    let in_section = |row: &&Spot| matches!(row, Spot::Thread(_));
+    let active = |row: &&Spot| matches!(row, Spot::Thread(other) if list.threads.get(other).is_some_and(|t| t.place.settled.is_none()));
+    let next = before[at + 1..].iter().take_while(in_section).filter(shown).find(active);
+    next.or_else(|| before[..at].iter().rev().find(shown)).copied()
+}
+
+/// The row a step of `by` rows from `cursor` lands on, held at either end.
+pub fn stepped(order: &[Spot], cursor: Option<Spot>, by: isize) -> Option<Spot> {
+    let last = order.len().checked_sub(1)?;
+    let at = cursor.and_then(|cursor| order.iter().position(|row| *row == cursor)).unwrap_or(0);
+    Some(order[at.saturating_add_signed(by).min(last)])
+}
+
+/// How many rows have a thread asking among them that the page does not show, nor shows a thread delegated from, as
+/// the list's bar counts them.
+pub fn asking_besides(list: &ThreadList, family: &Family, besides: Option<ThreadAt>) -> usize {
+    let on_page = |mut at: ThreadAt| loop {
+        match family.parent(at) {
+            _ if Some(at) == besides => break true,
+            Some(parent) if parent.machine == at.machine => at = parent,
+            _ => break false,
+        }
+    };
+    let asks = |at: &ThreadAt| {
+        !on_page(*at)
+            && list.activity_current(at.machine)
+            && list.threads.get(at).is_some_and(|thread| thread.state == ThreadState::Asking)
+    };
+    let rows = list.threads.keys().filter(|at| family.parent(**at).is_none());
+    rows.filter(|row| family.members(**row).iter().any(asks)).count()
+}
+
+/// What started each thread of the group, to forget as one of them is remembered, where `at` is a thread of it that
+/// has a row and is not settled; else none.
+pub fn project_starts(list: &ThreadList, family: &Family, group: &Group, at: ThreadAt) -> Option<Vec<SendId>> {
+    let thread = list.threads.get(&at)?;
+    if thread.place.settled.is_some() || !family.lists(at, thread) {
+        return None;
+    }
+    let of_group = |(at, thread): (&ThreadAt, &ThreadSummary)| {
+        let project = ProjectAt::new(at.machine, thread.project);
+        group.members().any(|(member, _)| member == project).then_some(thread.started_by).flatten()
+    };
+    let starts: Vec<SendId> = list.threads.iter().filter_map(of_group).collect();
+    (!starts.is_empty()).then_some(starts)
+}
+
+/// Keeps `current` as its project's thread last shown, in place of any other of the project's `starts`, most recent
+/// last, as [`resumed`] reads them. Says whether anything changed.
+pub fn remember(last: &mut Vec<SendId>, starts: &[SendId], current: Option<SendId>) -> bool {
+    if current.is_none() && !last.iter().any(|id| starts.contains(id)) {
+        return false;
+    }
+    last.retain(|id| !starts.contains(id));
+    last.extend(current);
+    true
+}
+
+/// The row chosen, as the list's commands act on it.
+#[derive(Clone, Copy, Debug)]
+pub struct Chosen<'a> {
+    /// `None` where no row is, or none fits.
+    pub spot: Option<Spot>,
+    /// Of a thread's row.
+    pub thread: Option<&'a ThreadSummary>,
+    /// Whether the thread's project is the one of threads without a project.
+    pub alone: bool,
+    pub archive: bool,
+    /// Whether the page's new thread has a folder to start in, which a new thread with no row chosen starts in.
+    pub page_folder: bool,
+    /// Whether the Settled shelf counts any thread.
+    pub shelf: bool,
+}
+
+/// Whether one of the list's own commands acts on the row chosen. Starting without a project is not one: it acts on
+/// the page's machine.
+pub fn offers(command: Command, chosen: &Chosen) -> bool {
+    let (thread, shown) = (chosen.thread, !chosen.archive);
+    let project = matches!(chosen.spot, Some(Spot::Project(_)));
+    let draft = matches!(chosen.spot, Some(Spot::Draft(_)));
+    let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
+    match command {
+        Command::NewThread => {
+            shown && (thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder))
+        }
+        Command::Rename => shown && (thread.is_some() || project),
+        Command::Defaults => shown && project,
+        Command::Retitle => shown && thread.is_some(),
+        Command::Pin => shown && allows(Action::Pin),
+        Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
+        Command::Archive => shown && allows(Action::Archive),
+        Command::ArchiveSettled => shown && chosen.shelf,
+        Command::Unread => shown && allows(Action::MarkUnread),
+        Command::Unarchive => chosen.archive && allows(Action::Unarchive),
+        Command::TurnIntoProject => shown && chosen.alone && allows(Action::ChangeProject),
+        Command::Delete => thread.is_some() || (shown && (project || draft)),
+        Command::ThreadActions => thread.is_some() || (shown && draft),
+        Command::AddProject => shown,
+        _ => false,
+    }
+}
+
+/// What the palette calls one of the list's commands, of the row chosen.
+pub fn title(command: Command, chosen: &Chosen) -> &'static str {
+    let place = chosen.thread.map(|thread| thread.place);
+    let project = matches!(chosen.spot, Some(Spot::Project(_)));
+    match command {
+        Command::Pin if place.is_some_and(|place| place.pinned.is_some()) => "Unpin thread",
+        Command::Settle if place.is_some_and(|place| place.settled.is_some()) => "Un-settle thread",
+        Command::Delete if project => "Remove project",
+        Command::Delete if matches!(chosen.spot, Some(Spot::Draft(_))) => "Delete draft",
+        Command::Rename if project => "Rename project",
+        Command::Rename => "Rename thread",
+        command => entry_of(command).title,
+    }
+}
+
+/// The word the keys line names one of the list's commands by, where it `works` on the row chosen. `projects` says
+/// whether any project is listed: of the two ways to start, only the one its rows lead to is named.
+pub fn hint(command: Command, chosen: &Chosen, projects: bool, works: bool) -> Option<&'static str> {
+    let place = chosen.thread.map(|thread| thread.place).unwrap_or_default();
+    let project = matches!(chosen.spot, Some(Spot::Project(_)));
+    match command {
+        // Named among the threads and on the shelf it archives, not on a project's row.
+        Command::ArchiveSettled if project => None,
+        Command::NewThread if !projects => None,
+        Command::NewWithoutProject if projects => None,
+        _ if !works => None,
+        Command::Pin if place.pinned.is_some() => Some("unpin"),
+        Command::Settle if place.settled.is_some() => Some("un-settle"),
+        Command::Retitle if chosen.thread.is_some_and(|thread| thread.titling) => Some("regenerating…"),
+        Command::Delete if project => Some("remove"),
+        command => Some(entry_of(command).hint),
+    }
+}
+
+/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon to allow.
+pub fn settling(place: &ThreadPlace) -> Action {
+    if place.settled.is_some() { Action::Unsettle } else { Action::Settle }
+}
+
+/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon.
+pub fn settle_change(place: &ThreadPlace) -> OrganizeAction {
+    if place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
+}
+
+/// The change asked of a thread by one of the list's commands that organizes it, as its place stands.
+pub fn organizing(command: Command, place: &ThreadPlace) -> Option<OrganizeAction> {
+    Some(match command {
+        Command::Pin if place.pinned.is_some() => OrganizeAction::Unpin,
+        Command::Pin => OrganizeAction::Pin,
+        Command::Settle => settle_change(place),
+        Command::Archive => OrganizeAction::Archive,
+        Command::Unarchive => OrganizeAction::Unarchive,
+        _ => return None,
+    })
+}
+
+/// The verb of a change, and the word for it done, as the list tells of it: `("archive", "archived")`.
+pub fn organized_words(change: &OrganizeAction) -> (&'static str, &'static str) {
+    match change {
+        OrganizeAction::Rename(_) => ("rename", "renamed"),
+        OrganizeAction::Pin => ("pin", "pinned"),
+        OrganizeAction::Unpin => ("unpin", "unpinned"),
+        OrganizeAction::Settle => ("settle", "settled"),
+        OrganizeAction::Unsettle => ("un-settle", "un-settled"),
+        OrganizeAction::Archive => ("archive", "archived"),
+        OrganizeAction::Unarchive => ("unarchive", "unarchived"),
+    }
+}
+
+/// Said where a project has no folder a new thread could start in from this machine.
+pub const NO_START_ON_MACHINE: &str = "Choose a machine set to Both to start a conversation.";
+
+/// A thread as the list's status line names it, its title already on one line.
+pub fn named(title: &str) -> String {
+    match title {
+        "" => "the new thread".to_owned(),
+        title => format!("“{title}”"),
+    }
+}
+
+/// What the list says of a change its daemon made, where it says anything, of a thread titled so on one line.
+pub fn organized_said(change: &OrganizeAction, title: &str) -> Option<String> {
+    let (_, done) = organized_words(change);
+    let mut letters = done.chars();
+    let done: String = letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default();
+    matches!(change, OrganizeAction::Archive | OrganizeAction::Unarchive).then(|| format!("{done} {}.", named(title)))
+}
+
+/// What deleting a thread costs, said under the question that asks it.
+pub const DELETES: &str = "Lithium permanently deletes this thread from disk. Any transcript the provider keeps is unaffected. Usage totals \
+     stay the same.";
+
+/// The threads its daemon deletes with it: its side chats and its subagents' threads, and theirs.
+pub fn deleted_with(list: &ThreadList, id: ThreadAt) -> usize {
+    let mut found = vec![id.id];
+    let mut next = 0;
+    while let Some(&at) = found.get(next) {
+        let under = |(child, summary): (&ThreadAt, &ThreadSummary)| {
+            (child.machine == id.machine && summary.parent == Some(at) && !found.contains(&child.id))
+                .then_some(child.id)
+        };
+        let children: Vec<_> = list.threads.iter().filter_map(under).collect();
+        found.extend(children);
+        next += 1;
+    }
+    found.len() - 1
+}
+
+/// A task delegated to another machine has its thread there, which no deletion here reaches.
+pub fn running_elsewhere(list: &ThreadList, family: &Family, id: ThreadAt) -> usize {
+    let running = |child: &&ThreadAt| {
+        child.machine != id.machine
+            && list.threads.get(child).is_some_and(|child| {
+                matches!(child.state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
+            })
+    };
+    family.children(id).iter().filter(running).count()
+}
+
+/// What the list says under the question before it deletes a thread: what deleting costs, the threads that go with
+/// it, and the tasks it leaves running elsewhere, a paragraph each.
+pub fn deletion_says(list: &ThreadList, family: &Family, id: ThreadAt) -> Vec<String> {
+    let with = match deleted_with(list, id) {
+        0 => None,
+        1 => Some("The thread under it is deleted with it.".to_owned()),
+        count => Some(format!("The {count} threads under it are deleted with it.")),
+    };
+    let running = match running_elsewhere(list, family, id) {
+        0 => None,
+        1 => Some("Its task running on another machine runs on there, and its result is dropped.".to_owned()),
+        count => {
+            Some(format!("Its {count} tasks running on other machines run on there, and their results are dropped."))
+        }
+    };
+    [Some(DELETES.to_owned()), with, running].into_iter().flatten().collect()
+}
+
+/// The choices a thread's deletion is confirmed with, the safe one first: with its worktree as a third, where the
+/// thread's machine said deleting it could remove one.
+pub fn deletion_choices(worktree: bool) -> &'static [&'static str] {
+    match worktree {
+        true => &["Keep", "Delete thread", "Delete with worktree"],
+        false => &["Keep", "Delete"],
+    }
+}
+
+/// What the deletion's question says of the worktree it may remove: what removing it does, and, apart, as a warning,
+/// what it loses.
+pub fn worktree_offer(removable: &RemovableWorktree) -> (String, Option<String>) {
+    let name = removable.folder.rsplit('/').next().unwrap_or(&removable.folder);
+    let offer = format!(
+        "It is the only thread in its worktree, {name}, which “Delete with worktree” removes too. Its branch stays either way."
+    );
+    (offer, losing(removable.uncommitted))
+}
+
+fn losing(uncommitted: Option<UncommittedCounts>) -> Option<String> {
+    let Some(UncommittedCounts { changed, untracked }) = uncommitted else {
+        return Some("Git could not say what removing it would lose.".to_owned());
+    };
+    let counted = |count: u64, one: &str, many: &str| match count {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        count => Some(format!("{count} {many}")),
+    };
+    let lost: Vec<String> = [
+        counted(changed, "uncommitted change", "uncommitted changes"),
+        counted(untracked, "untracked file", "untracked files"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!lost.is_empty()).then(|| format!("Removing it loses {}.", lost.join(" and ")))
+}
+
+/// What the list says of a thread deleted, by its name as [`named`] gives it: with its worktree where that was asked
+/// and done, and else, where it was asked, why the worktree stays: `not_removed`, as the app shows the daemon's reason.
+pub fn deleted_said(named: &str, remove_worktree: bool, not_removed: Option<&str>) -> String {
+    let what = match remove_worktree && not_removed.is_none() {
+        true => format!("{named} and its worktree"),
+        false => named.to_owned(),
+    };
+    match not_removed {
+        None => format!("Deleted {what}."),
+        Some(why) => format!("Deleted {what}. Its worktree was not removed: {why}."),
+    }
+}
+
+/// What deleting a new thread's draft asks: its question, around the words typed in it, or [`DraftDeletion::unnamed`]
+/// where it has none; what going on costs; and its choices, the safe one first.
+pub struct DraftDeletion {
+    pub before: &'static str,
+    pub after: &'static str,
+    pub unnamed: &'static str,
+    pub says: &'static str,
+    pub choices: [&'static str; 2],
+}
+
+pub const DRAFT_DELETION: DraftDeletion = DraftDeletion {
+    before: "Delete draft “",
+    after: "”?",
+    unnamed: "Delete this draft?",
+    says: "Its unsent input will be lost.",
+    choices: ["Keep", "Discard"],
+};
+
+/// Of a removal the link dropped before its answer came.
+pub const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answered the removal, which it may have carried \
+                                  out: the list shows whether the project is still there once the link is back.";
+
+const REMOVES_THREADS: &str = "Those threads are deleted from Lithium. Provider sessions are kept.";
+const REMOVES: &[&str] =
+    &["This removes only the project entry, not the files on disk.", "This action cannot be undone."];
+const REMOVES_CHECKOUT: &[&str] =
+    &["This removes only the checkout's entry, not the files on disk or the project.", "This action cannot be undone."];
+
+/// A project as its removal names it: its title, and ` on` its machine where that is not this one or it is a checkout.
+/// A checkout, and the threads without a project, go by their group's title. `machine` names a machine.
+pub fn project_named(
+    list: &ThreadList,
+    key_of: impl Fn(ProjectAt, &Project) -> GroupKey,
+    id: ProjectAt,
+    machine: impl Fn(Machine) -> String,
+) -> Option<(String, String)> {
+    let kept = list.projects.get(&id)?;
+    let key = key_of(id, kept);
+    let group = group::group(&list.projects, key_of, key)?;
+    let on = match id.machine != Machine::HERE || kept.checkout {
+        true => format!(" on {}", machine(id.machine)),
+        false => String::new(),
+    };
+    let title = match kept.checkout || group.key == GroupKey::NoProject {
+        true => group.title(),
+        false => &kept.title,
+    };
+    Some((title.to_owned(), on))
+}
+
+/// What removing a project asks, but for its name and its folder.
+pub struct RemovalAsked {
+    /// The question's words before the project's name.
+    pub before: &'static str,
+    /// After it: where it is, and how many threads go with it.
+    pub after: String,
+    pub says: Vec<&'static str>,
+}
+
+/// As removing the project at `id`, whose machine `on` names as [`project_named`] does, asks it.
+pub fn removal_asked(list: &ThreadList, id: ProjectAt, on: &str) -> Option<RemovalAsked> {
+    let project = list.projects.get(&id)?;
+    // The daemon removes every thread in this checkout, including work shown under a parent elsewhere.
+    let count = list.threads.iter().filter(|(at, thread)| at.machine == id.machine && thread.project == id.id).count();
+    let after = match count {
+        0 => format!("”{on}?"),
+        1 => format!("”{on} and delete its 1 thread?"),
+        count => format!("”{on} and delete its {count} threads?"),
+    };
+    let (before, removes) = match project.checkout {
+        true => ("Remove the checkout of “", REMOVES_CHECKOUT),
+        false => ("Remove project “", REMOVES),
+    };
+    let says = (count > 0).then_some(REMOVES_THREADS).into_iter().chain(removes.iter().copied()).collect();
+    Some(RemovalAsked { before, after, says })
+}
+
+/// A project as the status line names it once removed: `title` and `on` as [`project_named`] gives them.
+pub fn removed_named(list: &ThreadList, id: ProjectAt, title: &str, on: &str) -> String {
+    match list.projects.get(&id).is_some_and(|kept| kept.checkout) {
+        true => format!("the checkout of “{title}”{on}"),
+        false => format!("“{title}”{on}"),
+    }
+}
+
+/// The settled threads archived together, told of in one line once each has its answer.
+#[derive(Debug, Default)]
+pub struct Shelving {
+    /// Each named on one line as when the shelf was archived, since an archived thread leaves the list before it is
+    /// told of.
+    left: HashMap<ThreadAt, String>,
+    archived: usize,
+    refused: Vec<String>,
+    dropped: usize,
+}
+
+impl Shelving {
+    pub fn of(left: HashMap<ThreadAt, String>) -> Self {
+        Self { left, ..Self::default() }
+    }
+
+    /// Takes its daemon's answer for a thread, with the reason it gave where it refused, fit to show. Says whether the
+    /// thread was one archived with the shelf.
+    pub fn answered(&mut self, thread: ThreadAt, refused: Option<&str>) -> bool {
+        let Some(title) = self.left.remove(&thread) else { return false };
+        match refused {
+            None => self.archived += 1,
+            Some(reason) => self.refused.push(format!("Cannot archive {}: {reason}", named(&title))),
+        }
+        true
+    }
+
+    /// The link dropped before its daemon answered for the thread. Says whether it was one archived with the shelf.
+    pub fn dropped(&mut self, thread: ThreadAt) -> bool {
+        let of_it = self.left.remove(&thread).is_some();
+        self.dropped += usize::from(of_it);
+        of_it
+    }
+
+    /// Once every thread has its answer, what the list says of them, and whether it tells of a refusal.
+    pub fn said(&self) -> Option<(String, bool)> {
+        if !self.left.is_empty() {
+            return None;
+        }
+        let threads = |count: usize| match count {
+            1 => "1 settled thread".to_owned(),
+            count => format!("{count} settled threads"),
+        };
+        let mut said = Vec::new();
+        if self.archived > 0 {
+            said.push(format!("Archived {}.", threads(self.archived)));
+        }
+        said.extend(self.refused.iter().cloned());
+        if self.dropped > 0 {
+            said.push(format!(
+                "The link to the daemon dropped before it answered for {}, which it may have archived: the list shows \
+                 which once the link is back.",
+                threads(self.dropped)
+            ));
+        }
+        Some((said.join(" "), !self.refused.is_empty() || self.dropped > 0))
+    }
+}

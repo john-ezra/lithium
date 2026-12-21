@@ -18,7 +18,7 @@ pub use lithium_protocol::machines::{
     TailnetDevice, UnusedCode,
 };
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-pub use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, ToolCalls};
+pub use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, ToolCalls, Values};
 pub use lithium_protocol::{
     Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,
     CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cost, Cut,

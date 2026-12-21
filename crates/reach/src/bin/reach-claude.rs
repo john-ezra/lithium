@@ -1,40 +1,48 @@
-//! `reach-claude` stands in for `claude` in the check's conversation with Claude, so that the adapter and the Agent SDK
-//! it hosts run as they do for the user, with no login and no network. It speaks only as much of Claude Code's protocol
-//! as the SDK needs for the turns [`lithium_reach::stand_in`] lists. Anything else the SDK sends, or anything in
-//! another shape than Claude Code takes, ends it failing, so that the turn, and the check, fail.
+//! `reach-claude` stands in for `claude` so the daemon speaks Claude Code's protocol without a login or network.
+//! It accepts only the messages needed for the turns in [`lithium_reach::stand_in`].
 
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    let mut arguments = std::env::args().skip(1);
-    let (mut resumed, mut allowed, mut bypasses) = (false, Vec::new(), false);
-    if std::env::var_os("LITHIUM_TOOLS").is_some() || std::env::args().any(|arg| arg.contains("LITHIUM_TOOLS")) {
+    if std::env::var("CLAUDE_AGENT_SDK_CLIENT_APP").as_deref() != Ok(concat!("lithium/", env!("CARGO_PKG_VERSION"))) {
+        eprintln!("reach-claude: Lithium did not identify itself to Claude Code");
+        return ExitCode::FAILURE;
+    }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if std::env::var_os("LITHIUM_TOOLS").is_some() || args.iter().any(|arg| arg.contains("LITHIUM_TOOLS")) {
         eprintln!("reach-claude: the tool server's token reached Claude's arguments or environment");
         return ExitCode::FAILURE;
     }
-    while let Some(argument) = arguments.next() {
-        let mut value = |flag: &str| match argument.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
-            Some(value) => Some(value.to_owned()),
-            None if argument == flag => arguments.next(),
-            None => None,
-        };
-        if let Some(tools) = value("--allowedTools") {
-            allowed.extend(tools.split(',').map(str::to_owned));
-            continue;
-        }
-        if let Some(mode) = value("--permission-mode") {
-            bypasses = mode == "bypassPermissions";
-            continue;
-        }
-        let Some(session) = value("--resume") else { continue };
-        let session = Some(session);
-        if session.as_deref() != Some(lithium_reach::stand_in::SESSION) {
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    let value = |flag: &str| {
+        args.iter().enumerate().find_map(|(index, arg)| {
+            if arg == flag {
+                args.get(index + 1).map(String::as_str)
+            } else {
+                arg.strip_prefix(flag)?.strip_prefix('=')
+            }
+        })
+    };
+    if !(has("-p") || has("--print"))
+        || !has("--verbose")
+        || value("--input-format") != Some("stream-json")
+        || value("--output-format") != Some("stream-json")
+        || value("--permission-prompt-tool") != Some("stdio")
+    {
+        eprintln!("reach-claude: Claude Code was not asked to stream JSON and permission requests on stdio");
+        return ExitCode::FAILURE;
+    }
+    let allowed = value("--allowedTools").into_iter().flat_map(|tools| tools.split(',')).map(str::to_owned).collect();
+    let bypasses = value("--permission-mode") == Some("bypassPermissions");
+    let resumed = match value("--resume") {
+        Some(SESSION) => true,
+        None => false,
+        Some(_) => {
             eprintln!("reach-claude: asked to resume a session that is not the stand-in's");
             return ExitCode::FAILURE;
         }
-        resumed = true;
-    }
+    };
     let input = std::io::stdin().lines();
     match (StandIn { input, output: std::io::stdout(), resumed, made: 0, server: None, allowed, bypasses }).run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -61,7 +69,6 @@ use {
     std::io::{BufRead, Write},
 };
 
-/// The name the SDK gives the daemon's tool server.
 #[cfg(target_os = "linux")]
 const SERVER: &str = "lithium";
 #[cfg(target_os = "linux")]
@@ -79,7 +86,7 @@ struct Server {
 impl Server {
     fn start(named: &Value) -> Result<Self, String> {
         if named["type"] != "stdio" {
-            return Err(format!("the SDK named no stdio server {SERVER}"));
+            return Err(format!("the daemon named no stdio server {SERVER}"));
         }
         let text = |value: &Value| value.as_str().map(str::to_owned).ok_or("the server's config holds a non-string");
         let mut command = std::process::Command::new(text(&named["command"])?);
@@ -166,9 +173,9 @@ impl StandIn {
         match self.input.next() {
             None => Ok(None),
             Some(Ok(line)) => {
-                serde_json::from_str(&line).map(Some).map_err(|_| "the SDK sent a line that is not JSON".into())
+                serde_json::from_str(&line).map(Some).map_err(|_| "the daemon sent a line that is not JSON".into())
             }
-            Some(Err(error)) => Err(format!("cannot read what the SDK sends: {error}")),
+            Some(Err(error)) => Err(format!("cannot read what the daemon sends: {error}")),
         }
     }
 
@@ -190,12 +197,14 @@ impl StandIn {
         }))
     }
 
-    /// `initialize` is the one request the SDK makes of its own accord, and the daemon asks for `get_usage` as each
-    /// turn ends, and for `reload_skills` as it lists the commands and skills in a folder. Done tells of no limits. The
-    /// commands and skills are two of each, for the message box's menu to offer.
     fn answered(&mut self, request: &Value) -> Result<(), String> {
         let response = match subtype_of(request) {
-            Some("get_usage") => return self.done(request),
+            Some("get_usage") => {
+                if request["request"]["skip_behaviors"] != true {
+                    return Err("the daemon asked Claude to scan unrelated transcripts for usage".into());
+                }
+                return self.done(request);
+            }
             Some("initialize") => json!({"commands": [
                 {"name": "review", "description": "Review the changes on this branch", "argumentHint": "[focus]"},
                 {"name": "notes", "description": "Write notes on what was done", "argumentHint": ""},
@@ -218,11 +227,9 @@ impl StandIn {
 
     fn turn(&mut self, message: &Value) -> Result<(), String> {
         if self.server.is_none() && self.allowed.iter().any(|tool| tool.starts_with("mcp__lithium__")) {
-            return Err("the SDK sent the message without the daemon's tools".into());
+            return Err("the daemon sent the message without its tools".into());
         }
         let (text, answered) = user_message(message)?;
-        // The version the SDK at its locked version bundles, which names the message a turn takes up in its `init`,
-        // as the daemon requires to open the message's turn, and the message it answers in its result.
         self.write(json!({
             "type": "system",
             "subtype": "init",
@@ -298,12 +305,11 @@ impl StandIn {
     }
 
     /// Without asking, as Claude Code runs a tool it is told to allow, and any tool while it bypasses permissions.
-    /// Written to the SDK as Claude Code writes a call and its result.
     fn call_the_daemon(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
         if !self.bypasses && !self.allowed.contains(&format!("mcp__{SERVER}__{tool}")) {
-            return Err(format!("the SDK did not allow the daemon's {tool} without asking"));
+            return Err(format!("the daemon did not allow its {tool} without asking"));
         }
-        let server = self.server.as_mut().ok_or("the SDK named no tool server of the daemon's")?;
+        let server = self.server.as_mut().ok_or("the daemon named no tool server")?;
         let result = server.ask("tools/call", json!({"name": tool, "arguments": arguments}))?;
         if result["isError"] != false {
             return Err(format!("the daemon's {tool} failed"));
@@ -389,14 +395,14 @@ fn subtype_of(request: &Value) -> Option<&str> {
 fn unknown(when: &str, message: &Value) -> String {
     let subtype = subtype_of(message).or(message["subtype"].as_str()).unwrap_or("none");
     format!(
-        "the SDK sent {when} a message the stand-in does not take, of type {} and subtype {subtype}",
+        "the daemon sent {when} a message the stand-in does not take, of type {} and subtype {subtype}",
         message["type"]
     )
 }
 
 #[cfg(target_os = "linux")]
 fn user_message(message: &Value) -> Result<(String, &Value), String> {
-    let malformed = || "the SDK sent a user message of another shape than the daemon sends".to_owned();
+    let malformed = || "the daemon sent a malformed user message".to_owned();
     let (said, answered) = (&message["message"], &message["uuid"]);
     if said["role"] != "user" || !message["parent_tool_use_id"].is_null() || !answered.is_string() {
         return Err(malformed());
@@ -413,11 +419,10 @@ fn user_message(message: &Value) -> Result<(String, &Value), String> {
     Ok((text, answered))
 }
 
-/// `None` where the answer allows the call, or else the message it denies it with. Only the two answers Claude Code
-/// takes, each in the shape the SDK gives it, are answers.
+/// `None` for an approval, or the reason for refusing the call.
 #[cfg(target_os = "linux")]
 fn decision(response: &Value, call: &str) -> Result<Option<String>, String> {
-    let malformed = |what: &str| format!("the SDK answered the request for permission with {what}");
+    let malformed = |what: &str| format!("the daemon answered the request for permission with {what}");
     if response["subtype"] != "success" {
         return Err(malformed("a failure"));
     }

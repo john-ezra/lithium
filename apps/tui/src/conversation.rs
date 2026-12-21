@@ -2,7 +2,6 @@
 //! that watched every event draws; only what the user opened is its own. It says what the user's keys ask of the daemon
 //! rather than act on it.
 
-use crate::agents::elapsed;
 use crate::blocks;
 use crate::click::{Clicks, RowClick};
 use crate::dialogs::DialogOpen;
@@ -10,25 +9,27 @@ use crate::feature::{self, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindLine};
 use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable_line, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, entry_of};
 use crate::large;
 use crate::links::Target;
-use crate::list::{ThreadStanding, settle_change, settling, watch_holds_for};
-use crate::panes::Companion;
+use crate::list::{ThreadStanding, settle_change, settling};
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
-use crate::steps;
 use crate::theme::{self, BAR, LEFT, RIGHT, Themed};
-use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, page};
 use lithium_client::change::ThreadChange;
 use lithium_client::comments;
+use lithium_client::conversation::commands::{self, ReadChange};
+use lithium_client::conversation::words;
+use lithium_client::conversation::{Visibility, activity, steps, waiting};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
-    Action, Answer, Attachment, BackgroundCommand, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question,
-    Reply, Task, TaskStatus, Thread, ThreadId, ThreadState, WaitingMessage,
+    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    TaskStatus, Thread, ThreadId,
 };
+use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
+use lithium_client::message_box;
+use lithium_client::panes::Companion;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
@@ -51,12 +52,11 @@ mod replies;
 mod review;
 
 use cards::Cards;
-pub(crate) use cards::outcome;
 use folding::{Folding, Placement};
 use items::Items;
 use replies::Replies;
 use review::Review;
-pub(crate) use review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget, asking};
+pub(crate) use review::{Answers, ReviewTarget, answer_owners, asking};
 
 /// What a key or a click did, carried out through the context at the conversation's edge.
 #[derive(Debug, PartialEq, Eq)]
@@ -158,7 +158,7 @@ pub struct Conversation {
     items: Items,
     folding: Folding,
     cards: Cards,
-    skills: OnceCell<crate::skills::Loaded>,
+    skills: OnceCell<lithium_client::conversation::skills::Loaded>,
     /// Of the copy, as the conversation last drew from it.
     drawn_at: Revision,
     /// Seconds since the Unix epoch.
@@ -288,8 +288,8 @@ impl Conversation {
     }
 
     /// Start from the whole conversation the first time the column asks, then follow individual calls.
-    pub fn skills(&self) -> &crate::skills::Loaded {
-        self.skills.get_or_init(|| crate::skills::Loaded::from_items(&self.thread.read().items))
+    pub fn skills(&self) -> &lithium_client::conversation::skills::Loaded {
+        self.skills.get_or_init(|| lithium_client::conversation::skills::Loaded::from_items(&self.thread.read().items))
     }
 
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
@@ -537,53 +537,27 @@ impl Conversation {
         self.add_items(app, &thread);
     }
 
-    fn starting<'a>(&self, thread: &'a Thread) -> Option<&'a WaitingMessage> {
-        if !self.reachable || thread.running_turn.is_some() {
-            return None;
-        }
-        let message = thread.next_waiting()?;
-        (thread.starting.is_some() || self.open_setup().is_none()).then_some(message)
-    }
-
     fn draw_waiting(&mut self, app: &App) {
         let thread = self.thread.read();
-        let waiting = &thread.waiting;
         let theme = self.theme(app);
         let muted = theme.muted;
-        let editing = self.editing;
-        let starting = self.starting(&thread).map(|message| message.id);
-        let mut visible = false;
-        for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let compact = message.requests_compaction();
-            if compact && starting == Some(message.id) {
+        let shown = waiting::shown(&thread, self.reachable, self.editing, |text| one_line(app, text));
+        for row in &mut self.waiting_messages {
+            let Some(waiting) = shown.iter().find(|waiting| waiting.message.id == row.id) else {
                 row.view.visible(false);
                 continue;
-            }
+            };
             row.view.visible(true);
-            visible = true;
-            let text = if compact {
-                "Context compaction".to_owned()
-            } else {
-                wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text))
-            };
-            let edited = editing == Some(row.id);
-            let label = match (edited, message.held) {
-                (true, ..) => "editing",
-                (false, true) => "queue paused",
-                (false, false) if message.steering => "waiting to be read",
-                (false, false) if starting == Some(message.id) => "",
-                (false, false) => "queued",
-            };
-            let shown = (text, edited, label.to_owned());
-            if row.shown.as_ref() != Some(&shown) {
-                let color = if edited { theme.accent } else { muted };
-                row.text.set_text(shown.0.clone());
-                row.label.set_text(label).visible(!label.is_empty());
+            let drawn = (waiting.said.clone(), waiting.edited, waiting.word.to_owned());
+            if row.shown.as_ref() != Some(&drawn) {
+                let color = if waiting.edited { theme.accent } else { muted };
+                row.text.set_text(drawn.0.clone());
+                row.label.set_text(waiting.word).visible(!waiting.word.is_empty());
                 row.block.border_color(color);
-                row.shown = Some(shown);
+                row.shown = Some(drawn);
             }
         }
-        self.waiting.visible(visible);
+        self.waiting.visible(!shown.is_empty());
     }
 
     /// Milliseconds since the Unix epoch.
@@ -591,57 +565,26 @@ impl Conversation {
         (self.now)().saturating_mul(1000)
     }
 
-    /// How the thread stands and in what words while no turn of its own runs and no message is about to open one, which
-    /// nothing in the conversation then shows: held by a pull request its agent watches, waiting for a command or a
-    /// task, or with a command left running. T3 Code says the same on a line at the end of its timeline.
-    fn between_turns(&self, thread: &Thread) -> Option<(ThreadStanding, String)> {
-        if !self.reachable || thread.running_turn.is_some() || thread.next_waiting().is_some() {
-            return None;
-        }
-        let state = thread.state();
-        match state {
-            ThreadState::Working => {
-                Some((ThreadStanding::In(state), format!("Waiting on {}", watch_holds_for(thread)?)))
-            }
-            ThreadState::Waiting => Some((ThreadStanding::In(state), thread.wait_reason()?)),
-            ThreadState::Idle => Some((ThreadStanding::Running, left_running(&thread.commands)?)),
-            _ => None,
-        }
-    }
-
     fn draw_activity(&mut self, app: &App) {
         let thread = self.thread.read();
-        let turn = thread.running_turn.filter(|_| self.reachable).and_then(|id| self.items.item(&thread, id));
-        let beside_mark = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
-        let mut preview = None;
-        let working = Some(ThreadStanding::In(ThreadState::Working));
-        let (stands, said) = if let Some(opener) = turn {
-            let state = thread.state();
-            let label = if opener.requests_compaction() {
-                let mut items = thread.items.iter().rev().take_while(|item| item.id != opener.id);
-                let reported = items
-                    .any(|item| matches!(item.kind, ItemKind::Compaction | ItemKind::Failure | ItemKind::Interruption));
-                (!reported).then_some("Compacting context")
-            } else if state == ThreadState::Working && self.folding.thinking(&thread) {
-                preview = self.folding.live_answer(&thread);
-                Some("Thinking")
-            } else {
-                None
-            };
-            (Some(ThreadStanding::In(state)), label.map(str::to_owned))
-        } else if let Some(starting) = self.starting(&thread) {
-            let label = if starting.requests_compaction() { "Compacting context" } else { "Thinking" };
-            (working, Some(label.to_owned()))
-        } else if self.reachable && self.submitting_compaction {
-            (working, Some("Requesting compaction".to_owned()))
-        } else if let Some((stands, said)) = self.between_turns(&thread) {
-            (Some(stands), Some(cut_end(app, &one_line(app, &said), beside_mark)))
-        } else {
-            (None, None)
+        let seen = activity::Seen {
+            reachable: self.reachable,
+            submitting_compaction: self.submitting_compaction,
+            visibility: self.in_force(),
+            left_out: self.folding.left_out(),
         };
+        let now = activity::now(&thread, &seen);
+        let beside_mark = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
+        let between = now.as_ref().is_some_and(|now| now.since.is_none());
+        let said = now.as_ref().and_then(|now| now.said.as_deref()).map(|said| match between {
+            true => cut_end(app, &one_line(app, said), beside_mark),
+            false => said.to_owned(),
+        });
         let muted = self.theme(app).muted;
-        self.activity.show(stands, turn.and_then(|item| item.started), said.as_deref(), muted, self.now_ms());
+        let (stands, since) = (now.as_ref().map(|now| now.stands), now.as_ref().and_then(|now| now.since));
+        self.activity.show(stands, since, said.as_deref(), muted, self.now_ms());
 
+        let preview = now.and_then(|now| now.preview);
         self.zen_preview.visible(preview.is_some());
         if let Some(preview) = preview {
             let rows = wrapped_within(app, &one_line(app, &preview), beside_mark, THOUGHT_ROWS);
@@ -1059,30 +1002,25 @@ impl Conversation {
 
     fn copy_reference(&self, app: &App, cx: &mut dyn Context) {
         let thread = self.thread.read();
-        let (reference, copied) = if let Some(link) = thread.current_pull_request() {
-            (link.url.clone(), "Copied pull request link.")
+        let on = cx.model().on();
+        let machine = if on == Machine::HERE {
+            cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
         } else {
-            let on = cx.model().on();
-            let machine = if on == Machine::HERE {
-                cx.daemons().machines_listed().and_then(|group| group.local_name.clone())
-            } else {
-                Some(cx.model().machine_name(on))
-            };
-            let reference = match machine.filter(|name| !name.is_empty()) {
-                Some(name) => format!("threadId {} on {name}", thread.id.0),
-                None => format!("threadId {}", thread.id.0),
-            };
-            (reference, "Copied thread reference.")
+            Some(cx.model().machine_name(on))
         };
+        let (reference, copied) = commands::reference(&thread, machine.as_deref());
         let note = if (self.clipboard)(app, &reference) { copied } else { "Could not copy to the clipboard." };
         cx.note(note.to_owned());
     }
 
     fn toggle_read(&self, cx: &mut dyn Context) {
         let thread = self.thread.read();
-        let Some(turn) = thread.ended else { return };
+        let Some(change) = commands::read_change(&thread) else { return };
         let at = ThreadAt::new(cx.model().on(), thread.id);
-        let sent = if thread.unseen() { cx.daemons().mark_seen(at, turn) } else { cx.daemons().mark_unread(at) };
+        let sent = match change {
+            ReadChange::Seen(turn) => cx.daemons().mark_seen(at, turn),
+            ReadChange::Unread => cx.daemons().mark_unread(at),
+        };
         if sent.is_err() {
             cx.note("Could not reach the daemon.".to_owned());
         }
@@ -1103,16 +1041,14 @@ impl Conversation {
     /// edited.
     fn stopping(&self, model: &Model) -> Option<Stopping> {
         let thread = self.thread.read();
-        let interrupt = || {
-            let turn = thread.interrupting().filter(|_| thread.allows(Action::Interrupt))?;
-            Some(Stopping::Interrupt(thread.id, turn))
+        let stopping = match self.on_page(model) {
+            true => message_box::stopping(&thread, self.reachable, self.editing.is_some()),
+            false => message_box::interrupting(&thread),
         };
-        match thread.id {
-            _ if !self.on_page(model) => interrupt(),
-            _ if !self.reachable || self.editing.is_some() => None,
-            id if thread.allows(Action::Stop) => Some(Stopping::Stop(id)),
-            _ => interrupt(),
-        }
+        stopping.map(|stopping| match stopping {
+            message_box::Stopping::Stop => Stopping::Stop(thread.id),
+            message_box::Stopping::Interrupt(turn) => Stopping::Interrupt(thread.id, turn),
+        })
     }
 
     /// Or else in a side chat's pane.
@@ -1141,11 +1077,7 @@ impl Feature for Conversation {
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find | Command::Links | Command::CopyReference => true,
-            Command::ToggleRead => {
-                let thread = self.thread.read();
-                let interrupted = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
-                self.reachable && !interrupted && (thread.unseen() || thread.allows(Action::MarkUnread))
-            }
+            Command::ToggleRead => commands::toggles_read(&self.thread.read(), self.reachable),
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             Command::SettleCurrent => {
                 let thread = self.thread.read();
@@ -1156,13 +1088,7 @@ impl Feature for Conversation {
     }
 
     fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
-        match command {
-            Command::CopyReference if self.thread.read().current_pull_request().is_some() => "Copy pull request link",
-            Command::ToggleRead if self.thread.read().unseen() => "Mark thread read",
-            Command::ToggleRead => "Mark thread unread",
-            Command::SettleCurrent if self.thread.read().place.settled.is_some() => "Un-settle thread",
-            _ => entry_of(command).title,
-        }
+        commands::title(command, &self.thread.read()).unwrap_or(entry_of(command).title)
     }
 
     /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn can be interrupted.
@@ -1298,13 +1224,7 @@ enum Hangs {
 }
 
 fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
-    match reply {
-        Reply::Chose(chosen) => {
-            let labels = chosen.iter().filter_map(|&choice| question.choices.get(choice as usize));
-            labels.map(|choice| one_line(app, &choice.label)).collect::<Vec<_>>().join(", ")
-        }
-        Reply::Wrote(words) => one_line(app, words),
-    }
+    lithium_client::review::question::reply_words(question, reply, |text| one_line(app, text))
 }
 
 enum FetchState {
@@ -1315,31 +1235,6 @@ enum FetchState {
 }
 
 const UNREACHABLE: &str = "the daemon cannot be reached";
-
-fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
-    if let Some(wake) = thread.watch_wake(message) {
-        return Some(format!("Pull request watch: {}", one_line(app, &wake.summary)));
-    }
-    let tasks: Vec<&Task> = thread.woken_by(message).collect();
-    let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
-    let verb = match () {
-        () if statuses().any(|status| status == TaskStatus::Failed) => "failed",
-        () if statuses().any(|status| outcome(status) == "stopped") => "stopped",
-        () => "finished",
-    };
-    let (one, many) = match tasks.iter().all(|task| task.is_native()) {
-        true => ("Subagent", "subagents"),
-        false => ("Delegated task", "delegated tasks"),
-    };
-    match &tasks[..] {
-        [] => None,
-        [task] => Some(format!("{one} \"{}\" {verb}", one_line(app, &task.title))),
-        tasks => {
-            let titles: Vec<String> = tasks.iter().map(|task| one_line(app, &task.title)).collect();
-            Some(format!("{} {many} {verb}: {}", tasks.len(), titles.join(", ")))
-        }
-    }
-}
 
 const GLANCE_LINES: usize = 4;
 
@@ -1426,37 +1321,12 @@ fn attachment_text(attachment: &Attachment) -> String {
     match attachment {
         Attachment::Inline { text, .. } => printable(text),
         Attachment::Stored { media_type, size, preview, .. } => {
-            let label = format!("{media_type} · {}", size_in_words(*size));
+            let label = format!("{media_type} · {}", words::size_in_words(*size));
             preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{}\n… {label}", printable(preview)))
         }
         Attachment::File { name, media_type, size, pasted, .. } => {
             attach::label(&printable_line(name), media_type, *size, *pasted)
         }
-    }
-}
-
-/// Decimal units, as `812 B` or `48.2 kB`.
-pub(crate) fn size_in_words(bytes: u64) -> String {
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    let mut size = bytes as f64 / 1000.0;
-    for unit in ["kB", "MB", "GB"] {
-        // Rounded to one place, anything from 999.95 up would read as 1000.0.
-        if size < 999.95 {
-            return format!("{size:.1} {unit}");
-        }
-        size /= 1000.0;
-    }
-    format!("{size:.1} TB")
-}
-
-/// One command by its opening line, as [`Thread::wait_reason`] names the one waited for, and more by their number.
-fn left_running(commands: &[BackgroundCommand]) -> Option<String> {
-    match commands {
-        [] => None,
-        [only] => Some(format!("Running {}", only.text.lines().next().unwrap_or_default())),
-        several => Some(format!("Running {} commands", several.len())),
     }
 }
 
@@ -1520,7 +1390,7 @@ impl Activity {
 
     fn tick(&self, now: u64) {
         if let Some(start) = self.started {
-            self.time.set_text(elapsed(now.saturating_sub(start)));
+            self.time.set_text(words::elapsed(now.saturating_sub(start)));
         }
     }
 }

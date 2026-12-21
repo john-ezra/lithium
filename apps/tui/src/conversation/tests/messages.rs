@@ -1,4 +1,5 @@
 use super::*;
+use lithium_client::data::BackgroundCommand;
 
 #[test]
 fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_removed_or_sent_now() {

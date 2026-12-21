@@ -4,7 +4,9 @@
 
 use crate::machine::Machine;
 use lithium_local::{LocalUser, Reader, Writer, connect, split};
-use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
+use lithium_protocol::machines::{
+    HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
+};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, PROTOCOL_VERSION, Project, ProjectId,
     Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
@@ -52,6 +54,8 @@ pub struct Link {
     writer: Writer,
     /// The name this machine knows the other by; `None` for this machine's own daemon.
     on: Option<String>,
+    threads: Hello,
+    machines: Option<MachinesHello>,
     /// Lines that came before the link was carried and answered nothing it asked, such as a thread's events. The app is
     /// handed them first, in order.
     held: Vec<DaemonLine>,
@@ -248,10 +252,19 @@ impl Transport for Links {
     }
 }
 
+/// Command-line updates use the same confirmation and version verification as Settings.
+pub async fn local_release(path: &Path, action: ReleaseAction) -> io::Result<crate::data::ReleaseStatus> {
+    match ask_machine(path, &MachinesRequest::Release { machine: None, action }).await? {
+        MachinesAnswer::Release { status } => Ok(status),
+        MachinesAnswer::Refused { reason } => Err(io::Error::other(reason)),
+        _ => Err(answered_otherwise()),
+    }
+}
+
 /// Losing the service connection is expected during a restart. Only a fresh daemon
 /// reporting the selected version confirms it. Never repeat the install request.
 async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<MachinesAnswer> {
-    let answer = Link::connect_for_machines(path).await?.ask(asked).await;
+    let answer = Link::for_request(path, asked).await?.ask(asked).await;
     let MachinesRequest::Release { machine, action: ReleaseAction::Install { target, .. } } = asked else {
         return answer;
     };
@@ -262,7 +275,7 @@ async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<Machine
     let verify = async {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Ok(mut link) = Link::connect_for_machines(path).await
+            if let Ok(mut link) = Link::for_request(path, &query).await
                 && let Ok(MachinesAnswer::Release { status }) = link.ask(&query).await
                 && status.running == *target
             {
@@ -336,8 +349,8 @@ fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectF
     let (outage, reason) = match theirs < ours {
         true => {
             let upgrade = match on {
-                Some(on) => format!("update {on}, with lithium update there, and restart its daemon"),
-                None => "restart it, with lithiumd service restart".to_owned(),
+                Some(on) => format!("open Settings > Updates and update {on}"),
+                None => "finish active work, then run lithium update or restart the updated daemon".to_owned(),
             };
             (Outage::Older, format!("{daemon} runs an older Lithium ({versions}): {upgrade}"))
         }
@@ -364,21 +377,49 @@ impl Link {
         Ok(Self::reach(path, Some(on), LocalUser::current(), HELLO_WITHIN).await?)
     }
 
-    pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
-        Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN).await?)
+    /// As [`Link::connect`], or [`Link::connect_on`] where `on` names a member, saying why it could not as a drop is
+    /// told: whether trying again can bring it; and whether nothing listens at `path` at all, as
+    /// [`crate::startup::absent`] tells.
+    pub async fn reach_told(path: &Path, on: Option<&str>) -> Result<Self, (Disconnected, bool)> {
+        Self::reach(path, on, LocalUser::current(), HELLO_WITHIN).await.map_err(|failed| {
+            let absent = crate::startup::absent(&failed.error);
+            (Disconnected { reason: failed.error.to_string(), outage: failed.outage }, absent)
+        })
     }
 
-    async fn for_machines(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
+    pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
+        Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN, None).await?)
+    }
+
+    pub fn supports_machine(&self, name: &str) -> bool {
+        self.machines.as_ref().is_some_and(|hello| hello.supports(name))
+    }
+
+    pub fn supports_thread(&self, name: &str) -> bool {
+        self.threads.capabilities.iter().any(|s| s == name)
+    }
+
+    async fn for_request(path: &Path, request: &MachinesRequest) -> io::Result<Self> {
+        Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN, Some(request)).await?)
+    }
+
+    async fn for_machines(
+        path: &Path,
+        user: LocalUser,
+        hello_within: Duration,
+        request: Option<&MachinesRequest>,
+    ) -> Result<Self, ConnectFailure> {
         let opening = encode(&MachinesHello::current());
         // A restart can change the thread protocol. Machine requests only need MachinesHello.
-        let (mut link, _) = Self::meet(path, user, hello_within, &opening).await?;
+        let mut link = Self::meet(path, user, hello_within, &opening).await?;
         let line = next_line(&mut link.lines).await.map_err(ConnectFailure::unanswered)?;
         link.received += 1;
         let hello: MachinesHello =
             decode(&line).map_err(|error| ConnectFailure::refused(unreadable(link.received, error)))?;
-        if !hello.is_compatible() {
+        if !hello.is_compatible() && !request.is_some_and(|asked| hello.accepts(asked)) {
             return Err(unmatched("the daemon", None, hello.machines, MACHINES_VERSION));
         }
+        link.machines = Some(hello);
         Ok(link)
     }
 
@@ -389,7 +430,7 @@ impl Link {
         hello_within: Duration,
     ) -> Result<Self, ConnectFailure> {
         let Some(on) = on else { return Self::connect_as(path, user, hello_within).await };
-        let mut link = Self::for_machines(path, user, hello_within).await?;
+        let mut link = Self::for_machines(path, user, hello_within, None).await?;
         match link.ask(&MachinesRequest::Link { name: on.to_owned() }).await.map_err(ConnectFailure::unanswered)? {
             MachinesAnswer::Done => {}
             MachinesAnswer::Unreachable { reason } => return Err(ConnectFailure::unanswered(io::Error::other(reason))),
@@ -414,11 +455,38 @@ impl Link {
         if !hello.is_compatible() {
             return Err(unmatched(&format!("the daemon on {on}"), Some(on), hello.protocol, PROTOCOL_VERSION));
         }
+        link.threads = hello;
+        link.machines = None;
         link.on = Some(on.to_owned());
         Ok(link)
     }
 
     pub(crate) async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+        let mut legacy;
+        let request = if self.supports_machine(PAIRING_LINKS) {
+            request
+        } else {
+            match request {
+                MachinesRequest::SetLan { .. } => {
+                    return Ok(MachinesAnswer::Refused {
+                        reason: "Update this machine’s Lithium daemon to enable local network pairing.".into(),
+                    });
+                }
+                MachinesRequest::Pair { alternates, .. }
+                | MachinesRequest::Hub { action: HubAction::Rejoin { alternates, .. } }
+                    if !alternates.is_empty() =>
+                {
+                    legacy = request.clone();
+                    if let MachinesRequest::Pair { alternates, .. }
+                    | MachinesRequest::Hub { action: HubAction::Rejoin { alternates, .. } } = &mut legacy
+                    {
+                        alternates.clear();
+                    }
+                    &legacy
+                }
+                _ => request,
+            }
+        };
         self.writer.write_all(&encode(request)).await?;
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
@@ -426,9 +494,9 @@ impl Link {
     }
 
     async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        let (link, hello) = Self::meet(path, user, hello_within, &encode(&Hello::current())).await?;
-        if !hello.is_compatible() {
-            return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
+        let link = Self::meet(path, user, hello_within, &encode(&Hello::current())).await?;
+        if !link.threads.is_compatible() {
+            return Err(unmatched("the daemon", None, link.threads.protocol, PROTOCOL_VERSION));
         }
         Ok(link)
     }
@@ -438,13 +506,12 @@ impl Link {
         user: LocalUser,
         hello_within: Duration,
         opening: &[u8],
-    ) -> Result<(Self, Hello), ConnectFailure> {
+    ) -> Result<Self, ConnectFailure> {
         let stream = connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
                 error.kind(),
                 format!(
-                    "no daemon is listening at {}; start it as a service, from every login on, with `lithiumd service \
-                     install`, or once, in a terminal, with `lithiumd`",
+                    "no daemon is listening at {}. Open Lithium on this machine or run `lithiumd` in a terminal",
                     path.display()
                 ),
             )),
@@ -507,7 +574,7 @@ impl Link {
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
         let lines = reader.lines();
         let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
-        Ok((Self { lines, received: 1, writer, on: None, held, sending, numbering }, hello))
+        Ok(Self { lines, received: 1, writer, on: None, threads: hello, machines: None, held, sending, numbering })
     }
 
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
@@ -946,7 +1013,7 @@ mod tests {
                 connection
             };
             drop(met(Hello::current()));
-            let mut refused = met(Hello { protocol: PROTOCOL_VERSION + 1 });
+            let mut refused = met(Hello { protocol: PROTOCOL_VERSION + 1, capabilities: Vec::new() });
             // Open until the interface closes it, as a daemon holds a connection whose hello it refuses.
             refused.read_to_end(&mut Vec::new()).unwrap();
             listener.set_nonblocking(true).unwrap();

@@ -1,4 +1,5 @@
-//! Only the mask reaches a widget. In particular, the editor's undo, selection and clipboard never see a value.
+//! Only the mask reaches a widget, as [`SecretInput`] keeps it. In particular, the editor's undo, selection and
+//! clipboard never see a value.
 
 use crate::click::{PointerAction, RowClick};
 use crate::confirm::Confirm;
@@ -7,70 +8,17 @@ use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::Feature;
 use crate::fit::{cut_end, one_line, pre_wrapped, printable};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::press;
 use crate::keys_line::KeysLine;
-use lithium_client::data::{SecretValue, SendId, Thread};
+use lithium_client::data::{SendId, Thread};
+use lithium_client::keys::Hint;
 use lithium_client::machine::ThreadAt;
-use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+pub(crate) use lithium_client::review::secret::SecretInput;
+use lithium_client::review::{PASTE_SECRET, PRIVATE_CHOICES, PRIVATE_ENDED, PRIVATE_REQUEST, SECRET_KEYS};
+use opentui::input::{KeyCode, KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::sync::Arc;
-
-#[derive(Default)]
-pub(crate) struct SecretInput {
-    value: String,
-    invalid: bool,
-}
-
-impl SecretInput {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.value.is_empty()
-    }
-
-    pub(crate) fn issue(&self) -> Option<&'static str> {
-        self.invalid.then_some("Paste a single line without control characters.")
-    }
-
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    pub(crate) fn take(&mut self) -> SecretValue {
-        SecretValue(std::mem::take(self).value)
-    }
-
-    pub(crate) fn key(&mut self, key: &KeyEvent) {
-        if key.matches("ctrl+u") {
-            self.clear();
-            return;
-        }
-        match key.code {
-            KeyCode::Backspace => {
-                self.value.pop();
-            }
-            KeyCode::Char(c) if !c.is_control() && (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => {
-                self.value.push(c);
-            }
-            _ => return,
-        }
-        self.invalid = false;
-    }
-
-    pub(crate) fn paste(&mut self, text: &str) {
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        let text = text.strip_suffix('\r').unwrap_or(text);
-        self.invalid = text.contains(char::is_control);
-        if self.invalid {
-            self.value.clear();
-        } else {
-            self.value.push_str(text);
-        }
-    }
-
-    pub(crate) fn masked(&self, width: usize) -> String {
-        "•".repeat(self.value.chars().take(width).count())
-    }
-}
 
 pub(crate) struct PrivateDialog {
     view: View,
@@ -109,7 +57,7 @@ impl PrivateDialog {
             room: room.clone(),
             target: None,
             input: SecretInput::default(),
-            choice: Confirm::new("Decline", "Approve"),
+            choice: Confirm::new(PRIVATE_CHOICES[0], PRIVATE_CHOICES[1]),
             accepts_secret: false,
             lines: Vec::new(),
             wrapped_at: 0,
@@ -206,7 +154,7 @@ impl Dialog for PrivateDialog {
             KeyCode::Down if secret => self.offset += 1,
             KeyCode::PageUp => self.offset = self.offset.saturating_sub(self.rows),
             KeyCode::PageDown => self.offset += self.rows,
-            _ if secret => self.input.key(key),
+            _ if secret => self.input.key(&press(key)),
             _ => {}
         }
         DialogOutcome::Took
@@ -224,8 +172,8 @@ impl Dialog for PrivateDialog {
             self.input.clear();
             self.choice.reset();
             self.accepts_secret = false;
-            self.title.set_text("Private request");
-            self.details.set_text("This request has ended or the machine is offline.").fg(theme.muted);
+            self.title.set_text(PRIVATE_REQUEST);
+            self.details.set_text(PRIVATE_ENDED).fg(theme.muted);
             self.position.set_text("");
             self.field.visible(false);
             self.keys.set_text(self.named.row(app, vec![Hint::own("esc", "close")], width));
@@ -241,7 +189,7 @@ impl Dialog for PrivateDialog {
         let lines = &self.lines;
         let rows = height.saturating_sub(1 + if prompt.secret { 2 } else { 0 });
         if prompt.secret {
-            let mut hints = vec![Hint::own("enter", "save"), Hint::own("esc", "decline")];
+            let mut hints = SECRET_KEYS.to_vec();
             self.keys.set_text(self.named.row(app, hints.clone(), width));
             if lines.len() > rows.saturating_sub(self.named.rows()) {
                 hints.push(Hint::own("↑↓", "scroll"));
@@ -275,7 +223,7 @@ impl Dialog for PrivateDialog {
         if prompt.secret {
             let (text, color) = match self.input.issue() {
                 Some(why) => (cut_end(app, why, inside), theme.error),
-                None if self.input.is_empty() => (cut_end(app, "› Paste or type the secret", inside), theme.muted),
+                None if self.input.is_empty() => (cut_end(app, &format!("› {PASTE_SECRET}"), inside), theme.muted),
                 None => (format!("› {}", self.input.masked(inside.saturating_sub(2))), theme.foreground),
             };
             self.field.set_text(text).fg(color);

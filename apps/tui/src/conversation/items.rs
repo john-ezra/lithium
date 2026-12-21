@@ -1,10 +1,12 @@
 //! Each display belongs to one thread item, except requests drawn through their call. The conversation
 //! owns selection and scrolling, and folding decides which columns can show.
 use super::*;
-use crate::accounts::provider_name;
 use crate::fit::pre_wrapped;
-use crate::{input, todos};
-use lithium_client::data::{Switch, Todo};
+use crate::todos;
+use lithium_client::conversation::input;
+use lithium_client::data::Todo;
+use lithium_client::pictures::Named;
+use lithium_client::review as asked;
 use std::iter;
 
 pub(super) struct Items {
@@ -559,22 +561,14 @@ impl ItemDisplay {
             }
             Body::Note(text) => {
                 // As T3 Code marks where a new provider session started, and where the thread went on with another.
-                let words = match (&item.switch, item.kind) {
-                    (Some(Switch { from, to }), _) => {
-                        let (from, to) = (provider_name(from), provider_name(to));
-                        format!("Context handoff · {} → {}", one_line(app, from), one_line(app, to))
-                    }
-                    (None, ItemKind::Cleared) => "New session".to_owned(),
-                    (None, ItemKind::UserMessage) => "Context compaction".to_owned(),
-                    (None, _) => printable(&item.text),
-                };
+                let words = words::note(item, |text| one_line(app, text)).unwrap_or_else(|| printable(&item.text));
                 text.set_text(words);
             }
             Body::Wake(text) => {
-                text.set_text(wake_line(app, thread, item.id).unwrap_or_default());
+                text.set_text(words::wake(thread, item.id, |text| one_line(app, text)).unwrap_or_default());
             }
             Body::Failure(text) => {
-                text.set_text(format!("Turn failed: {}", printable(&item.text)));
+                text.set_text(printable(&words::failure(&item.text)));
             }
             Body::Markdown(markdown, reply) => {
                 let read = (item.text.len() != reply.held).then(|| blocks::read(&item.text));
@@ -734,7 +728,7 @@ fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, 
                     let from = if at == why { 0 } else { printed.len().saturating_sub(SETUP_LINES) };
                     printed[from..].iter().map(|line| (*line).to_owned()).collect()
                 }
-                Attachment::Stored { size, .. } => vec![format!("… {}", size_in_words(*size))],
+                Attachment::Stored { size, .. } => vec![format!("… {}", words::size_in_words(*size))],
                 Attachment::File { .. } => Vec::new(),
             });
             (ended.collect(), theme.error)
@@ -772,11 +766,11 @@ impl Lines {
                     Some(FetchState::Read(whole)) => Ok(whole.clone()),
                     Some(FetchState::Reading) => Err(format!("Loading {what}…")),
                     Some(FetchState::Failed(reason)) => Err(format!("Couldn't load {what}: {reason}")),
-                    None => Err(format!("{preview}\n… {media_type} · {}", size_in_words(*size))),
+                    None => Err(format!("{preview}\n… {media_type} · {}", words::size_in_words(*size))),
                 }
             }
             Attachment::Stored { media_type, size, preview: None, .. } => {
-                Err(format!("{media_type} · {}", size_in_words(*size)))
+                Err(format!("{media_type} · {}", words::size_in_words(*size)))
             }
             // A tool's output is never a file the user attached, but shows as one would.
             Attachment::File { .. } => Err(attachment_text(attachment)),
@@ -843,27 +837,12 @@ impl Lines {
     }
 
     fn show_request(&self, app: &App, room: usize, request: &Item, asking: bool, theme: &Theme) {
-        match request.state {
-            // The panel shows the rest.
-            ItemState::Open if asking => {
-                self.show(app, room, "?".fg(theme.warning).bold(), &request.text, "asking", false);
-                self.glance(app, room, &[], theme.muted);
-            }
-            ItemState::Open => {
-                self.show(app, room, "?".fg(theme.muted), &request.text, "waits its turn", true);
-                self.glance(app, room, &[], theme.muted);
-            }
-            ItemState::Complete | ItemState::Failed => {
-                let answered = match request.request.as_ref().and_then(|request| request.answer.as_ref()) {
-                    Some(Answer::Allow) => "Allowed:",
-                    Some(Answer::AllowForSession) => "Allowed for the session:",
-                    Some(Answer::Deny | Answer::DenyWith(_)) => "Denied:",
-                    None => "Not answered:",
-                };
-                self.show(app, room, answered.fg(theme.muted), &request.text, "", true);
-                self.glance(app, room, &request.attachments, theme.muted);
-            }
-        }
+        let said = asked::approval_row(request, asking);
+        let mark = if said.asks { said.mark.fg(theme.warning).bold() } else { said.mark.fg(theme.muted) };
+        self.show(app, room, mark, &request.text, said.after, !said.asks);
+        // While it is open, the panel shows the rest.
+        let attachments = if request.state == ItemState::Open { &[][..] } else { &request.attachments };
+        self.glance(app, room, attachments, theme.muted);
     }
 }
 /// Each shown whole, since it is something the user reads. Questions that ended without a reply to each say each was
@@ -873,13 +852,9 @@ fn questions_shown(app: &App, room: usize, item: &Item, asking: bool, theme: &Th
     let indent = " ".repeat(GLANCE_INDENT.into());
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     for (at, question) in questions.asked.iter().enumerate() {
-        let reply = questions.replies.get(at).filter(|_| item.state != ItemState::Failed);
-        let (mark, note, muted) = match (item.state, reply) {
-            (_, Some(_)) => ("Answered:".fg(theme.muted), "", true),
-            (ItemState::Open, None) if asking => ("?".fg(theme.warning).bold(), "asking", false),
-            (ItemState::Open, None) => ("?".fg(theme.muted), "waits its turn", true),
-            (_, None) => ("Not answered:".fg(theme.muted), "", true),
-        };
+        let (said, reply) = asked::question_row(item, at, asking);
+        let (note, muted) = (said.after, !said.asks);
+        let mark = if said.asks { said.mark.fg(theme.warning).bold() } else { said.mark.fg(theme.muted) };
         let paint = |text: String| if muted { text.fg(theme.muted) } else { text.into() };
         let text = format!("{} {}", mark.content, one_line(app, &question.text));
         let mut lines = noted(app, wrapped(app, &text, room), note, room).into_iter();
@@ -916,7 +891,7 @@ fn glance(attachment: &Attachment) -> Vec<String> {
     let (text, kept) = match attachment {
         Attachment::Inline { text, .. } => (text.as_str(), None),
         Attachment::Stored { media_type, size, preview, .. } => {
-            (preview.as_deref().unwrap_or(""), Some(format!("{media_type} · {}", size_in_words(*size))))
+            (preview.as_deref().unwrap_or(""), Some(format!("{media_type} · {}", words::size_in_words(*size))))
         }
         Attachment::File { .. } => ("", attach::attached_label(attachment)),
     };
@@ -949,18 +924,14 @@ impl Said {
         app: &App,
         pictures: &mut Pictures,
         id: ItemId,
-        galleries: &[Vec<blocks::Image>],
+        galleries: &[Vec<Named>],
         room: usize,
     ) -> Vec<Range<usize>> {
         self.galleries.truncate(galleries.len());
         self.galleries.resize_with(galleries.len(), || Gallery::said(app));
         let mut hung = Vec::with_capacity(galleries.len());
         for (gallery, images) in self.galleries.iter_mut().zip(galleries) {
-            let named = |image: &blocks::Image| {
-                let name = image.path.rsplit('/').next().unwrap_or(&image.path);
-                let label = if image.alt.trim().is_empty() { name } else { &image.alt };
-                (Source::File { reply: id, path: image.path.clone() }, printable_line(label))
-            };
+            let named = |image: &Named| (image.source(id), printable_line(image.label()));
             hung.push(gallery.show(app, pictures, &images.iter().map(named).collect::<Vec<_>>(), room));
         }
         *self.places.borrow_mut() = self.galleries.iter().map(|gallery| gallery.view.clone()).collect();

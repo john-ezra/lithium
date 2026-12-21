@@ -1,4 +1,4 @@
-//! Recorded sessions replay through stand-ins for the adapter; shell scripts stand in for an adapter process that dies.
+//! Recorded sessions replay through the Claude Code stream protocol. Shell scripts stand in for processes that die.
 
 use crate::client::{Client, Run, SocketPath, conversation, ending, subagents, temp_folder};
 use ItemKind::{
@@ -22,9 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::process::Command;
-
-/// None of these tests runs it.
-const PROGRAM: &str = "/opt/claude/bin/claude";
 
 fn start_daemon(path: &SocketPath, claude: Claude) {
     crate::client::start_daemon(
@@ -69,43 +66,55 @@ async fn converse_in_time(path: &Path, prompts: &[&str]) -> Thread {
 }
 
 fn options(session: Option<&str>) -> Value {
-    let mut options = json!({
-        "cwd": temp_folder(),
-        "includePartialMessages": true,
-        "thinking": {"type": "adaptive", "display": "summarized"},
-        "settings": {"showThinkingSummaries": true},
-        "systemPrompt": {"type": "preset", "preset": "claude_code"},
-        "settingSources": ["user", "project", "local"],
-        "permissionMode": "bypassPermissions",
-        "allowDangerouslySkipPermissions": true,
-        "pathToClaudeCodeExecutable": PROGRAM,
-    });
+    let mut flags = json!({"cwd": temp_folder(), "permission-mode": "bypassPermissions"});
     if let Some(session) = session {
-        options["resume"] = json!(session);
+        flags["resume"] = json!(session);
     }
-    options
+    flags
 }
 
-/// Lithium's guidance is dropped: its words are the daemon's, not these tests' to hold.
-fn unguided(mut options: Value) -> Value {
-    let prompt = options["systemPrompt"].as_object_mut().unwrap();
-    prompt.remove("append").expect("Claude's prompt has Lithium's guidance added");
-    options
+/// Only the flags that govern which session Claude runs and what the user asked it to run with.
+fn launch_flags(command: &Command) -> Value {
+    let mut flags = json!({"cwd": command.as_std().get_current_dir()});
+    let mut args = command.as_std().get_args();
+    while let Some(arg) = args.next() {
+        match arg.to_str().unwrap() {
+            "--fork-session" => flags["fork-session"] = json!(true),
+            "--settings" => {
+                let settings: Value = serde_json::from_str(args.next().unwrap().to_str().unwrap()).unwrap();
+                if let Some(fast) = settings.get("fastMode") {
+                    flags["fastMode"] = fast.clone();
+                }
+            }
+            flag @ ("--resume" | "--resume-session-at" | "--permission-mode" | "--effort" | "--model") => {
+                flags[&flag[2..]] = json!(args.next().unwrap().to_str().unwrap());
+            }
+            _ => {}
+        }
+    }
+    flags
 }
 
-fn launched(launches: &Path) -> Vec<Value> {
-    let lines = std::fs::read_to_string(launches).unwrap();
-    lines.lines().map(|line| unguided(serde_json::from_str(line).unwrap())).collect()
+fn launched(launches: &Path) -> Vec<String> {
+    std::fs::read_to_string(launches).unwrap().lines().map(str::to_owned).collect()
 }
 
-/// The daemon hands `claude` its whole environment, which in these tests is `PATH` alone, and Lithium's name.
-fn spawned(mut options: Value) -> Value {
-    let name = concat!("lithium/", env!("CARGO_PKG_VERSION"));
-    options["env"] = json!({"PATH": std::env::var("PATH").unwrap(), "CLAUDE_AGENT_SDK_CLIENT_APP": name});
-    options
+fn control(id: &str, request: Value) -> Value {
+    json!({"type": "control_request", "request_id": id, "request": request})
 }
 
-/// Stands, in a line a scripted adapter writes, for the identifier of the last message the daemon sent, as Claude
+fn success(id: &str, response: Value) -> Value {
+    json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": response}})
+}
+
+async fn initialize(lines: &mut Lines<BufReader<DuplexStream>>, output: &mut DuplexStream) {
+    let request = next(lines).await;
+    assert_eq!(request["request"]["subtype"], "initialize");
+    let answer = success(request["request_id"].as_str().unwrap(), json!({}));
+    write(output, &[answer.to_string()], "").await;
+}
+
+/// Stands, in a line a scripted Claude writes, for the identifier of the last message the daemon sent, as Claude
 /// echoes it.
 const MESSAGE_UUID: &str = "MESSAGE-UUID";
 
@@ -135,29 +144,52 @@ fn begins() -> Value {
 
 fn without_ids(lines: &[Value]) -> Vec<Value> {
     let mut lines = lines.to_vec();
-    lines.iter_mut().filter_map(Value::as_object_mut).for_each(|line| drop(line.remove("uuid")));
+    for line in &mut lines {
+        let fields = line.as_object_mut().unwrap();
+        fields.remove("uuid");
+        if fields.get("type").is_some_and(|kind| kind == "control_request") {
+            assert!(fields.remove("request_id").is_some_and(|id| id.is_string()));
+        }
+    }
     lines
 }
 
 struct Recording {
     /// As the daemon writes them, without its messages' identifiers.
     sent: Vec<Value>,
-    /// Per adapter process, per line sent after the options, the lines written in answer; the last sent message's
+    /// Per Claude process, per line sent after initialization, the lines written in answer; the last sent message's
     /// identifier is [`MESSAGE_UUID`].
     processes: Vec<Vec<Vec<String>>>,
     /// Per user message, how many turns Claude began by itself after the one that answered it.
     woken: Vec<usize>,
 }
 
-/// A T3 Code transcript's line for a request of the SDK's permission callback.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PermissionRequestFrame<'a> {
-    tool_name: &'a str,
-    #[serde(borrow)]
-    input: &'a RawValue,
-    #[serde(borrow)]
-    options: &'a RawValue,
+/// Both sets of recordings captured the SDK callback. Restore Claude Code's request with an opaque ID of its own.
+fn recorded_permission(id: u64, frame: &Value) -> String {
+    let options = &frame["options"];
+    let mut request = json!({
+        "subtype": "can_use_tool",
+        "tool_name": frame.get("toolName").unwrap_or(&frame["tool_name"]),
+        "tool_use_id": options["toolUseID"],
+        "input": frame["input"],
+    });
+    for (field, name) in [
+        ("suggestions", "permission_suggestions"),
+        ("agentID", "agent_id"),
+        ("blockedPath", "blocked_path"),
+        ("displayName", "display_name"),
+        ("description", "description"),
+        ("requiresUserInteraction", "requires_user_interaction"),
+    ] {
+        if let Some(value) = options.get(field) {
+            request[name] = value.clone();
+        }
+    }
+    control(&format!("ask-{id}"), request).to_string()
+}
+
+fn interrupt() -> Value {
+    json!({"type": "control_request", "request": {"subtype": "interrupt"}})
 }
 
 const DENIED: &str = "The user denied permission to use this tool.";
@@ -202,19 +234,13 @@ impl Recording {
                     recording.woken.push(0);
                 }
                 ("expect_outbound", "query.interrupt") => {
-                    recording.sent.push(json!({"type": "interrupt"}));
+                    recording.sent.push(interrupt());
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
                 ("emit_inbound", "permission.request") => {
-                    let request: PermissionRequestFrame = serde_json::from_str(frame.unwrap()).unwrap();
+                    let frame = serde_json::from_str(frame.unwrap()).unwrap();
                     requests += 1;
-                    // Written out, so that the input keeps the order of its fields.
-                    let line = format!(
-                        r#"{{"type":"permission_request","id":{requests},"tool_name":{},"input":{},"options":{}}}"#,
-                        json!(request.tool_name),
-                        request.input.get(),
-                        request.options.get()
-                    );
+                    let line = recorded_permission(requests, &frame);
                     let turns = recording.processes.last_mut().unwrap();
                     turns.last_mut().unwrap().push(line);
                 }
@@ -224,10 +250,10 @@ impl Recording {
                         "allow" => json!({"behavior": "allow", "updatedInput": response["result"]["updatedInput"]}),
                         _ => json!({"behavior": "deny", "message": DENIED}),
                     };
-                    recording.sent.push(json!({"type": "permission_result", "id": requests, "result": result}));
+                    recording.sent.push(success(&format!("ask-{requests}"), result));
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
-                // T3 Code forks the session by a call of its own, where Lithium has the next `query()` fork it.
+                // T3 Code forks the session by a call of its own, where Lithium starts Claude with --fork-session.
                 ("emit_inbound", "session.forked") => {}
                 ("emit_inbound", _) => {
                     let mut frame = match &message_uuid {
@@ -262,8 +288,7 @@ impl Recording {
         recording
     }
 
-    /// Lithium's format: each line is `sent`, a line the daemon sent its one adapter after the options, or `written`, a
-    /// line the adapter wrote, in the order they passed.
+    /// Lithium now records Claude Code's own messages. Earlier recordings captured the SDK host instead.
     fn read_recorded(path: &str) -> Self {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
         let recorded = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -275,6 +300,12 @@ impl Recording {
                     if let Some(uuid) = sent.as_object_mut().unwrap().remove("uuid") {
                         message_uuid = Some(uuid.as_str().unwrap().to_owned());
                     }
+                    sent.as_object_mut().unwrap().remove("request_id");
+                    let sent = match sent["type"].as_str() {
+                        Some("permission_result") => success(&format!("ask-{}", sent["id"]), sent["result"].take()),
+                        Some("interrupt") => interrupt(),
+                        _ => sent,
+                    };
                     recording.sent.push(sent);
                     recording.processes[0].push(Vec::new());
                 }
@@ -283,8 +314,14 @@ impl Recording {
                         Some(uuid) => line.get().replace(uuid.as_str(), MESSAGE_UUID),
                         None => line.get().to_owned(),
                     };
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    let line = if frame["type"] == "permission_request" {
+                        recorded_permission(frame["id"].as_u64().unwrap(), &frame)
+                    } else {
+                        line
+                    };
                     let turns = &mut recording.processes[0];
-                    turns.last_mut().expect("the adapter wrote before it was sent a message").push(line);
+                    turns.last_mut().expect("Claude wrote before it was sent a message").push(line);
                 }
             }
         }
@@ -329,22 +366,23 @@ impl Recording {
 
 fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -> Claude {
     let processes = Mutex::new(VecDeque::from(processes));
-    let launch = move || {
+    let launch = move |command: &Command| {
         let Some(turns) = processes.lock().unwrap().pop_front() else {
-            return Err(io::Error::other("the script has no more adapter processes"));
+            return Err(io::Error::other("the script has no more Claude processes"));
         };
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (output, daemon_output) = tokio::io::duplex(1 << 16);
-        tokio::spawn(play(turns, input, output, given.clone()));
-        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+        tokio::spawn(play(launch_flags(command), turns, input, output, given.clone()));
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
     };
-    Claude::new(launch, Some(PROGRAM.to_owned()))
+    Claude::new(launch)
 }
 
 /// Its input closes before the last turn's lines, as a process that has exited stops reading, so that a daemon that
 /// writes to it again sees it gone. [`EARLIER_UUID`] is the message before the last, sent to this process or the one
 /// before it.
 async fn play(
+    flags: Value,
     turns: Vec<Vec<String>>,
     input: DuplexStream,
     mut output: DuplexStream,
@@ -352,7 +390,8 @@ async fn play(
 ) {
     let (last, earlier) = turns.split_last().expect("a recorded process answers at least one message");
     let mut lines = BufReader::new(input).lines();
-    let mut launch = vec![unguided(next(&mut lines).await)];
+    initialize(&mut lines, &mut output).await;
+    let mut launch = vec![flags];
     let sent_before =
         given.lock().unwrap().iter().flatten().filter_map(|line| line["uuid"].as_str()).next_back().map(str::to_owned);
     let (mut uuid, mut before) = (sent_before.unwrap_or_default(), String::new());
@@ -389,7 +428,7 @@ async fn next(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
 async fn sent(lines: &mut Lines<BufReader<DuplexStream>>) -> Option<Value> {
     loop {
         let line: Value = serde_json::from_str(&lines.next_line().await.unwrap()?).unwrap();
-        if line["type"] != "usage" {
+        if line["request"]["subtype"] != "get_usage" {
             return Some(line);
         }
     }
@@ -402,7 +441,7 @@ async fn write(output: &mut DuplexStream, lines: &[String], uuid: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn recorded_turns_replay_in_one_session_of_one_adapter() {
+async fn recorded_turns_replay_in_one_claude_session() {
     let (thread, _, given) = Recording::read("t3code/multi_turn/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
@@ -414,11 +453,11 @@ async fn recorded_turns_replay_in_one_session_of_one_adapter() {
             (AssistantText, "second fixture turn complete", false),
         ]
     );
-    assert_eq!(given.len(), 1, "the adapter was started again");
+    assert_eq!(given.len(), 1, "Claude Code was started again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_after_the_adapter_exited_starts_another_that_resumes_the_session() {
+async fn a_turn_after_claude_exits_resumes_the_session() {
     let (thread, _, given) = Recording::read("t3code/multi_turn_restart/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
@@ -469,8 +508,8 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_claudes_session_cut_at_tha
     );
     assert!(!shown.iter().any(|(_, text, _)| text.contains("beta")), "{shown:#?}");
     let mut forked = options(Some("a91391e1-0de3-4107-a7c9-db7b1bbd8b99"));
-    forked["resumeSessionAt"] = json!("be0e3276-8c27-44bf-8ed0-0b4424e9f902");
-    forked["forkSession"] = json!(true);
+    forked["resume-session-at"] = json!("be0e3276-8c27-44bf-8ed0-0b4424e9f902");
+    forked["fork-session"] = json!(true);
     let source = Client::join(&path.0).await.open(source.id).await;
     assert_eq!(conversation(&source).len(), 4, "the thread forked from changed");
 
@@ -556,7 +595,7 @@ async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers()
             (AssistantText, "claude result is_error fixture recovered", false),
         ]
     );
-    assert_eq!(given.len(), 1, "the adapter was started again");
+    assert_eq!(given.len(), 1, "Claude Code was started again");
 }
 
 fn user(text: &str) -> Value {
@@ -677,7 +716,7 @@ async fn a_request_denied_with_words_tells_claude_the_words() {
     let words = "  Write it to notes.md instead\n";
     let (thread, _, sent, _) = replay_answered(path, Answer::DenyWith(words.to_owned())).await;
 
-    let result = &sent.iter().find(|line| line["type"] == "permission_result").unwrap()["result"];
+    let result = &sent.iter().find(|line| line["type"] == "control_response").unwrap()["response"]["response"];
     let told = "The user declined this tool call and said:\nWrite it to notes.md instead";
     assert_eq!(result, &json!({"behavior": "deny", "message": told}));
     assert_eq!(thread.items[2].request.as_ref().unwrap().answer, Some(Answer::DenyWith(words.to_owned())));
@@ -698,12 +737,11 @@ async fn claude_session_approval_applies_only_the_offered_changes_for_this_sessi
     let offered = changes("localSettings");
     for (options, session) in [
         (json!({}), false),
-        (json!({"suggestions": offered, "matchedAskRule": {"toolName": "Bash"}}), false),
-        (json!({"suggestions": offered, "suppressAlwaysAllowRule": true}), false),
-        (json!({"suggestions": offered}), true),
+        (json!({"permission_suggestions": offered, "matched_ask_rule": {"tool_name": "Bash"}}), false),
+        (json!({"permission_suggestions": offered, "suppress_always_allow_rule": true}), false),
+        (json!({"permission_suggestions": offered}), true),
     ] {
-        let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "npm test"},
-            "options": options});
+        let request = ask_for_bash("npm test", options.clone());
         let turn = vec![begins().to_string(), request.to_string()];
         let given = Arc::new(Mutex::new(Vec::new()));
         let path = SocketPath::new();
@@ -724,7 +762,7 @@ async fn claude_session_approval_applies_only_the_offered_changes_for_this_sessi
         client.send(request::Answer { thread: thread.id, item: asked.id, answer }).await;
         client.settle(&mut thread).await;
 
-        let result = given.lock().unwrap()[0][2]["result"].clone();
+        let result = given.lock().unwrap()[0][2]["response"]["response"].clone();
         assert_eq!(result["behavior"], "allow");
         assert_eq!(result.get("updatedPermissions").cloned(), session.then(|| changes("session")));
     }
@@ -732,8 +770,11 @@ async fn claude_session_approval_applies_only_the_offered_changes_for_this_sessi
 
 #[tokio::test(flavor = "multi_thread")]
 async fn choosing_approval_again_after_a_session_mode_change_restores_it() {
-    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Write", "input": {"file_path": "a"},
-        "options": {"suggestions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}});
+    let request = control(
+        "ask-write",
+        json!({"subtype": "can_use_tool", "tool_name": "Write", "tool_use_id": "toolu_write",
+        "input": {"file_path": "a"}, "permission_suggestions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}),
+    );
     let changed = json!({"type": "system", "subtype": "status", "permissionMode": "acceptEdits"});
     let mut approved = reply("One");
     approved[0] = changed.to_string();
@@ -758,7 +799,7 @@ async fn choosing_approval_again_after_a_session_mode_change_restores_it() {
     );
     let launches = given.lock().unwrap();
     let last = launches.iter().find(|lines| lines[1]["message"] == user("Ask first")["message"]).unwrap();
-    assert_eq!(last[0]["permissionMode"], "default");
+    assert_eq!(last[0]["permission-mode"], "default");
 }
 
 fn partial() -> Vec<String> {
@@ -832,14 +873,14 @@ async fn a_message_claude_has_yet_to_read_as_the_user_interrupts_is_taken_back_a
         "{items:?}"
     );
     let launches = given.lock().unwrap().clone();
-    let [launch] = &launches[..] else { panic!("the adapter was let go: {launches:?}") };
+    let [launch] = &launches[..] else { panic!("Claude Code was let go: {launches:?}") };
     let (steered, anew) = (&launch[2]["uuid"], &launch[5]["uuid"]);
     assert_ne!(steered, anew, "Claude Code would pass over the message");
     let mut steer = user("Second");
     steer["priority"] = json!("next");
-    let withdraw = json!({"type": "withdraw", "id": 1, "message_uuid": steered, "fields": []});
-    let interrupt = json!({"type": "interrupt"});
-    assert_eq!(without_ids(launch), [options(None), user("First"), steer, withdraw, interrupt, user("Second")]);
+    let withdraw =
+        json!({"type": "control_request", "request": {"subtype": "cancel_async_message", "message_uuid": steered}});
+    assert_eq!(without_ids(launch), [options(None), user("First"), steer, withdraw, interrupt(), user("Second")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -904,12 +945,13 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
     let mut steer = user("Second");
     steer["message"]["content"] = content;
     steer["priority"] = json!("next");
-    let background = json!({"type": "background_task", "id": 1, "tool_use_id": "toolu_a", "fields": []});
+    let background =
+        json!({"type": "control_request", "request": {"subtype": "background_tasks", "tool_use_id": "toolu_a"}});
     assert_eq!(launches, [vec![options(None), user("First"), background, steer]]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_message_resumes_the_session() {
+async fn a_claude_process_that_does_not_stop_when_interrupted_is_ended_and_the_next_message_resumes_the_session() {
     let path = SocketPath::new();
     let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "hangs"));
@@ -938,7 +980,7 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
     let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(without_ids(&sent), [user("First"), user("Second")], "not each message was sent once");
-    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), ["", "session-1"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -971,7 +1013,7 @@ async fn a_thread_rewound_to_before_a_message_resumes_the_session_at_the_turn_be
         ]
     );
     let mut resumed = options(Some("s"));
-    resumed["resumeSessionAt"] = json!("a1");
+    resumed["resume-session-at"] = json!("a1");
     let started: Vec<Value> = given.lock().unwrap().iter().map(|launch| launch[0].clone()).collect();
     assert_eq!(started, [options(None), resumed]);
 }
@@ -1007,7 +1049,7 @@ impl Drop for SpawnedGroup {
     }
 }
 
-/// The daemon reaps an adapter once its group is empty, and only then is the group gone.
+/// The daemon reaps Claude Code once its group is empty, and only then is the group gone.
 #[cfg(unix)]
 async fn emptied(group: libc::pid_t) -> bool {
     for _ in 0..100 {
@@ -1035,7 +1077,7 @@ async fn gone(pid: libc::pid_t) -> bool {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_stops_mid_turn_takes_the_processes_it_started_with_it() {
+async fn a_claude_process_that_stops_mid_turn_takes_the_processes_it_started_with_it() {
     let path = SocketPath::new();
     let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "abandons"));
@@ -1045,16 +1087,16 @@ async fn an_adapter_that_stops_mid_turn_takes_the_processes_it_started_with_it()
     assert_eq!(conversation(&thread)[2].0, Failure);
     let started = started_by(&launches);
     let (group, child) = (started.group, started.child);
-    assert!(gone(child).await, "the process the adapter started outlived it");
-    assert!(emptied(group).await, "the adapter's group was left with a process in it");
-    // Until the adapter is reaped no other group can take its group's id, so the signal cannot reach a stranger.
+    assert!(gone(child).await, "the process Claude Code started outlived it");
+    assert!(emptied(group).await, "Claude Code's group was left with a process in it");
+    // Until Claude Code is reaped no other group can take its group's id, so the signal cannot reach a stranger.
     let asked = std::fs::read_to_string(format!("{}.asked", launches.display())).unwrap();
-    assert_eq!(asked.trim(), "unreaped", "the group was signalled after the adapter was reaped");
+    assert_eq!(asked.trim(), "unreaped", "the group was signalled after Claude Code was reaped");
 }
 
 #[cfg(unix)]
 #[test]
-fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
+fn a_daemon_that_stops_ends_claude_and_the_processes_it_started() {
     let path = SocketPath::new();
     let launches = path.folder().join("launches");
     let claude = stand_in(&launches, "shields");
@@ -1072,12 +1114,14 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
     });
     let started = started_by(&launches);
     let (group, apart) = (started.group, started.child);
+    // SAFETY: getpgid takes a process id and touches no memory.
+    assert_eq!(unsafe { libc::getpgid(apart) }, apart, "the command did not get its own process group");
 
     running.stop_after(claude.stop());
 
     let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     assert!(checking.block_on(gone(apart)), "the command run in a group of its own outlived the daemon");
-    assert!(checking.block_on(emptied(group)), "the adapter's group was left with a process in it");
+    assert!(checking.block_on(emptied(group)), "Claude Code's group was left with a process in it");
 }
 
 #[cfg(unix)]
@@ -1090,7 +1134,7 @@ async fn partly_replied(path: &Path) -> (Client, Thread) {
 
 #[cfg(unix)]
 #[test]
-fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
+fn a_daemon_that_is_stopping_keeps_its_state_until_claude_has_stopped() {
     let path = SocketPath::new();
     let launches = path.folder().join("launches");
     let claude = stand_in(&launches, "ignores");
@@ -1113,7 +1157,7 @@ fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
 
     let (opened, emptied) = while_ending;
     assert_eq!(opened.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock), "the state was given up");
-    assert!(emptied, "the adapter's group was left with a process in it");
+    assert!(emptied, "Claude Code's group was left with a process in it");
     assert!(lithiumd::Store::open(&path.home()).is_ok(), "the daemon kept its state once it had stopped");
 }
 
@@ -1152,8 +1196,16 @@ async fn a_long_tool_result_is_kept_once_in_a_content_file_that_each_call_return
 const STAND_IN: &str = r#"
 LAUNCHES=$1 FIRST=$2 SENT=$3
 case "$FIRST" in complains) ;; *) exec 2> /dev/null ;; esac
-read -r options
-printf '%s\n' "$options" >> "$LAUNCHES"
+shift 3
+resume=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --resume ]; then shift; resume=$1; fi
+    shift
+done
+read -r initialize
+printf '%s\n' "$initialize" >> "$LAUNCHES.init"
+printf '%s\n' "$resume" >> "$LAUNCHES"
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
 launch=$(($(wc -l < "$LAUNCHES")))
 first() { [ "$launch" = 1 ] && [ "$FIRST" = "$1" ]; }
 read=0
@@ -1165,7 +1217,7 @@ started() {
 }
 while read -r message; do
     # The daemon's call for the account's usage limits, which goes unanswered.
-    case "$message" in '{"type":"usage",'*) continue ;; esac
+    case "$message" in *'"type":"control_request"'*) continue ;; esac
     read=$((read + 1))
     printf '%s\n' "$message" >> "$SENT"
     # The identifier the message was sent with, which Claude names its turn's lines by.
@@ -1195,8 +1247,8 @@ while read -r message; do
     fi
     if first shields; then
         # As claude runs a command, in a process group of its own, which it ends when asked to end.
-        own=$(node -e 'const c = require("child_process").spawn("sleep", ["600"], {detached: true, stdio: "ignore"}); console.log(c.pid); c.unref()')
-        trap 'kill -s TERM -- "-$own" 2> /dev/null; exit 0' TERM
+        own=$(bash -c 'set -m; sleep 600 </dev/null >/dev/null 2>&1 & echo "$!"; disown')
+        trap 'kill -s TERM "$own" 2> /dev/null; exit 0' TERM
         started "$own"
     fi
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"
@@ -1222,12 +1274,12 @@ while read -r message; do
 done
 "#;
 
-async fn two_turns_through_processes(first: &str) -> (Thread, Vec<Value>) {
+async fn two_turns_through_processes(first: &str) -> (Thread, Vec<String>) {
     let (thread, options, _) = through_processes(first, &["First", "Second"]).await;
     (thread, options)
 }
 
-async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, Vec<Value>, Vec<String>) {
+async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, Vec<String>, Vec<String>) {
     let path = SocketPath::new();
     let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, first));
@@ -1249,7 +1301,7 @@ fn sent_beside(launches: &Path) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_the_session() {
+async fn a_claude_process_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_the_session() {
     let (thread, options_given) = two_turns_through_processes("dies").await;
 
     let conversation = conversation(&thread);
@@ -1257,17 +1309,17 @@ async fn an_adapter_that_dies_mid_turn_fails_the_turn_and_the_next_turn_resumes_
     assert_eq!(conversation[2].0, Failure);
     assert!(conversation[2].1.contains(&lithium_testing::exit(3)), "{:?}", conversation[2].1);
     assert_eq!(conversation[3..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
-    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(options_given, ["", "session-1"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_session() {
+async fn a_claude_process_that_exits_between_turns_is_started_again_and_resumes_the_session() {
     let path = SocketPath::new();
     let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "exits"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.exchange(&mut thread, "First").await;
-    assert!(exited(recorded_pid(&launches)).await, "the adapter did not exit");
+    assert!(exited(recorded_pid(&launches)).await, "Claude Code did not exit");
 
     client.exchange(&mut thread, "Second").await;
 
@@ -1280,7 +1332,7 @@ async fn an_adapter_that_exits_between_turns_is_started_again_and_resumes_the_se
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), ["", "session-1"]);
 }
 
 async fn exited(pid: u32) -> bool {
@@ -1297,17 +1349,17 @@ fn recorded_pid(launches: &Path) -> u32 {
     std::fs::read_to_string(format!("{}.pid", launches.display())).unwrap().trim().parse().unwrap()
 }
 
-/// A process the adapter leaves behind holds its pipes open, standing in for a program started for another thread.
+/// A process Claude Code leaves behind holds its pipes open, standing in for a program started for another thread.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_held_open() {
+async fn a_claude_process_that_exits_between_turns_is_replaced_though_its_pipes_are_held_open() {
     let path = SocketPath::new();
     let launches: PathBuf = path.folder().join("launches");
     start_daemon(&path, stand_in(&launches, "bequeaths"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     client.exchange(&mut thread, "First").await;
     let started = started_by(&launches);
-    assert!(exited(started.group as u32).await, "the adapter did not exit");
+    assert!(exited(started.group as u32).await, "Claude Code did not exit");
 
     client.exchange(&mut thread, "Second").await;
 
@@ -1322,11 +1374,11 @@ async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_he
     );
     let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
     assert_eq!(sent.lines().count(), 2, "not each message was sent once");
-    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), ["", "session-1"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_an_adapter_took_before_stopping_unanswered_fails_its_turn_and_is_never_sent_again() {
+async fn a_message_claude_took_before_stopping_unanswered_fails_its_turn_and_is_never_sent_again() {
     let (thread, options_given, sent) = through_processes("swallows", &["First", "Second", "Third"]).await;
 
     assert_eq!(sent, ["First", "Second", "Third"], "not each message was sent once");
@@ -1337,7 +1389,7 @@ async fn a_message_an_adapter_took_before_stopping_unanswered_fails_its_turn_and
     assert_eq!(conversation[3].0, Failure);
     assert!(conversation[3].1.contains("before the turn finished"), "{:?}", conversation[3].1);
     assert_eq!(conversation[4..], [(UserMessage, "Third", false), (AssistantText, "Partial reply", false)]);
-    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(options_given, ["", "session-1"]);
 }
 
 fn reply(text: &str) -> Vec<String> {
@@ -1361,10 +1413,6 @@ fn unnamed_reply(text: &str) -> String {
     reply(text)[1].clone()
 }
 
-fn failure() -> String {
-    json!({"type": "adapter_error", "message": "the script failed"}).to_string()
-}
-
 const ANSWERED: [(ItemKind, &str, bool); 4] = [
     (UserMessage, "First", false),
     (AssistantText, "One", false),
@@ -1376,47 +1424,40 @@ fn status() -> String {
     json!({"type": "system", "subtype": "status", "status": null}).to_string()
 }
 
-/// `None` stands for an adapter that closes its output, as one whose query ended does, though it is still reading.
+/// Its output closes while it is still reading.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_ends_between_turns_is_replaced_before_the_next_message_reaches_it() {
-    for ending in [None, Some(vec![failure()]), Some(vec![status(), status(), failure()])] {
-        let given = Arc::new(Mutex::new(Vec::new()));
-        let (report, late) = tokio::sync::oneshot::channel();
-        let failing = Mutex::new(Some((report, ending.clone())));
-        let launch = {
-            let given = given.clone();
-            move || {
-                let (daemon_input, input) = tokio::io::duplex(1 << 16);
-                let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
-                match failing.lock().unwrap().take() {
-                    Some((report, ending)) => drop(tokio::spawn(async move {
-                        let mut lines = BufReader::new(input).lines();
-                        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
-                        write(&mut output, &reply("One"), message["uuid"].as_str().unwrap()).await;
-                        match ending {
-                            Some(ending) => write(&mut output, &ending, "").await,
-                            None => drop(output),
-                        }
-                        let mut late = Vec::new();
-                        while let Some(line) = sent(&mut lines).await {
-                            late.push(line.to_string());
-                        }
-                        let _ = report.send(late);
-                    })),
-                    None => drop(tokio::spawn(play(vec![reply("Two")], input, output, given.clone()))),
-                }
-                Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+async fn a_claude_that_ends_between_turns_is_replaced_before_the_next_message_reaches_it() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let (report, late) = tokio::sync::oneshot::channel();
+    let failing = Mutex::new(Some(report));
+    let launch = {
+        let given = given.clone();
+        move |command: &Command| {
+            let (daemon_input, input) = tokio::io::duplex(1 << 16);
+            let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+            if let Some(report) = failing.lock().unwrap().take() {
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(input).lines();
+                    initialize(&mut lines, &mut output).await;
+                    let message = next(&mut lines).await;
+                    write(&mut output, &reply("One"), message["uuid"].as_str().unwrap()).await;
+                    drop(output);
+                    let _ = report.send(sent(&mut lines).await);
+                });
+            } else {
+                tokio::spawn(play(launch_flags(command), vec![reply("Two")], input, output, given.clone()));
             }
-        };
-        let path = SocketPath::new();
-        start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())));
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
+        }
+    };
+    let path = SocketPath::new();
+    start_daemon(&path, Claude::new(launch));
 
-        let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
+    let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
-        assert_eq!(conversation(&thread), ANSWERED, "when the first adapter ends with {ending:?}");
-        assert_eq!(given.lock().unwrap()[0][0], options(Some("s")), "the second adapter does not resume the session");
-        assert_eq!(late.await.unwrap(), Vec::<String>::new(), "the adapter that ended was sent the message");
-    }
+    assert_eq!(conversation(&thread), ANSWERED);
+    assert_eq!(given.lock().unwrap()[0][0], options(Some("s")), "the second Claude does not resume the session");
+    assert_eq!(late.await.unwrap(), None, "the process that ended was sent the message");
 }
 
 fn notified(summary: &str) -> String {
@@ -1664,28 +1705,19 @@ async fn rerun_first(rerun: &[String], vouched: bool) {
     assert_eq!(launches, [vec![options(None), user("First")], vec![options(Some("s")), user("Second"), user("Third")]]);
 }
 
-fn nameless_failure(why: &str, refused: bool) -> String {
-    let mut result = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [why]});
-    if refused {
-        result["startup_failure_reason"] = json!("org_config_refused");
-    }
-    result.to_string()
-}
-
-fn returned_an_error(why: &str) -> String {
-    json!({"type": "adapter_error", "message": format!("Claude Code returned an error result: {why}")}).to_string()
-}
-
 const REFUSED: &str = "Claude Code did not start, so this message did not reach Claude.";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_claude_code_refuses_fails_the_turn_with_its_reason_and_says_the_message_did_not_reach_claude() {
     let why = "Your organization does not allow Claude Code for this account.";
     let path = SocketPath::new();
-    start_daemon(
-        &path,
-        scripted(vec![vec![vec![nameless_failure(why, true), returned_an_error(why)]]], Arc::default()),
-    );
+    let refused = json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+        "errors": [why], "startup_failure_reason": "org_config_refused"});
+    let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
+        next(&mut lines).await;
+        write(&mut output, &[refused.to_string()], "").await;
+    });
+    start_daemon(&path, claude);
 
     let thread = converse_in_time(&path.0, &["First"]).await;
 
@@ -1693,14 +1725,25 @@ async fn a_start_claude_code_refuses_fails_the_turn_with_its_reason_and_says_the
     assert_eq!(conversation(&thread), [(UserMessage, "First", false), (Failure, failed.as_str(), false)]);
 }
 
+fn ask_for_bash(command: &str, mut request: Value) -> Value {
+    request["subtype"] = json!("can_use_tool");
+    request["tool_name"] = json!("Bash");
+    request["tool_use_id"] = json!("toolu_bash");
+    request["input"] = json!({"command": command});
+    control("ask-bash", request)
+}
+
 fn asks_for_ls(id: u64) -> String {
-    json!({"type": "permission_request", "id": id, "tool_name": "Bash", "input": {"command": "ls"},
-        "options": {"toolUseID": "toolu_sub", "agentID": "agent-1"}})
+    control(
+        &format!("ask-{id}"),
+        json!({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"},
+        "tool_use_id": "toolu_sub", "agent_id": "agent-1"}),
+    )
     .to_string()
 }
 
 fn allows_ls(id: u64) -> Value {
-    json!({"type": "permission_result", "id": id, "result": {"behavior": "allow", "updatedInput": {"command": "ls"}}})
+    success(&format!("ask-{id}"), json!({"behavior": "allow", "updatedInput": {"command": "ls"}}))
 }
 
 async fn allow_every_request(client: &mut Client, thread: &mut Thread, open: usize) {
@@ -1921,21 +1964,19 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
 async fn claudes_subagents_count_before_the_parent_finishes_and_only_once_afterwards() {
     let (finish, finishing) = tokio::sync::oneshot::channel();
     let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
-        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        initialize(&mut lines, &mut output).await;
+        let message = next(&mut lines).await;
         let uuid = message["uuid"].as_str().unwrap();
         let recorded = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
         let (result, work) = recorded.processes[0][0].split_last().unwrap();
         write(&mut output, work, uuid).await;
 
         let asked: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(asked["type"], "usage");
-        assert!(asked["fields"].as_array().unwrap().iter().any(|field| {
-            field["session"].as_array().is_some_and(|fields| fields.iter().any(|name| name == "model_usage"))
-        }));
+        assert_eq!(asked["request"], json!({"subtype": "get_usage", "skip_behaviors": true}));
         let result_line: Value = serde_json::from_str(result).unwrap();
         let haiku = "claude-haiku-4-5-20251001";
         let session = json!({"model_usage": {haiku: result_line["modelUsage"][haiku]}});
-        let answer = json!({"type": "call_result", "id": asked["id"], "result": {"session": session}});
+        let answer = success(asked["request_id"].as_str().unwrap(), json!({"session": session}));
         write(&mut output, &[answer.to_string()], uuid).await;
         finishing.await.unwrap();
         write(&mut output, std::slice::from_ref(result), uuid).await;
@@ -1957,7 +1998,8 @@ async fn claudes_subagents_count_before_the_parent_finishes_and_only_once_afterw
 #[tokio::test(flavor = "multi_thread")]
 async fn the_limits_claude_code_answers_after_a_turn_show_fables_weekly_window_apart_from_every_models() {
     let claude = through_small_pipes(1 << 16, |mut lines, mut output| async move {
-        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        initialize(&mut lines, &mut output).await;
+        let message = next(&mut lines).await;
         write(&mut output, &reply("One"), message["uuid"].as_str().unwrap()).await;
         let asked: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         let resets = "2026-12-04T17:59:59.94+00:00";
@@ -1969,7 +2011,7 @@ async fn the_limits_claude_code_answers_after_a_turn_show_fables_weekly_window_a
                 {"display_name": "Unknown family", "utilization": 5, "resets_at": resets},
             ],
         });
-        let answer = json!({"type": "call_result", "id": asked["id"], "result": {"rate_limits": limits}});
+        let answer = success(asked["request_id"].as_str().unwrap(), json!({"rate_limits": limits}));
         write(&mut output, &[answer.to_string()], "").await;
         let _open = (lines, output);
         std::future::pending().await
@@ -1995,7 +2037,7 @@ async fn the_limits_claude_code_answers_after_a_turn_show_fables_weekly_window_a
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permission_request_claude_withdrew_is_not_denied_when_its_turn_ends() {
     let mut first = reply("One");
-    first.splice(2..2, [asks_for_ls(1), json!({"type": "permission_withdrawn", "id": 1}).to_string()]);
+    first.splice(2..2, [asks_for_ls(1), json!({"type": "control_cancel_request", "request_id": "ask-1"}).to_string()]);
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![first, reply("Two")]], given.clone()));
@@ -2008,25 +2050,26 @@ async fn a_permission_request_claude_withdrew_is_not_denied_when_its_turn_ends()
     assert_eq!(launches, [vec![options(None), user("First"), user("Second")]]);
 }
 
-/// `holds` is the size in bytes of the pipe to the adapter; its output's holds 64.
+/// `holds` is the size in bytes of the pipe to Claude Code; its output's holds 64.
 fn through_small_pipes<Playing: Future<Output = ()> + Send + 'static>(
     holds: usize,
     play: impl FnOnce(Lines<BufReader<DuplexStream>>, DuplexStream) -> Playing + Send + 'static,
 ) -> Claude {
     let play = Mutex::new(Some(play));
-    let launch = move || {
-        let play = play.lock().unwrap().take().ok_or_else(|| io::Error::other("the script has no more adapters"))?;
+    let launch = move |_: &Command| {
+        let play = play.lock().unwrap().take().ok_or_else(|| io::Error::other("the script has no more processes"))?;
         let (daemon_input, input) = tokio::io::duplex(holds);
         let (output, daemon_output) = tokio::io::duplex(64);
         tokio::spawn(play(BufReader::new(input).lines(), output));
-        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
     };
-    Claude::new(launch, Some(PROGRAM.to_owned()))
+    Claude::new(launch)
 }
 
 async fn answered_writing_in_the_turn(not_utf8: &'static [u8]) -> Thread {
     let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
-        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        initialize(&mut lines, &mut output).await;
+        let message = next(&mut lines).await;
         let (turn, uuid) = (reply("One"), message["uuid"].as_str().unwrap().to_owned());
         write(&mut output, &turn[..1], &uuid).await;
         output.write_all(not_utf8).await.unwrap();
@@ -2049,12 +2092,13 @@ async fn a_line_that_is_not_utf8_in_a_turn_is_passed_over_and_the_turn_goes_on()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_interrupt_once_it_reads() {
+async fn a_claude_process_that_writes_while_not_reading_is_still_read_and_hears_the_interrupt_once_it_reads() {
     // Still thousands of times the 8-byte pipe buffer, while finishing well within `STOP_WITHIN` under parallel tests.
     let pieces = 200;
     let (go, told) = tokio::sync::oneshot::channel::<()>();
     let claude = through_small_pipes(8, move |mut lines, mut output| async move {
-        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        initialize(&mut lines, &mut output).await;
+        let message = next(&mut lines).await;
         let uuid = message["uuid"].as_str().unwrap().to_owned();
         write(&mut output, &partial(), &uuid).await;
         told.await.unwrap();
@@ -2062,8 +2106,8 @@ async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_in
             "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "x"}}});
         write(&mut output, &vec![piece.to_string(); pieces], &uuid).await;
         let why = match next(&mut lines).await {
-            line if line == json!({"type": "interrupt"}) => "Request was aborted.".to_owned(),
-            line => format!("The adapter was sent {line} instead of the interrupt."),
+            line if line["request"]["subtype"] == "interrupt" => "Request was aborted.".to_owned(),
+            line => format!("Claude Code was sent {line} instead of the interrupt."),
         };
         let stopped = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [why]});
         write(&mut output, &[named(stopped).to_string()], &uuid).await;
@@ -2141,8 +2185,11 @@ async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
         .to_string(),
     );
     first.push(
-        json!({"type": "permission_request", "id": 1, "tool_name": "Bash", "input": {"command": "ls"},
-            "options": {"toolUseID": "toolu_1"}})
+        control(
+            "ask-1",
+            json!({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"},
+            "tool_use_id": "toolu_1"}),
+        )
         .to_string(),
     );
     let ran = vec![
@@ -2178,8 +2225,7 @@ async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
             (AssistantText, "Two", false),
         ]
     );
-    let allowed = json!({"type": "permission_result", "id": 1,
-        "result": {"behavior": "allow", "updatedInput": {"command": "ls"}}});
+    let allowed = allows_ls(1);
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), allowed, user("Second")]]);
 }
@@ -2223,7 +2269,7 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
         "{items:?}"
     );
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-    assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
+    assert_eq!(launches, [vec![options(None), user("First"), interrupt(), user("Second")]]);
 }
 
 async fn allow_the_request(client: &mut Client, thread: &mut Thread) {
@@ -2325,7 +2371,7 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
 const LOGGING: &str = "LITHIUM_TEST_LOGGING";
 
 #[test]
-fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log() {
+fn claudes_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log() {
     if std::env::var_os(LOGGING).is_some() {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let (thread, _) = runtime.block_on(two_turns_through_processes("complains"));
@@ -2349,13 +2395,13 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
 
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
-    assert!(!stderr.contains("MARKER"), "the adapter's stderr reached the daemon's log:\n{stderr}");
-    let noted = "lithiumd: Claude's adapter for thread 1 wrote to its stderr, which is left out of the log\n";
+    assert!(!stderr.contains("MARKER"), "Claude Code's stderr reached the daemon's log:\n{stderr}");
+    let noted = "lithiumd: Claude Code for thread 1 wrote to its stderr, which is left out of the log\n";
     assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
 }
 
 #[test]
-fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_never_by_what_it_holds() {
+fn a_line_from_claude_that_is_passed_over_is_logged_by_where_and_how_never_by_what_it_holds() {
     if std::env::var_os(LOGGING).is_some() {
         let mut first = reply("One");
         first.extend(
@@ -2400,11 +2446,11 @@ fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_ne
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
     assert!(!stderr.contains("MARKER"), "a line's own words reached the daemon's log:\n{stderr}");
-    let between = stderr.lines().filter(|line| line.ends_with("from Claude's adapter between turns")).count();
+    let between = stderr.lines().filter(|line| line.ends_with("from Claude Code between turns")).count();
     let within =
-        stderr.lines().filter(|line| line.starts_with("lithiumd: skipped") && line.ends_with("adapter")).count();
+        stderr.lines().filter(|line| line.starts_with("lithiumd: skipped") && line.ends_with("Claude Code")).count();
     assert_eq!((between, within), (4, 1), "not each line passed over is logged once:\n{stderr}");
-    let undecoded = stderr.matches("lithiumd: skipped a line from Claude's adapter, which is").count();
+    let undecoded = stderr.matches("lithiumd: skipped a line from Claude Code, which is").count();
     assert_eq!(undecoded, 2, "not each line that could not be read is logged once:\n{stderr}");
 }
 
@@ -2424,7 +2470,7 @@ fn stand_in(launches: &Path, first: &str) -> Claude {
             .arg(&sent);
         Ok(command)
     };
-    Claude::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())], Some(PROGRAM.to_owned()))
+    Claude::spawning(command)
 }
 
 fn stand_in_agents(launches: &Path) -> Agents {
@@ -2468,8 +2514,9 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
     client.exchange(&mut thread, "First").await;
 
     let given: Value =
-        serde_json::from_str(std::fs::read_to_string(&launches).unwrap().lines().next().unwrap()).unwrap();
-    let appended = given["systemPrompt"]["append"].as_str().unwrap();
+        serde_json::from_str(std::fs::read_to_string(launches.with_extension("init")).unwrap().lines().next().unwrap())
+            .unwrap();
+    let appended = given["request"]["appendSystemPrompt"].as_str().unwrap();
     let lithiums = appended.replace("From the file.", "").replace("Inline words.", "");
     assert!(appended.contains("From the file.") && appended.contains("Inline words."), "{appended}");
     assert!(!lithiums.trim().is_empty(), "Lithium's guidance did not reach Claude: {appended}");
@@ -2497,7 +2544,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
     });
     second.stop();
 
-    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), ["", "session-1"]);
     assert_eq!(reopened, before, "what the agent keeps reached the thread clients see");
     assert_eq!(conversation(&after)[2..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
     let file = std::fs::read_to_string(path.state().join("threads").join(format!("{}.jsonl", before.id.0))).unwrap();
@@ -2512,22 +2559,23 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
     let path = SocketPath::new();
     let (handed, told) = std::sync::mpsc::channel();
     // It answers the first message, and says nothing of the second, keeping its pipes open.
-    let launch = move || {
+    let launch = move |_: &Command| {
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
         let handed = handed.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(input).lines();
-            let (_options, first) = (next(&mut lines).await, next(&mut lines).await);
+            initialize(&mut lines, &mut output).await;
+            let first = next(&mut lines).await;
             write(&mut output, &reply("One"), first["uuid"].as_str().unwrap()).await;
             let _second = next(&mut lines).await;
             handed.send(()).unwrap();
             let _open = (lines, output);
             std::future::pending::<()>().await
         });
-        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
     };
-    let silent = Claude::new(launch, Some(PROGRAM.to_owned()));
+    let silent = Claude::new(launch);
     let first =
         Run::start(&path, Agents::new().register("claude", move |folder, kept| Box::new(silent.agent(folder, kept))));
     let id = first.block_on(async {
@@ -2572,50 +2620,46 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
 async fn a_claude_that_never_starts_fails_the_turn_in_the_same_session_and_the_next_message_starts_another() {
     let given = Arc::new(Mutex::new(Vec::new()));
     let (let_go, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let (block, blocked) = tokio::sync::watch::channel(false);
     let launch = {
-        let (given, let_go) = (given.clone(), let_go.clone());
-        move || {
+        let given = given.clone();
+        move |command: &Command| {
             let (daemon_input, input) = tokio::io::duplex(1 << 16);
             let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
             let (given, let_go) = (given.clone(), let_go.clone());
+            let waiting = *blocked.borrow();
+            let flags = launch_flags(command);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(input).lines();
-                let (options, message) = (next(&mut lines).await, next(&mut lines).await);
-                let uuid = message["uuid"].as_str().unwrap().to_owned();
-                let text = message["message"]["content"].as_str().unwrap().to_owned();
-                given.lock().unwrap().push(without_ids(&[unguided(options), message]));
-                let initialized = [json!({"type": "initialized"}).to_string()];
-                match text.as_str() {
-                    // It answers, having stopped reading, and exits between turns.
-                    "First" => {
-                        drop(lines);
-                        write(&mut output, &initialized, &uuid).await;
-                        write(&mut output, &reply("One"), &uuid).await;
-                    }
-                    // Its Claude Code runs its start-up hook but never starts, and the adapter says once it
-                    // is let go, as its input closes.
-                    "Second" => {
-                        let hook = json!({"type": "system", "subtype": "hook_started", "hook_event": "SessionStart"});
-                        write(&mut output, &[hook.to_string()], &uuid).await;
-                        while sent(&mut lines).await.is_some() {}
-                        let_go.send(()).unwrap();
-                    }
-                    _ => {
-                        write(&mut output, &initialized, &uuid).await;
-                        write(&mut output, &reply("Four"), &uuid).await;
-                        std::future::pending::<()>().await;
-                    }
+                if waiting {
+                    let request = next(&mut lines).await;
+                    assert_eq!(request["request"]["subtype"], "initialize");
+                    given.lock().unwrap().push(vec![flags]);
+                    let hook = json!({"type": "system", "subtype": "hook_started", "hook_event": "SessionStart"});
+                    write(&mut output, &[hook.to_string()], "").await;
+                    let_go.send(sent(&mut lines).await).unwrap();
+                    return;
                 }
+                initialize(&mut lines, &mut output).await;
+                let message = next(&mut lines).await;
+                drop(lines);
+                let uuid = message["uuid"].as_str().unwrap();
+                let text = if message["message"]["content"] == "First" { "One" } else { "Four" };
+                given.lock().unwrap().push(without_ids(&[flags, message.clone()]));
+                write(&mut output, &reply(text), uuid).await;
             });
-            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
         }
     };
     let path = SocketPath::new();
-    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())).starts_within(Duration::from_millis(500)));
+    start_daemon(&path, Claude::new(launch).starts_within(Duration::from_millis(500)));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    let prompts = ["First", "Second", "Third"].map(str::to_owned);
-    let conversing = converse(&path.0, &prompts);
-    let (thread, _) = tokio::time::timeout(Duration::from_secs(30), conversing).await.expect("a turn never ended");
+    client.exchange(&mut thread, "First").await;
+    block.send(true).unwrap();
+    client.exchange(&mut thread, "Second").await;
+    block.send(false).unwrap();
+    client.exchange(&mut thread, "Third").await;
 
     let mut conversation = conversation(&thread);
     let failed = conversation.remove(3);
@@ -2634,32 +2678,28 @@ async fn a_claude_that_never_starts_fails_the_turn_in_the_same_session_and_the_n
     let (first, rest) = given.split_first().unwrap();
     let (last, tries) = rest.split_last().unwrap();
     assert_eq!((first, last), (&vec![options(None), user("First")], &vec![options(Some("s")), user("Third")]));
-    let resumed = vec![options(Some("s")), user("Second")];
-    assert!(!tries.is_empty() && tries.iter().all(|tried| *tried == resumed), "a try lost the session: {tries:?}");
+    let resumed = vec![options(Some("s"))];
+    assert!(tries.len() > 1, "the failed start was never retried");
+    assert!(tries.iter().all(|tried| *tried == resumed), "a try lost the session: {tries:?}");
     for _ in tries {
         let let_go = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await;
-        assert!(let_go.is_ok_and(|ended| ended.is_some()), "an adapter whose Claude Code never started was not let go");
+        assert_eq!(
+            let_go.unwrap(),
+            Some(None),
+            "a message reached Claude before initialization or the input stayed open"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
+async fn a_claude_process_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
     let path = SocketPath::new();
-    start_daemon(&path, Claude::spawning(|| Ok(Command::new("/no/such/adapter")), [], None));
+    start_daemon(&path, Claude::spawning(|| Ok(Command::new("/no/such/claude"))));
 
     let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
-    let kinds: Vec<_> =
-        conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.split(':').next().unwrap())).collect();
-    assert_eq!(
-        kinds,
-        [
-            (UserMessage, "First"),
-            (Failure, "Claude's adapter would not start"),
-            (UserMessage, "Second"),
-            (Failure, "Claude's adapter would not start"),
-        ]
-    );
+    let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
+    assert_eq!(kinds, [UserMessage, Failure, UserMessage, Failure]);
 }
 
 async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thread {
@@ -2727,7 +2767,7 @@ async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
     assert_eq!(shown, ["cat: missing: No such file or directory"], "{thread:#?}");
 }
 
-/// `model` by the name the SDK sets it by.
+/// `model` by its Claude Code name.
 fn chosen(model: Option<&str>, mode: RuntimeMode, plan: bool) -> Selection {
     Selection { model: model.map(str::to_owned), mode, plan, ..Selection::default() }
 }
@@ -2740,7 +2780,7 @@ async fn exchange_on(client: &mut Client, thread: &mut Thread, selection: Select
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its_options_is_set_on_the_claude_that_runs()
  {
-    let set = |id: u64| json!({"type": "call_result", "id": id, "result": null}).to_string();
+    let set = |id: u64| success(&id.to_string(), json!({})).to_string();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     // The first Claude would answer a third message, were it sent one.
@@ -2782,19 +2822,27 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its
     let given_to =
         |text: &str| launches.iter().find(|launch| launch.iter().any(|line| line["message"] == user(text)["message"]));
     let first = given_to("Second").expect("the second message did not reach the Claude that ran");
-    assert!(first.iter().any(|line| line["type"] == "set_model" && line["model"] == "sonnet"), "{first:#?}");
+    assert!(
+        first.iter().any(|line| line["request"]["subtype"] == "set_model" && line["request"]["model"] == "sonnet"),
+        "{first:#?}"
+    );
     let flags = json!({"effortLevel": "high", "fastMode": true});
-    assert!(first.iter().any(|line| line["type"] == "apply_flag_settings" && line["settings"] == flags), "{first:#?}");
+    assert!(
+        first
+            .iter()
+            .any(|line| line["request"]["subtype"] == "apply_flag_settings" && line["request"]["settings"] == flags),
+        "{first:#?}"
+    );
     let again = given_to("Third").expect("the third message reached no Claude");
-    assert_eq!((&again[0]["permissionMode"], &again[0]["model"]), (&json!("default"), &json!("sonnet[1m]")));
-    assert_eq!((&again[0]["effort"], &again[0]["settings"]["fastMode"]), (&json!("high"), &json!(true)));
+    assert_eq!((&again[0]["permission-mode"], &again[0]["model"]), (&json!("default"), &json!("sonnet[1m]")));
+    assert_eq!((&again[0]["effort"], &again[0]["fastMode"]), (&json!("high"), &json!(true)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_claude_code_refuses_fails_the_turn_before_its_message_and_the_next_tries_it_again() {
     // The call for the limits after the first turn takes the first id.
-    let refused = json!({"type": "call_error", "id": 2}).to_string();
-    let set = json!({"type": "call_result", "id": 3, "result": null}).to_string();
+    let refused = json!({"type": "control_response", "response": {"request_id": "2", "subtype": "error", "error": "unavailable"}}).to_string();
+    let set = success("3", json!({})).to_string();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![reply("One"), vec![refused], vec![set], reply("Three")]], given.clone()));
@@ -2850,7 +2898,7 @@ async fn commands_claude_leaves_running_show_until_claude_code_says_they_ended()
     );
     turn.push(tasks(json!([])));
     let path = SocketPath::new();
-    // A turn yet to come keeps the adapter open, so that only Claude Code's word ends the commands.
+    // A turn yet to come keeps Claude Code open, so that only Claude Code's word ends the commands.
     start_daemon(&path, scripted(vec![vec![turn, reply("Unsent")]], Arc::default()));
     let mut watcher = Client::join(&path.0).await;
     watcher.list().await;
@@ -2896,8 +2944,11 @@ async fn full_access_claude_code_will_not_grant_runs_with_a_notice_and_stays_cho
 
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_asking_to_leave_plan_mode_shows_its_plan_and_is_told_to_wait() {
-    let request = json!({"type": "permission_request", "id": 4, "tool_name": "ExitPlanMode",
-        "input": {"plan": "1. Read the code.\n2. Change it."}, "options": {"toolUseID": "toolu_plan"}});
+    let request = control(
+        "ask-plan",
+        json!({"subtype":"can_use_tool", "tool_name": "ExitPlanMode",
+        "input": {"plan": "1. Read the code.\n2. Change it."}, "tool_use_id": "toolu_plan"}),
+    );
     let call = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
         {"type": "tool_use", "id": "toolu_plan", "name": "ExitPlanMode", "input": {"plan": "1. Read the code."}}
     ]}});
@@ -2924,15 +2975,17 @@ async fn claude_asking_to_leave_plan_mode_shows_its_plan_and_is_told_to_wait() {
         ]
     );
     let launch = given.lock().unwrap()[0].clone();
-    assert_eq!((&launch[0]["permissionMode"], &launch[2]["id"]), (&json!("plan"), &json!(4)));
-    assert_eq!(launch[2]["result"]["behavior"], "deny");
+    assert_eq!(
+        (&launch[0]["permission-mode"], &launch[2]["response"]["request_id"]),
+        (&json!("plan"), &json!("ask-plan"))
+    );
+    assert_eq!(launch[2]["response"]["response"]["behavior"], "deny");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_without_asking() {
     let warning = "Dangerous rm operation detected: rm -rf /";
-    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "rm -rf /"},
-        "options": {"toolUseID": "toolu_rm", "decisionReason": format!("\u{1b}[1m{warning}\u{1b}[0m")}});
+    let request = ask_for_bash("rm -rf /", json!({"decision_reason": format!("\u{1b}[1m{warning}\u{1b}[0m")}));
     let mut turn = reply("Kept it.");
     let ended = turn.split_off(1);
     turn.push(request.to_string());
@@ -2943,9 +2996,9 @@ async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_w
     let thread = converse_in_time(&path.0, &["Remove it"]).await;
 
     assert_eq!(conversation(&thread), [(UserMessage, "Remove it", false), (AssistantText, "Kept it.", false)]);
-    let denied = given.lock().unwrap()[0][2].clone();
-    assert_eq!((&denied["id"], &denied["result"]["behavior"]), (&json!(2), &json!("deny")));
-    let told = denied["result"]["message"].as_str().unwrap();
+    let denied = given.lock().unwrap()[0][2]["response"].clone();
+    assert_eq!((&denied["request_id"], &denied["response"]["behavior"]), (&json!("ask-bash"), &json!("deny")));
+    let told = denied["response"]["message"].as_str().unwrap();
     assert!(told.contains(warning), "Claude was not given the warning: {told}");
 }
 
@@ -2957,17 +3010,21 @@ async fn selecting_auto_leaves_every_request_claude_passes_back_to_the_user() {
             RuntimeMode::Auto,
             "git push",
             json!({
-                "matchedAskRule": {"source": "userSettings", "toolName": "Bash", "ruleContent": "git push"}
+                "matched_ask_rule": {"source": "userSettings", "tool_name": "Bash", "rule_content": "git push"}
             }),
         ),
         ("auto", RuntimeMode::Auto, "npm test", json!({})),
-        ("auto", RuntimeMode::Auto, "rm -rf /", json!({"decisionReason": "Dangerous rm operation detected: rm -rf /"})),
+        (
+            "auto",
+            RuntimeMode::Auto,
+            "rm -rf /",
+            json!({"decision_reason": "Dangerous rm operation detected: rm -rf /"}),
+        ),
         ("default", RuntimeMode::ApprovalRequired, "npm test", json!({})),
     ] {
         let mut init = begins();
         init["permissionMode"] = json!(mode);
-        let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash",
-            "input": {"command": command}, "options": options});
+        let request = ask_for_bash(command, options);
         let turn = vec![init.to_string(), request.to_string()];
         let given = Arc::new(Mutex::new(Vec::new()));
         let path = SocketPath::new();
@@ -2992,20 +3049,39 @@ async fn selecting_auto_leaves_every_request_claude_passes_back_to_the_user() {
         client.settle(&mut thread).await;
 
         let given = given.lock().unwrap();
-        assert_eq!(given[0][0]["permissionMode"], "auto");
-        let answered = &given[0][2];
-        assert_eq!((&answered["id"], &answered["result"]["behavior"]), (&json!(2), &json!("deny")));
+        assert_eq!(given[0][0]["permission-mode"], "auto");
+        let answered = &given[0][2]["response"];
+        assert_eq!((&answered["request_id"], &answered["response"]["behavior"]), (&json!("ask-bash"), &json!("deny")));
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_model_lookup_keeps_claudes_standard_error_out_of_delegation() {
+    let claude = Claude::spawning(|| {
+        let mut command = Command::new("sh");
+        command.args(["-c", "read -r request; echo PRIVATE_DIAGNOSTIC >&2; exit 1"]);
+        Ok(command)
+    });
+    let ModelList::Unavailable { reason } = claude.lister()().await else { panic!("unexpected model list") };
+    assert!(!reason.contains("PRIVATE_DIAGNOSTIC"));
+    claude.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
-    let listed = json!({"type": "call_result", "id": 1, "result": [
+    let listed = json!({"models": [
         {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5"},
         {"value": "sonnet", "resolvedModel": "claude-sonnet-5", "displayName": "Sonnet", "description": "Fast"},
     ]});
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![vec![listed.to_string()]]], Arc::default()));
+    let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
+        let request = next(&mut lines).await;
+        assert_eq!(request["request"]["subtype"], "initialize");
+        let answer = success(request["request_id"].as_str().unwrap(), listed);
+        write(&mut output, &[answer.to_string()], "").await;
+    });
+    start_daemon(&path, claude);
     let mut client = Client::join(&path.0).await;
 
     let mut lists = Vec::new();
@@ -3226,7 +3302,7 @@ async fn a_foreground_subagent_the_user_stops_ends_stopped_once_claude_code_says
         "content": "[Request interrupted by user for tool use]"}]),
     );
     let ended = named(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"}));
-    let answered = json!({"type": "call_result", "id": 1, "result": null});
+    let answered = success("1", json!({}));
     // What Claude Code writes as the stop is asked for, and, as the turn is interrupted, after.
     let orderings = [
         (vec![answered.clone(), failed.clone(), stopped.clone()], vec![ended.clone()]),
@@ -3317,7 +3393,7 @@ async fn a_background_subagent_that_outlives_its_parents_turn_shows_all_its_work
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_subagent_claude_runs_again_from_another_adapter_goes_on_in_the_child_it_had() {
+async fn a_subagent_claude_runs_again_from_another_process_goes_on_in_the_child_it_had() {
     let path = SocketPath::new();
     let recording = Recording::read("t3code/claude_subagent_resume_after_restart/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
@@ -3346,21 +3422,22 @@ fn restarted_under_subagent(
     let begun = turn[..cut].to_vec();
     let (written, told) = std::sync::mpsc::channel();
     // It begins the subagent's work and says nothing more, keeping its pipes open.
-    let launch = move || {
+    let launch = move |_: &Command| {
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
         let (written, begun) = (written.clone(), begun.clone());
         tokio::spawn(async move {
             let mut lines = BufReader::new(input).lines();
-            let (_options, first) = (next(&mut lines).await, next(&mut lines).await);
+            initialize(&mut lines, &mut output).await;
+            let first = next(&mut lines).await;
             write(&mut output, &begun, first["uuid"].as_str().unwrap()).await;
             written.send(()).unwrap();
             let _open = (lines, output);
             std::future::pending::<()>().await
         });
-        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
     };
-    let silent = Claude::new(launch, Some(PROGRAM.to_owned()));
+    let silent = Claude::new(launch);
     let first =
         Run::start(path, Agents::new().register("claude", move |folder, kept| Box::new(silent.agent(folder, kept))));
     let id = first.block_on(async {

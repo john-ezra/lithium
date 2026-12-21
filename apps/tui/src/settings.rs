@@ -1,269 +1,53 @@
 mod configuration;
 mod environment;
-mod index;
 mod updates;
-use configuration::{Action as ConfigAction, AgentSettings};
+use configuration::AgentSettings;
 use environment::{Edit, Environment};
+use lithium_client::settings::configuration::Action as ConfigAction;
 
-use crate::accounts::provider_name;
-use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
+use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
-use crate::fit::{cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{cut_end, one_line, pre_wrapped, shown_reason, wrapped};
 use crate::frame::{LANE, Room};
 use crate::home::Preferences;
-use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
 use crate::theme::{self, Themed};
-use crate::visibility::Visibility;
 use crate::window::Window;
+pub use configuration::Configuring;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{
-    Account, AccountChange, Availability, DefaultModel, Defaults, Member, Project, RuntimeMode, Writer,
-};
-use lithium_client::data::{Preference, PreferenceAction, Profile, fold_search_query};
+use lithium_client::data::{Account, AccountChange, Defaults, RuntimeMode, Writer};
+use lithium_client::data::{PreferenceAction, Profile, Values};
+use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
+pub use lithium_client::settings::projects::ProjectHeld;
+use lithium_client::settings::projects::{self, ProjectRow};
+use lithium_client::settings::{self, Choice, Fit, General, OwnColors, Providers, SEARCH_ASKS};
+pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::collections::HashMap;
+pub use updates::Releasing;
 use updates::{Manage, Updates};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Section {
-    General,
-    Updates,
-    Keybindings,
-    Providers,
-    Configuration,
-    Threads,
-    ScheduledTasks,
-    Projects,
-    SourceControl,
-    Environments,
-    Archive,
-}
-
-const GROUPS: [(Option<&str>, &[Section]); 5] = [
-    (None, &[Section::General, Section::Updates, Section::Keybindings]),
-    (Some("Agents"), &[Section::Providers, Section::Configuration, Section::Threads, Section::ScheduledTasks]),
-    (Some("Code"), &[Section::Projects, Section::SourceControl]),
-    (Some("Connections"), &[Section::Environments]),
-    (None, &[Section::Archive]),
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeparatePage {
-    Keys,
-    Schedules,
-    Linear,
-    Machines,
-    Archived,
-}
-
-impl Section {
-    pub fn all() -> impl Iterator<Item = Section> {
-        GROUPS.into_iter().flat_map(|(_, sections)| sections.iter().copied())
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Section::General => "General",
-            Section::Updates => "Updates",
-            Section::Keybindings => "Keybindings",
-            Section::Providers => "Providers",
-            Section::Configuration => "Skills & Instructions",
-            Section::Threads => "Threads",
-            Section::ScheduledTasks => "Scheduled tasks",
-            Section::Projects => "Projects",
-            Section::SourceControl => "Source control & issues",
-            Section::Environments => "Environments",
-            Section::Archive => "Archive",
-        }
-    }
-
-    fn holds(self) -> &'static str {
-        match self {
-            Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
-            Section::Updates => "Lithium versions and release channels across your machines",
-            Section::Keybindings => "Every key",
-            Section::Configuration => "Library, distribution and status across machines",
-            Section::Providers => "Providers by machine, launch options and text generation",
-            Section::Threads => "Permissions, and fast mode for subagents",
-            Section::ScheduledTasks => "Prompts that run on a schedule",
-            Section::Projects => "Defaults, setup, private files, secrets and checkouts",
-            Section::SourceControl => "Linear",
-            Section::Environments => "Join a group, add machines and manage connections",
-            Section::Archive => "Archived threads",
-        }
-    }
-
-    pub fn words(self) -> &'static [&'static str] {
-        match self {
-            Section::General => &[
-                "theme",
-                "presets",
-                "shared preferences",
-                "colors",
-                "appearance",
-                "omarchy",
-                "notifications",
-                "notify",
-                "sound",
-                "bell",
-                "desktop",
-                "tool calls",
-                "activity",
-                "skills",
-                "hide",
-                "zen",
-                "width",
-                "readable",
-                "line length",
-                "projects",
-                "empty",
-                "sidebar",
-            ],
-            Section::Updates => {
-                &["check for updates", "check group on startup", "update channel", "stable", "dev", "version"]
-            }
-            Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
-            Section::Configuration => &[
-                "agent configuration",
-                "skill manager",
-                "import",
-                "sync",
-                "peer updates",
-                "harnesses",
-                "AGENTS.md",
-                "CLAUDE.md",
-                "GEMINI.md",
-            ],
-            Section::Providers => &[
-                "refresh providers",
-                "usage",
-                "enable",
-                "disable",
-                "accounts",
-                "launch options",
-                "writer",
-                "titles",
-                "commit messages",
-                "text generation",
-                "model",
-            ],
-            Section::Threads => &[
-                "permissions",
-                "mode",
-                "default",
-                "new threads",
-                "supervised",
-                "full access",
-                "fast mode",
-                "speed",
-                "subagents",
-                "limits",
-            ],
-            Section::ScheduledTasks => &["schedule", "scheduled", "tasks", "workflows"],
-            Section::Projects => &[
-                "defaults",
-                "project settings",
-                "model",
-                "new thread",
-                "setup",
-                "script",
-                "worktree",
-                "command",
-                "environment",
-                "secrets",
-                ".env",
-            ],
-            Section::SourceControl => &["linear", "issues", "tracker", "api key", "teams"],
-            Section::Environments => &[
-                "machines",
-                "start at login",
-                "startup",
-                "service",
-                "availability",
-                "online",
-                "connections",
-                "pair",
-                "code",
-                "tailnet",
-                "link",
-                "allow",
-                "tailscale",
-            ],
-            Section::Archive => &["archived", "unarchive"],
-        }
-    }
-
-    fn apart(self) -> Option<SeparatePage> {
-        match self {
-            Section::Keybindings => Some(SeparatePage::Keys),
-            Section::ScheduledTasks => Some(SeparatePage::Schedules),
-            Section::SourceControl => Some(SeparatePage::Linear),
-            Section::Environments => Some(SeparatePage::Machines),
-            Section::Archive => Some(SeparatePage::Archived),
-            Section::General
-            | Section::Configuration
-            | Section::Updates
-            | Section::Providers
-            | Section::Threads
-            | Section::Projects => None,
-        }
-    }
-
-    fn of_the_machine(self) -> bool {
-        matches!(self, Section::Threads | Section::ScheduledTasks | Section::SourceControl)
-    }
-
-    /// Whether its page is drawn from what Settings holds before it opens, so that a search can read its rows. The
-    /// others ask a machine for theirs as they open, or show apart, and are found by their names and words alone.
-    fn read_before_opening(self) -> bool {
-        match self {
-            Section::General | Section::Providers | Section::Threads | Section::Projects => true,
-            Section::Updates
-            | Section::Keybindings
-            | Section::Configuration
-            | Section::ScheduledTasks
-            | Section::SourceControl
-            | Section::Environments
-            | Section::Archive => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    Theme(theme::ThemeChoice),
+    /// A row of a page every app draws alike.
+    Chose(Choice),
     Notify(notify::Mode),
-    Visibility(Visibility),
-    EditGroup(bool),
-    FollowPreset(Option<usize>),
-    ResetPreference(Preference),
-    LoadedSkills(bool),
     StartupChecks,
     Manage(Manage),
     Configure(ConfigAction),
-    Readable(bool),
-    EveryProject(bool),
-    Connect(Machine),
-    Provider(Machine, usize),
-    RefreshProviders(Machine),
-    Accounts,
-    Writer,
-    Mode(RuntimeMode),
-    AgentsStartFast(bool),
     Project(ProjectAt),
     Setup(ProjectAt),
     Environment(Edit),
@@ -279,62 +63,68 @@ pub enum Act {
     },
 }
 
+impl From<ConfigAction> for Act {
+    fn from(action: ConfigAction) -> Self {
+        Act::Configure(action)
+    }
+}
+
+impl From<Manage> for Act {
+    fn from(manage: Manage) -> Self {
+        Act::Manage(manage)
+    }
+}
+
+impl From<Choice> for Act {
+    fn from(choice: Choice) -> Self {
+        Act::Chose(choice)
+    }
+}
+
+impl From<ProjectRow> for Act {
+    fn from(row: ProjectRow) -> Self {
+        match row {
+            ProjectRow::Defaults(at) => Act::Project(at),
+            ProjectRow::Setup(at) => Act::Setup(at),
+            ProjectRow::Environment(at) => Act::Environment(Edit::Open(at)),
+            ProjectRow::Home(at) => Act::Home(at),
+            ProjectRow::Remove(at) => Act::Remove(at),
+            ProjectRow::MakeHome { of, to } => Act::MakeHome { of, to },
+        }
+    }
+}
+
+impl From<Edit> for Act {
+    fn from(edit: Edit) -> Self {
+        Act::Environment(edit)
+    }
+}
+
 impl Act {
     fn confirmation(self) -> Option<&'static str> {
         match self {
-            Self::Remove(_) => Some("Remove"),
-            Self::MakeHome { .. } => Some("Prefer"),
+            Self::Remove(at) => ProjectRow::Remove(at).confirmation(),
+            Self::MakeHome { of, to } => ProjectRow::MakeHome { of, to }.confirmation(),
             Self::Manage(Manage::Install(_)) => Some("Install"),
-            Self::Configure(ConfigAction::Delete(_)) => Some("Delete"),
-            Self::Configure(configuration::STOP_SHARING) => Some("Stop sharing"),
+            Self::Configure(action) => action.confirmation(),
             _ => None,
         }
     }
 
     fn preference(self, group_defaults: bool, presets: &[String]) -> Option<PreferenceAction> {
-        let (key, value) = match self {
-            Act::FollowPreset(index) => {
-                let name = match index {
-                    Some(i) => Some(presets.get(i)?.clone()),
-                    None => None,
-                };
-                return Some(PreferenceAction::Follow { name });
-            }
-            Act::Visibility(value) => (Preference::ToolCalls, Some(value.word())),
-            Act::LoadedSkills(show) => (Preference::LoadedSkills, Some(if show { "show" } else { "hide" })),
-            Act::Readable(lane) => (Preference::ThreadWidth, Some(if lane { "readable" } else { "full" })),
-            Act::EveryProject(all) => (Preference::Projects, Some(if all { "all" } else { "active" })),
-            Act::ResetPreference(key) => (key, None),
-            _ => return None,
-        };
-        Some(match (group_defaults, value) {
-            (true, Some(value)) => PreferenceAction::Group { key, value: value.into() },
-            _ => PreferenceAction::Local { key, value: value.map(str::to_owned) },
-        })
+        match self {
+            Act::Chose(choice) => choice.preference(group_defaults, presets),
+            _ => None,
+        }
     }
 
     fn does(self) -> &'static str {
         match self {
-            Act::Theme(_)
-            | Act::Notify(_)
-            | Act::Visibility(_)
-            | Act::EditGroup(_)
-            | Act::FollowPreset(_)
-            | Act::Configure(_)
-            | Act::Manage(_)
-            | Act::LoadedSkills(_)
-            | Act::Readable(_)
-            | Act::EveryProject(_)
-            | Act::Mode(_)
-            | Act::AgentsStartFast(_) => "choose",
-            Act::ResetPreference(_) => "reset",
-            Act::Environment(_) => "open",
-            Act::Connect(_) => "connect",
-            Act::Provider(..) | Act::StartupChecks => "toggle",
-            Act::RefreshProviders(_) => "refresh",
-            Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
+            Act::Chose(choice) => choice.does(),
+            Act::Notify(_) | Act::Configure(_) | Act::Manage(_) | Act::MakeHome { .. } => "choose",
+            Act::StartupChecks => "toggle",
+            Act::Environment(_) | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
-            Act::MakeHome { .. } => "choose",
         }
     }
 }
@@ -342,7 +132,7 @@ impl Act {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SettingsChoice {
     Close,
-    Show(SeparatePage),
+    Show(Apart),
     Act(Act),
     /// The key is the search's, which takes what is typed.
     Typed,
@@ -356,97 +146,20 @@ pub struct SettingsValues {
     pub theme: theme::ThemeChoice,
     pub themes: Vec<theme::ThemeChoice>,
     pub notify: notify::Mode,
-    pub visibility: Visibility,
     pub preferences: Option<Box<Profile>>,
     pub presets: Vec<String>,
-    pub loaded_skills: bool,
+    /// The value in force of each shared preference.
+    pub in_force: Values,
     pub startup_checks: bool,
-    pub readable: bool,
-    pub every_project: bool,
-    pub providers: Vec<ProviderHost>,
+    pub providers: Vec<Host>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
     pub agents_start_fast: bool,
     pub projects: Vec<ProjectHeld>,
 }
 
-fn availability(member: &Member) -> Result<Availability, &'static str> {
-    if member.off {
-        Err("Switched off here")
-    } else if !member.can_be_dialed() {
-        Err("No address. Check “Can be reached by” there.")
-    } else {
-        Ok(member.availability())
-    }
-}
-
-pub struct ProviderHost {
-    pub machine: Machine,
-    pub name: String,
-    pub controller: bool,
-    pub dormant: bool,
-    pub up: bool,
-    pub accounts: Option<Vec<Account>>,
-}
-
-/// The preferred checkout or an available alternative, with the others beside it.
-pub struct ProjectHeld {
-    /// As the list names it.
-    pub name: String,
-    /// None if no checkout can run new conversations.
-    pub home: Option<(ProjectAt, Project)>,
-    pub checkouts: Vec<CheckoutHeld>,
-    /// An empty list means there is no choice to make.
-    pub homes: Vec<HomeOffered>,
-}
-
-impl ProjectHeld {
-    /// What [`Act::Home`] names it by.
-    fn chosen_by(&self) -> Option<ProjectAt> {
-        self.home.as_ref().map(|(at, _)| *at).or_else(|| self.homes.first().map(|offered| offered.at))
-    }
-}
-
-/// A checkout that can be preferred.
-pub struct HomeOffered {
-    pub at: ProjectAt,
-    pub machine: String,
-    /// Its folder, and the project it keeps of its own there.
-    pub said: String,
-    /// Selected as the preferred checkout.
-    pub is_home: bool,
-    /// Why it cannot be chosen now.
-    pub refused: Option<String>,
-}
-
-pub struct CheckoutHeld {
-    pub at: ProjectAt,
-    pub machine: String,
-    pub folder: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mark {
-    Section(Section),
-    /// A setting the search found: the first of its rows on the section's page.
-    Setting(Section, Act),
-    Act(Act),
-}
-
-enum Line {
-    Heading(String),
-    /// A heading that names one setting, whose values are the choices under it.
-    Setting(String),
-    Said(String),
-    Choice {
-        mark: Mark,
-        name: String,
-        said: String,
-        chosen: bool,
-    },
-}
-
-const SEARCH_ASKS: &str = "Search settings...";
+type Mark = settings::Mark<Act>;
+type Line = settings::Line<Act>;
 
 /// The row typed in, and a blank row apart from what is listed.
 const SEARCH_ROWS: usize = 2;
@@ -628,7 +341,7 @@ impl Settings {
         self.said = None;
         self.pending_project = None;
         if let Some(editor) = &mut self.environment {
-            if let Some(edit) = editor.key(key, back, self.cursor) {
+            if let Some(edit) = environment::key(editor, key, back, self.cursor) {
                 return Some(SettingsChoice::Act(Act::Environment(edit)));
             }
             if editor.typing() {
@@ -639,43 +352,25 @@ impl Settings {
             }
         }
         if self.configuration.input.is_some() {
-            return self.configuration.typed(key, back);
+            return configuration::typed(&mut self.configuration.input, key, back);
         }
         if self.page == Some(Section::Configuration)
             && self.asking.is_none()
             && (back || key.matches("escape"))
-            && let Some(action) = self
-                .configuration
-                .preview_back()
-                .or_else(|| self.configuration.native_back())
-                .or_else(|| self.configuration.conflict_back())
-                .or_else(|| self.configuration.peer_back())
-                .or_else(|| self.configuration.group_back())
+            && let Some(went) = self.configuration.back()
         {
-            self.cursor = Some(Act::Configure(action));
             self.window.to_first();
-            return None;
+            self.cursor = Some(Act::Configure(went.mark));
+            return went.reopen.then_some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
         if self.page == Some(Section::Configuration)
-            && self.asking.is_none()
-            && (back || key.matches("escape"))
-            && self.configuration.selected()
-        {
-            self.cursor = Some(Act::Configure(ConfigAction::Select(self.configuration.machine())));
-            self.window.to_first();
-            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
-        }
-        if self.page == Some(Section::Configuration)
-            && self.configuration.reading_status()
+            && self.configuration.reading()
             && (key.matches("up") || key.matches("down"))
         {
             self.window.scroll(if key.matches("up") { -1 } else { 1 });
             return None;
         }
-        if self.configuration.reading_preview() {
-            if key.matches("up") || key.matches("down") {
-                self.window.scroll(if key.matches("up") { -1 } else { 1 });
-            }
+        if self.page == Some(Section::Configuration) && self.configuration.reading_only() {
             return None;
         }
         if let Some(asking) = &mut self.asking {
@@ -726,7 +421,7 @@ impl Settings {
                             None => {
                                 match act {
                                     Act::Manage(Manage::Install(only)) => self.updates.select(only),
-                                    Act::Configure(configuration::STOP_SHARING) => self.configuration.review_stop(),
+                                    Act::Configure(action) => self.configuration.asking(action),
                                     _ => {}
                                 }
                                 self.asking = Some(Asking { act, choice: Confirm::new("Cancel", label) });
@@ -737,13 +432,7 @@ impl Settings {
                     Mark::Act(act) => {
                         if matches!(
                             act,
-                            Act::Configure(
-                                ConfigAction::Select(_)
-                                    | ConfigAction::Group(_)
-                                    | ConfigAction::Preview(_)
-                                    | ConfigAction::Native(_)
-                                    | ConfigAction::Conflict(_)
-                            )
+                            Act::Configure(action) if action.turns_page()
                         ) {
                             self.window.to_first();
                         }
@@ -787,10 +476,13 @@ impl Settings {
         let inside = usize::from(width).saturating_sub(2);
         let asking = self.asking.as_ref().map(|asking| asking.act);
         let asked = asking.and_then(|act| match act {
-            Act::Manage(action) => self.updates.question(app, action, inside),
+            Act::Manage(action) => self.updates.question(action, &TerminalFit { app, inside }),
             Act::Remove(project) if list.has_listed(project.machine) => list.removal_asked(app, project, inside),
-            Act::Configure(ConfigAction::Delete(item)) => self.configuration.deletion_question(app, item, inside),
-            Act::Configure(configuration::STOP_SHARING) => self.configuration.stop_question(app, inside),
+            Act::Configure(action) => self.configuration.question(action, &TerminalFit { app, inside }).map(|asked| {
+                let mut rows = wrapped(app, &asked.question, inside);
+                rows.extend(wrapped(app, &asked.says, inside));
+                rows
+            }),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside),
             _ => None,
         });
@@ -816,23 +508,11 @@ impl Settings {
             Some((rows, color)) => self.notice.fg(color).set_text(rows.join("\n")).visible(true),
             None => self.notice.visible(false),
         };
-        let homing =
-            self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
-        if homing.is_none_or(|held| held.homes.is_empty()) {
+        if self.homing.and_then(|of| projects::homing(&held.projects, of)).is_none() {
             self.homing = None;
         }
         let lines = if standalone { Vec::new() } else { self.lines(app, held, inside) };
-        self.refused = held
-            .projects
-            .iter()
-            .flat_map(|project| {
-                let of = project.chosen_by();
-                let refused = project.homes.iter().filter_map(move |offered| {
-                    Some((Act::MakeHome { of: of?, to: offered.at }, offered.refused.clone()?))
-                });
-                refused.collect::<Vec<_>>()
-            })
-            .collect();
+        self.refused = projects::refused(&held.projects).into_iter().map(|(row, why)| (Act::from(row), why)).collect();
         self.marks = lines
             .iter()
             .filter_map(|line| match line {
@@ -849,10 +529,10 @@ impl Settings {
         }
         if self.mark().is_none_or(|mark| !self.marks.contains(&mark)) {
             // A page the search opened is opened at the setting found, which only the page says the value of.
-            let found = self.page.and(self.at).and_then(|found| index::opens_at(found, &lines)).map(Mark::Act);
+            let found = self.page.and(self.at).and_then(|found| settings::opens_at(found, &lines)).map(Mark::Act);
             let chosen = lines.iter().find_map(|line| match line {
                 Line::Choice {
-                    mark: mark @ Mark::Act(Act::Provider(..) | Act::Configure(ConfigAction::Group(_))),
+                    mark: mark @ Mark::Act(Act::Chose(Choice::Provider(..)) | Act::Configure(ConfigAction::Group(_))),
                     ..
                 } => Some(*mark),
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
@@ -862,13 +542,12 @@ impl Settings {
                 self.put(mark);
             }
         }
-        let homing =
-            self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
+        let homing = self.homing.and_then(|of| projects::homing(&held.projects, of));
         let title = match self.page {
             None => "Settings".to_owned(),
-            Some(_) if let Some(editor) = &self.environment => editor.title(app, held),
-            Some(_) if homing.is_some() => format!("Preferred machine for {}", homing.map_or("", |held| &held.name)),
-            Some(Section::Configuration) => self.configuration.title(app),
+            Some(_) if let Some(editor) = &self.environment => environment::title(editor, app, held),
+            Some(_) if let Some(homing) = homing => projects::homes_title(homing),
+            Some(Section::Configuration) => self.configuration.title(&TerminalFit { app, inside }),
             Some(section) => match &held.machine {
                 Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
                 _ => section.name().to_owned(),
@@ -895,7 +574,7 @@ impl Settings {
                 usize::from(height).saturating_sub(1 + notice_rows),
             ),
             None if let Some(editor) = &self.environment => {
-                self.named.row(app, editor.hints(self.cursor), usize::from(width))
+                self.named.row(app, environment::hints(editor, self.cursor), usize::from(width))
             }
             None if self.configuration.input.is_some() => self.named.row(
                 app,
@@ -932,26 +611,12 @@ impl Settings {
 
     fn lines(&self, app: &App, held: &SettingsValues, inside: usize) -> Vec<Line> {
         let Some(page) = self.page else {
-            let query = fold_search_query(&self.input.value());
-            return if query.is_empty() { sections() } else { self.found(app, held, inside, &query) };
+            return settings::search(&self.input.value(), |section| self.page_lines(app, held, inside, section));
         };
         if let Some(editor) = &self.environment {
-            return editor.lines(app, held, inside, self.cursor);
+            return environment::lines(editor, app, held, inside, self.cursor);
         }
         self.page_lines(app, held, inside, page)
-    }
-
-    /// What the search finds among the sections and the settings on their pages.
-    fn found(&self, app: &App, held: &SettingsValues, inside: usize, query: &str) -> Vec<Line> {
-        let entries = Section::all().flat_map(|section| {
-            let page = match section.read_before_opening() {
-                true => self.page_lines(app, held, inside, section),
-                false => Vec::new(),
-            };
-            [index::section(section)].into_iter().chain(index::settings(section, &page))
-        });
-        let found = index::found(query, &entries.collect::<Vec<_>>());
-        if found.is_empty() { vec![Line::Said(index::NONE_FOUND.to_owned())] } else { found }
     }
 
     fn page_lines(&self, app: &App, held: &SettingsValues, inside: usize, page: Section) -> Vec<Line> {
@@ -962,247 +627,67 @@ impl Settings {
             chosen,
         };
         let mut lines = Vec::new();
+        let fit = TerminalFit { app, inside };
         match page {
             Section::General => {
-                lines.push(Line::Setting("Theme".to_owned()));
-                lines.extend(held.themes.iter().map(|look| {
-                    let said = match look {
-                        theme::ThemeChoice::Terminal => "The terminal's own colors",
-                        theme::ThemeChoice::Omarchy => "Omarchy's current theme, as it switches",
-                    };
-                    choice(Act::Theme(*look), look.label(), said.to_owned(), held.theme == *look)
-                }));
-                lines.push(Line::Setting("Thread notifications".to_owned()));
                 let modes = notify::Mode::ALL.into_iter();
-                lines.extend(
+                let notifications = [Line::Setting("Thread notifications".to_owned())].into_iter().chain(
                     modes.map(|mode| choice(Act::Notify(mode), mode.label(), String::new(), held.notify == mode)),
                 );
-                let profile = held.preferences.as_deref();
-                if let Some(profile) = profile {
-                    lines.push(Line::Setting("Shared preferences".into()));
-                    let preset = profile.preset.as_ref().map(|(name, _)| format!("Follows {}", one_line(app, name)));
-                    lines.push(choice(
-                        Act::EditGroup(false),
-                        "This machine",
-                        preset.unwrap_or_else(|| "Overrides".into()),
-                        !self.group_defaults,
-                    ));
-                    lines.push(choice(
-                        Act::EditGroup(true),
-                        "Group defaults",
-                        "Applies wherever inherited".into(),
-                        self.group_defaults,
-                    ));
-                    if !self.group_defaults && !held.presets.is_empty() {
-                        lines.push(Line::Setting("Preset for this machine".into()));
-                        lines.push(Line::Said("Follow preset changes and keep this machine's overrides.".into()));
-                        lines.push(choice(
-                            Act::FollowPreset(None),
-                            "No preset",
-                            "Use group defaults".into(),
-                            profile.preset.is_none(),
-                        ));
-                        lines.extend(held.presets.iter().enumerate().map(|(index, name)| {
-                            let chosen = profile.preset.as_ref().is_some_and(|(current, _)| current == name);
-                            choice(Act::FollowPreset(Some(index)), &one_line(app, name), String::new(), chosen)
-                        }));
-                    }
-                    lines.push(Line::Said("Manage presets with lithium preferences --help".into()));
-                }
-                let defaults = profile.filter(|_| self.group_defaults).map(|p| p.group).unwrap_or_default();
-                let heading = |lines: &mut Vec<Line>, title: &str, key| {
-                    let Some(profile) = profile.filter(|_| !self.group_defaults) else {
-                        lines.push(Line::Setting(title.into()));
-                        return;
-                    };
-                    lines.push(Line::Setting(format!("{title} · {}", one_line(app, &profile.source(key)))));
-                    if profile.overrides.get(key).is_some() {
-                        lines.push(choice(
-                            Act::ResetPreference(key),
-                            "Use inherited value",
-                            "Remove override".into(),
-                            false,
-                        ));
-                    }
-                };
-                heading(&mut lines, "Tool calls in chat", Preference::ToolCalls);
-                lines.push(Line::Said("Hide the commands, edits, and searches agents run.".to_owned()));
-                lines.push(Line::Said("Approvals, questions, and errors always show.".to_owned()));
-                lines.extend(Visibility::ALL.into_iter().map(|shown| {
-                    let (name, said) = match shown {
-                        Visibility::ShowAll => ("Show all", "The default"),
-                        Visibility::HideSuccessful => ("Hide successful", "Keeps failures"),
-                        Visibility::HideAll => ("Hide all", ""),
-                        Visibility::Zen => ("Zen", "Shows only final answers"),
-                    };
-                    choice(
-                        Act::Visibility(shown),
-                        name,
-                        said.to_owned(),
-                        defaults.tool_calls.unwrap_or(held.visibility) == shown,
-                    )
-                }));
-                heading(&mut lines, "Skills in thread details", Preference::LoadedSkills);
-                lines.push(Line::Said("Lists skills the agent opened through tool calls.".to_owned()));
-                let skills = [(true, "Show loaded skills", "The default"), (false, "Hide loaded skills", "")];
-                lines.extend(skills.map(|(show, name, said)| {
-                    choice(
-                        Act::LoadedSkills(show),
-                        name,
-                        said.to_owned(),
-                        defaults.loaded_skills.unwrap_or(held.loaded_skills) == show,
-                    )
-                }));
-                heading(&mut lines, "Thread width", Preference::ThreadWidth);
                 let lane = format!("{LANE} columns. The default");
-                let widths = [(true, "Readable line length", lane), (false, "Full width", "The whole pane".to_owned())];
-                lines.extend(widths.map(|(readable, name, said)| {
-                    choice(
-                        Act::Readable(readable),
-                        name,
-                        said,
-                        defaults.readable_line_length.unwrap_or(held.readable) == readable,
-                    )
-                }));
-                heading(&mut lines, "Projects in the list", Preference::Projects);
-                let listings = [(false, "With active threads", "The default"), (true, "Every project", "")];
-                lines.extend(listings.map(|(every, name, said)| {
-                    choice(
-                        Act::EveryProject(every),
-                        name,
-                        said.to_owned(),
-                        defaults.every_project.unwrap_or(held.every_project) == every,
-                    )
-                }));
+                let page = General {
+                    theme: held.theme,
+                    themes: &held.themes,
+                    own_colors: OwnColors { label: "Terminal", said: "The terminal's own colors" },
+                    lane: &lane,
+                    notifications: notifications.collect(),
+                    profile: held.preferences.as_deref(),
+                    presets: &held.presets,
+                    group_defaults: self.group_defaults,
+                    in_force: held.in_force,
+                };
+                lines = settings::general(page, &fit);
             }
             Section::Configuration => {
                 let can_run = held.providers.iter().any(|host| {
                     host.machine == self.configuration.machine() && !host.controller && host.accounts.is_some()
                 });
-                self.configuration.lines(app, &mut lines, inside, can_run);
+                lines = self.configuration.lines(&fit, can_run);
+                if let Some(input) = &self.configuration.input {
+                    lines.extend(wrapped(app, &format!("{}▏", input.path), inside).into_iter().map(Line::Said));
+                }
             }
             Section::Updates => {
                 let confirming_all =
                     matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
-                self.updates.lines(app, &mut lines, inside, confirming_all, held.startup_checks);
+                lines = self.updates.lines(&fit, true, confirming_all, (Act::StartupChecks, held.startup_checks));
             }
             Section::Providers => {
-                for host in &held.providers {
-                    lines.push(Line::Heading(host.name.clone()));
-                    if host.controller {
-                        lines.push(Line::Said("Controllers run no agents.".to_owned()));
-                        continue;
-                    }
-                    let Some(accounts) = &host.accounts else {
-                        lines.push(if host.dormant {
-                            choice(Act::Connect(host.machine), "Load providers", String::new(), false)
-                        } else {
-                            Line::Said(if host.up { "Connecting…" } else { "Machine unavailable" }.to_owned())
-                        });
-                        continue;
-                    };
-                    for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
-                        let act = Act::Provider(host.machine, index);
-                        let name = provider_name(&account.provider);
-                        let said = if self.provider_pending(act) {
-                            "Saving…".to_owned()
-                        } else {
-                            let state = if account.enabled { "On" } else { "Off" };
-                            match account.missing_programs.is_empty() {
-                                true => format!("{state} · Detected"),
-                                false => {
-                                    format!("{state} · Missing {}", one_line(app, &account.missing_programs.join(", ")))
-                                }
-                            }
-                        };
-                        lines.push(choice(act, name, said, account.enabled));
-                    }
-                    let refresh = Act::RefreshProviders(host.machine);
-                    let result = self.refreshed.get(&host.machine);
-                    let status = match result {
-                        Some(Ok(())) => "Refreshed",
-                        Some(Err(_)) => "Incomplete",
-                        None if self.provider_pending(refresh) => "Refreshing…",
-                        None => "Detection, models and usage",
-                    };
-                    lines.push(choice(refresh, "Refresh providers", status.to_owned(), false));
-                    if let Some(Err(reason)) = result {
-                        lines.extend(wrapped(app, reason, inside).into_iter().map(Line::Said));
-                    }
-                    if host.machine == held.on {
-                        lines.push(choice(Act::Accounts, "Launch options", "Names and arguments".to_owned(), false));
-                        lines.push(choice(Act::Writer, "Text generation model", writes(app, held, accounts), false));
-                    }
-                }
-            }
-            Section::Threads => {
-                lines.push(Line::Setting("Permissions".to_owned()));
-                lines.push(Line::Said("Default permissions for new threads. Projects can override them.".to_owned()));
-                lines.extend(RuntimeMode::ALL.into_iter().map(|mode| {
-                    choice(Act::Mode(mode), mode_name(mode), mode_description(mode).to_owned(), held.mode == mode)
-                }));
-                lines.push(Line::Setting("Fast mode for subagents".to_owned()));
-                lines.push(Line::Said("Whether agents can start others in fast mode.".to_owned()));
-                let speeds = [(false, "Off", "The default"), (true, "On", "Uses your limits sooner")];
-                lines.extend(speeds.map(|(allowed, name, said)| {
-                    choice(Act::AgentsStartFast(allowed), name, said.to_owned(), held.agents_start_fast == allowed)
-                }));
-            }
-            Section::Projects if self.homing.is_some() => {
-                let chosen = held.projects.iter().find(|held| held.chosen_by() == self.homing);
-                let Some((of, project)) = chosen.and_then(|project| Some((project.chosen_by()?, project))) else {
-                    return lines;
+                let pending = |choice| self.provider_pending(Act::Chose(choice));
+                let model_name = |agent: &str, model: &str| held.models.name(held.on, agent, model);
+                let page = Providers {
+                    hosts: &held.providers,
+                    on: held.on,
+                    writer: held.writer.as_ref(),
+                    refreshed: &self.refreshed,
+                    pending: &pending,
+                    model_name: &model_name,
                 };
-                lines.push(Line::Said("New threads start here when this machine is available.".to_owned()));
-                lines.push(Line::Said("Other checkouts keep their own files, branches and threads.".to_owned()));
-                lines.push(Line::Said(String::new()));
-                lines.extend(project.homes.iter().map(|offered| {
-                    let act = Act::MakeHome { of, to: offered.at };
-                    choice(act, &offered.machine, offered.said.clone(), offered.is_home)
-                }));
+                lines = settings::providers(&page, &fit);
+            }
+            Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast),
+            Section::Projects if let Some(homing) = self.homing => {
+                if let Some(project) = projects::homing(&held.projects, homing) {
+                    lines = projects::homes(project);
+                }
             }
             Section::Projects => {
-                if held.projects.is_empty() {
-                    lines.push(Line::Said("No projects yet.".to_owned()));
-                }
-                for project in &held.projects {
-                    let ProjectHeld { name, home, checkouts, homes } = project;
-                    lines.push(Line::Heading(name.clone()));
-                    if let Some((at, project)) = home {
-                        let starts_on = starts_on(app, held, at.machine, &project.defaults);
-                        lines.push(choice(Act::Project(*at), "New threads", starts_on, false));
-                        let setup =
-                            project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
-                        lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
-                    }
-                    if let Some(at) = project.chosen_by().or_else(|| checkouts.first().map(|checkout| checkout.at)) {
-                        lines.push(choice(
-                            Act::Environment(Edit::Open(at)),
-                            "Environment",
-                            "Private files and secrets".into(),
-                            false,
-                        ));
-                    }
-                    if let Some(of) = project.chosen_by().filter(|_| !homes.is_empty()) {
-                        let on: Vec<&str> =
-                            homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
-                        let said = match on[..] {
-                            [] => "Choose a checkout".to_owned(),
-                            _ => on.join(", "),
-                        };
-                        lines.push(choice(Act::Home(of), "Preferred machine", said, false));
-                    }
-                    lines.extend(checkouts.iter().map(|CheckoutHeld { at, machine, folder }| {
-                        let label = if home.as_ref().is_none_or(|(first, _)| first != at) {
-                            format!("Checkout on {machine}")
-                        } else if at.machine == Machine::HERE {
-                            "Remove project here".to_owned()
-                        } else {
-                            format!("Remove checkout on {machine}")
-                        };
-                        choice(Act::Remove(*at), &label, folder.clone(), false)
-                    }));
-                }
+                let starts_on = |machine, defaults: &Defaults| {
+                    projects::starts_on(defaults, |model| {
+                        one_line(app, &held.models.name(machine, &model.agent, &model.model))
+                    })
+                };
+                lines = projects::projects(&held.projects, &starts_on, &fit);
             }
             // Sections shown in a view apart never open here.
             _ => {}
@@ -1211,42 +696,28 @@ impl Settings {
     }
 }
 
-fn sections() -> Vec<Line> {
-    let mut lines = Vec::new();
-    for (at, (heading, sections)) in GROUPS.iter().enumerate() {
-        match heading {
-            Some(heading) => lines.push(Line::Heading((*heading).to_owned())),
-            None if at > 0 => lines.push(Line::Said(String::new())),
-            None => {}
-        }
-        lines.extend(sections.iter().map(|section| Line::Choice {
-            mark: Mark::Section(*section),
-            name: section.name().to_owned(),
-            said: section.holds().to_owned(),
-            chosen: false,
-        }));
-    }
-    lines
+/// A name on one line of the terminal, and a reason over as many as fit `inside` columns.
+pub(crate) struct TerminalFit<'a> {
+    pub(crate) app: &'a App,
+    pub(crate) inside: usize,
 }
 
-fn writes(app: &App, held: &SettingsValues, accounts: &[Account]) -> String {
-    let Some(writer) = &held.writer else { return "Asking the daemon".to_owned() };
-    let account = accounts.iter().find(|account| account.id == writer.agent);
-    if account.is_some_and(|account| !account.active()) {
-        return "Choose an enabled provider".to_owned();
+impl Fit for TerminalFit<'_> {
+    fn one_line(&self, text: &str) -> String {
+        one_line(self.app, text)
     }
-    let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| one_line(app, &account.name));
-    match &writer.model {
-        Some(model) => format!("{name} · {}", one_line(app, &held.models.name(held.on, &writer.agent, model))),
-        None => name,
-    }
-}
 
-fn starts_on(app: &App, held: &SettingsValues, machine: Machine, defaults: &Defaults) -> String {
-    let named = |model: &DefaultModel| one_line(app, &held.models.name(machine, &model.agent, &model.model));
-    let model = defaults.model.as_ref().map(named);
-    let said: Vec<String> = model.into_iter().chain(defaults.mode.map(|mode| mode_name(mode).to_owned())).collect();
-    if said.is_empty() { "Not set".to_owned() } else { said.join(" · ") }
+    fn wrapped(&self, text: &str) -> Vec<String> {
+        wrapped(self.app, text, self.inside)
+    }
+
+    fn pre_wrapped(&self, text: &str) -> Vec<String> {
+        pre_wrapped(self.app, text, self.inside)
+    }
+
+    fn cut_name(&self, name: &str) -> String {
+        cut_end(self.app, name, (self.inside / 3).max(12))
+    }
 }
 
 impl Dialog for Settings {
@@ -1308,11 +779,13 @@ impl Dialog for Settings {
                 self.edit_environment(edit, around);
                 DialogOutcome::Took
             }
-            Some(SettingsChoice::Act(Act::EditGroup(group))) => {
+            Some(SettingsChoice::Act(Act::Chose(Choice::EditGroup(group)))) => {
                 self.group_defaults = group;
                 DialogOutcome::Took
             }
-            Some(SettingsChoice::Act(act @ (Act::Provider(machine, _) | Act::RefreshProviders(machine)))) => {
+            Some(SettingsChoice::Act(
+                act @ Act::Chose(Choice::Provider(machine, _) | Choice::RefreshProviders(machine)),
+            )) => {
                 if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
                     self.provider_action(machine, act, around);
                 }
@@ -1366,7 +839,7 @@ impl Settings {
 
     fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
         let sent = match act {
-            Act::Provider(_, index) => {
+            Act::Chose(Choice::Provider(_, index)) => {
                 let account = cx
                     .model()
                     .offered(machine)
@@ -1378,7 +851,7 @@ impl Settings {
                     AccountChange::SetProviderEnabled { provider: account.provider, enabled: !account.enabled };
                 cx.daemons().change_account(machine, change)
             }
-            Act::RefreshProviders(_) => cx.daemons().refresh_providers(machine),
+            Act::Chose(Choice::RefreshProviders(_)) => cx.daemons().refresh_providers(machine),
             _ => return,
         };
         self.refreshed.remove(&machine);
@@ -1421,25 +894,23 @@ impl Feature for Settings {
     /// The archive's keys name only what acts on what it shows.
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         let named = model.listed() != Some(Listed::Archive) && self.available(app, command, model);
-        named.then(|| crate::keys::entry_of(command).hint)
+        named.then(|| lithium_client::keys::entry_of(command).hint)
     }
 
     /// Asks for the models of what it names while it shows, as only those are named, and a provider may start its
     /// program to list them: the writer's agent on the page's machine, and each project's default agent. It draws
     /// from more than any one part, so the screen draws it again whenever anything moved.
-    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
-        if let Some(editor) = &mut self.environment
-            && editor.lost_connection(cx)
-        {
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        if self.environment_lost(cx) {
             self.tell("Connection lost. Reopen this checkout after reconnecting.");
         }
         let showing_updates = cx.model().has_keys() && self.page == Some(Section::Updates);
-        self.updates.follow_group(cx, showing_updates);
+        self.updates.follow_group(&mut Releasing(cx), showing_updates);
         if !cx.model().has_keys() {
             return false;
         }
         if self.page == Some(Section::Configuration) {
-            self.configuration.follow_group(cx);
+            self.configuration.follow_group(&mut Configuring { app, cx });
             cx.daemons().connect(self.configuration.machine());
         }
         if let Some((pending, machine)) = self.pending_project.take() {
@@ -1497,7 +968,7 @@ impl Feature for Settings {
                 self.enter(Section::Updates);
                 cx.cover(DialogKind::Settings);
                 if !reviewing {
-                    self.updates.look(cx);
+                    self.updates.look(&mut Releasing(cx));
                 }
             }
             _ => {}
@@ -1508,7 +979,7 @@ impl Feature for Settings {
         if let Some(editor) = &mut self.environment
             && editor.waiting_for(ticket)
         {
-            self.said = editor.heard(app, answer);
+            self.said = environment::heard(editor, app, answer);
             return;
         }
         if self.preference_request == Some(ticket) {
@@ -1524,7 +995,7 @@ impl Feature for Settings {
         }
         if let Some(at) = self.provider_requests.iter().position(|(asked, _)| *asked == ticket) {
             let (_, act) = self.provider_requests.remove(at);
-            if let Act::RefreshProviders(_) = act {
+            if let Act::Chose(Choice::RefreshProviders(_)) = act {
                 let status = match answer {
                     Answer::Response(Response::Agent(AgentResponse::ProvidersRefreshed { unavailable })) => {
                         if unavailable.is_empty() {
@@ -1552,7 +1023,11 @@ impl Feature for Settings {
             }
             return;
         }
-        if self.configuration.heard(app, ticket, &answer, cx) || self.updates.heard(ticket, &answer, cx) {
+        let inside = usize::from(self.room.size().0).saturating_sub(2);
+        let fit = TerminalFit { app, inside };
+        if self.configuration.heard(&fit, ticket, updates::answered(&answer), &mut Configuring { app, cx })
+            || self.updates.heard(ticket, updates::answered(&answer), &mut Releasing(cx))
+        {
             return;
         }
         let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {

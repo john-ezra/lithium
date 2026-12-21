@@ -1,6 +1,7 @@
 //! Input belongs to its thread for the life of this client. A pending start holds its first message until the daemon answers.
 
 use crate::comments::{self, Comment, MessageContext, ThreadReference};
+use crate::listing::DraftId;
 use crate::machine::{Machine, ThreadAt};
 use crate::new_thread::NewThread;
 use lithium_protocol::request;
@@ -8,6 +9,10 @@ use lithium_protocol::{Defaults, ItemId, NewWorktree, RuntimeMode, Selection, Se
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+mod aside;
+
+pub use aside::{Aside, Opens, Parked, has_draft};
 
 /// Whose box a draft is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,12 +143,13 @@ pub struct Unsent {
     drafts: HashMap<ThreadAt, Arc<Draft>>,
     new: Arc<Draft>,
     new_thread: Arc<NewThread>,
+    aside: Arc<Aside>,
     pub(crate) starting: Option<Start>,
 }
 
 impl Unsent {
     pub(crate) fn has_input(&self) -> bool {
-        !self.new.is_empty() || self.starting() || self.threads().next().is_some()
+        !self.new.is_empty() || self.starting() || self.threads().next().is_some() || !self.aside.parked.is_empty()
     }
 
     /// The draft as it stands, which no later change alters; empty for a thread no copy is held of. A change made
@@ -332,8 +338,43 @@ impl Unsent {
         std::mem::replace(&mut self.new, draft)
     }
 
+    /// The new threads put aside, which no later change alters.
+    pub fn aside(&self) -> Arc<Aside> {
+        self.aside.clone()
+    }
+
+    /// The page leaves its new thread, which shows on `machine`: its box empties, and it is put aside under its place
+    /// as [`aside::kept`] says, with `asked` whether the user asked for it.
+    pub(crate) fn leave_new(&mut self, machine: Machine, asked: bool) -> Option<DraftId> {
+        // What it held is the starting thread's, which the page follows once it is made.
+        if self.starting() {
+            return None;
+        }
+        let input = self.replace_new(Arc::default());
+        let new = self.new_thread.clone();
+        aside::kept(&new, &input, asked).then(|| self.park(Parked { machine, new, input }))
+    }
+
+    pub(crate) fn park(&mut self, parked: Parked) -> DraftId {
+        Arc::make_mut(&mut self.aside).park(parked)
+    }
+
+    pub(crate) fn take_parked(&mut self, id: DraftId) -> Option<Parked> {
+        Arc::make_mut(&mut self.aside).take(id)
+    }
+
+    /// The new thread put aside becomes the page's own, with what its box held; the machine it would start on.
+    pub(crate) fn take_up(&mut self, id: DraftId) -> Option<Machine> {
+        let Parked { machine, new, input } = self.take_parked(id)?;
+        (self.new_thread, self.new) = (new, input);
+        Some(machine)
+    }
+
     pub(crate) fn forget_machine(&mut self, machine: Machine) {
         self.drafts.retain(|id, _| id.machine != machine);
+        if self.aside.parked.iter().any(|(_, parked)| parked.machine == machine) {
+            Arc::make_mut(&mut self.aside).forget(machine);
+        }
     }
 }
 

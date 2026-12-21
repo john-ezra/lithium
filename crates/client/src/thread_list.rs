@@ -2,7 +2,7 @@
 
 use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
-use lithium_protocol::{CachedListing, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
+use lithium_protocol::{CachedListing, Head, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -40,6 +40,12 @@ impl ThreadList {
     pub fn project_in(&self, machine: Machine, folder: &str) -> Option<&Project> {
         let mut projects = self.projects.iter().filter(|(at, _)| at.machine == machine);
         projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
+    }
+
+    /// The projects on `machine`, in the order every list shows them: [`projects_in_order`].
+    pub fn projects_on(&self, machine: Machine) -> Vec<Project> {
+        let own = self.projects.iter().filter(|(at, _)| at.machine == machine).map(|(_, project)| project);
+        projects_in_order(own).into_iter().cloned().collect()
     }
 
     /// The side chats beside `thread` that are not archived, newest first.
@@ -178,6 +184,11 @@ impl ListCopy {
         self.0.borrow().relisted.get(&machine).copied().unwrap_or_default()
     }
 
+    /// Of every machine, as [`Self::relisted`] says.
+    pub(crate) fn every_relisted(&self) -> HashMap<Machine, Revision> {
+        self.0.borrow().relisted.clone()
+    }
+
     pub(crate) fn change<R>(&self, change: impl FnOnce(&mut ThreadList) -> R) -> R {
         let mut held = self.0.borrow_mut();
         held.revision.bump();
@@ -188,4 +199,28 @@ impl ListCopy {
         self.change(|list| list.replace(machine, projects, threads));
         self.0.borrow_mut().relisted.entry(machine).or_default().bump();
     }
+}
+
+/// What a thread's row says of where it works: its branch, or the commit it is detached at, and whether that is in a
+/// worktree of its own.
+pub fn branch_named(head: Option<&Head>, worktree: bool) -> String {
+    let at = match head {
+        Some(Head::Branch(at) | Head::Detached(at)) => at.as_str(),
+        None => "",
+    };
+    match (worktree, at.is_empty()) {
+        (true, true) => "worktree".to_owned(),
+        (true, false) => format!("worktree {at}"),
+        (false, _) => at.to_owned(),
+    }
+}
+
+/// The most lately active first, as the list shows them, and then by name.
+pub fn projects_in_order<'a>(projects: impl IntoIterator<Item = &'a Project>) -> Vec<&'a Project> {
+    let mut projects: Vec<&Project> = projects.into_iter().collect();
+    projects.sort_by(|one, other| {
+        let by_activity = other.activity().cmp(&one.activity());
+        by_activity.then_with(|| one.title.cmp(&other.title)).then_with(|| one.id.cmp(&other.id))
+    });
+    projects
 }

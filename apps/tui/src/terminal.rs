@@ -8,17 +8,17 @@ use crate::confirm::Confirm;
 use crate::feature::{Answer, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, Reach, key_named};
+use crate::keys::key_named;
 use crate::keys_line::{self, Line, NamedKeys};
+use lithium_client::beside;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
-use lithium_client::data::{
-    Foreground, ProgramKind, ProgramState, TerminalEvent, TerminalHint, TerminalId, TerminalNumber, TerminalSize,
-    Thread, ThreadId, ThreadState,
-};
+use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId};
+use lithium_client::keys::{Command, Hint, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
+use lithium_client::terminal_pane::{self, BarKeys, Said, Session, Typing};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -26,60 +26,9 @@ use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub(crate) fn status(hint: TerminalHint) -> String {
-    let word = match hint.program {
-        Some(ProgramState::Idle) => "program idle",
-        Some(ProgramState::Working) => "working",
-        Some(ProgramState::Blocked(Some(ProgramKind::Permission))) => "needs permission",
-        Some(ProgramState::Blocked(Some(ProgramKind::Question))) => "has a question",
-        Some(ProgramState::Blocked(Some(ProgramKind::Auth))) => "needs sign-in",
-        Some(ProgramState::Blocked(None)) => "blocked",
-        Some(ProgramState::Done) => "result ready",
-        Some(ProgramState::Error) => "program failed",
-        None => match hint.shell {
-            Foreground::Running => "command running",
-            Foreground::Exited(Some(code)) => return format!("command exited {code}"),
-            Foreground::Exited(None) => "command ended",
-            Foreground::Prompt => "at prompt",
-            Foreground::Unknown => "activity unknown",
-        },
-    };
-    hint.progress.map_or_else(|| word.to_owned(), |percent| format!("{word} {percent}%"))
-}
-
-pub(crate) fn label(hint: TerminalHint) -> String {
-    format!("terminal {} · {}", hint.number.0, status(hint))
-}
-
-/// Program-controlled text belongs in a labelled detail, away from any keys or approval prompts.
-pub(crate) fn detail(app: &App, thread: &Thread, hint: TerminalHint) -> Option<String> {
-    let activity = thread.reports(hint.number)?;
-    let report = activity.primary()?;
-    let source = activity.app(report).or_else(|| (!report.id.is_empty()).then_some(report.id.as_str()));
-    let text = [source, report.title.as_deref(), report.message.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-    (!text.is_empty()).then(|| one_line(app, &text))
-}
-
-pub struct BarKeys {
-    pub back: Option<String>,
-    pub close: Option<String>,
-    /// Whether other terminals show beside it, which its back key hides with it.
-    pub several: bool,
-}
+use lithium_client::page_bar;
 
 pub struct TerminalFocused(pub TerminalNumber);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Scroll {
-    PageUp,
-    PageDown,
-    Top,
-    Bottom,
-}
 
 pub struct TerminalInput {
     pub thread: ThreadId,
@@ -88,17 +37,7 @@ pub struct TerminalInput {
     pub reply: bool,
 }
 
-/// A paste counts a key per character. Once something does not fit, everything after it is dropped too, so a key meant
-/// to follow it, such as enter, never acts on what came before it alone.
-const KEYS_WHILE_OPENING: usize = 256;
-
-/// The emulator is reset rather than made anew for each screen the daemon sends, so focus stays where it was and the
-/// programs hear of no change of focus.
-const RESET: &[u8] = b"\x1bc";
-
 const FOCUS_REPORTS: [&[u8]; 2] = [b"\x1b[I", b"\x1b[O"];
-
-const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
 pub struct TerminalPage {
     pub view: View,
@@ -117,55 +56,11 @@ pub struct TerminalPage {
 }
 
 struct TerminalSession {
-    thread: ThreadId,
     /// Every message the daemon sends of the terminal comes under it, so what an earlier following sent is passed
     /// over. `None` where the daemon could not be asked.
     following: Option<Ticket>,
-    terminal: Option<TerminalId>,
     emulator: Option<TerminalView>,
-    stage: Stage,
-    room: TerminalSize,
-}
-
-impl TerminalSession {
-    fn may_run(&self) -> bool {
-        matches!(self.stage, Stage::Opening(_) | Stage::Running | Stage::Following)
-    }
-}
-
-enum Stage {
-    Opening(PendingInput),
-    Running,
-    Following,
-    /// `unseen` when the shell exited while the link was down.
-    Ended {
-        unseen: bool,
-    },
-    Failed(String),
-}
-
-#[derive(Default)]
-struct PendingInput {
-    typed: Vec<Typing>,
-    /// Past [`KEYS_WHILE_OPENING`] once something did not fit, so nothing more is kept.
-    count: usize,
-}
-
-enum Typing {
-    Key(KeyEvent),
-    Paste(String),
-}
-
-impl PendingInput {
-    fn keep(&mut self, typing: Typing, count: usize) {
-        match self.count.checked_add(count).filter(|&count| count <= KEYS_WHILE_OPENING) {
-            Some(count) => {
-                self.typed.push(typing);
-                self.count = count;
-            }
-            None => self.count = KEYS_WHILE_OPENING + 1,
-        }
-    }
+    session: Session<KeyEvent>,
 }
 
 impl TerminalPage {
@@ -195,12 +90,8 @@ impl TerminalPage {
         }
     }
 
-    /// As T3 Code labels them, though the first is named as it was while a thread had one.
     fn name(&self) -> String {
-        match self.number {
-            TerminalNumber(1) => "terminal".to_owned(),
-            TerminalNumber(number) => format!("terminal {number}"),
-        }
+        terminal_pane::name(self.number)
     }
 
     /// None while the pane has no columns, as while it is hidden, so the terminal keeps its size rather than shrink
@@ -211,15 +102,14 @@ impl TerminalPage {
     }
 
     pub fn thread(&self) -> Option<ThreadId> {
-        self.shown.as_ref().map(|shown| shown.thread)
+        self.shown.as_ref().map(|shown| shown.session.thread())
     }
 
     fn following(&self) -> Option<Ticket> {
         self.shown.as_ref().and_then(|shown| shown.following)
     }
 
-    /// Not while the pane has no room, as the shell would take the size it is opened at. One the daemon could not be
-    /// asked for fails as the link dropping would have it.
+    /// Not while the pane has no room, as the shell would take the size it is opened at.
     fn open(&mut self, thread: ThreadId, on: Machine, cx: &mut dyn Context) {
         let Some(room) = self.terminal_room() else { return };
         if let Some(earlier) = self.following() {
@@ -230,11 +120,8 @@ impl TerminalPage {
         if let Some(following) = following {
             cx.hear(following);
         }
-        let stage = match following {
-            Some(_) => Stage::Opening(PendingInput::default()),
-            None => Stage::Failed(OPENING_DROPPED.to_owned()),
-        };
-        self.shown = Some(TerminalSession { thread, following, terminal: None, emulator: None, stage, room });
+        let session = Session::asked(thread, room, following.is_some());
+        self.shown = Some(TerminalSession { following, emulator: None, session });
         self.area.clear();
         self.area.add(&self.said);
     }
@@ -251,68 +138,55 @@ impl TerminalPage {
     /// The terminal shown, on `on`.
     fn at(&self, on: Machine) -> Option<TerminalAt> {
         let shown = self.shown.as_ref()?;
-        Some(TerminalAt::new(ThreadAt::new(on, shown.thread), self.number))
+        Some(TerminalAt::new(ThreadAt::new(on, shown.session.thread()), self.number))
     }
 
     pub fn may_run(&self) -> bool {
-        self.shown.as_ref().is_some_and(TerminalSession::may_run)
+        self.shown.as_ref().is_some_and(|shown| shown.session.may_run())
     }
 
     /// Call only once the daemon on `on` has said that `thread` is the thread it holds. Follows the terminal it named
     /// before and no other, so it starts none.
     pub fn follow_again(&mut self, thread: ThreadId, on: Machine, cx: &mut dyn Context) {
         let (room, number) = (self.terminal_room(), self.number);
-        let Some(shown) = self.shown.as_mut().filter(|shown| shown.thread == thread) else { return };
-        let Some(terminal) = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following)) else {
-            return;
-        };
-        let size = room.unwrap_or(shown.room);
+        let Some(shown) = self.shown.as_mut().filter(|shown| shown.session.thread() == thread) else { return };
+        let Some((terminal, size)) = shown.session.follow_again(room) else { return };
         if let Some(earlier) = shown.following {
             cx.stop_hearing(earlier);
         }
         let at = TerminalAt::new(ThreadAt::new(on, thread), number);
-        let following = cx.daemons().follow_terminal(at, terminal, size).ok();
-        if let Some(following) = following {
+        shown.following = cx.daemons().follow_terminal(at, terminal, size).ok();
+        if let Some(following) = shown.following {
             cx.hear(following);
         }
-        (shown.stage, shown.following, shown.room) = (Stage::Following, following, size);
     }
 
     fn disconnected(&mut self) {
-        let Some(shown) = &mut self.shown else { return };
-        if matches!(shown.stage, Stage::Opening(_)) {
-            shown.stage = Stage::Failed(OPENING_DROPPED.to_owned());
+        if let Some(shown) = &mut self.shown {
+            shown.session.dropped();
         }
     }
 
     /// Returns whether the terminal was opening.
     pub fn key(&mut self, key: &KeyEvent) -> bool {
-        let Some(TerminalSession { stage: Stage::Opening(held), .. }) = &mut self.shown else { return false };
-        held.keep(Typing::Key(*key), 1);
-        true
+        self.shown.as_mut().is_some_and(|shown| shown.session.hold(Typing::Key(*key)))
     }
 
     /// Once the terminal runs, a paste goes to the emulator instead.
     pub fn paste(&mut self, text: &str) {
-        if let Some(TerminalSession { stage: Stage::Opening(held), .. }) = &mut self.shown {
-            held.keep(Typing::Paste(text.to_owned()), text.chars().count());
+        if let Some(shown) = &mut self.shown {
+            shown.session.hold(Typing::Paste(text.to_owned()));
         }
     }
 
     pub fn takes(&self, typed: &TerminalInput) -> bool {
-        let running = |shown: &TerminalSession| matches!(shown.stage, Stage::Running | Stage::Following);
         let own = typed.number == self.number;
-        own && self.shown.as_ref().is_some_and(|shown| shown.thread == typed.thread && running(shown))
+        own && self.shown.as_ref().is_some_and(|shown| shown.session.thread() == typed.thread && shown.session.runs())
     }
 
     pub fn resized(&mut self) -> Option<TerminalSize> {
         let room = self.terminal_room()?;
-        let shown = self.shown.as_mut().filter(|shown| matches!(shown.stage, Stage::Running))?;
-        if shown.room == room {
-            return None;
-        }
-        shown.room = room;
-        Some(room)
+        self.shown.as_mut()?.session.resized(room)
     }
 
     /// Only what its following is answered.
@@ -320,15 +194,14 @@ impl TerminalPage {
         let Some(shown) = self.shown.as_mut() else { return };
         match said {
             TerminalResponse::Event(TerminalEvent::Screen { terminal, size, screen }) => {
-                shown.terminal = Some(terminal);
                 let emulator = match &shown.emulator {
                     Some(emulator) => {
                         fit(emulator, size);
-                        emulator.write(RESET);
+                        emulator.write(terminal_pane::RESET);
                         emulator.clone()
                     }
                     None => {
-                        let emulator = emulator(app, &self.proxy, shown.thread, self.number, size);
+                        let emulator = emulator(app, &self.proxy, shown.session.thread(), self.number, size);
                         self.area.clear();
                         self.area.add(&emulator);
                         shown.emulator = Some(emulator.clone());
@@ -336,16 +209,15 @@ impl TerminalPage {
                     }
                 };
                 emulator.write(&screen.0);
-                if let Stage::Opening(held) = std::mem::replace(&mut shown.stage, Stage::Running) {
-                    for typing in held.typed {
-                        let bytes = match typing {
-                            Typing::Key(key) => emulator.encode_key(&key),
-                            Typing::Paste(text) => emulator.encode_paste(&text),
-                        };
-                        let typed = TerminalInput { thread: shown.thread, number: self.number, bytes, reply: false };
-                        // Fails only once the app has ended.
-                        let _ = self.proxy.send(typed);
-                    }
+                for typing in shown.session.screen(terminal) {
+                    let bytes = match typing {
+                        Typing::Key(key) => emulator.encode_key(&key),
+                        Typing::Paste(text) => emulator.encode_paste(&text),
+                    };
+                    let thread = shown.session.thread();
+                    let typed = TerminalInput { thread, number: self.number, bytes, reply: false };
+                    // Fails only once the app has ended.
+                    let _ = self.proxy.send(typed);
                 }
             }
             TerminalResponse::Event(TerminalEvent::Output { bytes }) => {
@@ -359,15 +231,14 @@ impl TerminalPage {
                 }
             }
             TerminalResponse::Ended => {
-                let unseen = matches!(shown.stage, Stage::Following);
-                shown.stage = Stage::Ended { unseen };
+                shown.session.ended();
                 // So keys go to the app, ctrl+c among them, and none to a shell that is gone.
                 if let Some(emulator) = &shown.emulator {
                     emulator.focusable(false);
                 }
             }
             TerminalResponse::Failed(reason) => {
-                shown.stage = Stage::Failed(reason);
+                shown.session.failed(reason);
                 shown.emulator = None;
                 self.area.clear();
                 self.area.add(&self.said);
@@ -388,29 +259,25 @@ impl TerminalPage {
     pub fn scroll(&self, scroll: Scroll) {
         let Some(emulator) = self.emulator() else { return };
         let viewport = emulator.viewport();
-        let rows = |rows: u32| i32::try_from(rows).unwrap_or(i32::MAX);
-        match scroll {
-            Scroll::PageUp => drop(emulator.scroll_by(-rows(viewport.visible))),
-            Scroll::PageDown => drop(emulator.scroll_by(rows(viewport.visible))),
-            Scroll::Top => drop(emulator.scroll_by(-rows(viewport.total))),
-            Scroll::Bottom => drop(emulator.scroll_to_bottom()),
+        match terminal_pane::scroll_rows(scroll, viewport.visible, viewport.total) {
+            Some(rows) => drop(emulator.scroll_by(rows)),
+            None => drop(emulator.scroll_to_bottom()),
         }
     }
 
     /// Focusing what has focus already tells the programs nothing.
     pub fn focus(&self) {
-        if let Some(emulator) = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref()) {
+        if let Some(emulator) = self.emulator() {
             emulator.focus();
         }
     }
 
     pub fn has_focus(&self) -> bool {
-        let emulator = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref());
-        emulator.is_some_and(TerminalView::is_focused)
+        self.emulator().is_some_and(TerminalView::is_focused)
     }
 
     pub fn retheme(&self, app: &App) {
-        let Some(emulator) = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref()) else { return };
+        let Some(emulator) = self.emulator() else { return };
         let theme = app.theme();
         let osc = |number: u8, color: Color| {
             format!("\x1b]{number};rgb:{:02x}/{:02x}/{:02x}\x1b\\", color.r, color.g, color.b)
@@ -421,32 +288,15 @@ impl TerminalPage {
     pub fn draw(&self, app: &App, folder: &str, thread: &Thread, down: Option<&str>, keys: &BarKeys, lit: bool) {
         let theme = app.theme();
         // `None` while its pane waits for room or for the daemon to open it.
-        let shown = self.shown.as_ref();
-        let asking = thread.state() == ThreadState::Asking && down.is_none();
-        let word = match (shown.map(|shown| &shown.stage), down) {
-            (_, Some(down)) => down.to_owned(),
-            (_, None) if asking => "asking".to_owned(),
-            (Some(Stage::Ended { unseen }), None) => {
-                if *unseen { "ended while disconnected" } else { "shell exited" }.to_owned()
-            }
-            (_, None) => status(thread.terminal_hint(self.number)),
-        };
-        let close = keys.close.as_ref().filter(|_| shown.is_some_and(TerminalSession::may_run) && down.is_none());
+        let session = self.shown.as_ref().map(|shown| &shown.session);
+        let asking = beside::asking(thread, down.is_some());
+        let word = terminal_pane::bar_word(session, down, asking, thread.terminal_hint(self.number));
         let name = self.name();
-        let named = |plain: bool| {
-            let back = match (asking, plain, keys.several) {
-                (true, true, _) => "answer in thread",
-                (true, false, _) => "answer",
-                (false, true, false) => "hide terminal",
-                (false, true, true) => "hide terminals",
-                (false, false, _) => "hide",
-            };
-            let back = keys.back.as_ref().map(|key| (format!("{key} {back}"), Some(key)));
-            let close =
-                close.map(|key| (format!("{key} {}", if plain { "close terminal" } else { "close" }), Some(key)));
-            [Some((word.clone(), None)), back, close].into_iter().flatten().collect::<Vec<_>>()
+        let named = |plain| {
+            let parts = terminal_pane::bar_parts(&word, session, down.is_some(), asking, keys, plain);
+            parts.into_iter().map(|part| (part.said(), part.key.map(|(key, _)| key))).collect::<Vec<_>>()
         };
-        let said = |parts: &[(String, Option<&String>)]| {
+        let said = |parts: &[(String, Option<String>)]| {
             parts.iter().map(|(part, _)| part.as_str()).collect::<Vec<_>>().join(" · ")
         };
         let width = usize::from(self.room.width());
@@ -461,13 +311,13 @@ impl TerminalPage {
         let said = said(&parts);
         let (mut keys, mut at) = (Vec::new(), 0);
         for (part, key) in &parts {
-            keys.extend(key.filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
+            keys.extend(key.as_ref().filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
             at += part.len() + " · ".len();
         }
         // The bar's margins.
         let status = cut_end(app, &said, width.saturating_sub(2));
         let wide = columns(app, &status);
-        let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.and_then(|key| key_named(key))));
+        let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.as_deref().and_then(key_named)));
         self.named.show(vec![Line::of(app, 0, pressed, wide)]);
         // Keys are not lit on the warning's fill, where only one color reads.
         let (quiet, lit) = match asking {
@@ -484,10 +334,10 @@ impl TerminalPage {
         self.bar.bg(background);
         self.title.fg(foreground).set_text(title);
         self.status.fg(quiet).set_text(lit);
-        let (said, color) = match shown.map(|shown| &shown.stage) {
-            Some(Stage::Opening(_)) => ("Opening the terminal…".to_owned(), theme.muted),
-            Some(Stage::Failed(reason)) => (format!("No terminal: {}", one_line(app, reason)), theme.error),
-            Some(Stage::Running | Stage::Following | Stage::Ended { .. }) | None => (String::new(), theme.foreground),
+        let (said, color) = match session.and_then(Session::said) {
+            Some(Said { text, fault: true }) => (one_line(app, &text), theme.error),
+            Some(Said { text, fault: false }) => (text, theme.muted),
+            None => (String::new(), theme.foreground),
         };
         self.said.fg(color).set_text(said);
     }
@@ -556,6 +406,10 @@ impl CompanionPane for TerminalPage {
         Reach::TERMINAL
     }
 
+    fn running(&self) -> bool {
+        self.may_run()
+    }
+
     fn focus(&self, _app: &App) {
         TerminalPage::focus(self);
     }
@@ -598,7 +452,7 @@ impl CompanionPane for TerminalPage {
             close: bindings.key_of(Command::TerminalClose, works),
             several: drawing.terminals > 1,
         };
-        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some("refreshing"));
+        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some(page_bar::REFRESHING));
         TerminalPage::draw(self, app, &folder, &thread, down, &keys, model.has_keys());
     }
 
@@ -609,12 +463,7 @@ impl CompanionPane for TerminalPage {
 
 impl Feature for TerminalPage {
     fn available(&self, _app: &App, command: Command, _model: &Model) -> bool {
-        match command {
-            Command::TerminalClose => true,
-            // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
-            Command::TerminalScroll(_) => self.has_history(),
-            _ => false,
-        }
+        terminal_pane::available(command, self.has_history())
     }
 
     fn run(&mut self, _app: &App, command: Command, cx: &mut dyn Context) {
@@ -631,9 +480,9 @@ impl Feature for TerminalPage {
                     cx.close();
                 } else if reachable {
                     cx.confirm(Confirmation {
-                        question: format!("Close {}?", self.name()),
-                        says: "This stops what runs in it and clears its history.",
-                        choice: Confirm::new("Keep", "End"),
+                        question: terminal_pane::close_question(self.number),
+                        says: terminal_pane::CLOSE_SAYS,
+                        choice: Confirm::new(terminal_pane::CLOSE_KEEP, terminal_pane::CLOSE_END),
                     });
                 }
             }

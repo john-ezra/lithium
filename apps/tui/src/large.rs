@@ -7,17 +7,15 @@ use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Context, Feature};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, key_named};
+use crate::keys::key_named;
 use crate::keys_line::KeysLine;
 use crate::picture::{Picture, Shape};
 use crate::tray::DraftImages;
+use lithium_client::keys::{Command, Hint};
+use lithium_client::pictures::{self, LARGE_KEYS, LargeDid, NEXT, PREVIOUS};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-
-const PREVIOUS: &str = "‹";
-
-const NEXT: &str = "›";
 
 /// The pictures of one message or one row, each made to be shown apart from it, and the one to open at.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,7 +40,8 @@ pub struct Large {
     among: u64,
     set: Vec<Picture>,
     draft: Option<DraftImages>,
-    at: usize,
+    /// Which of the set shows, and the keys that move through it.
+    large: pictures::Large,
     /// The shape of the terminal's cells as the picture was last fitted by.
     cells: f64,
 }
@@ -71,11 +70,13 @@ impl Large {
         let view = View::new(app).column().child(&header).child(&stage).child(&keys).visible(false);
         let (room, clicks, among) = (room.clone(), clicks.clone(), clicks.rows());
         let (set, draft, cells) = (Vec::new(), None, app.session().cell_aspect());
-        Self { view, title, steps, marks, count, stage, keys, named, room, clicks, among, set, draft, at: 0, cells }
+        let large = pictures::Large::new(0, 0, false);
+        Self { view, title, steps, marks, count, stage, keys, named, room, clicks, among, set, draft, large, cells }
     }
 
     /// Shows `set` in place of what it showed.
     pub fn open(&mut self, set: Set, draft: Option<DraftImages>) -> DialogOutcome {
+        self.large = pictures::Large::new(set.pictures.len(), set.at, draft.is_some());
         self.draft = draft;
         self.stage.clear();
         for (at, picture) in set.pictures.iter().enumerate() {
@@ -83,7 +84,6 @@ impl Large {
             self.clicks.within(picture.view(), move |_, _, _| Some(on.clone()));
             self.stage.add(picture.view());
         }
-        self.at = set.at.min(set.pictures.len().saturating_sub(1));
         self.set = set.pictures;
         DialogOutcome::Took
     }
@@ -96,20 +96,17 @@ impl Large {
         self.cells = app.session().cell_aspect();
         let (width, height) = self.room.size();
         self.view.size(width, height);
-        let several = self.set.len() > 1;
-        let step = several.then_some(Hint::own("←→", "previous or next"));
-        let remove = self.draft.as_ref().map(|_| Hint::own("backspace", "remove image"));
-        let hints = step.into_iter().chain(remove).chain([Hint::own("esc", "close")]).collect();
-        self.keys.set_text(self.named.row(app, hints, usize::from(width)));
-        let count = format!("{} of {}", self.at + 1, self.set.len());
+        self.keys.set_text(self.named.row(app, self.large.hints(), usize::from(width)));
+        let count = self.large.counted().unwrap_or_default();
+        let several = self.large.several();
         let beside = if several { columns(app, &count) + columns(app, PREVIOUS) + columns(app, NEXT) + 3 } else { 0 };
         self.count.set_text(count);
         self.steps.visible(several);
         let rows = usize::from(height).saturating_sub(1 + self.named.rows()).max(1);
         for (at, picture) in self.set.iter().enumerate() {
-            picture.view().visible(at == self.at);
+            picture.view().visible(at == self.large.at());
         }
-        let Some(picture) = self.set.get(self.at) else { return };
+        let Some(picture) = self.set.get(self.large.at()) else { return };
         picture.reshape(Shape::Within { columns: width.max(1), rows: u16::try_from(rows).unwrap_or(u16::MAX) });
         let room = usize::from(width).saturating_sub(2 + beside);
         self.title.set_text(cut_end(app, &one_line(app, picture.label()), room));
@@ -122,7 +119,7 @@ impl Dialog for Large {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, over the image", self.named.all())
+        (LARGE_KEYS, self.named.all())
     }
 
     fn opened_by(&self) -> Option<Command> {
@@ -148,20 +145,17 @@ impl Dialog for Large {
 
     /// The set goes round, as T3 Code's does.
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, cx: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let count = self.set.len();
-        match () {
-            () if back || key.matches("escape") => return DialogOutcome::Close,
-            () if key.matches("backspace") || key.matches("delete") => {
+        let named = ["escape", "backspace", "delete", "left", "right"].into_iter().find(|name| key.matches(*name));
+        match self.large.key(if back { "escape" } else { named.unwrap_or_default() }) {
+            LargeDid::Took => DialogOutcome::Took,
+            LargeDid::Close => DialogOutcome::Close,
+            LargeDid::Remove(at) => {
                 if let Some(draft) = self.draft.take() {
-                    draft.remove(self.at, cx);
-                    return DialogOutcome::Close;
+                    draft.remove(at, cx);
                 }
+                DialogOutcome::Close
             }
-            () if key.matches("left") && count > 1 => self.at = (self.at + count - 1) % count,
-            () if key.matches("right") && count > 1 => self.at = (self.at + 1) % count,
-            () => {}
         }
-        DialogOutcome::Took
     }
 
     fn point(&mut self, _: &App, _: RowClick) -> Option<PointerAction> {

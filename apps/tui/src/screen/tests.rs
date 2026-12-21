@@ -8,8 +8,8 @@ use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, ClientMessage, Deleted, Failure, FileEntry, FileMatches, ForkedFrom, Found, GroupUpdate,
     Head, ItemId, ItemKind, Limit, LimitReading, Limits, ModelList, Models, NewWorktree, Project, ProjectRepository,
-    Question, RemoteChild, Reply, RequestId, RuntimeMode, Setting, Settings, ThreadEvent, ThreadPlace, ThreadState,
-    ThreadSummary, Upload, UsedPercent, Window, WorkspaceUpdate,
+    Question, RemoteChild, Reply, RequestId, RuntimeMode, Selection, Setting, Settings, ThreadEvent, ThreadId,
+    ThreadPlace, ThreadState, ThreadSummary, Upload, UsedPercent, Window, WorkspaceUpdate,
 };
 use opentui::testing::TestApp;
 use std::num::NonZeroU32;

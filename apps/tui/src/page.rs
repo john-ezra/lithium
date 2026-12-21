@@ -2,37 +2,40 @@
 //! than left to the layout, so that what shows is the same on every terminal and the keys that answer a request can know
 //! that they are on screen.
 
-use crate::chooser;
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
-use crate::conversation;
 use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find;
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
-use crate::focus::PageLayer;
+use crate::fit::{Columns, columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{Lane, Room};
-use crate::group::NO_PROJECT;
-use crate::issues;
-use crate::keys::{self, Command, Hint};
+use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
-use crate::limits::{self, Form, LimitsText};
-use crate::list::{ThreadStanding, branch_shown, running_badge, watch_holds_for};
+use crate::limits;
+use crate::list::{ThreadStanding, branch_shown};
 use crate::menu::{self, Then};
-use crate::message_box::{MessageBox, SendMode};
-use crate::recall::Direction;
-use crate::search::capitalized;
+use crate::message_box::{self, MessageBox, SendMode};
 use crate::shown::{LeavePermit, PageContents, Shown};
-use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
+use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, toned};
 use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
+use lithium_client::conversation::words::outcome;
 use lithium_client::daemons::Daemons;
 use lithium_client::data::{
-    Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, Selection, TaskStatus, Thread, ThreadId,
-    ThreadState,
+    Action, GoalStatus, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState,
 };
-use lithium_client::link::{Disconnected, Outage};
+use lithium_client::down::{CATCHING_UP, Down, choose_provider};
+use lithium_client::group::NO_PROJECT;
+use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
+use lithium_client::keys::PageLayer;
+use lithium_client::keys::{Command, Hint};
+use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::message_box::recall::Direction;
+use lithium_client::message_box::{Primary, RunSettings, Stands};
 use lithium_client::new_thread::NewThread;
+use lithium_client::page_bar;
+use lithium_client::placement;
+use lithium_client::settings::{found, keeps_lane};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -254,41 +257,8 @@ pub struct PageFacts {
 }
 
 fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
-    let mut parts = Vec::new();
-    let terminal = thread.terminal_hints().next();
-    match ThreadStanding::of(thread) {
-        ThreadStanding::Running | ThreadStanding::TerminalOpen | ThreadStanding::TerminalBlocked => {}
-        ThreadStanding::In(ThreadState::Idle) if facts.child.is_some() || terminal.is_some() => {}
-        ThreadStanding::In(ThreadState::Waiting) => {
-            if thread.running_turn.is_some() || thread.awaits_a_command() || facts.child.is_none() {
-                let reason = thread.wait_reason().unwrap_or_else(|| "waiting".to_owned());
-                parts.push(one_line(app, &reason));
-            }
-        }
-        own => parts.push(own.word(&app.theme()).0.to_owned()),
-    }
-    parts.extend(watch_holds_for(thread));
-    if let Some((machine, label)) = &facts.child {
-        let place = if *machine != model.on() {
-            format!(" on {}", one_line(app, &model.machine_name(*machine)))
-        } else {
-            String::new()
-        };
-        parts.push(format!("{}{place}", one_line(app, label)));
-    }
-    if let Some(hint) = terminal {
-        let mut label = if hint.unknown() && thread.terminals.len() == 1 {
-            "terminal open".to_owned()
-        } else {
-            crate::terminal::label(hint)
-        };
-        let others = thread.terminals.len().saturating_sub(usize::from(thread.terminals.contains(&hint.number)));
-        if others > 0 {
-            label.push_str(&format!(" · {others} more open"));
-        }
-        parts.push(label);
-    }
-    parts.join(" · ")
+    let name = |machine| model.machine_name(machine);
+    one_line(app, &page_bar::activity(thread, facts.child.as_ref(), model.on(), name))
 }
 
 impl PageFacts {
@@ -310,7 +280,7 @@ pub struct Note {
 
 impl From<String> for Note {
     fn from(said: String) -> Self {
-        Self { said, tone: Tone::Fault }
+        Self { said, tone: Tone::Error }
     }
 }
 
@@ -399,13 +369,6 @@ struct Unmarked {
     rewinding: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Queue {
-    editing: bool,
-    held: bool,
-    running: bool,
-}
-
 /// Which of the foot's lines above the message box have words to show.
 #[derive(Clone, Copy)]
 struct Footing {
@@ -414,21 +377,13 @@ struct Footing {
     cue: bool,
 }
 
-const REWINDING: &str = "rewinding conversation";
-
 const RUNS_ALONE: &str = "Runs on its own";
-
-const BUILD_IN: &str = "What should we build in ";
 
 /// What the page asks, the key to start another way, and a blank row.
 const HERO_ROWS: u16 = 3;
 
 /// A blank row between the strip and the box, and the strip's own.
 const STRIP_ROWS: u16 = 2;
-
-const PROJECT_LEAST: usize = 12;
-
-const TITLE_LEAST: usize = 2;
 
 /// So the start of a long name, such as a cloud provider's model identifier, still fits the footer.
 const SETTING_MOST: usize = 24;
@@ -438,30 +393,6 @@ const IDLE_BUTTON: f32 = 0.64;
 const STRIP_LEAD: &str = " │ ";
 
 type SessionLine = Vec<Span<'static>>;
-
-pub struct RunSettings {
-    model: String,
-    options: Vec<String>,
-    pub mode: String,
-}
-
-impl RunSettings {
-    pub fn model_and_options(&self) -> String {
-        let parts = [&self.model].into_iter().chain(&self.options).filter(|part| !part.is_empty());
-        parts.map(String::as_str).collect::<Vec<_>>().join(" · ")
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PrimaryAction {
-    /// A command the table puts on the button.
-    Halt(Command),
-    Save,
-    Resume,
-    Steer,
-    Send,
-    Idle,
-}
 
 impl Page {
     /// `room` is the thread's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
@@ -633,7 +564,7 @@ impl Page {
     }
 
     pub fn fit_lane(&self) {
-        let kept = self.readable || matches!(*self.shown, PageContents::New(_));
+        let kept = keeps_lane(self.readable, matches!(*self.shown, PageContents::New(_)));
         self.lane.fit(self.room.size(), kept);
     }
 
@@ -676,29 +607,23 @@ impl Page {
         let on = model.on();
         let width = usize::from(self.room.width());
         let rewinding = self.rewinding(model);
-        let (title, project, branch, agent, state, (scrolls, away), queue) = match &*self.shown {
+        let (title, project, branch, agent, state, (scrolls, away), editing) = match &*self.shown {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = if rewinding { REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
+                let state =
+                    if rewinding { page_bar::REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
                 let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                let badge = one_line(app, &issues::badge(&thread.issues));
-                let branch =
-                    [branch, badge].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                let branch = one_line(app, &page_bar::branch(branch, &thread.issues));
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
-                let queue = Queue {
-                    editing: conversation.editing().is_some(),
-                    held: thread.holds_queue(),
-                    running: thread.running_turn.is_some(),
-                };
-                (title, project, branch, agent, state, scrolled, queue)
+                (title, project, branch, agent, state, scrolled, conversation.editing().is_some())
             }
             PageContents::New(new) => {
-                let state = if new.starting() { "starting" } else { "idle" }.to_owned();
+                let state = page_bar::new_thread_state(new.starting()).to_owned();
                 let agent = model.agent().unwrap_or_default();
                 let nothing = (false, false);
-                (String::new(), facts.project.clone(), String::new(), agent, state, nothing, Queue::default())
+                (String::new(), facts.project.clone(), String::new(), agent, state, nothing, false)
             }
         };
         let alone = model.alone();
@@ -715,36 +640,31 @@ impl Page {
             PageContents::New(_) => None,
         };
         let catching_up = model.shown().is_some_and(|at| !model.follows(at));
-        let status_color = match (&*self.shown, facts.down.is_some() || catching_up) {
-            (_, true) => theme.warning,
-            (PageContents::Thread(conversation), false) if !rewinding => {
-                ThreadStanding::of(&conversation.borrow().thread()).word(&theme).1
+        let standing = match &*self.shown {
+            PageContents::Thread(conversation) if !rewinding => {
+                Some(ThreadStanding::of(&conversation.borrow().thread()))
             }
-            _ => theme.muted,
+            _ => None,
         };
-        let status = match model.down(model.on()) {
-            Some(down) => down.to_owned(),
-            None if catching_up => "refreshing".to_owned(),
-            None => {
-                let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
-                let state = Some(state).filter(|state| !state.is_empty());
-                [state, running].into_iter().flatten().collect::<Vec<_>>().join(" · ")
-            }
+        let machine = model.several_machines().then(|| one_line(app, &model.machine_name(on)));
+        let status = page_bar::Status {
+            down: model.down(on),
+            catching_up,
+            state: &state,
+            commands,
+            machine: machine.as_deref(),
         };
-        let status = match model.several_machines() {
-            true => format!("on {} · {status}", one_line(app, &model.machine_name(on))),
-            false => status,
-        };
+        let status_color = toned(&theme, status.tone(standing));
         let margins = usize::from(LEFT + RIGHT);
-        let room = width.saturating_sub(margins);
-        let status = cut_end(app, &status, room.saturating_sub((room / 4).min(20)));
+        let status = status.fitted(width.saturating_sub(margins), &Columns(app));
         let agent = model.offered(on).map_or_else(|| agent.clone(), |offered| offered.name_of(&agent).to_owned());
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
-        let title = if title.is_empty() { "new thread" } else { &title };
+        let title = if title.is_empty() { page_bar::NEW_THREAD } else { &title };
         let project = one_line(app, &project.unwrap_or_default());
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(margins + 2 + columns(app, &status));
-        let (title, rest) = bar(app, title, &project, &branch, &agent, room);
+        let parts = page_bar::Parts { title, project: &project, branch: &branch, agent: &agent };
+        let (title, rest) = parts.fit(room, &Columns(app));
         // An empty title would still take a column of the bar, which the status may need.
         self.title.visible(!title.is_empty() || !rest.is_empty());
         self.title.set_text(vec![title.fg(theme.foreground).bold(), rest.into()]);
@@ -756,31 +676,21 @@ impl Page {
         let choosing = self.to_start(unsent);
         let worktree = choosing && self.wants_worktree(unsent) && model.offers_worktree();
         let naming = choosing && self.choice.has_keyboard();
-        let Queue { editing, held, running } = queue;
         let subagent = self.subagent_parent(on).is_some();
-        let takes = matches!(*self.shown, PageContents::New(_)) || self.shown_allows(Action::Send);
-        let sends = reachable && !naming && !rewinding && takes && !self.unplaced(unsent);
-        let resumes = held && self.message_box.text().trim().is_empty() && !self.draft(unsent, on).carries();
-        let sendable = self.typed_any(unsent, on);
-        let steers = sends && !editing && running && sendable;
-        let primary = match facts.halts {
-            Some(command) if !sendable && !editing => PrimaryAction::Halt(command),
-            _ if sends && editing => PrimaryAction::Save,
-            _ if sends && resumes => PrimaryAction::Resume,
-            _ if steers => PrimaryAction::Steer,
-            _ if sends && sendable && !self.shown.starting() => PrimaryAction::Send,
-            _ => PrimaryAction::Idle,
+        let stands = Stands {
+            starting: self.shown.starting(),
+            rewinding,
+            naming,
+            editing,
+            ..message_box::stands(model, &self.message_box.text())
         };
-        let enter = match () {
-            () if resumes => "resume",
-            () if running => "steer",
-            () => "send",
-        };
-        let enter = (sends && !editing).then(|| Hint::own("enter", enter));
+        let primary = stands.primary(facts.halts);
+        let steers = stands.steers();
+        let enter = stands.enter().map(|enter| Hint::own("enter", enter));
         let cue = [
             enter.clone().filter(|_| steers),
             facts.hint(Command::Queue, "queue").filter(|_| steers),
-            (sends && editing).then(|| Hint::own("enter", "save")),
+            stands.saves().then(|| Hint::own("enter", "save")),
             (reachable && editing).then(|| Hint::own("esc", "cancel")),
             subagent.then(|| Hint::own("enter", "open parent")),
             naming.then(|| Hint::own("tab", "message")),
@@ -795,21 +705,17 @@ impl Page {
             (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
-        let pair = self.unplaced(unsent) && model.controller_setup().is_some();
-        // As T3 Code offers its project picker below the headline of a thread without one.
-        let aside = match () {
-            () if pair => Some(Hint::own("enter", "connect via Tailscale or a code")),
-            () if alone => facts.hint(Command::Project, "choose a project"),
-            () if choosing => facts.hint(Command::NewWithoutProject, "start without a project"),
-            () => None,
-        };
-        let headline_key = if pair {
-            keys::key_named("enter")
-        } else {
-            facts.key(Command::Project).and_then(|key| keys::key_named(&key))
+        let asking = self.asking(model, facts, None);
+        let aside = asking.as_ref().and_then(NewPage::aside).and_then(|aside| match aside.command() {
+            None => Some(Hint::own("enter", aside.words())),
+            Some(command) => facts.hint(command, aside.words()),
+        });
+        let headline_key = match asking.as_ref().and_then(NewPage::chooses) {
+            Some(Command::Pair) => key_named("enter"),
+            _ => facts.key(Command::Project).and_then(|key| key_named(&key)),
         };
         let menu = self.message_box.menu_shown();
-        let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
+        let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.rules.takes(&hint.key));
         let finding = matches!(&*self.shown, PageContents::Thread(conversation) if conversation.borrow().finding());
         let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
             (_, true) => {
@@ -914,10 +820,12 @@ impl Page {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let theme = app.theme();
-        let said = limits::text(&thread.limits, model.now(), &theme);
-        let said = limits::with_context(said, thread.context, &theme);
-        session(app, &said, width.saturating_sub(usize::from(LEFT + RIGHT)))
-            .map(|form| form.0.clone())
+        let said = lithium_client::limits::with_context(
+            lithium_client::limits::text(&thread.limits, model.now()),
+            thread.context,
+        );
+        said.fitting(width.saturating_sub(usize::from(LEFT + RIGHT)), &Columns(app))
+            .map(|form| limits::spans(form, &theme))
             .unwrap_or_default()
     }
 
@@ -942,74 +850,21 @@ impl Page {
 
     /// The footer, the strip, and the details all take it from here, so they cannot differ.
     pub fn runs_on(&self, app: &App, model: &Model) -> Option<RunSettings> {
-        let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
-        let listed = model.agent().and_then(|agent| model.models(&agent));
-        let listed = listed.as_ref();
-        let default = || match listed? {
-            ModelList::Listed { models, default, .. } => {
-                models.iter().find(|model| Some(&model.id) == default.as_ref()).map(|model| model.name.as_str())
-            }
-            ModelList::Unavailable { .. } => None,
+        let shown = |part: &str| cut_end(app, &one_line(app, part), SETTING_MOST);
+        let agent = model.agent();
+        let listed = agent.as_deref().and_then(|agent| model.models(agent));
+        let thread = match &*self.shown {
+            PageContents::Thread(conversation) => Some(conversation.borrow().thread()),
+            PageContents::New(_) => None,
         };
-        fn name<'a>(listed: Option<&'a ModelList>, id: &'a str) -> &'a str {
-            listed.and_then(|listed| listed.model(id)).map_or(id, |model| &model.name)
-        }
-        let chosen = |Selection { model, mode, plan, options }: Selection, reported: Option<&str>| {
-            let mode = chooser::mode_name(mode);
-            let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
-            let id = model.as_deref().or(reported);
-            let model = shown(id.map(|id| name(listed, id))).or_else(|| shown(default())).unwrap_or_default();
-            // Until the model's options are listed, only options chosen otherwise than their default can be named.
-            let values: Vec<&OptionValue> = match listed.map_or(&[][..], |listed| listed.options_of(id)) {
-                [] => options.values().filter(|value| !value.default).collect(),
-                offered => offered
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(at, option)| {
-                        let value =
-                            options.get(&option.id).or_else(|| option.values.iter().find(|value| value.default));
-                        value.filter(|value| at == 0 || !value.default)
-                    })
-                    .collect(),
-            };
-            let options = values.into_iter().filter_map(|value| shown(Some(&value.label)));
-            RunSettings { model, options: options.filter(|option| !option.is_empty()).collect(), mode }
-        };
-        match &*self.shown {
-            PageContents::Thread(conversation) => {
-                let conversation = conversation.borrow();
-                let thread = conversation.thread();
-                Some(match model.selection() {
-                    Some(mut selection) => {
-                        // A message sent in the mode the thread runs in goes to the program's session as it is, which
-                        // the program may have moved into another mode by itself.
-                        let here = model.agent().as_ref() == Some(&thread.agent);
-                        let held = thread.selection.as_ref().filter(|_| here).map(|held| (held.mode, held.plan));
-                        if held == Some((selection.mode, selection.plan)) {
-                            match (thread.settings.runtime_mode, thread.settings.plan) {
-                                (Some(mode), _) => (selection.mode, selection.plan) = (mode, false),
-                                (None, plan) => selection.plan |= plan,
-                            }
-                        }
-                        chosen(selection, thread.settings.model.as_deref().filter(|_| here))
-                    }
-                    None => {
-                        let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
-                        let (model, mode) = (
-                            shown(model.map(|id| name(listed, id))).unwrap_or_default(),
-                            shown(mode).unwrap_or_default(),
-                        );
-                        RunSettings { model, options: Vec::new(), mode }
-                    }
-                })
-            }
-            PageContents::New(_) => Some(chosen(model.selection()?, None)),
-        }
+        let runs = RunSettings::of(thread.as_deref(), agent.as_deref(), model.selection(), listed.as_ref())?;
+        let options = runs.options.iter().map(|option| shown(option)).filter(|option| !option.is_empty()).collect();
+        Some(RunSettings { model: shown(&runs.model), options, mode: shown(&runs.mode) })
     }
 
-    fn say_composer(&self, app: &App, model: &Model, facts: &PageFacts, primary: PrimaryAction, room: usize) {
+    fn say_composer(&self, app: &App, model: &Model, facts: &PageFacts, primary: Primary, room: usize) {
         let runs_on = self.runs_on(app, model);
-        let key = |command| facts.key(command).and_then(|key| keys::key_named(&key)).map(Click::Key);
+        let key = |command| facts.key(command).and_then(|key| key_named(&key)).map(Click::Key);
         let label = |text: &str, color, lead, click, gives_way| {
             let style = Style::new().fg(color);
             (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, click, gives_way })
@@ -1026,60 +881,42 @@ impl Page {
             }
         }
         let pressed = match primary {
-            PrimaryAction::Halt(command) => key(command),
-            PrimaryAction::Idle => None,
-            PrimaryAction::Save | PrimaryAction::Resume | PrimaryAction::Steer | PrimaryAction::Send => {
-                keys::key_named("enter").map(Click::Key)
-            }
+            Primary::Halt(command) => key(command),
+            Primary::Idle => None,
+            Primary::Save | Primary::Resume | Primary::Steer | Primary::Send => key_named("enter").map(Click::Key),
         };
-        let fill = if matches!(primary, PrimaryAction::Halt(_)) { theme.error } else { theme.accent };
+        let fill = if matches!(primary, Primary::Halt(_)) { theme.error } else { theme.accent };
         // The theme keeps the accent and the error color legible on the page, so the page's color is legible on them.
         let ink = theme::painted(&theme).background;
         // A send that cannot go yet is the same button faded into the box, at the opacity T3 Code gives it.
         let shown = |color| {
-            if primary == PrimaryAction::Idle { theme::mixed(theme.input_bg, color, IDLE_BUTTON) } else { color }
+            if primary == Primary::Idle { theme::mixed(theme.input_bg, color, IDLE_BUTTON) } else { color }
         };
         let style = Style::new().fg(shown(ink)).bg(shown(fill));
-        let text = format!(" {} ", primary_word(primary));
+        let text = format!(" {} ", primary.word());
         let button = Label { text, style, lead: "", click: pressed, gives_way: 0 };
         self.footer.show(app, left, vec![button], room);
-        let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
-        let host = key(Command::Host);
-        let shows_machine = model.on() != Machine::HERE || model.can_change_host();
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        if shows_machine {
-            left.extend(label(&model.machine_name(model.on()), theme.muted, "", host.clone(), 0));
-        }
-        let offers_worktree = model.offers_worktree();
-        if offers_worktree {
-            let worktree = self.wants_worktree(model.unsent());
-            let workspace = if worktree { chooser::NEW_WORKTREE } else { chooser::CURRENT_CHECKOUT };
-            let chooses = host.or_else(|| key(Command::Worktree));
-            left.extend(label(workspace, theme.muted, STRIP_LEAD, chooses, 2));
-        }
-        if (offers_worktree || new.handoff.is_some())
-            && let Some(branch) = strip_branch(app, model, &new)
-        {
-            right.extend(label(&branch, theme.muted, STRIP_LEAD, key(Command::Branch), 3));
-        }
-        if let Some(RunSettings { mode, .. }) = &runs_on {
-            right.extend(label(mode, theme.muted, STRIP_LEAD, key(Command::Mode), 1));
-        }
+        let mode = runs_on.as_ref().map(|runs| runs.mode.as_str());
+        let Some(row) = placement::row(model, mode) else { return };
+        let labels = |parts: Vec<placement::Part>| -> Vec<Label> {
+            parts
+                .iter()
+                .filter_map(|part| label(&part.said, theme.muted, STRIP_LEAD, key(part.opens), part.gives_way))
+                .collect()
+        };
+        let (left, right) = (labels(row.left), labels(row.right));
         self.strip.show(app, left, right, room);
     }
 
     fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Vec<Note> {
         let link = match &facts.down {
             Some(disconnected) => {
-                let tone = model.down_tone(model.on()).unwrap_or(Tone::Fault);
+                let tone = model.down_tone(model.on()).unwrap_or(Tone::Error);
                 Some(Note { said: down_said(app, model, facts, disconnected), tone })
             }
-            None if !model.reachable() => {
-                Some("Catching up with the daemon; nothing is sent until then.".to_owned().into())
-            }
+            None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
             None if model.needs_provider() => {
-                let key = facts.key(Command::Model).map(|key| format!(" ({key})")).unwrap_or_default();
-                Some(format!("Choose a provider{key} to start a conversation.").into())
+                Some(Note { said: choose_provider(facts.key(Command::Model).as_deref()), tone: Tone::Muted })
             }
             None => None,
         };
@@ -1136,12 +973,8 @@ impl Page {
         self.updates.visible(show_updates);
         if show_updates {
             let key = facts.key(Command::Updates).unwrap_or_else(|| "Settings > Updates".into());
-            let notice = match facts.updates {
-                1 => format!("Update available for 1 machine · {key}"),
-                n => format!("Updates available for {n} machines · {key}"),
-            };
-            let notice =
-                if columns(app, &notice) <= room { notice } else { format!("Updates ({}) · {key}", facts.updates) };
+            let (notice, short) = found(facts.updates, &key);
+            let notice = if columns(app, &notice) <= room { notice } else { short };
             self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
         }
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
@@ -1200,27 +1033,36 @@ impl Page {
         facts: &PageFacts,
         room: usize,
     ) -> (Vec<Span<'static>>, Option<Range<usize>>) {
-        let Some(new) = self.new_shown(model.unsent()) else { return (Vec::new(), None) };
         let project = facts.project.as_deref().map(|project| one_line(app, project));
-        let asks = match project {
-            _ if self.shown.starting() && new.worktree => "Setting up worktree…",
-            _ if self.shown.starting() => "Thinking",
-            _ if model.alone() => "What should we work on?",
-            _ if new.folder.is_empty() && facts.awaiting_projects => "",
-            _ if new.folder.is_empty() => {
-                let label =
-                    model.controller_setup().map_or("Add a project to start", crate::machines_page::pairing_title);
+        let Some(asking) = self.asking(model, facts, project.as_deref()) else { return (Vec::new(), None) };
+        let asks = match asking.headline() {
+            Headline::Unplaced(label) => {
                 let asks = cut_end(app, label, room);
                 let chooses = 0..columns(app, &asks);
                 return (vec![asks.into()], Some(chooses));
             }
-            Some(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
+            Headline::BuildIn(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
                 let chooses = columns(app, BUILD_IN)..columns(app, &format!("{BUILD_IN}{project}"));
                 return (vec![BUILD_IN.into(), project.bold(), "?".into()], Some(chooses));
             }
-            _ => "What should we build?",
+            Headline::BuildIn(_) => BUILD,
+            headline => headline.words().0,
         };
         (vec![cut_end(app, asks, room).into()], None)
+    }
+
+    /// How the new thread the page shows stands for what it asks, and nothing for a thread.
+    fn asking<'a>(&self, model: &'a Model, facts: &PageFacts, project: Option<&'a str>) -> Option<NewPage<'a>> {
+        let new = self.new_shown(model.unsent())?;
+        Some(NewPage {
+            starting: self.shown.starting(),
+            worktree: new.worktree,
+            alone: model.alone(),
+            unplaced: new.folder.is_empty(),
+            awaiting: facts.awaiting_projects,
+            project,
+            pairing: model.controller_setup(),
+        })
     }
 
     /// Only the widgets whose colors stay as they are drawn.
@@ -1459,15 +1301,6 @@ fn box_edge(theme: &Theme, lit: bool) -> Color {
     if lit { theme.accent } else { theme.border }
 }
 
-fn strip_branch(app: &App, model: &Model, new: &NewThread) -> Option<String> {
-    let Some(GitStanding::At(head)) = model.head(new.working_folder()) else { return None };
-    if new.worktree {
-        let from = model.new_base().unwrap_or_else(|| branch_shown(app, Some(&head), false));
-        return Some(format!("From {from}"));
-    }
-    Some(model.switching(new.working_folder()).unwrap_or_else(|| branch_shown(app, Some(&head), false)))
-}
-
 fn fill(body: &View, hero: &View, shown: &PageContents) {
     match shown {
         PageContents::Thread(conversation) => body.add(&conversation.borrow().view),
@@ -1485,56 +1318,9 @@ fn ran(thread: &Thread) -> &'static str {
     let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
     match thread.state() {
         ThreadState::Working | ThreadState::Asking | ThreadState::Waiting => "running",
-        ThreadState::Failed => conversation::outcome(TaskStatus::Failed),
-        ThreadState::Idle if stopped => conversation::outcome(TaskStatus::Cancelled),
-        ThreadState::Idle => conversation::outcome(TaskStatus::Completed),
-    }
-}
-
-fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: usize) -> (String, String) {
-    let rest = [project, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-    let after =
-        |title: &str, rest: String| if title.is_empty() || rest.is_empty() { rest } else { format!(" · {rest}") };
-    let rest = after(title, rest);
-    if columns(app, title) + columns(app, &rest) <= room {
-        return (title.to_owned(), rest);
-    }
-    let beside_branch = room.checked_sub(3 + columns(app, branch)).filter(|_| !branch.is_empty());
-    if let Some((title, project)) = beside_branch.and_then(|room| with_project(app, title, project, room)) {
-        return (title, format!(" · {project} · {branch}"));
-    }
-    if let Some((title, project)) = with_project(app, title, project, room) {
-        return (title, format!(" · {project}"));
-    }
-    let whole = columns(app, title) <= room;
-    (if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }, String::new())
-}
-
-fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(String, String)> {
-    if columns(app, title) + 3 + columns(app, project) <= room {
-        return Some((title.to_owned(), project.to_owned()));
-    }
-    let length = columns(app, project);
-    let kept = length.min(room / 2);
-    if kept < length.min(PROJECT_LEAST) || room < kept + 3 + TITLE_LEAST {
-        return None;
-    }
-    let project = cut_end(app, project, kept);
-    Some((cut_end(app, title, room.saturating_sub(3 + columns(app, &project))), project))
-}
-
-/// Forms are tried in one order at every width, so a narrower row never shows what a wider one did not.
-fn session<'a>(app: &App, said: &'a LimitsText, room: usize) -> Option<&'a Form> {
-    said.fuller.iter().chain(&said.kept).find(|form| form.columns(app) <= room)
-}
-
-fn primary_word(primary: PrimaryAction) -> String {
-    match primary {
-        PrimaryAction::Halt(command) => capitalized(keys::entry_of(command).hint),
-        PrimaryAction::Save => "Save".to_owned(),
-        PrimaryAction::Resume => "Resume".to_owned(),
-        PrimaryAction::Steer => "Steer".to_owned(),
-        PrimaryAction::Send | PrimaryAction::Idle => "Send".to_owned(),
+        ThreadState::Failed => outcome(TaskStatus::Failed),
+        ThreadState::Idle if stopped => outcome(TaskStatus::Cancelled),
+        ThreadState::Idle => outcome(TaskStatus::Completed),
     }
 }
 
@@ -1551,32 +1337,23 @@ fn about_shown(app: &App, mut lines: Vec<(String, Tone)>, room: usize, rows: usi
     let count = lines.len();
     let ended = |(at, (line, tone)): (usize, (String, Tone))| {
         let end = if at + 1 < count { "\n" } else { "" };
-        format!("{line}{end}").fg(tone.color(&theme))
+        format!("{line}{end}").fg(crate::theme::toned(&theme, tone))
     };
     lines.into_iter().enumerate().map(ended).collect()
 }
 
-fn down_said(app: &App, model: &Model, facts: &PageFacts, Disconnected { reason, outage }: &Disconnected) -> String {
+fn down_said(app: &App, model: &Model, facts: &PageFacts, disconnected: &Disconnected) -> String {
     let on = model.on();
     let name = one_line(app, &model.machine_name(on));
-    if model.updating(on) {
-        return format!("Updating {name}… Nothing is sent until it is back, and what you type stays in the box.");
-    }
-    if on != Machine::HERE
-        && let Some(apart) = feature::apart_said(&name, *outage)
-    {
-        let key = facts.key(Command::Updates).map(|key| format!(" ({key})")).unwrap_or_default();
-        return format!("{apart}{key}. What you type stays in the box.");
-    }
-    let reason = shown_reason(app, reason);
-    match outage {
-        Outage::Newer => "Lithium was updated. Reopening…".to_owned(),
-        Outage::Untried | Outage::Retrying | Outage::Older => format!(
-            "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in the box."
-        ),
-        Outage::Refused => format!(
-            "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
-             stays in the box."
-        ),
-    }
+    let (reason, updates_key) = (shown_reason(app, &disconnected.reason), facts.key(Command::Updates));
+    let down = Down {
+        machine: on,
+        name: &name,
+        disconnected,
+        reason: &reason,
+        updating: model.updating(on),
+        updates_key: updates_key.as_deref(),
+        reopens: true,
+    };
+    down.said()
 }

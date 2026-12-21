@@ -1,0 +1,50 @@
+#!/bin/sh
+# Checks the desktop app in apps/gui, a Cargo workspace of its own: formatting, lints with warnings denied, the build
+# and the tests. It lints the app's own code only; the crates it shares with the rest are linted by bin/check, on the
+# Rust the rest is built with. It uses whichever cargo is first on PATH, which must be as new as the app's
+# rust-version, since GPUI follows the newest stable Rust.
+#
+# Last, on Linux, it watches the app through a conversation with the daemon's test agent, on a desktop of the check's
+# own, and fails on anything the app reaches that Lithium's data rules do not allow; see crates/reach.
+set -eu
+
+# The terminals' emulator is OpenTUI's native library, which the app loads beside it, fetched at its pinned checksum as the
+# terminal interface's is.
+"$(dirname "$0")/fetch-opentui"
+
+cd "$(dirname "$0")/../apps/gui"
+
+needed=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+found=$(cargo --version | sed -n 's/^cargo \([0-9][0-9.]*\).*/\1/p')
+older=$(printf '%s\n%s\n' "$needed" "$found" | sort -V | head -n 1)
+if [ "$older" != "$needed" ]; then
+    echo "bin/check-gui: the desktop app needs Rust $needed or newer, and the cargo first on PATH, $(command -v cargo), is $found." >&2
+    echo "Put a newer toolchain's bin first on PATH and run this again." >&2
+    exit 1
+fi
+
+cargo fmt --check
+cargo clippy --locked --all-targets -- --deny warnings
+cargo test --locked
+# Every crate the app is built from has the notice bin/package-gui ships, as bin/check checks the rest's.
+built=$(mktemp)
+trap 'rm -f "$built"' EXIT
+cargo build --locked --message-format=json-render-diagnostics > "$built"
+(cd ../.. && bin/crate-notices > /dev/null) < "$built"
+
+if [ "$(uname -s)" != Linux ]; then
+    echo "bin/check-gui: passed with cargo $found, but what the app reaches was NOT observed on this system; only Linux checks it"
+    exit 0
+fi
+
+# The daemon and the watcher are the main workspace's, built here on this newer Rust apart from what bin/check builds.
+watcher=../../target/check-gui
+(cd ../.. && cargo build --locked --target-dir target/check-gui --bin lithiumd --bin lithium-reach --bin reach-shell)
+status=0
+"$watcher/debug/lithium-reach" --desktop "$watcher/debug/lithiumd" target/debug/lithium-gui "$watcher/debug/reach-shell" ||
+    status=$?
+case $status in
+    0) echo "bin/check-gui: passed with cargo $found, and everything the app reached was observed and allowed" ;;
+    2) echo "bin/check-gui: passed with cargo $found, but what the app reaches was NOT observed on this system" ;;
+    *) exit "$status" ;;
+esac

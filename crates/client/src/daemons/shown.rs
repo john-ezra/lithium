@@ -7,6 +7,7 @@ use super::Daemons;
 use crate::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_protocol::{Task, Thread, ThreadId};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// What the app shows of the threads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,32 @@ impl Page {
             Self::New(_) => None,
         }
     }
+
+    /// The thread's machine, or the one the new thread would start on.
+    pub fn machine(self) -> Machine {
+        match self {
+            Self::Thread(at) => at.machine,
+            Self::New(machine) => machine,
+        }
+    }
+}
+
+/// As [`Daemons::delegated`], of the copies `held` reads.
+pub(crate) fn delegated(id: ThreadAt, held: impl Fn(ThreadAt) -> Option<Arc<Thread>>) -> Vec<ThreadId> {
+    let unended = |thread: &Thread| -> Vec<ThreadId> {
+        let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
+        thread.tasks.iter().filter(here).map(|task| task.child).collect()
+    };
+    let Some(thread) = held(id) else { return Vec::new() };
+    let mut under: VecDeque<ThreadId> = unended(&thread).into();
+    let mut delegated = Vec::new();
+    while let Some(child) = under.pop_front() {
+        if let Some(child) = held(ThreadAt::new(id.machine, child)) {
+            under.extend(unended(&child));
+        }
+        delegated.push(child);
+    }
+    delegated
 }
 
 impl Daemons {
@@ -62,20 +89,7 @@ impl Daemons {
     /// The threads of the unended tasks under the thread, on its machine, as far down as a copy is held of each. A
     /// child on another machine asks on that machine's page.
     pub fn delegated(&self, id: ThreadAt) -> Vec<ThreadId> {
-        let unended = |thread: &Thread| -> Vec<ThreadId> {
-            let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
-            thread.tasks.iter().filter(here).map(|task| task.child).collect()
-        };
-        let Some(thread) = self.thread(id) else { return Vec::new() };
-        let mut under: VecDeque<ThreadId> = unended(&thread).into();
-        let mut delegated = Vec::new();
-        while let Some(child) = under.pop_front() {
-            if let Some(child) = self.thread(ThreadAt::new(id.machine, child)) {
-                under.extend(unended(&child));
-            }
-            delegated.push(child);
-        }
-        delegated
+        delegated(id, |id| self.thread(id))
     }
 
     /// Run whenever what the app shows may have changed, or what it draws from: a thread nothing on screen draws from is

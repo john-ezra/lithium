@@ -3,9 +3,9 @@
 
 use crate::companions::Opened;
 use crate::conversation::Conversation;
-use crate::dialogs::DialogKind;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::ThreadId;
+use lithium_client::keys::DialogKind;
 use lithium_client::machine::{Machine, ThreadAt};
 use std::cell::RefCell;
 use std::collections::HashMap;

@@ -1,91 +1,33 @@
-//! A review belongs to one request. Leaving it keeps only the user's work, never a highlighted action.
+//! A review belongs to one request. Leaving it keeps only the user's work, never a highlighted action. Which request
+//! asks, what answering it sends, and the answers kept while the user looks elsewhere are the client library's
+//! [`lithium_client::review`], as every app has them; this draws the request and takes the terminal's keys and clicks.
 mod panel;
 
 use super::*;
 use crate::confirm;
-use crate::question::{Act, Call, Outcome};
 use lithium_client::daemons::Daemons;
-use lithium_client::data::SendId;
+use lithium_client::review::{
+    self as asked, Answering, Approval, Decision, LOADING, Open, PREVIEW_ONLY, Reviewed, load_failed, paging_hints,
+};
+pub(crate) use lithium_client::review::{Answers, DelegatedPrivate, DelegatedRequest, ReviewTarget, asking};
 use opentui::input::KeyEventKind;
 use panel::Panel;
 
-#[derive(Clone, Default)]
-pub(crate) struct Answers(Rc<RefCell<HashMap<(ThreadAt, ItemId), Saved>>>);
-
-struct Saved {
-    request: Item,
-    answer: Partial,
+/// The threads with an answer kept for a request they still ask unchanged.
+pub(crate) fn answer_owners(answers: &Answers, daemons: &Daemons) -> Vec<ThreadAt> {
+    answers.owners(|at| daemons.thread(at))
 }
 
-enum Partial {
-    Questions(Call),
-    Feedback(String),
-}
-
-impl Answers {
-    pub(crate) fn pending(&self) -> bool {
-        !self.0.borrow().is_empty()
+impl Did {
+    fn of(reviewed: Reviewed) -> Self {
+        match reviewed {
+            Reviewed::Passed => Did::Passed,
+            Reviewed::Taken | Reviewed::Writes(_) | Reviewed::Pages { .. } => Did::Taken,
+            Reviewed::Answers { thread, item, answer } => Did::Answers { thread, item, answer },
+            Reviewed::Replies { thread, item, first, replies } => Did::Replies { thread, item, first, replies },
+            Reviewed::Interrupts { thread, turn } => Did::Interrupts { thread, turn },
+        }
     }
-
-    pub(crate) fn owners(&self, daemons: &Daemons) -> Vec<ThreadAt> {
-        let mut saved = self.0.borrow_mut();
-        saved.retain(|(at, id), draft| {
-            daemons.thread(*at).is_some_and(|thread| item(&thread, *id) == Some(&draft.request))
-        });
-        saved.keys().map(|(at, _)| *at).collect()
-    }
-}
-
-/// What asks in a thread under the one shown, at any depth.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DelegatedRequest {
-    pub thread: ThreadId,
-    pub title: String,
-    /// The first that asks in it.
-    pub item: Item,
-    /// The turn it asks in, which dismissing a question interrupts.
-    pub turn: Option<ItemId>,
-}
-
-#[derive(PartialEq, Eq)]
-pub(crate) enum ReviewTarget {
-    Item(ThreadId, ItemId),
-    Private(ThreadAt, SendId),
-}
-
-#[derive(PartialEq, Eq)]
-pub(crate) struct DelegatedPrivate {
-    pub thread: ThreadId,
-    pub id: SendId,
-    pub title: String,
-}
-
-/// The oldest still open; the others wait their turn.
-pub(crate) fn asking(thread: &Thread) -> Option<&Item> {
-    thread.items.iter().find(|item| item.kind.asks_the_user() && item.state == ItemState::Open)
-}
-
-struct OpenRequest {
-    /// The one shown, or one under it.
-    thread: ThreadId,
-    item: ItemId,
-    shown: Item,
-    reviewing: bool,
-    too_small: Option<(u16, u16)>,
-    answering: RequestKind,
-}
-
-enum RequestKind {
-    Request(Approval),
-    /// Made anew whenever another call asks, or the thread takes a reply to one of its questions.
-    Question(Call),
-}
-
-/// The questions without a reply, with where the first of them is among the call's.
-fn unanswered(item: &Item) -> Option<(u32, &[Question])> {
-    let questions = item.questions.as_ref()?;
-    let (first, _) = questions.next()?;
-    Some((first, &questions.asked[first as usize..]))
 }
 
 impl Conversation {
@@ -94,16 +36,11 @@ impl Conversation {
     }
 
     pub(crate) fn pending(&self) -> Option<ReviewTarget> {
-        if let Some((thread, item)) = self.review.pending() {
-            return Some(ReviewTarget::Item(thread, item));
-        }
-        let thread = self.thread.read();
-        let (owner, id, _) = self.review.private(&thread)?;
-        Some(ReviewTarget::Private(ThreadAt::new(self.review.machine, owner), id))
+        self.review.core.target(&self.thread.read())
     }
 
     pub(super) fn can_review(&self) -> bool {
-        self.reachable && self.pending().is_some() && !self.review.reviewing() && self.ending().is_none()
+        self.reachable && self.pending().is_some() && !self.review.core.reviewing()
     }
 
     pub(super) fn start_review(&mut self, app: &App, cx: &mut dyn Context) {
@@ -121,12 +58,12 @@ impl Conversation {
     }
 
     pub fn answering(&self) -> bool {
-        self.review.answering()
+        self.review.core.answering(&self.review.panel.own_line.value())
     }
 
     /// Composer hints are drawn before this frame gives Review its rows.
     pub fn reviewing_approval(&self) -> bool {
-        matches!(&self.review.asking, Some(OpenRequest { reviewing: true, answering: RequestKind::Request(_), .. }))
+        matches!(self.review.core.asking(), Some(Open { reviewing: true, answering: Answering::Approval(_), .. }))
     }
 
     pub fn holds_keys(&self) -> bool {
@@ -181,9 +118,7 @@ impl Conversation {
     }
 
     pub(super) fn review_content(&mut self, app: &App, sha256: ContentHash) {
-        if let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &self.review.asking
-            && matches!(approval.preview, Some((hash, _)) if hash == sha256)
-        {
+        if matches!(self.review.glance.preview, Some((hash, _)) if hash == sha256) {
             self.review.wrap_approval(app, &self.contents);
             self.draw_panel(app);
         }
@@ -205,10 +140,8 @@ impl Conversation {
         delegated: Vec<DelegatedRequest>,
         private: Option<DelegatedPrivate>,
     ) -> bool {
-        let changed = self.review.delegated != delegated || self.review.delegated_private != private;
+        let changed = self.review.core.set_delegated(delegated, private);
         if changed {
-            self.review.delegated = delegated;
-            self.review.delegated_private = private;
             self.follow_asking(app);
         }
         changed
@@ -228,31 +161,28 @@ struct Requests {
 }
 
 pub(super) struct Review {
+    core: asked::Review,
     panel: Panel,
     room: Room,
     given: page::Rows,
     showing: bool,
-    asking: Option<OpenRequest>,
-    /// Includes what asks in the tasks' own tasks, at any depth.
-    delegated: Vec<DelegatedRequest>,
-    delegated_private: Option<DelegatedPrivate>,
-    machine: Machine,
-    answers: Answers,
+    /// The room the request asked in while it was too small to review there, until it is reviewed again or another asks.
+    too_small: Option<(u16, u16)>,
+    /// An approval's text as it is broken into the panel's rows and pages; empty for a question.
+    glance: Glance,
     review_hint: Option<Hint>,
 }
 
 impl Review {
     pub(super) fn new(app: &App, room: &Room, clicks: &Clicks, machine: Machine, answers: Answers) -> Self {
         Self {
+            core: asked::Review::new(machine, answers),
             panel: Panel::new(app, clicks),
             room: room.clone(),
             showing: false,
             given: page::Rows::default(),
-            asking: None,
-            delegated: Vec::new(),
-            delegated_private: None,
-            machine,
-            answers,
+            too_small: None,
+            glance: Glance::default(),
             review_hint: None,
         }
     }
@@ -267,131 +197,54 @@ impl Review {
     }
 
     fn fit(&mut self, rows: page::Rows) {
-        if rows.keys == 0 && self.reviewing() {
+        if rows.keys == 0 && self.core.reviewing() {
             self.leave();
-            if let Some(asking) = &mut self.asking {
-                asking.too_small = Some(self.room.size());
+            if self.core.asking().is_some() {
+                self.too_small = Some(self.room.size());
             }
         }
         self.given = rows;
         self.panel.view.padding_edge(Edge::Top, rows.gap);
     }
 
-    fn current<'a>(&'a self, requests: &'a Requests) -> Option<(&'a OpenRequest, &'a Item)> {
-        let asking = self.asking.as_ref()?;
-        let request = if asking.thread == requests.thread.id {
-            item(&requests.thread, asking.item)?
-        } else {
-            &self.delegated.iter().find(|d| d.thread == asking.thread && d.item.id == asking.item)?.item
-        };
-        Some((asking, request))
-    }
-
-    fn validated<'a>(&'a self, requests: &'a Requests) -> Option<&'a OpenRequest> {
-        let (asking, item) = self.current(requests)?;
-        (&asking.shown == item).then_some(asking)
+    /// The approval that asks, as the user answers it.
+    fn approval(&self) -> Option<&Approval> {
+        match self.core.asking() {
+            Some(Open { answering: Answering::Approval(approval), .. }) => Some(approval),
+            _ => None,
+        }
     }
 
     fn follow(&mut self, thread: &Thread) -> [Option<ItemId>; 2] {
-        let own = asking(thread).map(|item| (thread.id, item));
-        let now = own.or_else(|| self.delegated.first().map(|d| (d.thread, &d.item)));
-        let before = self.pending();
-        let after = now.map(|(id, item)| (id, item.id));
-        if before != after || self.asking.as_ref().zip(now).is_some_and(|(asking, (_, item))| &asking.shown != item) {
-            let now = now.map(|(id, item)| (id, item.clone()));
-            self.leave();
-            self.asking = now.map(|(thread, item)| {
-                let answering = match unanswered(&item) {
-                    Some((_, questions)) => RequestKind::Question(Call::new(questions.len())),
-                    None => RequestKind::Request(Approval::default()),
-                };
-                OpenRequest { thread, item: item.id, shown: item, reviewing: false, too_small: None, answering }
-            });
+        let followed = self.core.follow(thread, &self.panel.own_line.value());
+        if followed.renewed {
+            self.too_small = None;
+            self.glance = Glance::default();
             self.panel.own_line.set_value("");
         }
-        if before == after {
-            return [None, None];
-        }
-        [before, after].map(|row| row.filter(|(id, _)| *id == thread.id).map(|(_, item)| item))
-    }
-
-    fn pending(&self) -> Option<(ThreadId, ItemId)> {
-        self.asking.as_ref().map(|r| (r.thread, r.item))
-    }
-
-    fn private<'a>(&'a self, thread: &'a Thread) -> Option<(ThreadId, SendId, &'a str)> {
-        if let Some(request) = &thread.private_request {
-            return Some((thread.id, request.id, &request.prompt.title));
-        }
-        let delegated = self.delegated_private.as_ref()?;
-        Some((delegated.thread, delegated.id, &delegated.title))
+        followed.rows
     }
 
     fn start(&mut self, app: &App) {
         if !self.showing {
             return;
         }
-        let Some(request) = &mut self.asking else { return };
-        let key = (ThreadAt::new(self.machine, request.thread), request.item);
-        let saved = self.answers.0.borrow_mut().remove(&key);
-        self.panel.own_line.set_value("");
-        if let Some(saved) = saved.filter(|saved| saved.request == request.shown) {
-            match saved.answer {
-                Partial::Questions(call) => request.answering = RequestKind::Question(call),
-                Partial::Feedback(words) => {
-                    self.panel.own_line.set_value(words);
-                }
-            }
-        }
-        request.too_small = None;
-        request.reviewing = true;
+        let Some(line) = self.core.start() else { return };
+        self.panel.own_line.set_value(line);
+        self.too_small = None;
         app.blur();
     }
 
-    fn reviewing(&self) -> bool {
-        self.asking.as_ref().is_some_and(|asking| asking.reviewing)
-    }
-
     fn leave(&mut self) {
-        let Some(request) = self.asking.as_mut().filter(|request| request.reviewing) else { return };
-        request.reviewing = false;
-        let line = self.panel.own_line.value();
-        let answer = match &mut request.answering {
-            RequestKind::Question(call) => {
-                call.pause(&line);
-                call.begun().then(|| Partial::Questions(call.clone()))
-            }
-            RequestKind::Request(approval) => {
-                approval.selected = None;
-                approval.writing = false;
-                (!line.is_empty()).then_some(Partial::Feedback(line))
-            }
-        };
-        if let Some(answer) = answer {
-            let key = (ThreadAt::new(self.machine, request.thread), request.item);
-            self.answers.0.borrow_mut().insert(key, Saved { request: request.shown.clone(), answer });
-        }
-    }
-
-    fn writing(&self) -> bool {
-        self.asking.as_ref().is_some_and(|asking| match &asking.answering {
-            RequestKind::Request(approval) => approval.writing,
-            RequestKind::Question(call) => call.writing(),
-        })
-    }
-
-    fn answering(&self) -> bool {
-        self.reviewing()
-            && (!self.panel.own_line.value().is_empty()
-                || matches!(&self.asking, Some(OpenRequest { answering: RequestKind::Question(call), .. }) if call.begun()))
+        self.core.leave(&self.panel.own_line.value());
     }
 
     fn holds_keys(&self, reachable: bool) -> bool {
-        reachable && self.reviewing() && self.given.keys > 0
+        reachable && self.core.reviewing() && self.given.keys > 0
     }
 
     fn keep_keyboard(&self, reachable: bool) {
-        if self.writing() && self.holds_keys(reachable) && !self.panel.own_line.is_focused() {
+        if self.core.writing() && self.holds_keys(reachable) && !self.panel.own_line.is_focused() {
             self.panel.own_line.focus();
         }
     }
@@ -403,167 +256,72 @@ impl Review {
         key: &KeyEvent,
         contents: &mut HashMap<ContentHash, FetchState>,
     ) -> Did {
-        if key.kind != KeyEventKind::Press {
-            return if !self.writing() || key.matches("enter") || key.matches("escape") {
+        if key.kind == KeyEventKind::Release {
+            return if !self.core.writing() || key.matches("enter") || key.matches("escape") {
                 Did::Taken
             } else {
                 Did::Passed
             };
         }
-        if key.matches("escape") {
-            self.leave();
-            return Did::Taken;
+        match self.core.key(&requests.thread, &crate::keys::press(key), &self.panel.own_line.value()) {
+            Reviewed::Pages { on } => self.turn_page(app, requests, on, contents),
+            reviewed => self.carry(app, requests, reviewed),
         }
-        let Some(request) = self.validated(requests) else { return Did::Taken };
-        let did = match &request.answering {
-            RequestKind::Request(_) => self.request_key(app, requests, key, contents),
-            RequestKind::Question(call) => {
-                if !call.writing() && key.matches("ctrl+x") {
-                    let thread = request.thread;
-                    self.asking_turn(&requests.thread).map_or(Did::Taken, |turn| Did::Interrupts { thread, turn })
-                } else {
-                    let Some((_, questions)) = unanswered(&request.shown) else { return Did::Taken };
-                    let Some(act) = call.act_of(key, questions) else {
-                        return if call.writing() { Did::Passed } else { Did::Taken };
-                    };
-                    self.question_act(app, requests, act)
-                }
-            }
-        };
-        if matches!(did, Did::Answers { .. } | Did::Replies { .. } | Did::Interrupts { .. }) {
-            self.leave();
-        }
-        did
     }
 
-    fn request_key(
+    /// What the review did, drawn: the words of the user's own answer put in its line, which takes the keyboard while
+    /// it is written.
+    fn carry(&mut self, app: &App, requests: &Requests, reviewed: Reviewed) -> Did {
+        if let Reviewed::Writes(words) = &reviewed {
+            self.panel.own_line.set_value(words.clone());
+        }
+        if !reviewed.sends() {
+            self.draw_panel(app, requests);
+            if self.core.writing() {
+                self.panel.own_line.focus();
+            }
+        }
+        Did::of(reviewed)
+    }
+
+    /// The approval's details a page on or back, or, at their end, read whole where they were cut short.
+    fn turn_page(
         &mut self,
         app: &App,
         requests: &Requests,
-        key: &KeyEvent,
+        forward: bool,
         contents: &mut HashMap<ContentHash, FetchState>,
     ) -> Did {
-        let Some(OpenRequest { answering: RequestKind::Request(approval), .. }) = &mut self.asking else {
-            return Did::Taken;
-        };
-        if key.matches("ctrl+pageup") || key.matches("ctrl+pagedown") {
-            let forward = key.matches("ctrl+pagedown");
-            if forward && let Some((hash, _)) = &approval.preview {
-                let hash = *hash;
-                if matches!(contents.get(&hash), Some(FetchState::Reading)) {
-                    return Did::Taken;
-                }
-                contents.insert(hash, FetchState::Reading);
-                self.wrap_approval(app, contents);
-                self.draw_panel(app, requests);
-                return Did::Reads(vec![hash]);
-            }
-            approval.turn(forward, self.given.glance);
-            self.draw_panel(app, requests);
-            return Did::Taken;
-        }
-        if key.matches("enter") {
-            return self.confirm_approval();
-        }
-        if approval.writing {
-            return Did::Passed;
-        }
-        if let Some(at) = confirm::moved(key, approval.selected, approval.choices.len()) {
-            approval.selected = Some(at);
-        }
-        Did::Taken
-    }
-
-    fn confirm_approval(&mut self) -> Did {
-        let Some(OpenRequest { thread, item, answering: RequestKind::Request(approval), .. }) = &mut self.asking else {
-            return Did::Taken;
-        };
-        let answer = if approval.writing {
-            let words = self.panel.own_line.value();
-            if words.trim().is_empty() {
+        if forward && let Some((hash, _)) = &self.glance.preview {
+            let hash = *hash;
+            if matches!(contents.get(&hash), Some(FetchState::Reading)) {
                 return Did::Taken;
             }
-            Answer::DenyWith(words)
-        } else {
-            match approval.selected.and_then(|at| approval.choices.get(at)) {
-                None => return Did::Taken,
-                Some(Decision::Once) => Answer::Allow,
-                Some(Decision::Deny) => Answer::Deny,
-                Some(Decision::Session) => Answer::AllowForSession,
-                Some(Decision::Feedback) => {
-                    approval.writing = true;
-                    return Did::Taken;
-                }
-            }
-        };
-        Did::Answers { thread: *thread, item: *item, answer }
-    }
-
-    fn question_act(&mut self, app: &App, requests: &Requests, act: Act) -> Did {
-        let line = self.panel.own_line.value();
-        let Some(OpenRequest { thread, item, shown, answering: RequestKind::Question(call), .. }) = &mut self.asking
-        else {
-            return Did::Taken;
-        };
-        let Some((first, questions)) = unanswered(shown) else { return Did::Taken };
-        let outcome = call.act(questions, act, &line);
-        let writing = call.writing();
-        let did = match outcome {
-            Outcome::Kept => Did::Taken,
-            Outcome::Writes(words) => {
-                self.panel.own_line.set_value(words);
-                Did::Taken
-            }
-            Outcome::Sends(replies) => Did::Replies { thread: *thread, item: *item, first, replies },
-        };
+            contents.insert(hash, FetchState::Reading);
+            self.wrap_approval(app, contents);
+            self.draw_panel(app, requests);
+            return Did::Reads(vec![hash]);
+        }
+        self.glance.turn(forward, self.given.glance);
         self.draw_panel(app, requests);
-        if writing {
-            self.panel.own_line.focus();
-        }
-        did
-    }
-
-    /// The turn that asks what is shown asking.
-    fn asking_turn(&self, thread: &Thread) -> Option<ItemId> {
-        let asking = self.asking.as_ref()?;
-        if asking.thread == thread.id {
-            return thread.running_turn;
-        }
-        self.delegated.iter().find(|delegated| delegated.thread == asking.thread)?.turn
+        Did::Taken
     }
 
     fn point(&mut self, app: &App, requests: &Requests, row: RowClick) -> Option<Did> {
         let at = self.panel.rows.pointed(row)?;
-        if !self.holds_keys(requests.reachable) || self.validated(requests).is_none() {
+        if !self.holds_keys(requests.reachable) {
             return Some(Did::Taken);
         }
-        let did = match &mut self.asking.as_mut()?.answering {
-            RequestKind::Request(approval) => {
-                if approval.selected != Some(at) {
-                    approval.selected = Some(at);
-                    return Some(Did::Taken);
-                }
-                self.confirm_approval()
-            }
-            RequestKind::Question(call) => {
-                let act = if call.mark() == Some(at) { Act::Select(at) } else { Act::Mark(at) };
-                self.question_act(app, requests, act)
-            }
-        };
-        if matches!(did, Did::Answers { .. } | Did::Replies { .. }) {
-            self.leave();
-        }
-        Some(did)
+        let reviewed = self.core.point(&requests.thread, at, &self.panel.own_line.value());
+        Some(self.carry(app, requests, reviewed))
     }
 }
 
 const LINE_ROWS: usize = 3;
 
+/// An approval's title and details, broken into the panel's rows, the details paged.
 #[derive(Default)]
-struct Approval {
-    choices: Vec<Decision>,
-    selected: Option<usize>,
-    writing: bool,
+struct Glance {
     width: usize,
     heading: Vec<String>,
     lines: Vec<String>,
@@ -571,24 +329,22 @@ struct Approval {
     page: usize,
 }
 
-impl Approval {
+impl Glance {
     fn new(app: &App, item: &Item, title: &str, contents: &HashMap<ContentHash, FetchState>, width: usize) -> Self {
         let room = width.saturating_sub(GLANCE_INDENT.into());
         // Keep the start in sight and page through the rest alongside the tool input.
         let mut heading = wrapped(app, title, room);
         let lines = heading.split_off(heading.len().min(LINE_ROWS));
-        let mut details = Self { width, heading, lines, choices: Decision::choices(item), ..Self::default() };
+        let mut details = Self { width, heading, lines, ..Self::default() };
         for attachment in &item.attachments {
             let text = match attachment {
                 Attachment::Stored { sha256, preview: Some(preview), .. } => match contents.get(sha256) {
                     Some(FetchState::Read(text)) => printable(text),
                     state => {
                         let status = match state {
-                            Some(FetchState::Reading) => "Loading details…".to_owned(),
-                            Some(FetchState::Failed(why)) => {
-                                cut_end(app, &format!("Load failed: {}", printable_line(why)), room)
-                            }
-                            _ => "… preview".to_owned(),
+                            Some(FetchState::Reading) => LOADING.to_owned(),
+                            Some(FetchState::Failed(why)) => cut_end(app, &load_failed(&printable_line(why)), room),
+                            _ => PREVIEW_ONLY.to_owned(),
                         };
                         details.preview = Some((*sha256, status));
                         printable(preview)
@@ -629,60 +385,20 @@ impl Approval {
         }
         shown.join("\n")
     }
-}
 
-#[derive(Clone, Copy)]
-enum Decision {
-    Once,
-    Session,
-    Deny,
-    Feedback,
-}
-
-impl Decision {
-    fn choices(item: &Item) -> Vec<Self> {
-        let takes = item.request.as_ref().map(|request| request.takes).unwrap_or_default();
-        [
-            Some(Self::Once),
-            Some(Self::Deny),
-            takes.session.then_some(Self::Session),
-            takes.words.then_some(Self::Feedback),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Once => "Allow once",
-            Self::Session => "Allow for session",
-            Self::Deny => "Deny",
-            Self::Feedback => "Deny with feedback",
-        }
-    }
-}
-
-impl Approval {
-    fn buttons(&self, app: &App, room: usize) -> Vec<confirm::Row> {
-        if self.writing {
-            return Vec::new();
-        }
-        let labels = self.choices.iter().map(|choice| choice.label());
-        confirm::buttons(app, labels, self.selected, room, 0, true)
-    }
-
-    fn hints(&self) -> Vec<Hint> {
-        let mut hints = if self.writing {
-            vec![Hint::own("enter", "send denial"), Hint::own("esc", "back")]
-        } else {
-            confirm::KEYS.to_vec()
-        };
-        if self.preview.is_some() {
-            hints.push(Hint::own("ctrl+pagedown", "load"));
-        } else if self.more() {
-            hints.extend([Hint::own("ctrl+pageup", "back"), Hint::own("ctrl+pagedown", "more")]);
-        }
+    /// The approval's keys, and those that page its details.
+    fn hints(&self, approval: &Approval) -> Vec<Hint> {
+        let mut hints = approval.hints();
+        hints.extend(paging_hints(self.preview.is_some(), self.more()));
         hints
     }
+}
+
+/// Its responses as buttons, none while feedback is written.
+fn buttons(app: &App, approval: &Approval, room: usize) -> Vec<confirm::Row> {
+    if approval.writing {
+        return Vec::new();
+    }
+    let labels = approval.choices.iter().map(|choice| Decision::label(*choice));
+    confirm::buttons(app, labels, approval.selected, room, 0, true)
 }

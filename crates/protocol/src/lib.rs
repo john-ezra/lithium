@@ -66,8 +66,8 @@ pub use linear::{
     TeamIssues,
 };
 pub use local::{
-    Home, LONGEST_SOCKET_PATH, LoginService, RESTART_PENDING, edit_interface, refuse_unread_settings, started_as,
-    temporary_path_for_sockets,
+    Home, LONGEST_SOCKET_PATH, LoginService, ON_OPEN, RESTART_PENDING, edit_interface, lock_userdata,
+    refuse_unread_settings, started_as, temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
 use places::{HOME, private_home};
@@ -103,15 +103,17 @@ use std::ops::Deref;
 /// Raise on any change a peer of the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 119;
 
-/// Its shape never changes, so peers of any two versions can read each other's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The version field never changes shape. An older peer offers no optional features.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl Hello {
     pub fn current() -> Self {
-        Self { protocol: PROTOCOL_VERSION }
+        Self { protocol: PROTOCOL_VERSION, capabilities: Vec::new() }
     }
 
     pub fn is_compatible(&self) -> bool {
@@ -565,6 +567,8 @@ pub enum GroupUpdate {
         needs_kind: bool,
         kind: machines::MachineKind,
         by: Option<machines::ReachableBy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan: Option<bool>,
         listening: Vec<std::net::SocketAddr>,
     },
 }

@@ -1,4 +1,4 @@
-//! Small shell scripts stand in for Claude's adapter, Codex's app-server, and `agy acp`, so that each program the
+//! Small shell scripts stand in for Claude Code, Codex's app-server, and `agy acp`, so that each program the
 //! daemon starts is a process whose group it ends.
 
 use crate::client::{Client, HUNG, Run, SocketPath, code_from, temp_folder, until};
@@ -33,11 +33,23 @@ const LISTED_AS: &str = "stand-in";
 const STAND_IN: &str = r#"
 OPTIONS=$1
 until_made() { while [ ! -e "$1" ] && [ -d "${1%/*}" ]; do sleep 0.05; done; }
-read -r options || exit 0
-printf '%s\n' "$options" > "$OPTIONS.part"
+read -r init || exit 0
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}'
+read -r tools || exit 0
+allowed= effort= settings='{}'
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --allowedTools) allowed=$2 ;;
+        --effort) effort=$2 ;;
+        --settings) settings=$2 ;;
+    esac
+    shift
+done
+printf '%s\n' "$tools" "$allowed" "$effort" "$settings" > "$OPTIONS.part"
 mv "$OPTIONS.part" "$OPTIONS"
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"tools","response":{"errors":{}}}}'
 while read -r message; do
-    case "$message" in '{"type":"usage",'*) continue ;; esac
+    case "$message" in *'"subtype":"get_usage"'*) continue ;; esac
     uuid=${message#*\"uuid\":\"}
     uuid=${uuid%%\"*}
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"
@@ -123,7 +135,7 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let command = stand_in(STAND_IN, path);
-    let claude = Claude::spawning(move || Ok(command()), [path_variable()], None).offering(bridge);
+    let claude = Claude::spawning(move || Ok(command())).offering(bridge);
     let registered = claude.clone();
     let listed: lithiumd::Lister = Arc::new(|| {
         let values = vec![effort("low"), effort("high")];
@@ -154,7 +166,16 @@ fn start_daemon(path: &SocketPath) -> Claude {
 
 async fn options(path: &SocketPath) -> Value {
     let options = until("started an adapter", async || std::fs::read_to_string(options_file(path)).ok()).await;
-    serde_json::from_str(options.trim_end()).unwrap()
+    let mut lines = options.lines();
+    let mut request: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    if request["request"]["subtype"] == "mcp_set_servers" {
+        let allowed = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        let effort = lines.next().unwrap();
+        let settings: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        return json!({"mcpServers":request["request"]["servers"].take(), "allowedTools":allowed,
+            "effort":effort,"settings":settings});
+    }
+    request
 }
 
 async fn server(path: &SocketPath) -> Value {
@@ -630,7 +651,7 @@ async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) ->
     let claude = start_daemon(path);
     crate::client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
     let (code, address) = code_from(far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
     let mut there = Client::join(&far.0).await;
     let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
@@ -666,7 +687,7 @@ async fn a_linked_checkout_keeps_the_source_machines_sign_in_out_of_the_clone() 
     let listening = "127.0.0.1:0".parse().unwrap();
     crate::client::start_daemon_listening_with(&far, worker, listening, lithiumd::Git::with_settings(settings));
     let (code, address) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&home.0, &pair).await, MachinesAnswer::Done);
     let folder = far.folder().join("clone");
 
@@ -701,7 +722,7 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     crate::client::start_daemon_listening(&here, agents_here, loopback);
     crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
     let (code, far_at) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, code };
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
     let added = async |path: &SocketPath| {
         let project = Client::join(&path.0).await.call(request::AddProject { folder: temp_folder() }).await;
@@ -804,7 +825,7 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     let _claude = start_daemon(&path);
     for (member, name) in [(&far, "Mac mini"), (&path, "Framework")] {
         let (code, address) = code_from(&hub, name).await;
-        let pair = MachinesRequest::Pair { name: "Hub".to_owned(), address, code };
+        let pair = MachinesRequest::Pair { name: "Hub".to_owned(), address, alternates: vec![], code };
         assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
     }
     until("worker knows the controller", async || {
@@ -1914,7 +1935,7 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
         linear_ask(&mut client, LinearAsk::Bind { project, teams: vec![team.to_owned()] }).await;
     }
     let (code, address) = code_from(&home, "worker").await;
-    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
     let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
     assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
@@ -1963,7 +1984,7 @@ async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_te
     let connect = || LinearAsk::Connect { key: LINEAR_KEY.to_owned() };
     linear_ask(&mut here, connect()).await;
     let (code, address) = code_from(&home, "away").await;
-    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, code };
+    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&away.0, &pair).await, MachinesAnswer::Done);
     let switch = |on| MachinesRequest::Switch { name: "home".to_owned(), on };
     let connected = async |client: &mut Client| {

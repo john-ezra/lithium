@@ -97,7 +97,7 @@ impl Screen {
     }
 
     pub(super) fn confirm_replace(&mut self, app: &App, old: Companion, new: Companion) {
-        let question = format!("End {} and discard its history?", arrange::name(Pane::Companion(old)));
+        let question = format!("End {} and discard its history?", Pane::Companion(old).name());
         let choice = Confirm::new("Cancel", "End terminal");
         self.confirm(app, Confirmation { question, says: "", choice }, Decision::Replace(old, new));
     }
@@ -106,8 +106,9 @@ impl Screen {
         if self.controls.drag.is_some() {
             self.cancel_drag(app);
         }
-        let question = "Discard all unsent work and quit?".to_owned();
-        let choice = Confirm::new("Keep working", "Discard and quit");
+        let question = lithium_client::confirm::QUIT.to_owned();
+        let [keep, discard] = lithium_client::confirm::QUIT_CHOICES;
+        let choice = Confirm::new(keep, discard);
         self.confirm(app, Confirmation { question, says: "", choice }, Decision::Quit);
     }
 

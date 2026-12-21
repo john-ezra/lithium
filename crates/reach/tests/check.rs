@@ -33,6 +33,7 @@ impl Probed {
             programs: vec![PROBE.into()],
             libraries: Vec::new(),
             git: Vec::new(),
+            desktop: None,
         };
         Self { places, directory }
     }
@@ -75,7 +76,7 @@ fn opening_a_file_in_the_home_directory_outside_lithiums_places_fails_the_check(
 }
 
 #[test]
-fn the_observer_makes_io_uring_unavailable_so_the_adapter_cannot_open_files_out_of_sight() {
+fn the_observer_makes_io_uring_unavailable_so_a_program_cannot_open_files_out_of_sight() {
     let mut probe = Command::new(PROBE);
     probe.arg("ring").env_clear().stdin(std::process::Stdio::null());
     let observation = ObservedProcess::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();

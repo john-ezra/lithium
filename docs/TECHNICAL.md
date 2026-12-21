@@ -6,44 +6,58 @@ Lithium is two programs. A daemon on each machine, `lithiumd`, owns that machine
 
 The daemon supports these agents. [Choose which providers to enable](#choosing-providers) on each machine.
 
-- `claude` is Claude Code, reached through Anthropic's Agent SDK.
+- `claude` is Claude Code, reached through `claude -p` with streaming JSON.
 - `codex` is OpenAI's Codex, reached through `codex app-server`.
 - `antigravity` is Antigravity, reached through `agy acp`.
 - `test` is a built-in agent that answers every message with the same text. It exists to check Lithium and uses no account.
 
 This page does not describe what each view does. The interface does that itself: Alt+K opens its commands, and Alt+/ lists every key.
 
+The [privacy policy](../PRIVACY.md) explains what Lithium saves, what deletion removes and who receives your data.
+
 ## Installing
 
 The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon). No release carries one for [Windows](#windows) (x86-64) yet.
 
-Both routes provide `lithium`, `lithiumd`, OpenTUI's native library and the Claude adapter with Anthropic's Agent SDK. Running a release requires neither npm nor a compiler. See [Building](#building) for the tools used to build from source.
+Both routes install `lithium`, `lithiumd` and OpenTUI's native library by default. You can install and run a release without a compiler, Node.js or npm. See [Building](#building) for the tools used to build from source.
 
-With either installation method, run `lithium` in a terminal. If the local daemon has no state directory or service yet and is not running, choose **Start now and at login** to [install the service](#running-as-a-service). **Start manually** initializes the state directory and exits. Start `lithiumd` in a separate terminal and run `lithium` again. Esc exits without making a choice.
+On Linux, either route can also add [the desktop app](#the-desktop-app), `lithium-gui`, as the README shows. It is a package of its own, of the same version as the Lithium it is added to, and its archive is laid over that version's folder, so the app sits in the `bin` that holds `lithium` and `lithiumd`. Each later upgrade by either route brings the app of the new version with it, and a machine without the app gets none. No release carries the app's archive yet.
+
+Open the desktop app or run `lithium` in a terminal. Both apps connect to the same local daemon. If it is absent, the first app to open starts it in the background, even when you open a thread on another machine. On Linux and macOS, an enabled [login service](#running-as-a-service) starts with its saved settings. Otherwise the app starts the `lithiumd` beside it. Closing the apps leaves your work running. Opening an app never enables startup at login or Linux user lingering.
 
 ### What each machine needs
 
 A controller needs the local daemon and terminal interface. It can use the agents, repositories and pull requests on other machines without installing their tools locally.
 
-You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Codex (`codex`) and Antigravity (`agy`) directly. For Claude Code it needs both `claude` and `node`. Node runs Lithium's adapter even when `claude` is a native executable.
+You can add agents after installing Lithium. Install and sign in to the [agents you use](../README.md#installing) on the machine that runs them. Lithium runs Claude Code (`claude`), Codex (`codex`) and Antigravity (`agy`) directly.
+
+Lithium no longer bundles or requires the Claude Agent SDK. Choose [Claude Code’s native installer](https://code.claude.com/docs/en/setup) to run Claude Code without Node.js or npm.
 
 Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
 
-The daemon looks for these programs on its `PATH`. You can add a program to a directory already on that path without restarting Lithium. If you add a directory to `PATH`, finish any running work before restarting the daemon. A [login service](#running-as-a-service) reads your login shell's `PATH` at startup.
+The daemon looks for these programs on its `PATH`. You can add a program to a directory already on that path without restarting Lithium. If you add a directory to `PATH`, finish any running work before restarting the daemon. On Linux and macOS, a daemon started by the app or a [login service](#running-as-a-service) reads your login shell's `PATH` at startup.
 
 ### Choosing providers
 
-On a new machine, all providers start off. A controller skips provider setup and offers [Join a group](#pairing-machines) on its empty home screen. On other machines, press `J` in the first provider picker to join without enabling a local provider. To run agents here, select detected providers with Space. Enter enables your selections and Esc skips the step. You can then connect another machine or, on a machine that can start conversations, open a project or start without one. Lithium initializes `interface.json` with your local preferences so setup stays dismissed even if you disable every provider.
+All providers start off on a new machine. The first time you open either app, choose **Start working on this machine** or [**Connect to another machine**](#pairing-machines). You can connect without installing an agent. A controller goes straight to its home screen, where Enter starts pairing.
+
+To work here, click an installed agent or highlight it and press Enter. This enables just that provider on this machine and opens an empty conversation. Start typing or press `Ctrl+Alt+K` to open a project folder. A worker can only take tasks from another machine, so after you enable an agent it offers to connect.
+
+Choose **Skip for now** in the agent picker or press Esc on the welcome screen to leave setup. Lithium keeps your local preferences in `interface.json` so setup stays dismissed even if you disable every provider.
 
 In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 
 ![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.svg)
 
-**Detected** means the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
+**Installed** in the picker and **Detected** in Settings mean the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
 
 After changing accounts or subscriptions in a provider’s CLI, open **Settings > Providers** and choose **Refresh providers** under the machine that runs it. Lithium checks the programs on that machine’s current daemon `PATH` and asks enabled, detected providers for models and usage limits. Connected interfaces receive the results as they arrive. A missing reading is marked unavailable. Refresh leaves provider switches and running conversations alone.
 
 Turning a provider off stops new work, delegation, model discovery and usage polling for it. A turn already running can finish. History stays readable and queued messages wait until the provider is available again. Check your schedules and **Text generation model** before switching off a provider they use. Lithium won’t send their work to a different provider.
+
+Check **Settings > Providers > Text generation model** on the machine that runs the thread. This choice is independent of the thread's agent. It defaults to Codex and only works with an enabled provider. For example, if you enable both Codex and Claude Code, Codex can receive your first message and attached images to name a Claude Code thread or a new worktree branch. The title request also includes the project name. Regenerating a title can send later messages and images. For commit messages and pull request descriptions, the model can receive repository instructions, branch names, commits, patches and excerpts from the thread.
+
+Agents can use Lithium's tools to read threads in other projects and [on other machines](#where-agents-may-work). Their providers can receive the results. A folder alone doesn't limit what an agent can read.
 
 Fast mode uses up your limits sooner, so a thread an agent starts runs at its provider’s standard speed, even when the agent’s own thread is in fast mode or the provider’s saved settings ask for it. To let agents start others in fast mode, open **Settings > Threads** on the machine they run on and turn on **Fast mode for subagents**. Subagents that Claude and Codex start inside their own programs follow those programs’ rules.
 
@@ -64,18 +78,26 @@ Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carrie
   <version>/           each version, in a folder of its own
   current              a link to the version in use
 ~/.local/bin/
-  lithium, lithiumd    links through current
+  lithiumd             always installed, linked through current
+  lithium              with the terminal app, a link through current
+  lithium-gui          with the desktop app, a link through current
 ```
 
-It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium` or `lithiumd` that it did not put there.
+It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium`, `lithiumd` or `lithium-gui` that it did not put there.
 
-The script leaves interactive setup to the first launch. For an unattended first install, end the command with `| sh -s -- --service` to enable and start the service, including Linux user lingering, or `| sh -s -- --no-service` for manual startup. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
+The default installs the terminal app and daemon. End the command with `| sh -s -- headless` to install just the daemon. To run it in the foreground, use `lithiumd`. To start at login and accept connections from your own Tailscale devices, use `lithiumd service install --kind both`. Choose it in **Connect to another machine** on your other computer. The full `lithium pair` command is part of the terminal app.
+
+On Linux, `| sh -s -- app` installs the desktop app and daemon and adds Lithium to your app launcher. The launcher follows the `lithium-gui` link through `current`.
+
+Adding an interface to the installation keeps the current version, including a Dev build. The installer checks every archive against its own SHA-256 and runs each new program before switching versions. An upgrade carries forward the interfaces you have. If a required archive is missing or fails verification, the previous version stays selected.
+
+To start Lithium at login on an unattended machine, end the first install command with `| sh -s -- --service`. This starts the service immediately and enables user lingering on Linux. Leave login startup off with `--no-service`, the default. Opening either app starts a missing daemon. On a headless installation, run `lithiumd` yourself or set up the login service. Reinstalling or upgrading leaves existing service settings alone.
 
 | Variable | What it sets |
 | --- | --- |
 | `LITHIUM_VERSION` | The version to install, in place of the newest release. |
 | `LITHIUM_HOME` | Lithium's home, in place of `~/.lithium`. |
-| `LITHIUM_INSTALL_BIN_DIR` | Where the two commands go, in place of `~/.local/bin`. |
+| `LITHIUM_INSTALL_BIN_DIR` | Where the commands go, in place of `~/.local/bin`. |
 | `LITHIUM_RELEASE_BASE_URL` | Where a release's files are downloaded from, in place of GitHub. |
 
 Set one for the script, not for `curl`, as `curl ... | LITHIUM_VERSION=1.2.3 sh`.
@@ -109,27 +131,44 @@ Known gaps:
 - Paths do not cross systems. A Linux interface misreads a Windows thread's links, and a drive letter such as `C:` is read as a link's scheme.
 - Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
 - Windows checkouts cannot share private project files or save project secrets.
-- The Windows CI job runs Clippy, the tests and the adapter's Node tests, and installs an unoptimized archive with `install.ps1` to start and uninstall the service. It skips the reach check.
+- The Windows CI job runs Clippy and the tests, then installs an unoptimized archive with `install.ps1` to start and uninstall the service. It skips the reach check.
 - A task installed from an elevated shell outlives `lithiumd service uninstall`: its daemon stops, but the task, run with least privilege, is refused deleting itself. Delete it with `schtasks /Delete /TN lithiumd`.
 - Signed-in providers and pairing a Windows machine are untried.
 - The service sees no tool that only a PowerShell profile puts on `PATH`.
 - After an update, the old interface waits on the new one.
 - `install.ps1` replaces `current` in two steps, so for a moment there is none.
 
+### Homebrew on Apple silicon
+
+Starting with Stable 0.28.0, you can install from a local tap. The terminal formula includes the daemon. To install just the daemon, set `package=lithiumd` instead. Choose one because both supply the same daemon command.
+
+```sh
+brew tap-new --no-git local/lithium
+package=lithium
+curl -fL "https://github.com/john-ezra/lithium/releases/latest/download/$package.rb" -o "$(brew --repository local/lithium)/Formula/$package.rb"
+brew install "local/lithium/$package"
+```
+
+The tap stays on your computer. For a later Stable release, repeat the download with the same package name and run `brew upgrade "local/lithium/$package"`. Finish active work and restart the daemon to use the new build. Homebrew checks the signed archive against the SHA-256 in the formula. Installing the formula does not start a service.
+
 ### mise
 
-Each line of the mise settings in the README's steps answers to something:
+**Upgrading an existing installation.** Remove the `postinstall` option that runs `npm ci` from the Lithium entry in `~/.config/mise/config.toml`. It tries to enter `lib/claude`, which no longer exists. That step can fail after the download and leave mise pointing at the old version.
+
+If this happened, retry the update after removing the option. For Stable, run `mise install github:john-ezra/lithium@latest`. For Dev, use the full version from the release tag without its leading `v`, as in `mise install github:john-ezra/lithium@0.28.0-build.706`. Check the selected version with `lithiumd --version`. A running daemon keeps its previous version until you [restart it](#upgrading).
+
+The [README's mise settings](../README.md#installing) control how mise finds and installs releases.
 
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
-- No `postinstall`. The archive carries Anthropic's Agent SDK, so a config written while releases left it out can drop that line.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
+- `platforms.linux-x64.additional_asset_patterns` and its `linux-arm64` twin, for the desktop app on Linux. mise downloads the app's archive from the same release, checks its SHA-256, and lays it over the Lithium it installs, in every version it installs from then on, those `lithium update` asks for included. Kept under `platforms`, the option applies on Linux alone, so a config a Mac also reads still installs Lithium there, where no app's archive exists. mise records the patterns it installed a version with, and adds the app to an installed version only when that version is installed again. A plain `mise install` would resolve `latest` without Dev builds and, on a Dev build, add the app to an older Stable version instead. So the README's step names the exact version `lithiumd --version` prints, as `lithium update` names the version it asks for, which adds the app to the version in use and moves nothing. mise adds no entry to the app launcher: run `lithium-gui launcher install` once, from a terminal where mise puts Lithium on `PATH`, so the entry starts the app through mise's `latest` folder and follows each upgrade. The app's files are named `lithium-gui-<version>-<platform>.tar.gz`, which mise never takes for Lithium's own archive on a line without this option.
 
 ### Upgrading
 
 Open **Settings > Updates** to see the running versions and change the channel for one machine or all reachable machines. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
 
-**Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface on this machine. The choice stays on this machine. Reopening after an update skips the check.
+**Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface or the desktop app on this machine. The choice stays on this machine. Reopening after an update skips the check.
 
 When updates are available, click the notice or press `Ctrl+Alt+U` to review the results. Checking never downloads a release or restarts a service.
 
@@ -137,15 +176,15 @@ Both the startup check and **Check for updates** ask each machine to check its o
 
 Choose **Update** for one machine or **Update all** as soon as any machine in the group has an update. The confirmation lists the ready machines and those it will skip. Select **Install** and press Enter. A machine that answers after the confirmation opens can be updated separately. Remote machines update in parallel. This machine goes last. Keep the interface open until the results appear. Retry a failed machine by checking it again. A machine running a build from before remote updates needs one local upgrade first. Updates work across different thread protocols once both machines support them.
 
-A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. A foreground daemon needs the command line.
+Both app-started daemons and login services can update from Settings, including on a machine with only the daemon installed. A restart stops running turns and processes in thread terminals. If new work starts, check again to review it before restarting. A foreground daemon needs the command line.
 
 Once this machine's daemon reports the new version, the interface replaces itself with the one just installed, as [Reopening after an update](#reopening-after-an-update) says. An update that leaves this machine out replaces nothing.
 
-Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
+Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. Where this machine has the desktop app, the same update brings the app of the new version, and an update from **Settings** does too. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
 
-Keep linked machines on compatible builds. A change to the protocol interrupts connections until the other machines are updated too: an interface speaks only to a daemon of its own protocol. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
+Different releases can work together. Each connection announces its optional capabilities. An absent capability means to use the earlier behavior or offer an update if the feature requires it. Only an incompatible change raises the protocol number. A mismatch stops conversations on the affected machine until it is updated. The local management connection has its own version. Even when those versions differ, peers that both advertise `release_v1` can check the running version, check for an update and install a confirmed update. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
-After installing, `lithium update` offers to restart a managed daemon. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+After installing, `lithium update` offers to restart a daemon started by either app or by the login service. It also checks for a newer copy already installed on disk. If you started the daemon manually, finish your work, stop it and run `lithiumd` again. Enabling startup for the next login leaves this step to you, even with `--yes`. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. For other installations, use the package manager or installer that provided Lithium.
 
 #### Reopening after an update
 
@@ -291,7 +330,9 @@ Lithium keeps its private data in one home, `~/.lithium`, on macOS as on Linux. 
   scratch/               the folders of threads started without a project
 ```
 
-A terminal's history file holds its output, including any passwords or secrets printed on screen. Only you can read it in `userdata/terminals/<id>/<n>`. Lithium removes it when you close the terminal, its shell exits or you archive or delete the thread.
+Lithium relies on operating system permissions to protect these files. It adds no encryption on disk. Other programs running under your account can read them and connect to the daemon.
+
+A terminal's history file in `userdata/terminals/<id>/<n>` holds its output, including any passwords or secrets printed on screen. Lithium removes it when you end the terminal, its shell exits or you archive or delete the thread.
 
 Thread shells do not inherit the host terminal's program resume token (`OSC7577_TOKEN`). OSC 7577 reports can include private command arguments, so the daemon discards them before sending output to clients or saving it in history.
 
@@ -299,7 +340,11 @@ Shells with OSC 133 integration can tell Lithium when a foreground command start
 
 When the terminal running Lithium advertises OSC 7501 support, it receives Lithium's overall status and the kind of input needed. Commands, titles, machine names and message text stay out of that report.
 
-Deleting a thread removes its file. Its entry leaves the [group catalogue](#what-pairing-keeps) as machines reconnect. What it used stays in [hourly totals](#tokens-and-cost) that do not identify the thread. A worktree the daemon made for the thread stays unless you ask for it to go too.
+For diffs and rewinds, Lithium saves local Git checkpoints that include untracked files unless Git ignores them. Deleting a thread drops the references to its checkpoints. Git can keep the underlying objects until it cleans them up.
+
+Archiving a thread keeps its conversation. Editing or rewinding can leave the original text in the thread file. Deleting a thread removes its file, its local side chats and subagent threads, and stored content no other thread uses. Forks, subagent threads on other machines, results in other threads and provider sessions stay separate. A worktree the daemon made for the thread stays unless you ask for it to go too. Deletion leaves scratch folders in place.
+
+The thread leaves the [group catalogue](#what-pairing-keeps) as machines reconnect. Its title can include the first line of your message. What it used stays in [hourly totals](#tokens-and-cost) that do not identify the thread.
 
 Each program's log is its standard error. Neither writes conversation content there, nor anything typed into a thread's terminal.
 
@@ -311,9 +356,11 @@ Each program's log is its standard error. Neither writes conversation content th
 | `LITHIUM_SOCKET` | The socket the daemon listens at and the interface connects to. |
 | `LITHIUM_LISTEN` | Where the daemon listens for other machines, as [How a machine can be reached](#how-a-machine-can-be-reached) says. |
 | `LITHIUM_SERVICE` | The service's name, in place of `lithiumd`, so that a trial install with a home and a socket of its own leaves yours alone. |
-| `VISUAL`, `EDITOR` | The editor a file named in a thread opens in, the first of them that is set, else `vi`. The interface gives it `+<line>` and the file's path, as `less` does, and hands it the terminal until it ends. |
+| `VISUAL`, `EDITOR` | The editor a file opens in, the first of them that is set, else `vi`. The terminal interface gives it `+<line>` and the file's path, as `less` does, and hands it the terminal until it ends. The desktop app follows them only where they name an editor with a window of its own, as below. |
 
 A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says. The interface takes `VISUAL` and `EDITOR` from the shell it runs in.
+
+The desktop app has no terminal to hand an editor, so it opens a file as T3 Code's desktop app does, in an editor with a window of its own, started apart from the app at the file and line. It knows Cursor, Trae, Kiro, VS Code, VS Code Insiders, VSCodium, Zed, Antigravity, the JetBrains IDEs and Devin. It uses `VISUAL` or `EDITOR` where one of them names one of these, and keeps the words given with it, such as `code --wait`. Otherwise it uses the first of these it finds, in that order, on `PATH`, in the folders their installers use, or in a macOS Applications folder. With none of them, it opens the file with the desktop's opener, `xdg-open`, `open` or Explorer, which cannot go to a line. An editor that runs in a terminal, such as `vi`, is never started from a window, where it would wait unseen. Where nothing can open the file, the app says why.
 
 ### Shared preferences
 
@@ -545,12 +592,12 @@ When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its det
 
 Page shortcuts also work from Changes, a pull request, a file or an empty pane. The pane uses its own keys first. For example, Ctrl+F searches the file in the file viewer and the thread from Changes. A thread command gives the conversation the keyboard, and it keeps it when you close the dialog. Sending, pasting and reviewing a request stay with the message box. A side chat or subagent has its own conversation. A terminal keeps the shell’s keys.
 
-The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `apps/tui/src/keys.rs`, so a change to a command there changes its row here.
+The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key in the terminal interface. It is a copy of the one table every app reads, in `crates/client/src/keys/table.rs`, so a change to a command there changes its row here. The desktop app keeps a window's keys where they differ, as its rows say.
 
 | Command | Name | Default key | Where |
 | --- | --- | --- | --- |
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
-| Quit Lithium | `app.quit` | Ctrl+C | Outside a live terminal |
+| Quit Lithium | `app.quit` | Ctrl+C; Ctrl+Q in the desktop app | Outside a live terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page, the list and panes except terminals |
 | Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
 | Stop thread | `thread.stop` | Ctrl+Alt+X | The page or a running side chat |
@@ -604,7 +651,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
-| Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page and side chats |
+| Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V; none in the desktop app, where Ctrl+V pastes and attaches an image pasted | The page and side chats |
 | Preview or remove an attached image | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page, an agent's or side chat's pane, a file, and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page and side chats |
@@ -633,7 +680,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Hide or show the projects column | `sidebar.collapse` | Alt+; | The page, the list and panes except terminals |
 | Hide or show the details column | `threadPanel.toggle` | Alt+' | The page, the list and panes except terminals |
 | Open settings | `settings.open` | Alt+, | The page, the list and panes except terminals |
-| Join a group or add a machine | `machines.pair` | None | The page and the list |
+| Connect a machine or add another | `machines.pair` | None | The page and the list |
 | Check for updates | `settings.updates` | Ctrl+Alt+U | The page, the list and panes except terminals |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
@@ -658,7 +705,7 @@ To change keys, write rules in `keybindings.json` in the state directory. The fi
 
 ## Running as a service
 
-Open **Settings > Environments**, choose this machine or a reachable member and toggle **Start at login**. The change leaves the running daemon and its work alone. Turning startup off keeps the service definition and Linux user lingering intact. After a reboot, run `lithiumd` on that machine before connecting again. A remote change asks for confirmation before you give up that access.
+To make a machine available after a reboot without opening Lithium there, open **Settings > Environments**, choose that machine and turn on **Start at login**. This leaves current work running. On Linux it enables user lingering, which lets every service for this account run after logout. Turning startup off keeps the service definition and Linux user lingering intact. After a reboot, open Lithium or start `lithiumd` on that machine before connecting again. A remote change asks for confirmation before you give up that access.
 
 Turning startup on uses the saved service settings or creates a service from the running daemon if none exists. A foreground daemon stays in the foreground. The service takes over at the next login on macOS or when the user service manager next starts on Linux, usually at boot. To start it immediately, finish any active work, stop the foreground daemon and run `lithiumd service restart`.
 
@@ -672,8 +719,8 @@ lithiumd service uninstall
 
 `install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, or a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`. It has the service start at every login and starts it at once. The service manager starts the daemon again five seconds after it ends by itself.
 
-- **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `node`, `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
-- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. With `LITHIUM_LISTEN` unset and the `tailscale` command installed, the service uses `LITHIUM_LISTEN=tailscale-after-kind`. It starts locally and listens on Tailscale after initial setup for any kind. An explicit address enables listening immediately unless a previous installation explicitly disabled it.
+- **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
+- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. Without `LITHIUM_LISTEN`, a new installation starts locally. If Tailscale is installed, the service records `tailscale-after-kind` so pairing can turn on Tailscale listening. An explicit address enables listening immediately unless a previous installation explicitly disabled it. Local network access always requires an explicit choice.
 - **Kind.** `--kind` saves the kind before starting the service. Omit it to keep the current choice. A service installed with `LITHIUM_LISTEN=tailscale` keeps listening across upgrades.
 - **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through the install script that is a link through `current`, and through mise the `latest` link. An upgrade moves either, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
 - **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
@@ -683,13 +730,17 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-To join an existing group, press Enter on an unpaired controller’s home screen or use `Alt+K` and search for **Join a group**. Select the hub or another listening member on the same Tailscale account. The member needs a connection to the hub. If you haven’t chosen the new machine’s kind yet, choose it when prompted. Once the group appears, press Esc to return to your work.
+Open **Connect a machine** on a new computer or **Add machine** on an existing member. Both are available in **Settings > Environments** and through `Alt+K`. You can also press Enter on an unpaired controller’s home screen. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals.
 
-**If pairing fails**, press `U` in Machines to open [Updates](#upgrading). Compare the running versions on both machines. A new installation defaults to Stable, which can be incompatible with a group running Dev. In that case, switch the new machine to Dev, choose **Check for updates**, install the update and retry. Changing the channel alone leaves the old version running. A code cannot resolve a version mismatch.
+**With Tailscale**, choose **Allow my Tailscale devices** on the machine that will accept connections. On the second machine, select that computer by name and confirm. Both must be signed in as the same Tailscale user. On a machine without an interactive display, installing the service with `lithiumd service install --kind both` enables Tailscale on a fresh installation if Tailscale is installed. For an existing service, run `lithium pair --reachable-by tailscale` to allow devices on your account.
 
-**To pair by code**, open **Settings > Environments** on a listening member, press `A` and name the new machine. On the new machine choose **Pair by code** or press `P` in Machines. Paste the pairing link or enter the address and then the code. Give the member a name. Each code works once and expires after five minutes.
+**If pairing fails**, confirm Lithium is running on the other machine. Check **Settings > Environments > This machine > Listening at** and that the other machine’s firewall allows TCP from this machine on the listed port, normally 7300. Both machines need a route to one another over Tailscale or a shared network. Press `U` in Machines to open [Updates](#upgrading) and compare the running versions. If the group runs Dev and the new machine runs Stable, switch the new machine to Dev, check for updates and install the offered build. Changing the channel alone leaves the old version running.
 
-You can work on one machine without a group. To create a group, choose a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group** in **Settings > Environments** there. You can also run `lithium pair --create-group`. It becomes the **hub**, regardless of [kind](#what-a-machine-is-for). If you pair two machines that have no group yet, the one accepting the connection becomes the hub.
+**To pair by link**, choose **Create a pairing link** or press `A`. Enter the other machine’s name or press Enter to use the suggested name. Choose **Copy pairing link**. On the other machine, choose **Paste a pairing link** or press `P`, paste the link, name the first machine and confirm. You can also enter an address and then the code. Each link works once for five minutes. Keep it private.
+
+**Without Tailscale**, choose **Connect over local network** on each machine before creating the link. When both machines share a trusted local network, this works even if only one has Tailscale. Lithium can also ask to enable local networking when you create or paste a link. It remembers your choice. In **Settings > Environments**, open this machine and turn **Local network** off to stop listening there.
+
+Pairing two ungrouped machines creates a group automatically. The machine accepting the connection becomes the **hub**, regardless of [kind](#what-a-machine-is-for). To choose a hub in advance, open **Settings > Environments** on a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group**, or run `lithium pair --create-group`.
 
 The hub publishes membership, [preferences](#shared-preferences) and [projects](#where-a-project-lives). Check the current hub in **Settings > Environments** or with `lithium pair --hub`. A new machine can join through any listening member that can reach the hub. The hub must confirm each addition or removal.
 
@@ -712,9 +763,10 @@ lithium pair --revoke <number>
 lithium pair --kind
 lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
+lithium pair --lan (on | off)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. This page offers **Join a group** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
+Open Settings with `Alt+,` and choose **Environments**. This page offers **Connect a machine** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.
@@ -724,9 +776,11 @@ Open another member to see its known connections, the direct connection to this 
 
 Members receive changes from the hub over an encrypted connection. A machine can follow the hub even if it accepts no incoming connections. Press **r** to refresh the list and retry failed connections.
 
-On a fresh machine, choose the kind of **this machine** as you pair. For example, run `lithium pair --tailscale desktop --kind controller` on a laptop. Without `--kind`, the interface or terminal asks once. In a script, pass the kind on the first pairing. The choice takes effect before pairing and stays even if pairing fails. Any member that listens can issue a pairing code.
+A fresh machine defaults to **Both** when you pair. You can change it in its settings or specify `--kind` when pairing from the command line. For example, `lithium pair --tailscale desktop --kind controller` connects to the desktop and configures this computer to send work only. The setting takes effect before pairing and stays even if pairing fails.
 
-To pair by code, start on any machine that accepts connections. There, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
+For command-line pairing, use `lithium pair --allow <name>` on a listening machine. This prints a one-use code and link. On the other machine, run `lithium pair <name> <pairing link>` or `lithium pair <name> <ip:port> <code>`. The command line can retain secrets in shell history, so use **Paste a pairing link** to avoid recording them. Use `--revoke <number>` to cancel an unused link.
+
+The link contains the first machine’s listening addresses and code. A daemon supporting `pairing_links` tries the addresses in order until one pairs. An earlier version 16 daemon receives only the first address. The machines prove the code in a Noise handshake and learn each other’s public keys. Subsequent connections use those keys.
 
 - `--list` shows each member, its kind, addresses, availability, known connections and local switch.
 - `--forget <name>` removes a member for the whole group. Move the hub first if you want to remove it. Offline machines can still trust a removed member until they catch up. Pair again to add it back.
@@ -771,11 +825,11 @@ How another machine proves itself when it pairs with this one is a setting the d
 - `code`. A machine pairs with it by code, and the members of its group link to it.
 - `tailscale`. As `code`, and a device signed in to Tailscale as the same user pairs with it with no code.
 
-`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. The daemon saves that choice. A fresh daemon listens only at addresses you give it. Initial setup for any kind enables Tailscale pairing by default where Tailscale is installed. A saved choice of `code` still requires a code.
+`lithium pair --reachable-by <value>` changes the pairing policy immediately and remembers it. With Tailscale installed, first-time setup normally enables Tailscale pairing. A saved choice of `code` still requires a code. An upgrade alone leaves existing listeners and pairing policies unchanged.
 
-An upgrade alone leaves an older machine's listening settings unchanged. To enable incoming connections, select this machine in **Environments** and choose its kind. Check **Can be reached by** and **Listening at**. If no address appears, choose a pairing method with `lithium pair --reachable-by code` or `lithium pair --reachable-by tailscale` and check Tailscale or the configured address. If a previous version cannot accept updates remotely, update it locally first.
+`lithium pair --lan on` lets the daemon listen on local networks. `lithium pair --lan off` returns it to its previous listening addresses. This choice survives restarts. Local network pairing requires a code or a link. When Tailscale pairing is enabled, your own Tailscale devices can still pair without a code. A daemon without the `pairing_links` capability needs an update before you can change this setting.
 
-`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
+`LITHIUM_LISTEN` can set explicit listening addresses separated by spaces or commas. Explicit addresses take precedence over the local network setting. Use an IP address and port, `tailscale` or `tailscale:<port>` for the machine’s Tailscale address, or `lan` or `lan:<port>` for all IPv4 interfaces. The default port is 7300. A LAN listener accepts connections from loopback, private and link-local IPv4 addresses and the Tailscale range. It advertises the Tailscale address and the address used for the default route, checking them every minute. Each listener allows up to 16 simultaneous handshakes from one address and 256 in total.
 
 ### Pairing over Tailscale
 
@@ -804,7 +858,7 @@ A task already delegated runs to its end whatever kind is set afterwards.
 Each member keeps the following files under `userdata/machines/`, private to your account.
 
 - `key` holds this machine's private key. Pairing codes stay in the daemon's memory. The daemon logs neither keys nor codes.
-- `reachable.json` holds this machine's kind and pairing settings. A machine set to be reached by nobody in Lithium 0.19.2 or earlier starts as a controller with listening disabled.
+- `reachable.json` holds this machine's kind, pairing policy and optional local network setting. A machine set to be reached by nobody in Lithium 0.19.2 or earlier starts as a controller with listening disabled.
 - `group.json` holds membership, public keys, addresses, kinds, the hub and signed moves, shared preferences, project settings and favorite models. Local names and switches stay on this machine.
 - `catalogue-<public-key>.json` holds one machine's last confirmed listing. Each owner reports to the hub, which shares the listings with members. They include project and scratch paths, repositories and settings, thread IDs, start IDs, titles, agents, branches, dates, relationships, unread and archive state, linked issues and pull requests, and [hourly usage](#tokens-and-cost). A disconnected thread's activity is unconfirmed.
 
@@ -816,17 +870,17 @@ Daemons also share reports of live connections over encrypted links, identifying
 
 ### Layout
 
-The repository is one Cargo workspace with eight crates, and one adapter. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
+The main Cargo workspace has eight crates. The desktop app has its own workspace. `apps` holds each program a person opens to use Lithium. `crates` holds the daemon, what the apps share, and the tools that test them. Nothing in `crates` depends on an app, and no app depends on another, so the daemon never needs an interface's libraries and a new app brings its own.
 
 - `apps/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It reaches the daemons through the client crate, and depends on nothing else of the daemon's but the protocol crate.
+- `apps/gui`, the program `lithium-gui`, is the desktop app, built on GPUI, Zed's interface toolkit. It is a Cargo workspace of its own, with its own lockfile, because GPUI needs a newer Rust than the rest; the main workspace leaves it out, and `bin/check` never builds it. It reaches the daemons through the client crate. [The desktop app](#the-desktop-app) says how to build and check it.
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
 - `crates/local`, the crate `lithium-local`, holds where this machine's daemon and its clients meet, how each side makes the connection, and who is at the other end. What is particular to a system is in a file of its own, `unix.rs` for Linux and macOS.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
-- `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It depends on the protocol and local crates and on nothing of a terminal's.
+- `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It also holds the commands every app runs, the keys that run them, the reading of `keybindings.json`, and where a key goes among the dialog, the columns, the panes and the page, each app saying only what is showing and what each part does with a key it is offered; what search lists, ranks and explains, and what the keys view lists; how projects group, and the projects list's rules: the order of its projects and threads, the project a new thread is placed in at home and what home's headline says, which row is chosen as the rows move, where cycling and jumping go, what it asks the user, the visits Back and Forward step through, and when the page's thread is marked seen; Lithium's palette and the user's choice of theme; which columns show beside the page, and which the user has shown, kept in `interface.json` for both apps; how both apps start a missing daemon and share it, and the first launch dialog's rows, words and keys; what each app says of a daemon it cannot use, whether not running, of another protocol, dropped or yet to catch up; how a thread stands, on its page and in a list of threads, with its word, its color and its turning mark; what the page's bar says, in what order, and which parts it drops first where it is narrow, each app measuring in its own unit; what a conversation shows of a thread, apart from drawing it: how the agent's work folds, what the **Tool calls in chat** preference leaves out, the words of its notes and task cards, and what the activity line says; what the choosers of model, effort, permissions, machine, branch, project and text generation model list and what a choice in them takes, and what the folder browser lists of a machine's folders as the path is typed; what the row under a new thread's box says of where it will run, and which folder's Git standing it needs; the options the apps start with; and Settings, apart from drawing: its sections and what typing on its first page finds, the rows of each page the apps share, the preferences kept on this machine in `interface.json` and `tool-calls`, the last project used among them, how a group default, a preset and this machine's override make the value in force, and the rows and steps of **Updates** and of **Projects**, with a project's setup command and its environment, whose secret is held only by a field that never shows it. So a setting changed in one app reads the same in the other. It depends on the protocol and local crates and on nothing of a terminal's. A native app reaches it through `Client`, which runs the library on a thread of its own: the app posts commands that return a ticket at once, reads owned snapshots, and is told what moved through an observer it implements. The terminal interface assembles the library by hand.
 - `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command.
-- `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
+- `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with, and `bin/check-gui` the desktop app. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
-- `adapters/claude` is a small Node program that hosts Anthropic's Agent SDK and holds no logic. The daemon starts one for each Claude thread. Codex and Antigravity need no adapter, since the daemon speaks to their own programs.
 
 ### Building
 
@@ -836,29 +890,22 @@ OpenTUI's Rust crate links a prebuilt native library. Fetch it once:
 bin/fetch-opentui
 ```
 
-The script downloads the archive for this machine, checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`. The interface links the library's shared form and never its static archive, because the library carries FFmpeg under the LGPL, which asks that whoever receives Lithium can replace it. Nothing is installed outside the repository.
+The script downloads the archive for this machine, checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`. The terminal interface draws with it, and the desktop app uses its terminal emulator. Both link the library's shared form and never its static archive, because the library carries FFmpeg under the LGPL, which asks that whoever receives Lithium can replace it. Nothing is installed outside the repository.
 
-To run Claude from a source checkout, use npm to install the locked Agent SDK once in that checkout.
+To check or package either app, put Node.js on `PATH`. The main CI job uses Node.js 26. Two development scripts use it, `bin/check` to run checks and `bin/crate-notices` to collect licence notices. Neither script needs npm.
 
-```sh
-(cd adapters/claude && npm ci)
-```
-
-The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
-
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
+`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. On Linux and macOS it also makes `lithiumd-<version>-<platform>.tar.gz` and its checksum. This smaller archive keeps the same daemon, install script and notices. It omits the terminal app and its OpenTUI directory. Each archive holds one folder of the same name. The full archive contains the following files.
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `LICENSE.md`, Lithium's license, and `licenses/`, the notices for Rust dependencies, T3 Code text and LiteLLM prices.
 - `lib/opentui/`, OpenTUI's licence notices and, on Linux and macOS, its shared library.
-- `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
 - On Windows, `bin/lithiumdw.exe`, the service supervisor, and `bin/opentui.dll`, the shared library beside the executables.
 - `install.sh` (`install.ps1` on Windows), the copy of the install script that `lithium update` runs.
 
-`bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Both `bin/check` and `bin/package` check for missing notices offline.
+`bin/crate-notices` collects notices from the locked Rust packages for the build platform. If a crate omits its license file, put the upstream notice in `licenses/<crate>-<version>` in the source tree with the source URL at the top. Use the exact commit recorded in the crate's `.cargo_vcs_info.json`. Where the repository holds no licence text, or not that commit, say so under the URL and give what the package declares. Under a crate licensed under the MPL, it also says where the crate's source is. `bin/check`, `bin/check-gui`, `bin/package` and `bin/package-gui` check for missing notices offline.
 
-Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
+The archive runs wherever you unpack it. The terminal interface finds OpenTUI's library relative to its executable, resolving links so it also runs through a tool manager's shim. A source build uses the absolute path from `.cargo/config.toml`.
 
 On macOS the daemon runs inside an app because macOS keeps a folder permission, such as reaching `~/Documents`, against a bare program's path, and each version unpacks into a folder of its own. A bare daemon would be asked again after every upgrade. An app keeps the permission against its identifier and signing team, wherever it is. `bin/package` signs what goes into the archive:
 
@@ -871,15 +918,78 @@ On macOS the daemon runs inside an app because macOS keeps a folder permission, 
 bin/check
 ```
 
-It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, runs every test and checks that the Rust dependency notices can be collected. It also runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK nor a login.
+It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, runs every test and checks that the Rust dependency notices can be collected.
 
-On Linux it checks that disabled providers stay idle and holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
-
-Where the `node` on `PATH` is a mise shim, the adapter's `node` is mise itself, which reads mise's own files in the home directory, so the check fails once the Agent SDK is installed. Run it as `mise exec node -- bin/check`, which puts node's own folder first on `PATH`.
+On Linux it checks that disabled providers stay idle, then runs conversations with the test agent and a stand-in for `claude`. No provider installation or login is needed. The check watches every file the programs open, every program they start and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket or the C library's cache of who the user is, or a file opened in the home directory outside Lithium's own places. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
 
 It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
 
-The same check runs on every pull request and every push to `dev` or `main`, on Linux in GitHub Actions, with the Agent SDK installed so that the Claude adapter is watched too. Its workflow pins the Rust compiler to the one the Linux development machine runs, so that formatting and lints agree with a local run; move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A repository ruleset requires `bin/check` on `dev` and `main`. A separate [Windows check](../.github/workflows/windows.yml) runs Clippy and the tests on the same events. Windows is experimental. Its result is advisory, pull requests and watches do not wait on it, and the release trigger follows only the Linux check.
+The same check runs on Linux in GitHub Actions for every pull request and every push to `dev` or `main`. The workflow pins the Rust compiler to match the Linux development machine so formatting and lints agree with a local run. Move the pin in `.github/workflows/check.yml` when that compiler moves. The runner has no `codex`, so the Codex comparison there says so. A repository ruleset requires `bin/check` on `dev` and `main`. A separate [Windows check](../.github/workflows/windows.yml) runs Clippy and the tests on the same events. Windows is experimental. Its result is advisory, pull requests and watches do not wait on it, and the release trigger follows only the Linux check.
+
+### The desktop app
+
+The desktop app needs Rust 1.100 or newer, as GPUI follows the newest stable Rust; `rust-version` in `apps/gui/Cargo.toml` says which. The rest of Lithium keeps building with the Rust the development machines run. On Linux, GPUI's build links the libraries of `xkbcommon`, `xcb`, Wayland, fontconfig and FreeType, which a desktop system has. Build and run it from its folder, with that Rust's cargo first on `PATH`:
+
+```sh
+cd apps/gui
+cargo run
+```
+
+It takes the terminal interface's `--on <machine>`, `--agent <name>` and `--thread <id>`, parsed once in the client library (`crates/client/src/launch.rs`), so `cargo run -- --agent test` opens a new thread on the built-in test agent.
+
+```sh
+bin/check-gui
+```
+
+It fetches OpenTUI's native library as `bin/fetch-opentui` does, checks the app's formatting, runs Clippy on the app's own code with warnings denied, builds the app and runs its tests, with whichever cargo is first on `PATH`, and stops with a plain message where that cargo is older than the app needs. The crates the app shares with the rest are linted by `bin/check`. The same check runs in GitHub Actions on Rust 1.100.1 for every pull request and push that changes the app, the crates, the root manifest or lockfile, or the library's pinned fetch. Move that pin in `.github/workflows/check-gui.yml` with the app's `rust-version`.
+
+On Linux its last step watches the app as `bin/check` watches the terminal interface. It builds the daemon and the watcher into `target/check-gui`, starts a daemon of its own, and takes the app through a conversation with the test agent: it opens the app with `--agent test`, starts a thread, sends a message, shows the reply, opens the changes and a terminal, Settings and the usage dialog, and quits. Before typing, the check finishes a turn on a thread of its own over the daemon's socket and presses the key that jumps to that thread until the daemon hears the app mark it seen, which shows the window has the keyboard. The app is shown on a desktop of the check's own, in a runtime directory of its own: a Wayland compositor whose only screen is a virtual one, and a session bus and a system bus that run no services, on which every message the app sends is heard. The compositor is `sway` without a screen where it is installed, and otherwise Hyprland nested in the Wayland session the check runs in, which shows no window there. Keys are typed with `wtype`, and the buses are run with `dbus-daemon` and heard with `dbus-monitor`. The step fails on anything the terminal interface may not reach, apart from the compositor's socket and the two buses; in the home directory, the places where fontconfig, the Vulkan loader, Mesa and xkbcommon look for the user's fonts, drivers, shaders and compose keys; and on the buses, anything but the bus itself, the desktop portal's settings, whether a screen reader listens, and the power profile. Where no compositor, `wtype` or bus can be found, it passes and its last line says that what the app reaches was not observed.
+
+`bin/package-gui`, with the same cargo first on `PATH`, builds the app's archive for the Linux machine it runs on, as `target/dist/lithium-gui-<version>-<platform>.tar.gz`, where the platform is `linux-x64` or `linux-arm64`, with `lithium-gui-<version>-<platform>.tar.gz.sha256` beside it. It makes those two files and nothing else. The version is the one the built app names. The archive holds no folder of its own name, because it is laid over an install of Lithium of the same version, as the install script and mise lay it:
+
+- `bin/lithium-gui`, the app, last in the archive, so that a folder holding it holds the whole app.
+- `lib/lithium-gui/opentui/`, OpenTUI's shared library, which the app finds beside itself as the terminal interface finds its own, with the library's notices.
+- `lib/lithium-gui/LICENSE.md`, Lithium's license, and `lib/lithium-gui/licenses/Rust`, the notices for what the app's lockfile compiled, which say where the source of each crate under the MPL is.
+
+Nothing in it is a file of Lithium's own archive, so laying it over a version adds the app and changes nothing else. Unpacked into an empty folder, the app runs from there, with no setting. An app unpacked on its own can use a running daemon. To start one automatically, install the app alongside `lithiumd`. `bin/check-gui` checks that every crate the app compiles has its notice, as `bin/check` does for the rest.
+
+`lithium-gui launcher install` lists the app in the desktop's app launcher, with `lithium-gui.desktop` in `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`. Its entry starts the app by the path the command was run by, links kept, as `lithiumd service install` names the daemon to the service, so run it through the link an install keeps, not a version's folder. The entry has no icon, as the app has none yet.
+
+The window is a shell and the views that fill it. The shell, `apps/gui/src/shell.rs`, lays the frame out as the terminal interface lays out its screen, offers each key to the shared command table (`keys.rs`) and then to what has the keys, runs its own commands, names the keys of what has the keys where that view is, as the terminal interface does (inside the projects column, under a dialog's panel, or at the foot of the pane the view is in: the page's and the details column's on one line under the message box, and a pane beside the thread its own, whether or not it has the keys), draws confirmations, and carries out what views ask (`shell/asks.rs`). `apps/gui/src/feature.rs` holds the contract every view is built to, and its module doc is the guide to building one. In short:
+
+- **A view** is a GPUI entity that draws itself and implements `View`, whose every method has a default. **A feature** is a view the window has one of in one place, the projects column, the page, the activity line, the request that asks over the message box, the message box, the details column or a dialog: it also implements `Feature`, which names its `Place` and makes it, and it is added with one line in `apps/gui/src/features/mod.rs`. Two views may own one owner's commands, as the page's conversation and the request share the conversation's, each running those it can (`available`).
+- **A view that shows more than once**, a conversation, a diff, a terminal or a file, implements `View` only and is made with a constructor that takes what it shows. The page or a pane holds it as a child view. A kind of pane meets the view that draws it in one place, `apps/gui/src/panes.rs`, whose module doc says how to add one: a view, its pane keys in `key_state`, a focus handle it keeps, its keys in `key`, and one arm in `view_of`. The `match` there names every kind. Panes are opened with `Ask::OpenPane` and found by what they show (`PaneOf`). While a pane has the keys, the commands its kind reaches run on its view before the page's, and a command of the thread's that it lets through takes the keys back to the thread's pane, by the rule both apps read from the client library (`Answers` and `returns_to_thread` in `crates/client/src/keys`). The shell holds every view by its entity, never by its type.
+- **The workspace** of a thread's panes, its arrangement, sizes, focus and zoom, opening, focusing and closing a pane, and the layout kept for each thread in `interface.json`, belongs to the client library (`crates/client/src/panes.rs`), which both apps read. So do the pane menu's rows and lists (`panes/menu.rs`), what a new pane offers and the files the replies shown name that "Show in this pane" adds to it (`panes/offers.rs`), and the last arrangement that undo restores (`panes/arrangement.rs`). The desktop app lays the panes out in pixels (`shell/workspace.rs`) where the terminal interface lays them out in cells, draws the pane menu over the pane with the keys (`shell/controls.rs`), and draws a handle over each line between panes that the pointer drags (`shell/dividers.rs`); the kept sizes are proportions, so a thread arranged in one app comes back the same in the other.
+- **It reads** the client library's `Snapshot` through `Daemons::global(cx).snapshot()`, what the window shows (the page's thread or new thread, the panes, and the notes said on the page) through `Showing::global(cx)`, and the look through `Look::global(cx)`. The shell alone tells the library what the window shows, with `Client::show`.
+- **It hears** everything in `View::heard`: each notice once the snapshot holds it, the link starting, failing, dropping or coming back, what the window shows moving, a word another view said, and a confirmation the user went on with, by which of its named choices. It calls `cx.notify()` only when what it draws from moved. The columns and the page are drawn as cached views, so one redrawing leaves the others alone. The activity line and the message box size to what they hold, which a cached view cannot, so they are drawn on every frame the window draws and must stay cheap to render.
+- **It sends** through `Daemons::global(cx).client()`, whose commands return a ticket at once. The outcome comes back to every view as a `Notice::Answered` with that ticket.
+- **It asks the shell** by emitting an `Ask`: show a thread, start or enter a new thread, run a command, put up a dialog with what it is to show (`Opening`), ask for a confirmation (`Confirmation`: the question, what going on costs, and a button for each named choice, the safe one first and chosen as it opens), say a note on the page, open a pane, or pass a word to the other views.
+- **A dialog** is a feature at `Place::Dialog` whose `OWNERS` name the kinds of dialog it is shown as. It sets itself up only in `View::opened`, from the `Opening` it was put up with, and lets go in `View::put_away` of what it held only while it showed, however it went; the palette's opening carries every listed command with its title, its key, its slash command, what it acts on and why it cannot run, and the keys of what had them. The layer under a dialog takes every click.
+- **Preferences** kept on this machine are read and written by `apps/gui/src/preferences.rs`, from which every view reads the value in force; Settings changes them and says `Word::Preferences` when one changed. A view that draws from one follows it where `preferences::moved` says it heard that word or a change to the group's values, which another app or machine may have made.
+- **What fits.** Where a row shows the fullest form of something that fits, as the page's bar shows its parts and a launch option's account its limits, the client library chooses the form through `measure::Measure`, so both apps drop the same words in the same order. The desktop app measures in pixels in its own face (`apps/gui/src/measure.rs`), the terminal interface in columns (`fit::Columns`). A dialog is never wider than the window, and narrows with it as the terminal's does.
+- **Keys** are routed by the client library, as for the terminal interface: the shell (`shell/routing.rs`) says what is up and carries out what each layer does with a key it is offered. Each command the shared table runs only in the projects list acts on the row marked there, which only the projects column holds, so the window gives the column every one of them whatever owner the table names (`keys::owner_of`), and leaves a command the list's keys line only names beside the page's, as opening Settings, with the owner the table names: setting a project's defaults (`s`) is Settings' in the terminal interface, and the column's here, which puts Settings up on that project choosing them. A view says which of the commands it owns can run (`available`), runs them (`run`), takes a key it is offered (`key`, or `key_at` for the page's layers), names its keys (`hints`), which both apps break over lines or fit to one by the client library's rules (`keys::line`), says what is true of it for a binding's `when` (`context`), and says what it has up that changes where a key goes (`key_state`): find, a menu, a choosing or a review on the page, a question the projects column asks, a row marked in the details. The view that has the keys is the one GPUI has focused, so a view takes them by focusing itself, and one that can be clicked does so on the click. A click is settled in two halves. Before it lands, a click within a pane that lacks the keys gives them to that pane (`Shell::clicked_in`), so that a control acts for its own pane. Once the frame is drawn, the shell compares GPUI's focus with what the view that has the keys names in `focus`, and focuses that again if the click took the focus anywhere outside it (`Shell::keep_focus`): a reply's text, the page beneath the message box, or the window itself under a button or a divider. So a view names in `focus` where typing goes, its field while one is up, and typing goes on there whatever is clicked. GPUI tells a view of focus moving while it draws a frame, when `cx.notify()` asks for no new frame, so a view that draws itself differently with the keys notifies from `cx.defer_in`, as the projects column does. A key GPUI marks as typing a character, as AltGr gives on many layouts, is typed and never matched against a command.
+- **A window's keys.** The shared table gives a window its own keys where they differ from a terminal's (`Host::Window`): Ctrl+C copies rather than quitting, Ctrl+Q quits, and Ctrl+V is the text field's paste, which in the message box attaches an image when the clipboard holds one. A rule in `keybindings.json` rebinds a command in both apps, and the keys view shows the window's keys.
+- **Notifications.** When a thread wants attention and why are the client library's (`crates/client/src/notify.rs`), as for the terminal interface; the choice in Settings > General is kept in `notifications` in the state directory, one for both apps. The app tells through the desktop's notification service on the session bus, only while its window is not the one in use, and choosing a notification opens its thread (`apps/gui/src/notify.rs`). It plays no sound, so it refuses the choices with sound.
+- **Reopening after an update.** Where this machine's daemon runs a newer Lithium, the app replaces itself with the one installed, as [Reopening after an update](#reopening-after-an-update) says of the terminal interface, and the page's bar says "reopening" meanwhile (`apps/gui/src/reopen.rs`, `shell/reopening.rs`). It waits while a dialog or a confirmation is up or a view holds something typed of its own, finds the installed program as the terminal interface does, beside it as `bin/lithium-gui`, writes the same `left-<process id>.json` through the client library (`crates/client/src/reopen.rs`), ends, and runs the new program in its place with `lithium-gui --resume <file>`. The new app takes up what was left once its daemon answers, opens the thread the page showed with its panes as kept, removes the file, and skips the check at startup. Where the app cannot be replaced, it says why and gives up on this machine's daemon, as the terminal interface does. The install script's kept test checks that an upgrade carries the app to the new version's folder, where this finds it.
+- **Quitting** by Ctrl+Q or by closing the window asks first, as the terminal interface does, where the library holds anything typed that no daemon has taken or a view says it holds something typed of its own (`View::has_input`: a dialog's field while it is up, a name the projects column asks for, an answer begun to a request).
+
+A thread's terminals are drawn by the app (`apps/gui/src/terminal.rs` and `terminal/screen.rs`) over the emulator the terminal interface uses, OpenTUI's `EmbeddedTerminal`, which is Ghostty's terminal core in OpenTUI's native library. Using that one emulator keeps how a shell's output reads, and the bytes each key and paste sends, the same in both apps, where a second emulator would differ from the first in ways nobody would notice until they did. The app uses the emulator alone, headless: it turns the shell's bytes into a grid of cells, keeps the scrollback and the selection, and encodes keys, pastes, focus and the pointer. The app never makes OpenTUI's renderer, its clipboard service, or anything else of it that draws or reads a terminal. Everything that names OpenTUI is in one module, `apps/gui/src/terminal/emulator.rs`, whose doc says what another emulator would have to give to replace it. What is not drawing, the terminal's stages, its bar's words and keys, and asking before a live one is ended, is the client library's (`crates/client/src/terminal_pane.rs`), which both apps read. So the app needs the native library as the terminal interface does: `bin/check-gui` fetches it, and `apps/gui/build.rs` points the program at it as `apps/tui/build.rs` does, from `LITHIUM_OPENTUI_LIBRARY_DIR` in `.cargo/config.toml`. The app's archive ships the shared library and its notices in `lib/lithium-gui/opentui/`, as the terminal interface's archive ships its own in `lib/opentui/`, so that whoever receives it can replace the library the LGPL covers, and carries the notices of the app's own lockfile. In a terminal, Ctrl+Shift+V pastes, as a desktop terminal does, and Ctrl+V goes to the shell. Selecting text with the pointer copies it.
+
+A pane draws its title bar from `View::bar`, a `PaneBar` of its title, a detail cut at its start, and the parts on the right, each a key that runs its command when clicked and the words it says, in a short form where the bar is narrow. A pane whose view says none shows its name.
+
+The daemons are reached only through the client library's `Client`, which `apps/gui/src/daemons.rs` starts on the daemon at the usual socket, or at `LITHIUM_SOCKET`. Where no daemon answers yet, or the one that answers runs an older Lithium, it tries again every two seconds and links once one it can use is there; to an older daemon it sends nothing but its hello. It stops trying where the daemon runs a newer Lithium or the socket is not one it may use. The page says why in the terminal interface's words while the link is down, and with no thread open it shows home (`apps/gui/src/home.rs`), placed and worded by the client library as the terminal's is. Its notices come on the library's own thread; that module carries each to the app's thread, keeps the snapshot views read, and hands the notice to the shell, which passes it to every view. Nothing redraws the whole window but a change of look.
+
+The conversation, `apps/gui/src/conversation.rs`, is a list with a row for each item of the thread and one more at its foot for the messages waiting their turn, which lays out only the rows in sight. Each notice of its thread asks the library what changed since the revision it last drew, and only the rows those changes touched are measured again, so a reply streaming into a long thread costs no more than one into a short one. How a row folds, what its notes and cards say, what the activity line says, which files and addresses a reply names, which code blocks copy on their own, which waiting messages show and with what word, and what its commands about the thread ask and say all come from the client library, as the terminal interface's do.
+
+The file viewer, `apps/gui/src/viewer.rs`, reads its file through `Client` on the thread's machine, never from the app's own disk, and shows Markdown through the conversation's Markdown view and everything else as numbered lines colored by the same grammars, laying out only the lines in sight. Those lines are selected with the mouse through the kit's window text selection, `apps/gui/src/viewer/selecting.rs`, as one participant over all of them whose two ends are kept as bytes of the file, so that a drag held past the pane's edge scrolls on, and what is copied is the file's own text between the two ends, whichever lines are still drawn, without the numbers beside them. The viewer copies a selection there itself, as the kit's copy would trim away a first line's indent and a last line break. Its keys, find, words and status come from the client library's `viewer`, as the terminal interface's do. Find's line and the way a match is marked are drawn once, in `apps/gui/src/find_line.rs`, for the viewer and the conversation, and each places the line where the terminal interface does: along a file pane's foot, and above the conversation at the right. A view that opens a file at a line says `Word::ShowLine` after `Ask::OpenPane`. The file opens in an editor as `opener::edit_apart` in the client library says, for an app with a window and no terminal, and the pane reads the file again when what opened it ends. Settings' Skills & Instructions opens its files the same way, through `apps/gui/src/opener.rs`, and says under its rows why where one did not open.
+
+Pictures are drawn by the app (`apps/gui/src/pictures.rs`, `conversation/gallery.rs`, and `features/large.rs` for one shown large) by the rules the terminal interface draws its own by (`crates/client/src/pictures.rs`): which attachments and which of a reply's images show as pictures, how large each shows beside the others, how many of a draft's thumbnails show before the rest are counted, how much is kept decoded, and the keys that look through a set large. A picture's bytes come only from the daemon, a stored attachment through `Client::read_attachment` or a file a reply names through `Client::read_picture`, or from the file the user attached, and GPUI decodes them on its background executor. A reply's Markdown view loads no image itself: every image source it would resolve fails, and an inline plugin draws a reply's pictures where it names them and every other image, one on the web above all, as its alt text.
+
+The changes pane, `apps/gui/src/changes.rs`, draws the client library's `ChangesState` (`crates/client/src/changes.rs`), which the terminal interface's changes pane reads too: which changes are read, the file and lines chosen, what each key does and every word the pane says. The library lays a file's change out as rows, in one column or two sides (`crates/client/src/diff/layout.rs`); the app draws a row for each, a long line wrapping within it, where the terminal breaks them into cells. The kit's diff view is not used, because it binds keys of its own outside the shared table and has no place for comments under lines or for a file whose contents do not show. How the app draws a diff, its files, the chosen file's change, the notes that not all of it shows and how it scrolls, is `apps/gui/src/diff_view.rs`, which the changes pane and the pull request pane share.
+
+The pull request pane, `apps/gui/src/pull_request.rs`, draws the client library's `PullRequestState` (`crates/client/src/pull_request.rs`), which the terminal interface's pull request pane reads too: what is read and how often, the review thread marked, the box written in and the drafts kept when the pane closes, the merge's ways, what each key does and every word the pane says (`pull_request/words.rs`). Its description, comments and reviews are drawn as Markdown by the conversation's path, so they read as a reply does, and its changes by the shared diff view. Every act goes to the daemon, which alone reaches the host, and a merge or a close is confirmed in the shell's dialog.
+
+The text input and Markdown views come from `gpui-component`, drawn in Lithium's palette (`look.rs`), with code in replies and changes highlighted by the kit's tree-sitter grammars in Lithium's code colors; everything else the app draws is its own. `dialog.rs` holds what any dialog draws with: its frame and bar, the heading over a group of rows, a row with what is said at its right, and a row of buttons, one for each named choice. A dialog that lists choices, with headings, a cursor the arrow keys move and a mark on what is in force, draws them with `choices.rs`, in `dialog.rs`'s frame and rows, and a field that filters them with `dialog::field`. `tabs.rs` draws choices side by side, plain or boxed, as a dialog names its views.
 
 ### Measuring
 
@@ -918,9 +1028,9 @@ Keep `main` as the default branch. Start ordinary work from `dev` and target `de
 
 Release runs from `main` so the release environment stays restricted to that branch. Changes to the schedule take effect when they reach `main`. The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
 
-[bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
+When adding the first feature or breaking change since the last Stable release, advance `release-line` in [Cargo.toml](../Cargo.toml) by one minor version. Keep that line for the rest of the release. Leave it unchanged for fixes alone. [bin/next-version](../bin/next-version) starts a new line at patch zero or increments the last published Stable patch on the same line. It rejects a missing, stale or skipped line. Protocol numbers describe compatibility independently. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
+Three native runners with read-only repository access package the same commit in parallel. Each verifies the terminal and daemon archives, runs the programs they contain and saves them with their checksums as workflow artifacts for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all required archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
@@ -942,9 +1052,10 @@ After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`.
 To publish a Stable release manually, turn off `AUTOMATIC_RELEASES` before merging into `main`. Wait for Check to pass on the merge commit.
 
 1. Fetch tags with `git fetch origin --tags`. Run `bin/next-version "$(gh release view --json tagName --jq .tagName)" <commit> main` with the full commit SHA. If it prints no version, stop. That commit has already shipped.
-2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace` and leave the version changes uncommitted.
-3. Run `bin/package` on each machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
-4. Collect the three archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there and run both programs from each archive on its platform.
-5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all six files. GitHub CLI uploads them before publishing.
+2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace`, then on Linux run it again in `apps/gui` with [the app's cargo](#the-desktop-app), whose lockfile records the crates it shares at the version too. Leave the version changes uncommitted.
+3. Run `bin/package` on each machine, and `bin/package-gui` on each Linux machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
+4. Collect the eight archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there, run the programs in each terminal and daemon archive on its platform, and run `bin/lithium-gui --version` from each of the app's, unpacked into an empty folder.
+5. For each signed macOS archive, run `bin/homebrew-formula <archive>` and save the output as `lithium.rb` for the terminal or `lithiumd.rb` for the daemon. Check each with `ruby -c`. Only Stable carries these formulae.
+6. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to the sixteen archive and checksum files and the two Homebrew formulae. GitHub CLI uploads them before publishing.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.

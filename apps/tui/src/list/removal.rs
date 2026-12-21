@@ -1,9 +1,10 @@
 use super::question::{Layout, Warning};
-use super::{Awaiting, List, StatusLine, TITLE_LEAST, Target, named, runs};
+use super::{Awaiting, List, StatusLine, TITLE_LEAST, Target, named};
 use crate::confirm::Confirm;
 use crate::feature::{Answer, Ask, Context};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped};
-use lithium_client::data::{RemovableWorktree, SendId, ThreadId, ThreadSummary, UncommittedCounts};
+use lithium_client::data::{RemovableWorktree, SendId};
+use lithium_client::listing::{self, REMOVE_DROPPED};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
@@ -53,20 +54,8 @@ struct Showing {
     choice: Confirm,
 }
 
-const DELETES: &str = "Lithium permanently deletes this thread from disk. \
-                       Any transcript the provider keeps is unaffected. Usage totals stay the same.";
-
 const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
                               out: the list shows whether the thread is still there once the link is back.";
-
-pub const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answered the removal, which it may have carried \
-                              out: the list shows whether the project is still there once the link is back.";
-
-const REMOVES_THREADS: &str = "Those threads are deleted from Lithium. Provider sessions are kept.";
-const REMOVES: &[&str] =
-    &["This removes only the project entry, not the files on disk.", "This action cannot be undone."];
-const REMOVES_CHECKOUT: &[&str] =
-    &["This removes only the checkout's entry, not the files on disk or the project.", "This action cannot be undone."];
 
 impl Removal {
     pub(super) fn confirming(&self) -> bool {
@@ -110,11 +99,14 @@ impl Confirmation {
     fn choices(&self) -> Confirm {
         match (&self.target, &self.offer) {
             (Target::Project(_), _) => Confirm::new("Keep", "Remove"),
-            (Target::Draft(_), _) => Confirm::new("Keep", "Discard"),
-            (Target::Thread(_), Offer::Worktree(_)) => {
-                Confirm::new("Keep", "Delete thread").also("Delete with worktree")
+            (Target::Draft(_), _) => {
+                let [keep, discard] = listing::DRAFT_DELETION.choices;
+                Confirm::new(keep, discard)
             }
-            _ => Confirm::new("Keep", "Delete"),
+            (Target::Thread(_), offer) => {
+                let words = listing::deletion_choices(matches!(offer, Offer::Worktree(_)));
+                words[2..].iter().fold(Confirm::new(words[0], words[1]), |choice, also| choice.also(also))
+            }
         }
     }
 }
@@ -125,32 +117,6 @@ fn too_small(confirming: &Confirmation) -> String {
 }
 
 impl List {
-    /// The threads its daemon deletes with it: its side chats and its subagents' threads, and theirs.
-    fn deleted_with(&self, id: ThreadAt) -> usize {
-        let list = self.copy.read();
-        let mut found = vec![id.id];
-        let mut next = 0;
-        while let Some(&at) = found.get(next) {
-            let under = |(child, summary): (&ThreadAt, &ThreadSummary)| {
-                (child.machine == id.machine && summary.parent == Some(at) && !found.contains(&child.id))
-                    .then_some(child.id)
-            };
-            let children: Vec<ThreadId> = list.threads.iter().filter_map(under).collect();
-            found.extend(children);
-            next += 1;
-        }
-        found.len() - 1
-    }
-
-    /// A task delegated to another machine has its thread there, which no deletion here reaches.
-    fn running_elsewhere(&self, id: ThreadAt) -> usize {
-        let list = self.copy.read();
-        let running = |child: &&ThreadAt| {
-            child.machine != id.machine && list.threads.get(child).is_some_and(|child| runs(child.state))
-        };
-        self.family().children(id).iter().filter(running).count()
-    }
-
     pub fn offered(&mut self, thread: ThreadAt, removable: Option<RemovableWorktree>) {
         if let Some(confirming) =
             self.removal.confirming.as_mut().filter(|confirming| confirming.target == Target::Thread(thread))
@@ -170,12 +136,8 @@ impl List {
 
     pub fn deleted(&mut self, app: &App, thread: ThreadAt, not_removed: Option<&str>) -> Option<SendId> {
         let Deletion { title, remove_worktree, started_by } = self.removal.deleting.remove(&thread)?;
-        let named = named(app, &title);
-        let what = if remove_worktree && not_removed.is_none() { format!("{named} and its worktree") } else { named };
-        let mut said = format!("Deleted {what}.");
-        if let Some(why) = not_removed {
-            said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
-        }
+        let shown = not_removed.map(|why| shown_reason(app, why));
+        let said = listing::deleted_said(&named(app, &title), remove_worktree, shown.as_deref());
         self.said = Some(StatusLine { text: said, refusing: not_removed.is_some() });
         started_by
     }
@@ -193,10 +155,7 @@ impl List {
     /// As a removal is said.
     pub fn named(&self, app: &App, id: ProjectAt) -> String {
         let (title, on) = self.project_named(app, id).unwrap_or_default();
-        match self.copy.read().projects.get(&id).is_some_and(|kept| kept.checkout) {
-            true => format!("the checkout of “{title}”{on}"),
-            false => format!("“{title}”{on}"),
-        }
+        listing::removed_named(&self.copy.read(), id, &title, &on)
     }
 
     /// Of a project this client asked to remove, by [`List::named`].
@@ -271,7 +230,9 @@ impl List {
         match target {
             Target::Draft(id) if id == self.current_draft() => cx.queue(Ask::DiscardDraft),
             Target::Draft(id) => {
-                self.take_draft(id);
+                let daemons = cx.daemons();
+                daemons.take_parked(id);
+                self.see_aside(daemons.unsent().aside());
             }
             Target::Thread(thread) => self.ask_deletion(thread, answer == 2, cx),
             Target::Project(project) => self.ask_removal(app, project, cx),
@@ -284,12 +245,10 @@ impl List {
             Target::Draft(id) => {
                 let inside = self.asked_inside();
                 let title = self.draft(id).map_or("", |draft| draft.input.text.as_str());
-                let question = question(app, "Delete draft “", title, "”?", inside)
-                    .unwrap_or_else(|| wrapped(app, "Delete this draft?", inside));
-                Some(Warning {
-                    question,
-                    says: colored(app, "Its unsent input will be lost.", inside, app.theme().muted),
-                })
+                let asked = listing::DRAFT_DELETION;
+                let question = question(app, asked.before, title, asked.after, inside)
+                    .unwrap_or_else(|| wrapped(app, asked.unnamed, inside));
+                Some(Warning { question, says: colored(app, asked.says, inside, app.theme().muted) })
             }
             Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
             Target::Project(project) => self.removal(app, project, self.asked_inside()),
@@ -301,27 +260,12 @@ impl List {
         let (inside, muted) = (self.asked_inside(), theme.muted);
         let question = question(app, "Delete “", &self.copy.read().threads.get(&thread)?.title, "”?", inside)
             .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
-        let mut says = colored(app, DELETES, inside, muted);
-        let with = match self.deleted_with(thread) {
-            0 => None,
-            1 => Some("The thread under it is deleted with it.".to_owned()),
-            count => Some(format!("The {count} threads under it are deleted with it.")),
-        };
-        let running = match self.running_elsewhere(thread) {
-            0 => None,
-            1 => Some("Its task running on another machine runs on there, and its result is dropped.".to_owned()),
-            count => Some(format!(
-                "Its {count} tasks running on other machines run on there, and their results are dropped."
-            )),
-        };
-        says.extend(with.iter().chain(&running).flat_map(|line| colored(app, line, inside, muted)));
-        if let Offer::Worktree(RemovableWorktree { folder, uncommitted }) = offer {
-            let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
-            let offer = format!(
-                "It is the only thread in its worktree, {name}, which “Delete with worktree” removes too. Its branch stays either way."
-            );
-            says.extend(colored(app, &offer, inside, muted));
-            if let Some(losing) = losing(*uncommitted) {
+        let said = listing::deletion_says(&self.copy.read(), &self.family(), thread);
+        let mut says: Vec<_> = said.iter().flat_map(|line| colored(app, line, inside, muted)).collect();
+        if let Offer::Worktree(removable) = offer {
+            let (offer, losing) = listing::worktree_offer(removable);
+            says.extend(colored(app, &one_line(app, &offer), inside, muted));
+            if let Some(losing) = losing {
                 says.extend(colored(app, &losing, inside, theme.warning));
             }
         }
@@ -338,25 +282,13 @@ impl List {
         let muted = app.theme().muted;
         let list = self.copy.read();
         let project = list.projects.get(&id)?;
-        // The daemon removes every thread in this checkout, including work shown under a parent elsewhere.
-        let count =
-            list.threads.iter().filter(|(at, thread)| at.machine == id.machine && thread.project == id.id).count();
         let (title, on) = self.project_named(app, id)?;
-        let after = match count {
-            0 => format!("”{on}?"),
-            1 => format!("”{on} and delete its 1 thread?"),
-            count => format!("”{on} and delete its {count} threads?"),
-        };
-        let (asks, removes) = match project.checkout {
-            true => ("Remove the checkout of “", REMOVES_CHECKOUT),
-            false => ("Remove project “", REMOVES),
-        };
-        let question = question(app, asks, &title, &after, inside)?;
+        let asked = listing::removal_asked(&list, id, &on)?;
+        let question = question(app, asked.before, &title, &asked.after, inside)?;
         let folder = one_line(app, &folder_as_shown(&project.folder, self.home.as_deref()));
         let path = format!("Path: {}", cut_start(app, &folder, inside.saturating_sub(columns(app, "Path: "))));
         let mut says = vec![(path, muted)];
-        let said = (count > 0).then_some(REMOVES_THREADS).into_iter().chain(removes.iter().copied());
-        says.extend(said.flat_map(|said| colored(app, said, inside, muted)));
+        says.extend(asked.says.into_iter().flat_map(|said| colored(app, said, inside, muted)));
         Some(Warning { question, says })
     }
 
@@ -494,23 +426,4 @@ fn question(app: &App, before: &str, title: &str, after: &str, inside: usize) ->
 
 fn colored(app: &App, text: &str, inside: usize, color: Color) -> Vec<(String, Color)> {
     wrapped(app, text, inside).into_iter().map(|line| (line, color)).collect()
-}
-
-fn losing(uncommitted: Option<UncommittedCounts>) -> Option<String> {
-    let Some(UncommittedCounts { changed, untracked }) = uncommitted else {
-        return Some("Git could not say what removing it would lose.".to_owned());
-    };
-    let counted = |count: u64, one: &str, many: &str| match count {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        count => Some(format!("{count} {many}")),
-    };
-    let lost: Vec<String> = [
-        counted(changed, "uncommitted change", "uncommitted changes"),
-        counted(untracked, "untracked file", "untracked files"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!lost.is_empty()).then(|| format!("Removing it loses {}.", lost.join(" and ")))
 }

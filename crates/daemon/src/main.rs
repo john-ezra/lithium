@@ -1,5 +1,5 @@
 use lithium_local::local_socket_path;
-use lithium_protocol::{Home, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
+use lithium_protocol::{Home, ON_OPEN, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
     Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
@@ -42,7 +42,8 @@ fn main() -> ExitCode {
         return service(args);
     }
     let login = first.as_deref().is_some_and(|word| word == LOGIN);
-    let flag = if login { args.next() } else { first };
+    let on_open = first.as_deref().is_some_and(|word| word == ON_OPEN);
+    let flag = if login || on_open { args.next() } else { first };
     match flag {
         Some(flag) if flag == "--help" || flag == "-h" => {
             println!("{HELP}");
@@ -57,18 +58,60 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         None => {
-            if login {
+            #[cfg(unix)]
+            if on_open {
+                // Leave the opening terminal's session before any agents inherit it. On restart we already lead ours.
+                // SAFETY: these calls read or change only this process's session, with no pointers.
+                if unsafe { libc::getsid(0) != libc::getpid() && libc::setsid() == -1 } {
+                    eprintln!("lithiumd: cannot detach from the terminal: {}", std::io::Error::last_os_error());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if on_open {
+                match lithiumd::start_if_enabled() {
+                    Ok(true) => return ExitCode::SUCCESS,
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("lithiumd: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if login || on_open {
                 take_login_environment();
             }
             #[cfg(unix)]
             raise_open_files_limit();
-            daemon()
+            let mut restart = false;
+            let result = daemon(&mut restart);
+            if restart && result == ExitCode::SUCCESS {
+                return relaunch();
+            }
+            result
         }
     }
 }
 
+// Keep the launch path through the installer's link, which now selects the confirmed version.
+fn relaunch() -> ExitCode {
+    let Some(launcher) = std::env::args_os().next() else { return ExitCode::FAILURE };
+    let mut command = std::process::Command::new(launcher);
+    command.arg(ON_OPEN);
+    #[cfg(unix)]
+    let error = std::os::unix::process::CommandExt::exec(&mut command);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000); // CREATE_NO_WINDOW
+    #[cfg(windows)]
+    let error = match command.spawn() {
+        Ok(_) => return ExitCode::SUCCESS,
+        Err(error) => error,
+    };
+    eprintln!("lithiumd: cannot restart: {error}");
+    ExitCode::FAILURE
+}
+
 #[tokio::main]
-async fn daemon() -> ExitCode {
+async fn daemon(restart: &mut bool) -> ExitCode {
     log_panics_by_place_only("lithiumd");
     end_on_panics_outside_agents();
     if let Err(unread) = refuse_unread_settings() {
@@ -127,6 +170,7 @@ async fn daemon() -> ExitCode {
             return ExitCode::FAILURE;
         }
         () = stop => {}
+        () = lithiumd::restart_requested() => *restart = true,
     }
     // Order matters. Clients stop first; the store then closes, syncing every thread file, after which nothing is
     // recorded; only then are the agents ended, so that a turn cut off reads back as cut off by the stop, and every
@@ -170,14 +214,13 @@ fn clear_restart_pending(marker: &Path) {
     if newer(awaited.trim(), current) {
         return;
     }
-    // Only a service actually running the requested script install can retire its predecessor.
+    // Only a daemon actually running the requested script install can retire its predecessor.
     if awaited.trim() == current
         && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
         && let Ok(binary) = canonical(versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")))
         && std::env::current_exe().and_then(canonical).is_ok_and(|p| p == binary)
-        && let Ok(selected) = canonical(versions.join(format!("current/bin/lithium{EXE_SUFFIX}")))
         && let Ok(script @ lithium_update::Installer::Script { .. }) =
-            lithium_update::Installer::of(Path::new("mise"), &selected)
+            lithium_update::Installer::of(Path::new("mise"), &binary)
         && script.version().as_deref() == Ok(current)
     {
         script.remove_older();
@@ -233,7 +276,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     let (claude_git, codex_git) = (git.clone(), git.clone());
     let claude = Provider {
         name: "Claude".to_owned(),
-        programs: &["claude", "node"],
+        programs: &["claude"],
         hears_limits: true,
         takes_arguments: true,
         standard_speed: Some(Claude::standard_speed()),

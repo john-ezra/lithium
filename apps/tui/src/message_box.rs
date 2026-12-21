@@ -5,22 +5,25 @@
 use crate::attach;
 use crate::click::{Clicks, RowClick};
 use crate::conversation::Conversation;
-use crate::dialogs::DialogKind;
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
-use crate::menu::{self, Menu, MenuKeyOutcome, Then};
+use crate::menu::{self, Menu, Then};
 use crate::page::{self, Note};
-use crate::panes::Companion;
-use crate::recall::{self, Direction};
 use crate::slash::{self, Typed};
 use crate::theme::{self, Themed};
 use crate::tray::Tray;
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Action, ItemId};
+use lithium_client::data::ItemId;
+use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
+use lithium_client::message_box::menu::MenuKeyOutcome;
+use lithium_client::message_box::recall::{self, Direction};
+pub use lithium_client::message_box::{PLACEHOLDER, SendMode};
+use lithium_client::message_box::{Sending, Stands};
+use lithium_client::panes::Companion;
+use lithium_client::pictures;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
@@ -33,19 +36,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 pub const MESSAGE_LINES: u16 = 8;
-
-pub const PLACEHOLDER: &str = "Message the agent";
-
-/// How what the box holds is sent to the thread shown.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SendMode {
-    /// Joining the turn that runs, if one does.
-    Steering,
-    /// Waiting for a turn of its own.
-    Queued,
-    /// And then a new thread's page in the same project.
-    ThenNew,
-}
 
 pub struct MessageBox {
     /// Frames the box's text, what goes with it, and the rows the page puts below it.
@@ -181,11 +171,11 @@ impl MessageBox {
 
     /// An open menu goes with the page to the machine, folder, or agent it now shows, keeping what was typed.
     fn follow_page(&mut self, cx: &mut dyn Context) -> bool {
-        if !self.menu.is_open() {
+        if !self.menu.rules.is_open() {
             return false;
         }
         let Some(context) = menu_context(&cx.model()) else { return false };
-        if *self.menu.context() == context {
+        if *self.menu.rules.context() == context {
             return false;
         }
         self.follow_menu_on(false, Some(context), cx);
@@ -199,11 +189,11 @@ impl MessageBox {
             Some(context) => (text, cursor, context),
             None => (String::new(), 0, menu::MenuContext::default()),
         };
-        let asked = self.menu.files_asked();
+        let asked = self.menu.rules.files_asked();
         let daemons = cx.daemons();
         let find_files = |folder, query| daemons.find_files(folder, query).ok();
-        self.menu.follow(&text, cursor, edited, context, find_files);
-        let asking = self.menu.files_asked();
+        self.menu.rules.follow(&text, cursor, edited, context, find_files);
+        let asking = self.menu.rules.files_asked();
         if asking != asked {
             asked.into_iter().for_each(|asked| cx.stop_hearing(asked));
             asking.into_iter().for_each(|asking| cx.hear(asking));
@@ -215,7 +205,7 @@ impl MessageBox {
     /// The menu's entries worked out again where the commands it opens on, or the library's of them, moved, and those
     /// commands asked for where they are due. Whether the entries were worked out again.
     fn offer_commands(&mut self, daemons: &mut Daemons) -> bool {
-        let wanted = self.menu.wants_commands();
+        let wanted = self.menu.rules.wants_commands();
         if let Some((at, agent)) = &wanted {
             daemons.ask_commands(at.clone(), agent.clone());
         }
@@ -223,18 +213,18 @@ impl MessageBox {
         if self.offered.as_ref() == Some(&from) {
             return false;
         }
-        self.menu.offer(from.1.as_ref().and_then(|(at, agent)| daemons.agent_commands(at, agent)));
+        self.menu.rules.offer(from.1.as_ref().and_then(|(at, agent)| daemons.agent_commands(at, agent)));
         self.offered = Some(from);
         true
     }
 
     /// The menu while it shows.
     pub fn menu_shown(&self) -> Option<&Menu> {
-        (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu)
+        (self.menu.rules.is_open() && self.menu_rows.get() > 0).then_some(&self.menu)
     }
 
     pub fn menu_hints(&self) -> &'static [Hint] {
-        self.menu_shown().map_or(&[][..], Menu::hints)
+        self.menu_shown().map_or(&[][..], |menu| menu.rules.hints())
     }
 
     /// Rows the box's text would take `inside` the box's sides, as few as one, with the placeholder cut to one line so
@@ -310,42 +300,27 @@ impl MessageBox {
         if self.take_command(&text, cx) {
             return;
         }
-        let model = cx.model();
-        let draft = model.draft();
-        let editing = draft.edit.is_some();
-        let empty = text.trim().is_empty() && (!draft.carries() || editing);
-        let rewinding = model.shown().is_some_and(|shown| model.rewinding(shown));
-        let unplaced = model.shown().is_none() && model.unsent().new_thread().folder.is_empty();
-        if !model.reachable() || model.unsent().starting() || rewinding || unplaced {
-            return;
-        }
-        let Some(id) = model.shown() else {
-            if !empty {
+        let shown = cx.model().shown();
+        match (stands(&cx.model(), &text).sending(how), shown) {
+            (Sending::Nothing, _) => {}
+            (Sending::Start { then_new }, _) => {
                 cx.daemons().type_into(DraftOf::New, text);
-                cx.queue(Ask::Start { then_new: how == SendMode::ThenNew });
+                cx.queue(Ask::Start { then_new });
             }
-            return;
-        };
-        let thread = model.thread(id);
-        if empty && !editing && thread.as_ref().is_some_and(|thread| thread.holds_queue()) {
-            _ = cx.daemons().resume_thread(id);
-            return;
-        }
-        if empty {
-            return;
-        }
-        if editing {
-            return self.end_edit(EditEnd::Saved, cx);
-        }
-        let steer = thread.and_then(|thread| thread.running_turn).filter(|_| how != SendMode::Queued);
-        if send_typed(id, &text, steer, cx) {
-            self.message.set_text("");
-            cx.queue(Ask::UseProject);
-            cx.queue(Ask::Typed);
-            cx.queue(Ask::ClearNotes);
-            if how == SendMode::ThenNew {
-                cx.queue(Ask::NewHere);
+            (Sending::Resume, Some(id)) => _ = cx.daemons().resume_thread(id),
+            (Sending::Save, _) => self.end_edit(EditEnd::Saved, cx),
+            (Sending::Send { steer, then_new }, Some(id)) => {
+                if send_typed(id, &text, steer, cx) {
+                    self.message.set_text("");
+                    cx.queue(Ask::UseProject);
+                    cx.queue(Ask::Typed);
+                    cx.queue(Ask::ClearNotes);
+                    if then_new {
+                        cx.queue(Ask::NewHere);
+                    }
+                }
             }
+            (Sending::Resume | Sending::Send { .. }, None) => {}
         }
     }
 
@@ -444,20 +419,18 @@ impl MessageBox {
 
 /// A side chat and the thread's box share the queue commands. The box and the queue must belong to the same thread.
 pub fn queue_available(command: Command, model: &Model, message: &Textarea) -> bool {
-    let Some(thread) = model.thread_shown() else { return false };
-    if !model.reachable() || !thread.allows(Action::Send) {
-        return false;
-    }
-    match command {
-        Command::Queue => {
-            let draft = model.draft();
-            draft.edit.is_none() && (!message.text().trim().is_empty() || draft.carries() || thread.holds_queue())
-        }
-        Command::EditQueued | Command::SendNow => {
-            (command == Command::EditQueued || thread.running_turn.is_some())
-                && thread.waiting.iter().any(|item| thread.users_waiting(item.id))
-        }
-        _ => false,
+    stands(model, &message.text()).available(command)
+}
+
+/// How the page stands for the box holding `text`, as the library reads it.
+pub fn stands(model: &Model, text: &str) -> Stands {
+    let new_thread = model.shown().is_none();
+    Stands {
+        reachable: model.reachable(),
+        starting: model.unsent().starting(),
+        unplaced: new_thread && model.unsent().new_thread().folder.is_empty(),
+        rewinding: model.shown().is_some_and(|shown| model.rewinding(shown)),
+        ..Stands::of(new_thread, model.thread_shown().as_deref(), &model.draft(), text)
     }
 }
 
@@ -468,8 +441,6 @@ impl Feature for MessageBox {
 
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         let editing = || model.draft().edit.is_some();
-        let takes = || model.reachable() && model.allows(Action::Send);
-        let typed_any = || !self.text().trim().is_empty() || model.draft().carries();
         // What it holds is not sent, put back, or added to while it is out of sight.
         let seen = self.given_rows.get();
         match command {
@@ -484,14 +455,10 @@ impl Feature for MessageBox {
             {
                 false
             }
-            Command::Queue | Command::SendNow | Command::EditQueued => queue_available(command, model, &self.message),
-            Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
-            Command::SendAndNew => takes() && !editing() && typed_any(),
             Command::Image => self.attaching(editing()),
-            Command::OpenImage => !editing() && Tray::has_images(&model.draft()),
+            Command::OpenImage => pictures::opens(&model.draft()),
             command if slash::name(command).is_some() => slash::reason(command, model).is_none(),
-            Command::NewLocal => model.shown().is_some(),
-            _ => false,
+            command => stands(model, &self.text()).available(command),
         }
     }
 
@@ -526,7 +493,7 @@ impl Feature for MessageBox {
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
             if let Answer::Response(Response::Files(FilesResponse::Files { entries, .. })) = answer {
-                self.menu.found(ticket, entries);
+                self.menu.rules.found(ticket, entries);
             }
             return;
         };
@@ -567,21 +534,12 @@ pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn 
 /// that are Lithium's own. `None` while the thread shown is not yet held.
 fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let machine = model.on();
-    let commands = slash::OWN
-        .iter()
-        .map(|own| own.command)
-        .filter(|&command| slash::unavailable(command, model).is_none())
-        .collect();
+    let commands = slash::allowed(model);
     let folder = match model.shown() {
         Some(_) => model.thread_shown()?.folder.clone(),
         None => model.unsent().new_thread().working_folder().to_owned(),
     };
     Some(menu::MenuContext { machine, commands, folder, agent: model.agent() })
-}
-
-/// Whether the page shows a new thread that can be started, placed and not yet sent.
-fn to_start(model: &Model) -> bool {
-    model.shown().is_none() && !model.unsent().starting() && !model.unsent().new_thread().folder.is_empty()
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! Choosing where a new thread starts, keeping the draft there and waiting for its checkout.
 
 use super::*;
+use lithium_client::unsent::{Opens, has_draft};
+use lithium_client::welcome::FirstLaunch;
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
 
@@ -57,7 +59,7 @@ impl Screen {
     }
 
     pub(super) fn has_draft(&self) -> bool {
-        self.staging.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty()
+        has_draft(self.staging.explicit_draft, &self.daemons.unsent().draft(DraftOf::New))
     }
 
     pub(super) fn confirm_discard_draft(&mut self, app: &App) {
@@ -96,10 +98,7 @@ impl Screen {
     }
 
     pub(super) fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> NewThread {
-        let offered = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
-        let agent = agent.filter(|agent| machine == self.on || !self.list.has_listed(machine) || offered(agent));
-        let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
-        NewThread::carried(agent, carried, folder)
+        NewThread::from_page(&self.model(), agent, machine, folder, self.list.has_listed(machine))
     }
 
     pub(super) fn new_with(&mut self, app: &App, machine: Machine, folder: String, text: Option<String>) {
@@ -111,21 +110,22 @@ impl Screen {
             Some(_) => (machine, folder),
         };
         self.staging.offered_checkout = None;
-        if self.on == machine
-            && self.new_shown().is_some_and(|new| new.handoff.is_none() && new.folder == folder)
-            && self.daemons.unsent().draft(DraftOf::New).is_empty()
-        {
-            self.staging.explicit_draft = true;
-            self.reveal(app);
-        } else if let Some(id) = self.list.empty_in(machine, &folder) {
-            self.open_draft(app, id);
-        } else {
-            let (_, agent, _) = self.here();
-            let new = self.new_from_here(machine, agent, folder);
-            if !self.show_page(app, machine, Showing::New(Box::new(new))) {
-                return;
+        let (new, input) = (self.new_shown(), self.daemons.unsent().draft(DraftOf::New));
+        let shown = new.as_deref().map(|new| (self.on, new, &*input));
+        match self.daemons.unsent().aside().opens(shown, machine, &folder) {
+            Opens::Shown => {
+                self.staging.explicit_draft = true;
+                self.reveal(app);
             }
-            self.staging.explicit_draft = true;
+            Opens::Parked(id) => self.open_draft(app, id),
+            Opens::Fresh => {
+                let (_, agent, _) = self.here();
+                let new = self.new_from_here(machine, agent, folder);
+                if !self.show_page(app, machine, Showing::New(Box::new(new))) {
+                    return;
+                }
+                self.staging.explicit_draft = true;
+            }
         }
         if let Some(text) = text {
             self.daemons.type_into(DraftOf::New, text);
@@ -203,16 +203,15 @@ impl Screen {
         }
         if self.staging.welcome && self.daemons.thread_list().read().listed.contains(&Machine::HERE) {
             self.staging.welcome = false;
-            let list = self.daemons.thread_list().read();
-            if !self.stack().covered()
-                && !self.daemons.any_project()
-                && list.threads.is_empty()
-                && !self.machines.is_controller(Machine::HERE)
-                && self
-                    .daemons
-                    .offered(Machine::HERE)
-                    .is_some_and(|offer| !offer.accounts.is_empty() && !offer.accounts.iter().any(|a| a.enabled))
-            {
+            let offered = self.daemons.offered(Machine::HERE);
+            let first = FirstLaunch {
+                covered: self.stack().covered(),
+                any_project: self.daemons.any_project(),
+                any_thread: !self.daemons.thread_list().read().threads.is_empty(),
+                controller: self.machines.is_controller(Machine::HERE),
+                accounts: offered.as_ref().map(|offer| &offer.accounts[..]),
+            };
+            if first.offers() {
                 self.providers(app, Machine::HERE, true);
             }
         }
@@ -283,10 +282,8 @@ impl Screen {
         // A page in a folder leaves it for no thread without a project, unless no thread starts on its machine unasked.
         let placed = !folder.is_empty() && !self.avoids(self.on);
         // Wait only for live workspaces already requested. The catalogue supplies the other projects.
-        let home = match self.unlisted() {
-            true => self.last_used(None),
-            false => self.home(None).or_else(|| alone().filter(|_| !placed)),
-        };
+        let last = self.interface.last_project();
+        let home = self.list.found(last, &self.daemons.avoided(), self.unlisted(), alone(), placed);
         let Some((machine, folder)) = home.filter(|(machine, home)| (*machine, home) != (self.on, folder)) else {
             return;
         };
@@ -300,20 +297,7 @@ impl Screen {
     /// The project the user last sent a message in, or else the one most recently at work, of those on a machine a
     /// new thread goes to unasked.
     fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
-        let recent = || self.list.home(besides, &self.daemons.avoided());
-        self.last_used(besides).or_else(recent)
-    }
-
-    fn last_used(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
-        let last = self.interface.last_project()?;
-        let machine = match &last.machine {
-            Some(name) => self.machines.named(name)?,
-            None => Machine::HERE,
-        };
-        let (machine, folder) = self.list.preferred(machine, &last.folder)?;
-        let project = self.list.read().project_in(machine, &folder)?.id;
-        let taken = Some(ProjectAt::new(machine, project)) != besides && !self.avoids(machine);
-        taken.then_some((machine, folder))
+        self.list.home(self.interface.last_project(), besides, &self.daemons.avoided())
     }
 
     fn avoids(&self, machine: Machine) -> bool {
@@ -466,13 +450,13 @@ impl Screen {
         self.marks.page(app);
     }
 
-    /// The library put the new thread's first message back in its box.
+    /// The library put the new thread's first message back in its box, which `note` says.
     pub(super) fn start_refused(&mut self, app: &App, note: String) {
         if self.page.shown.end_start().is_none() {
             return;
         }
         self.show_page_draft(app);
-        self.note(self.send_notice(DraftOf::New, &note));
+        self.note(note);
         self.marks.page(app);
     }
 }

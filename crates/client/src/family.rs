@@ -2,7 +2,7 @@
 //! parent names it. A child the app cannot find so is no one's, and keeps a row of its own, so that it is never
 //! hidden where the parent's view of its agents cannot open it.
 
-use crate::machine::{Machines, ThreadAt};
+use crate::machine::{Roster, ThreadAt};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{ThreadState, ThreadSummary};
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ pub struct Family {
 }
 
 impl Family {
-    pub fn of(threads: &HashMap<ThreadAt, ThreadSummary>, machines: &Machines) -> Self {
+    pub fn of(threads: &HashMap<ThreadAt, ThreadSummary>, machines: &Roster) -> Self {
         let under = |child: &ThreadSummary, parent: &ThreadSummary| {
             parent.place.archived.is_some() || child.place.archived.is_none()
         };
@@ -47,6 +47,11 @@ impl Family {
 
     pub fn parent(&self, at: ThreadAt) -> Option<ThreadAt> {
         self.parents.get(&at).copied()
+    }
+
+    /// Whether the projects list gives the thread a row of its own: one not archived, and under no parent.
+    pub fn lists(&self, at: ThreadAt, thread: &ThreadSummary) -> bool {
+        thread.place.archived.is_none() && self.parent(at).is_none()
     }
 
     pub fn children(&self, at: ThreadAt) -> &[ThreadAt] {
@@ -149,7 +154,7 @@ impl Family {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::{Linked, Machine};
+    use crate::machine::{Linked, Machine, Machines};
     use lithium_protocol::{RemoteChild, Thread, ThreadId};
 
     #[test]
@@ -186,7 +191,7 @@ mod tests {
             list.replace(owner, &[], &[Thread::new(id, "test", "/").summary()]);
         }
         let child = ThreadAt::new(Machine::HERE, id);
-        let family = Family::of(&list.threads, &machines);
+        let family = Family::of(&list.threads, &machines.read());
         assert_eq!(family.children(ThreadAt::new(on, id)), &[child]);
         assert_eq!(locator.of(&parent.tasks[0]), Some(child));
     }
@@ -206,7 +211,7 @@ mod tests {
         let mut job = Thread::new(id, "test", "/").summary();
         job.commands_running = 1;
         list.replace(far, &[], &[job.clone()]);
-        let activity = |list: &ThreadList| Family::of(&list.threads, &machines).activity(list, top);
+        let activity = |list: &ThreadList| Family::of(&list.threads, &machines.read()).activity(list, top);
         assert_eq!(activity(&list).source, Some((child, ActivityKind::Running)));
         job.state = ThreadState::Asking;
         list.list(far, &job);

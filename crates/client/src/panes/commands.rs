@@ -1,0 +1,58 @@
+//! Whether each command of the panes can run where the keys are now, as every app decides it.
+
+use super::{Companion, Panes};
+use crate::data::TerminalNumber;
+use crate::keys::{Command, Stack};
+
+/// What decides it, as the app stands.
+pub struct Standing<'a> {
+    pub stack: Stack<Companion>,
+    pub panes: &'a Panes,
+    /// The page shows a thread whose daemon can be reached, which can show views beside it.
+    pub views: bool,
+    /// Its changes can show: it can show views, and it is in a project.
+    pub changes: bool,
+    /// The thread has a pull request a pane would show.
+    pub pull_request: bool,
+    /// The panes keep their least side by side in the room they have.
+    pub fits: bool,
+    /// The page's daemon can be reached.
+    pub reachable: bool,
+}
+
+/// `false` for a command that is not the panes'.
+pub fn works(command: Command, standing: &Standing) -> bool {
+    let Standing { stack, panes, views, changes, pull_request, fits, reachable } = *standing;
+    let in_terminal = matches!(stack.companion(), Some(Companion::Terminal(_)));
+    match command {
+        Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
+            stack.panes_have_the_screen() && panes.has_companions()
+        }
+        Command::ChoosePane => views && matches!(stack.companion(), Some(Companion::Launcher(_))),
+        Command::PaneMenu => stack.panes_have_the_screen() && (views || panes.has_companions()),
+        Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown => {
+            stack.panes_have_the_screen() && views
+        }
+        // In the terminal its key closes the shell, and the thread's pane is never closed.
+        Command::ClosePane => stack.companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_))),
+        // Only where the panes show side by side, zoomed or not.
+        Command::ResizePane(_) => stack.panes_have_the_screen() && panes.has_companions() && fits,
+        // A pane's own key closes it whether the daemon can be reached or not.
+        Command::Changes => stack.companion() == Some(Companion::Changes) || changes,
+        Command::PullRequest => {
+            let in_one = matches!(stack.companion(), Some(Companion::PullRequest(_)));
+            in_one || (views && pull_request)
+        }
+        Command::Terminal => in_terminal || views,
+        Command::TerminalNew => in_terminal && reachable,
+        _ => false,
+    }
+}
+
+/// The terminal a new one opens as: the least number that is neither running nor shown, as T3 Code numbers a new one.
+pub fn new_terminal(taken: impl IntoIterator<Item = TerminalNumber>) -> TerminalNumber {
+    let taken: std::collections::BTreeSet<TerminalNumber> = taken.into_iter().collect();
+    taken
+        .into_iter()
+        .fold(TerminalNumber(1), |next, number| if number == next { TerminalNumber(next.0 + 1) } else { next })
+}

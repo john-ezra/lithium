@@ -5,11 +5,11 @@
 use crate::fit::printable_line;
 use crate::interface::Interface;
 use crate::list::runs;
-use lithium_client::data::{Channel, ThreadSummary};
+use lithium_client::data::{Channel, ReleaseAction, ThreadSummary};
 use lithium_client::files::write_whole;
-use lithium_client::link::Link;
+use lithium_client::link::{Link, local_release};
 use lithium_client::local::{Home, RESTART_PENDING, canonical, started_as};
-use lithium_update::{Installer, next_release};
+use lithium_update::{Installer, Version, next_release};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,14 +84,11 @@ impl Update {
 
         if after != before {
             println!("Lithium is now {after}, from {before}.");
-        } else if self.state.join(RESTART_PENDING).exists() {
+        } else if self.state.join(RESTART_PENDING).exists() || running_older(socket, &after).await {
             println!("The daemon is still waiting to restart on Lithium {after}.");
         } else {
             println!("Keeping Lithium {after}.");
             return Ok(());
-        }
-        if before.contains('-') || after.contains('-') || before.split('.').nth(1) != after.split('.').nth(1) {
-            println!("Update linked machines together. Different protocol versions cannot work together.");
         }
         if self.restart(socket, &after).await {
             self.installer.remove_older();
@@ -102,40 +99,76 @@ impl Update {
     /// Whether no daemon is left running an older version. The pending restart is noted before asking, so that an
     /// update stopped at the question asks again as one answered no does. The restarted daemon clears the note.
     async fn restart(&self, socket: &Path, version: &str) -> bool {
-        match Link::connect(socket).await {
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                println!("No daemon is running; it runs {version} when it next starts.");
-                return true;
-            }
-            Err(error) => println!("{}", unnamed(&error)),
-            Ok(mut link) => match link.list().await {
-                Ok((_, threads)) => println!("{}", at_work(&threads)),
-                Err(error) => println!("{}", unnamed(&error)),
-            },
+        let here = Link::connect(socket).await;
+        if let Err(error) = &here
+            && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+        {
+            println!("No daemon is running. It runs {version} when it next starts.");
+            return true;
         }
         if let Err(error) = self.note_restart_pending(version) {
             println!("Cannot note that a restart is due, for lithium update to ask again: {error}.");
         }
-        // A foreground daemon can have a service enabled for its next login. Restarting
-        // that service would leave the old process using files we are about to remove.
-        if let Ok(mut link) = Link::connect_for_machines(socket).await
-            && matches!(link.running_as_service().await, Ok(false))
-        {
-            println!("Finish active work, stop the foreground daemon and start lithiumd again to run {version}.");
-            return false;
-        }
+        // An app-launched daemon can have a service enabled for its next login. Only the daemon actually running
+        // can replace itself, and a manually launched one refuses the check.
+        let ask_daemon = match Link::connect_for_machines(socket).await {
+            Ok(mut link) => !matches!(link.running_as_service().await, Ok(true)),
+            // After an upgrade only release requests may still be understood. Keep the service fallback for
+            // older daemons that predate that exchange.
+            Err(_) => local_release(socket, ReleaseAction::Status).await.is_ok(),
+        };
+        let restart = if ask_daemon {
+            let status = match local_release(socket, ReleaseAction::Check).await {
+                Ok(status) => status,
+                Err(error) => {
+                    println!("Cannot restart automatically. {}", printable_line(&error.to_string()));
+                    return false;
+                }
+            };
+            let Some(plan) = status.update.filter(|plan| plan.target == version) else {
+                println!("The daemon did not confirm Lithium {version}. Check the running version and install path.");
+                return false;
+            };
+            println!("{} active turns, {} open terminals.", plan.turns, plan.terminals);
+            for thread in plan.threads {
+                println!("  {}", printable_line(&thread));
+            }
+            Some(ReleaseAction::Install { target: plan.target, offer: plan.offer })
+        } else {
+            match here {
+                Err(error) => println!("{}", unnamed(&error)),
+                Ok(mut link) => match link.list().await {
+                    Ok((_, threads)) => println!("{}", at_work(&threads)),
+                    Err(error) => println!("{}", unnamed(&error)),
+                },
+            }
+            None
+        };
         println!("Restarting the daemon ends every turn under way and every process in its threads' terminals.");
         let question = format!("Restart the daemon now, so that it runs {version}?");
         match &self.consent {
-            Consent::Given => return self.restart_service(version),
-            Consent::Asked(ask) if ask(&question) => return self.restart_service(version),
-            Consent::Asked(_) => println!("The daemon was not restarted: the next lithium update asks again."),
-            Consent::Withheld => println!(
-                "Not a terminal, so the daemon keeps running the version it started with: lithium update --yes \
-                 restarts it now, as lithiumd service restart does."
-            ),
+            Consent::Given => {}
+            Consent::Asked(ask) if ask(&question) => {}
+            Consent::Asked(_) => {
+                println!("The daemon was not restarted. The next lithium update asks again.");
+                return false;
+            }
+            Consent::Withheld => {
+                println!("The daemon keeps running until you restart it. Run lithium update --yes to restart now.");
+                return false;
+            }
         }
-        false
+        let Some(action) = restart else { return self.restart_service(version) };
+        match local_release(socket, action).await {
+            Ok(_) => {
+                println!("The daemon was restarted, and runs {version}.");
+                true
+            }
+            Err(error) => {
+                println!("Cannot confirm the restart. {}", printable_line(&error.to_string()));
+                false
+            }
+        }
     }
 
     fn restart_service(&self, version: &str) -> bool {
@@ -158,6 +191,15 @@ impl Update {
         let incoming = self.state.join(format!(".incoming-{RESTART_PENDING}-{}", std::process::id()));
         write_whole(&self.state, &incoming, &self.state.join(RESTART_PENDING), &format!("{version}\n"))
     }
+}
+
+/// Another installer can move the link without leaving a pending restart for us.
+async fn running_older(socket: &Path, installed: &str) -> bool {
+    let Ok(status) = local_release(socket, ReleaseAction::Status).await else { return false };
+    matches!(
+        (Version::parse(&status.running), Version::parse(installed)),
+        (Ok(running), Ok(installed)) if running < installed
+    )
 }
 
 fn at_work(threads: &[ThreadSummary]) -> String {

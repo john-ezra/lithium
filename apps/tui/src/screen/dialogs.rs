@@ -1,10 +1,11 @@
 //! A dialog can ask the screen to open or close another dialog. Give it back before acting on its requests.
 
 use super::*;
-use crate::chooser::ChooserSubject;
 use crate::dialogs::{DialogOutcome, DialogSurroundings};
-use crate::settings::{self, Act, SeparatePage};
+use crate::settings::{self, Act, Apart};
+use lithium_client::chooser::Subject as ChooserSubject;
 use lithium_client::daemons::WriterOffer;
+use lithium_client::settings::Choice;
 use std::cell::Ref;
 
 pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
@@ -90,15 +91,6 @@ impl Screen {
         }
     }
 
-    pub(super) fn dialog_key(&mut self, app: &App, kind: DialogKind, key: &KeyEvent) -> bool {
-        // The key that showed the dialog puts it away, as the dialog does that.
-        let shown_by = self.dialogs.borrow().get(kind).opened_by();
-        let back = shown_by.is_some_and(|shown_by| {
-            self.pressed(key, |command| (command == shown_by).then_some(true)) == KeyResolution::Runs(shown_by)
-        });
-        self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around))
-    }
-
     pub(super) fn providers(&mut self, app: &App, on: Machine, first: bool) {
         self.dialogs.borrow_mut().welcome.open(on, first, self.machines.hosts_projects(on));
         self.cover(app, DialogKind::Welcome);
@@ -167,16 +159,16 @@ impl Screen {
         };
         let values = profile.effective();
         if let Some(calls) = values.tool_calls.filter(|calls| self.visibility.chosen() != *calls) {
-            self.settings_act(app, Act::Visibility(calls));
+            self.settings_act(app, Act::Chose(Choice::ToolCalls(calls)));
         }
         if let Some(show) = values.loaded_skills.filter(|show| self.interface.shows_loaded_skills() != *show) {
-            self.settings_act(app, Act::LoadedSkills(show));
+            self.settings_act(app, Act::Chose(Choice::LoadedSkills(show)));
         }
         if let Some(lane) = values.readable_line_length.filter(|lane| self.interface.keeps_readable() != *lane) {
-            self.settings_act(app, Act::Readable(lane));
+            self.settings_act(app, Act::Chose(Choice::Readable(lane)));
         }
         if let Some(all) = values.every_project.filter(|all| self.interface.lists_every_project() != *all) {
-            self.settings_act(app, Act::EveryProject(all));
+            self.settings_act(app, Act::Chose(Choice::EveryProject(all)));
         }
     }
 
@@ -186,7 +178,7 @@ impl Screen {
         machines.sort_by_key(|machine| *machine != self.on);
         let providers = machines
             .into_iter()
-            .map(|machine| settings::ProviderHost {
+            .map(|machine| settings::Host {
                 machine,
                 name: if machine == Machine::HERE {
                     "This machine".to_owned()
@@ -210,13 +202,14 @@ impl Screen {
             theme: self.look.choice(),
             themes: self.look.offered(),
             notify: self.notifications.mode(),
-            visibility: self.visibility.chosen(),
             preferences: group.and_then(|group| group.preferences.clone()),
             presets: group.map(|group| group.presets.clone()).unwrap_or_default(),
-            loaded_skills: self.interface.shows_loaded_skills(),
+            in_force: settings::in_force(
+                group.and_then(|group| group.preferences.as_deref()),
+                self.interface.kept(),
+                &self.visibility,
+            ),
             startup_checks: self.interface.checks_updates_on_startup(),
-            readable: self.interface.keeps_readable(),
-            every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             agents_start_fast: offered.as_ref().is_some_and(|offered| offered.agents_start_fast),
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
@@ -232,18 +225,18 @@ impl Screen {
         self.cover(app, DialogKind::Settings);
     }
 
-    fn show_apart(&mut self, app: &App, apart: SeparatePage) {
+    fn show_apart(&mut self, app: &App, apart: Apart) {
         match apart {
-            SeparatePage::Keys => self.show_search(app, DialogKind::Keys),
-            SeparatePage::Schedules => self.cover(app, DialogKind::Schedules),
-            SeparatePage::Linear => {
+            Apart::Keys => self.show_search(app, DialogKind::Keys),
+            Apart::Schedules => self.cover(app, DialogKind::Schedules),
+            Apart::Linear => {
                 self.dialogs.borrow_mut().issues.show_key(self.on);
                 self.cover(app, DialogKind::Issues);
             }
-            SeparatePage::Machines => {
+            Apart::Machines => {
                 self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(false, around));
             }
-            SeparatePage::Archived => {
+            Apart::Archived => {
                 self.show_list(app);
                 self.list.show_archived();
                 self.list_changed(app);
@@ -264,19 +257,20 @@ impl Screen {
                     self.dialogs.borrow_mut().settings.tell(refused);
                 }
             }
-            Act::Mode(mode) => {
+            Act::Chose(Choice::Mode(mode)) => {
                 let told = self.daemons.set_default_mode(self.on, mode);
                 self.say_unless(told);
             }
-            Act::AgentsStartFast(allowed) => {
+            Act::Chose(Choice::AgentsStartFast(allowed)) => {
                 let told = self.daemons.let_agents_start_fast(self.on, allowed);
                 self.say_unless(told);
             }
-            Act::Theme(choice) => {
-                self.look.choose(app, choice);
+            Act::Chose(Choice::Theme(choice)) => {
+                self.look.choose(choice);
+                theme::follow(&mut self.look, app);
                 self.retheme(app);
             }
-            Act::Visibility(visibility) => {
+            Act::Chose(Choice::ToolCalls(visibility)) => {
                 self.visibility.choose(visibility);
                 let children = self.children_shown().map(|(_, conversation)| conversation);
                 let shown = match &*self.page.shown {
@@ -289,7 +283,7 @@ impl Screen {
             }
             Act::Configure(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.configuration.run(app, action, around);
+                    dialogs.settings.configuration.run(action, &mut settings::Configuring { app, cx: around });
                     DialogOutcome::Took
                 });
             }
@@ -300,36 +294,36 @@ impl Screen {
             }
             Act::Manage(action) => {
                 self.drive(app, DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.run(action, around);
+                    dialogs.settings.updates.run(action, &mut settings::Releasing(around));
                     DialogOutcome::Took
                 });
             }
-            Act::LoadedSkills(show) => {
+            Act::Chose(Choice::LoadedSkills(show)) => {
                 self.interface.show_loaded_skills(show);
                 self.marks.page(app);
             }
-            Act::Readable(readable) => {
+            Act::Chose(Choice::Readable(readable)) => {
                 self.interface.keep_readable(readable);
                 self.page.keep_readable(readable);
                 self.marks.page(app);
                 self.marks.panes(app);
             }
-            Act::EveryProject(every) => {
+            Act::Chose(Choice::EveryProject(every)) => {
                 self.interface.list_every_project(every);
                 self.list.list_every_project(every);
                 self.list_changed(app);
             }
-            Act::Connect(machine) => self.daemons.connect(machine),
-            Act::Accounts => self.cover(app, DialogKind::Accounts),
-            Act::Writer => self.cover(app, DialogKind::Writer),
+            Act::Chose(Choice::Connect(machine)) => self.daemons.connect(machine),
+            Act::Chose(Choice::Accounts) => self.cover(app, DialogKind::Accounts),
+            Act::Chose(Choice::Writer) => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::EditGroup(_)
-            | Act::FollowPreset(_)
-            | Act::ResetPreference(_)
-            | Act::Provider(..)
-            | Act::RefreshProviders(_)
+            Act::Chose(Choice::EditGroup(_))
+            | Act::Chose(Choice::FollowPreset(_))
+            | Act::Chose(Choice::ResetPreference(_))
+            | Act::Chose(Choice::Provider(..))
+            | Act::Chose(Choice::RefreshProviders(_))
             | Act::Remove(_)
             | Act::Environment(_)
             | Act::Home(_)
@@ -375,12 +369,9 @@ impl Screen {
         let on = defaults.map_or(self.on, |project| project.machine);
         self.cover(app, DialogKind::Chooser);
         let offered = self.offered(on);
-        let offered = offered.as_ref();
-        let remembered = offered.map(|offered| offered.remembered.clone()).unwrap_or_default();
-        let names = offered.map(DaemonOffer::names).unwrap_or_default();
         let agents = {
             let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.chooser.show(app, on, defaults, choosing, remembered, names);
+            dialogs.chooser.show(app, on, defaults, choosing, offered.as_ref());
             dialogs.chooser.agents().to_vec()
         };
         for agent in agents {

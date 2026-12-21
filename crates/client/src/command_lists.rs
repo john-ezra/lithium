@@ -61,6 +61,10 @@ impl CommandLists {
         self.asked.retain(|(at, _), _| at.machine != machine);
     }
 
+    pub(crate) fn every(&self) -> HashMap<Key, CommandList> {
+        self.lists.iter().map(|(key, (list, _))| (key.clone(), list.clone())).collect()
+    }
+
     pub(crate) fn revision(&self) -> Revision {
         self.revision
     }

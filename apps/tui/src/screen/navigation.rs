@@ -1,5 +1,7 @@
 //! History advances when a page arrives. An open can be overtaken by another choice, or still supply a child pane.
 use super::*;
+use lithium_client::history::History;
+use lithium_client::listing;
 
 /// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
 #[derive(PartialEq, Eq)]
@@ -33,62 +35,6 @@ impl Navigation {
         self.wanted.take_if(|id| id.machine == machine);
         self.find_after.take_if(|(id, ..)| id.machine == machine);
         self.history.prune(machine);
-    }
-}
-
-#[derive(Default)]
-struct History {
-    pages: Vec<ThreadAt>,
-    at: usize,
-    stepping: Option<usize>,
-}
-
-impl History {
-    fn destination(&self, shown: Option<ThreadAt>, back: bool) -> Option<ThreadAt> {
-        self.step(shown, back).map(|i| self.pages[i])
-    }
-
-    fn begin(&mut self, shown: Option<ThreadAt>, back: bool) -> Option<ThreadAt> {
-        let to = self.step(shown, back)?;
-        self.stepping = Some(to);
-        Some(self.pages[to])
-    }
-
-    /// A new thread's page is not in the history; back from it goes to the thread it came from.
-    fn step(&self, shown: Option<ThreadAt>, back: bool) -> Option<usize> {
-        let at = self.at;
-        let on = shown.is_some_and(|shown| self.pages.get(at) == Some(&shown));
-        match (back, on) {
-            (true, true) => at.checked_sub(1),
-            (true, false) => (at < self.pages.len()).then_some(at),
-            (false, true) => (at + 1 < self.pages.len()).then_some(at + 1),
-            (false, false) => None,
-        }
-    }
-
-    fn arrived(&mut self, shown: Option<ThreadAt>) {
-        let Some(shown) = shown else {
-            self.pages.truncate(self.at + 1);
-            return;
-        };
-        if let Some(to) = self.stepping.take()
-            && self.pages.get(to) == Some(&shown)
-        {
-            self.at = to;
-            return;
-        }
-        if self.pages.get(self.at) == Some(&shown) {
-            return;
-        }
-        self.pages.truncate(self.at + 1);
-        self.pages.push(shown);
-        self.at = self.pages.len() - 1;
-    }
-
-    fn prune(&mut self, machine: Machine) {
-        let kept_through = self.pages.iter().take(self.at + 1).filter(|id| id.machine != machine).count();
-        self.pages.retain(|id| id.machine != machine);
-        (self.at, self.stepping) = (kept_through.saturating_sub(1), None);
     }
 }
 
@@ -159,11 +105,8 @@ impl Screen {
 
     pub(super) fn resume_project(&mut self, app: &App, project: GroupKey) {
         let threads = self.list.project_threads(project);
-        // Two machines may have listed their threads before the repository identity grouped them.
-        let remembered = self.interface.last_threads();
-        let last = remembered.iter().rev().find_map(|id| threads.iter().find(|(_, start)| *start == Some(*id)));
-        if let Some((id, _)) = last.or_else(|| threads.first()) {
-            self.open(app, *id);
+        if let Some(id) = listing::resumed(&threads, self.interface.last_threads()) {
+            self.open(app, id);
         } else {
             match self.list.start_in_group(project, self.on, &self.daemons.avoided()) {
                 Ok((machine, folder)) => self.new_with(app, machine, folder, None),
@@ -189,7 +132,7 @@ impl Screen {
 
     pub(super) fn open_draft(&mut self, app: &App, id: DraftId) {
         let Some(leave) = self.page.shown.leave() else { return };
-        let Some(Parked { machine, new, input }) = self.list.take_draft(id) else {
+        let Some(Parked { machine, new, input }) = self.daemons.take_parked(id) else {
             return self.reveal(app);
         };
         self.leave_for(app, leave, machine, Showing::New(Box::new(Arc::unwrap_or_clone(new))));
@@ -308,11 +251,8 @@ impl Screen {
         if let Some(left) = left {
             self.page.message_box.park_notes(left, notes);
         }
-        if let Some(new) = self.new_shown() {
-            let input = self.daemons.replace_new_draft(Arc::default());
-            if !new.folder.is_empty() && (!input.is_empty() || (self.staging.explicit_draft && new.handoff.is_none())) {
-                self.list.park(Parked { machine: self.on, new, input });
-            }
+        if self.new_shown().is_some() {
+            self.daemons.leave_new(self.on, self.staging.explicit_draft);
         }
         self.replace_shown(app, leave, machine, shown);
         let text = match showing {
@@ -383,7 +323,7 @@ impl Screen {
         self.page.fit_lane();
         self.on = machine;
         self.see_new();
-        self.visited = None;
+        self.visited.left();
         self.arrived(app);
         let changed = had_panes || self.panes.has_companions();
         if about || (changed && !self.stack().covered()) {
@@ -425,17 +365,12 @@ impl Screen {
         match self.conversation_of(id).zip(self.page.shown.leave()) {
             Some((conversation, leave)) => {
                 let thread = conversation.borrow().thread();
-                // Not the thread's own folder, which may be a worktree deleted with it, or one made for it alone where
-                // it had no project.
                 let on = self.list.on(id.machine);
-                let folder =
-                    on.project(thread.project).map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
-                let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
+                let project_folder = on.project(thread.project).map(|project| project.folder.as_str());
+                let new = Showing::New(Box::new(gone::in_place_of(&thread, project_folder)));
                 self.replace_shown(app, leave, id.machine, new);
                 self.empty_box(app);
-                self.page.notes = vec![
-                    format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.").into(),
-                ];
+                self.page.notes = vec![gone::on_page(&why).into()];
             }
             // As the page stops being the thread, its pane closes, so that nothing keyed on the number can reach what
             // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
@@ -445,17 +380,14 @@ impl Screen {
                 self.navigation.find_after.take_if(|(waits, ..)| *waits == id);
                 if let Some(pane) = self.companions.children().get(&id) {
                     let (title, _) = pane.named(&self.list, self.on);
-                    let named = match title.is_empty() {
-                        true => "the thread of a pane".to_owned(),
-                        false => format!("the thread “{title}”"),
-                    };
+                    let said = gone::of_pane(&title, &why);
                     self.take_away(app, Companion::Child(id));
                     self.frame(app);
                     match self.stack().covered() {
                         true => self.marks.panes(app),
                         false => self.give_keys(app),
                     }
-                    self.note(format!("The daemon no longer has {named}: {why}. Its pane is closed."));
+                    self.note(said);
                 }
             }
         }
