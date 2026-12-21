@@ -96,7 +96,7 @@ impl Shell {
         Space { width: whole(width), height: whole(viewport.height - Self::foot()), measures: MEASURES }
     }
 
-    fn laid(&self, window: &Window, cx: &App) -> PaneLayout {
+    pub(super) fn laid(&self, window: &Window, cx: &App) -> PaneLayout {
         layout::lay_out(Showing::global(cx).panes(), self.space(window, cx), OVER)
     }
 

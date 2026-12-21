@@ -175,7 +175,8 @@ pub enum Word {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum SaidIn {
-    /// The projects list's status line, whether or not the list shows.
+    /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
+    /// the list has the keys, until the list's next key.
     List,
     /// Settings' notice line where Settings shows, and else a note on the page.
     Settings,
@@ -332,7 +333,9 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         KeyState::default()
     }
 
-    /// The keys it names while it has the keys, the most useful first, for the keys line at the foot of the page.
+    /// The keys it names while it has the keys, the most useful first, as the last give way where room runs short. The
+    /// shell names them where the view is: inside the projects column, under a dialog's panel, or on the line under
+    /// the pane the view is in.
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         Vec::new()
     }
