@@ -101,13 +101,15 @@ impl Shell {
     }
 
     /// The page's panes as `change` rearranges them in the room they have; then each pane has its view, the keys go
-    /// where the arrangement gives them, the thread's arrangement is kept, and every view hears what shows.
+    /// where the arrangement gives them, the thread's arrangement is kept, and every view hears what shows. As in the
+    /// terminal, the column with the keys gives them back to the panes.
     fn arrange<R>(
         &mut self,
         change: impl FnOnce(&mut Panes, Space) -> R,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> R {
+        self.column = None;
         let space = self.space(window, cx);
         let made = cx.global_mut::<Showing>().arrange(|panes| change(panes, space));
         self.arranged(window, cx);
@@ -144,8 +146,9 @@ impl Shell {
         }
     }
 
-    /// The pane has the keys, GPUI's focus having moved into it, as a click does.
-    pub(super) fn pane_focused(&mut self, pane: Pane, cx: &mut Context<Self>) {
+    /// The panes give this one the keys, and nothing over them moves: as GPUI's focus moves into it, as a click does,
+    /// or as a command of the thread's takes the keys back to the thread's pane.
+    pub(super) fn give_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         if cx.global_mut::<Showing>().arrange(|panes| panes.give(pane)) {
             self.keep_panes(cx);
             cx.notify();
@@ -190,12 +193,11 @@ impl Shell {
         let listed = |id| kept::listed(id, &list);
         let held = |id| snapshot.thread(id).map(|of| of.thread());
         let side_chat = |id| kept::may_be_side_chat_of(id, at, &list, held(id).as_deref());
-        kept::remembered(&kept, &thread, at, reachable(cx), child_of, listed, side_chat)
+        kept::remembered(&kept, &thread, at, reachable(at.machine, cx), child_of, listed, side_chat)
     }
 
     /// As the view asked, or as its command opens it. A pane showing it already takes the keys.
     pub(super) fn open_pane(&mut self, pane: PaneOf, window: &mut Window, cx: &mut Context<Self>) {
-        self.column = None;
         self.arrange(|panes, space| panes.open(pane, space), window, cx);
     }
 
@@ -207,7 +209,8 @@ impl Shell {
     /// Whether the command of the panes can run where the keys are now, by the library's rule.
     pub(super) fn pane_works(&self, command: Command, window: &Window, cx: &App) -> bool {
         let showing = Showing::global(cx);
-        let views = showing.page().thread().is_some() && reachable(cx);
+        let reachable = reachable(showing.machine(), cx);
+        let views = showing.page().thread().is_some() && reachable;
         let changes =
             views && showing.page().thread().is_some_and(|at| !Daemons::global(cx).snapshot().without_project(at));
         let standing = Standing {
@@ -217,7 +220,7 @@ impl Shell {
             changes,
             pull_request: current_pull_request(cx).is_some(),
             fits: layout::fits(showing.panes().tree(), self.space(window, cx)),
-            reachable: reachable(cx),
+            reachable,
         };
         lithium_client::panes::works(command, &standing)
     }
@@ -232,6 +235,7 @@ impl Shell {
                 | Command::ClosePane
                 | Command::Changes
                 | Command::Terminal
+                | Command::TerminalNew
                 | Command::PullRequest
         )
     }
@@ -241,7 +245,6 @@ impl Shell {
         match command {
             Command::NextPane | Command::PreviousPane => {
                 let back = command == Command::PreviousPane;
-                self.column = None;
                 self.arrange(|panes, _| panes.step(back), window, cx);
             }
             Command::ZoomPane => self.arrange(|panes, _| panes.zoom(), window, cx),
@@ -252,6 +255,7 @@ impl Shell {
             }
             Command::Changes => self.toggle_pane(PaneOf::Changes, window, cx),
             Command::Terminal => self.toggle_terminals(window, cx),
+            Command::TerminalNew => self.open_pane(PaneOf::Terminal(new_terminal(cx)), window, cx),
             // The one that had the keys, which may not be the thread's latest.
             Command::PullRequest => match keyed {
                 Some(pane @ PaneOf::PullRequest(_)) => self.close_pane(pane, window, cx),
@@ -285,7 +289,6 @@ impl Shell {
         let snapshot = Daemons::global(cx).snapshot();
         let running = snapshot.thread(at).map(|of| of.thread().terminals.clone()).unwrap_or_default();
         let numbers = if running.is_empty() { vec![TerminalNumber(1)] } else { running };
-        self.column = None;
         let shown = numbers.into_iter().map(PaneOf::Terminal);
         self.arrange(|panes, space| shown.for_each(|pane| _ = panes.open(pane, space)), window, cx);
     }
@@ -387,12 +390,23 @@ impl Shell {
     }
 }
 
-/// Whether the page's thread's daemon can be reached.
-fn reachable(cx: &App) -> bool {
+/// Whether the machine's daemon can be reached.
+fn reachable(machine: Machine, cx: &App) -> bool {
     let daemons = Daemons::global(cx);
-    let machine = Showing::global(cx).machine();
     let up = daemons.snapshot().machines().into_iter().find(|state| state.machine == machine);
     daemons.link() == Link::Linked && up.is_some_and(|state| state.down.is_none())
+}
+
+/// The terminal a new one opens as, of the page's thread: one neither running nor shown.
+fn new_terminal(cx: &App) -> TerminalNumber {
+    let showing = Showing::global(cx);
+    let at = showing.page().thread();
+    let running = at.and_then(|at| Daemons::global(cx).snapshot().thread(at)).map(|of| of.thread().terminals.clone());
+    let open = showing.panes().companions().into_iter().filter_map(|pane| match pane {
+        PaneOf::Terminal(number) => Some(number),
+        _ => None,
+    });
+    lithium_client::panes::new_terminal(running.unwrap_or_default().into_iter().chain(open))
 }
 
 /// The pull request of the page's thread a pane would show, as T3 Code's panel opens it.

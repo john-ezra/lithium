@@ -11,7 +11,7 @@ pub mod kept;
 pub mod layout;
 mod named;
 
-pub use commands::{Standing, works};
+pub use commands::{Standing, new_terminal, works};
 pub use focus::{Focus, focus_to};
 pub use layout::{Area, Measures, PaneLayout, Space};
 pub use named::{FileId, PullRequestId};
