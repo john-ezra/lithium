@@ -25,7 +25,7 @@ use crate::dialogs::Dialogs;
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, Standing};
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
-use crate::frame::{self, Area, Columns, Room};
+use crate::frame::{self, Columns, Room};
 use crate::interface::{Interface, LastProject};
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
@@ -36,21 +36,20 @@ use crate::message_box::{MessageBox, SendMode};
 use crate::notify::Notifications;
 use crate::opener;
 use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
-use crate::panes::{Companion, Pane};
 use crate::picture;
-use crate::pull_request::{self, PullRequestId};
+use crate::pull_request;
 use crate::reopen::{Found, Left};
 use crate::search;
 use crate::shown::{EndedStart, LeavePermit, PageContents, Showing, UnstartedThread};
 use crate::terminal::{TerminalFocused, TerminalInput, TerminalPage};
 use crate::theme::{self, Look, Switched};
-use crate::viewer::{self, FileId};
+use crate::viewer;
 use crate::waker::Wake;
 use lithium_client::daemons::{
     self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
 };
 use lithium_client::data::{
-    BranchList, GitStanding, ItemId, Selection, SendId, Thread, ThreadId, ThreadState, ThreadSummary, Upload,
+    BranchList, GitStanding, ItemId, Selection, SendId, Thread, ThreadState, ThreadSummary, Upload,
 };
 use lithium_client::group::GroupKey;
 use lithium_client::inbox::Inbox;
@@ -61,6 +60,8 @@ use lithium_client::keys::{
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::panes::layout::{self, Area, PaneLayout};
+use lithium_client::panes::{self, Companion, FileId, Focus, Pane, PullRequestId};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
@@ -201,7 +202,7 @@ pub fn build(
             controls,
             confirming,
             panes,
-            laid: frame::PaneLayout::default(),
+            laid: PaneLayout::default(),
             companions,
             rules,
             dialogs: Rc::new(RefCell::new(dialogs)),
@@ -501,15 +502,6 @@ enum Seat {
     Page,
 }
 
-/// Where the keys go from what has them.
-enum Focus {
-    List,
-    Pane(Pane),
-    /// To the panes, across their edge on that side.
-    Panes(PaneDirection),
-    Details,
-}
-
 #[cfg(test)]
 use workspace::SIDE_CHAT_PLACEHOLDER;
 
@@ -531,7 +523,7 @@ struct Screen {
     controls: arrange::Controls,
     confirming: confirming::Confirming,
     panes: workspace::Layout,
-    laid: frame::PaneLayout,
+    laid: PaneLayout,
     companions: Companions,
     rules: Text,
     /// Lent out, with the screen around them, while one of them acts.
@@ -1088,23 +1080,9 @@ impl Screen {
     /// the projects list, which shows for it, and the details, which take the keys only where a row of theirs does
     /// something.
     fn focus_to(&self, toward: PaneDirection) -> Option<Focus> {
-        if self.stack().covered() {
-            return match (self.stack().keys(), toward) {
-                (Layer::Column(Column::Threads), PaneDirection::Right) if !self.list.asks_the_user() => {
-                    Some(Focus::Panes(PaneDirection::Left))
-                }
-                (Layer::Column(Column::Details), PaneDirection::Left) => Some(Focus::Panes(PaneDirection::Right)),
-                _ => None,
-            };
-        }
-        match (self.laid.beside(self.panes.keys(), toward), toward) {
-            (Some(pane), _) => Some(Focus::Pane(pane)),
-            (None, PaneDirection::Left) if !self.starting() => Some(Focus::List),
-            (None, PaneDirection::Right) if self.columns.details > 0 && self.details.takes_keys() => {
-                Some(Focus::Details)
-            }
-            _ => None,
-        }
+        let details = self.columns.details > 0 && self.details.takes_keys();
+        let asks = self.list.asks_the_user();
+        panes::focus_to(self.stack(), &self.laid, self.panes.keys(), toward, !self.starting(), asks, details)
     }
 
     /// A thread without a project is one whose project is its daemon's scratch folder.
@@ -1983,7 +1961,7 @@ impl Screen {
 
     fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
         let (width, height) = app.size();
-        let (columns, rows) = frame::least(self.panes.tree());
+        let (columns, rows) = layout::least(self.panes.tree(), &frame::MEASURES);
         let together = self.panes.has_companions() && !zoomed && rows <= height;
         let wants = frame::WantedColumns {
             threads: self.interface.shows(Column::Threads),

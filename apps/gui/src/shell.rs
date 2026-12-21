@@ -2,10 +2,12 @@
 //! interface lays out its screen (the projects column on the left; the page, its activity line, its message box and
 //! the keys line in the middle; the details column on the right; and a layer over everything for a dialog or a
 //! confirmation), holds what the window shows, says what is up for the client library to route each key down it, in
-//! [`routing`], runs its own commands, and carries out what views ask, in [`asks`].
+//! [`routing`], runs its own commands, and carries out what views ask, in [`asks`]. The page's thread's panes fill the
+//! middle, in [`workspace`].
 
 mod asks;
 mod routing;
+mod workspace;
 
 use crate::Places;
 use crate::daemons::{self, Daemons, Link, Told};
@@ -14,7 +16,7 @@ use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
     self, COMMANDS, Column, Command, CommandPlace, DialogKind, Hint, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, PaneDirection, Routed, Shown, Stack, ThreadPane, entry_of,
+    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of,
 };
 use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
@@ -27,13 +29,16 @@ use gpui::{
 };
 use lithium_client::daemons::Page;
 use lithium_client::keys::Press;
+use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 use routing::{Hearing, Seen};
+use std::path::Path;
 
 pub fn open(places: Places, cx: &mut App) {
     keys::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
     daemons::start(cx);
+    let state = places.state.clone();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -42,8 +47,8 @@ pub fn open(places: Places, cx: &mut App) {
         window_min_size: Some(size(px(480.), px(320.))),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
-        let shell = cx.new(|cx| Shell::new(window, cx));
+    cx.open_window(options, move |window, cx| {
+        let shell = cx.new(|cx| Shell::new(state.as_deref(), window, cx));
         cx.new(|cx| gpui_component::Root::new(shell, window, cx))
     })
     .detach_and_log_err(cx);
@@ -70,11 +75,12 @@ pub struct Shell {
     then_new: Option<bool>,
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
+    workspace: workspace::Workspace,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Shell {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(state: Option<&Path>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut features = Features::default();
         features::register(&mut features, window, cx);
         let shell = cx.weak_entity();
@@ -112,16 +118,17 @@ impl Shell {
             wanted: None,
             then_new: None,
             own: cx.focus_handle(),
+            workspace: workspace::Workspace::new(state),
             _subscriptions: subscriptions,
         };
         shell.give_keys(window, cx);
         shell
     }
 
-    /// Every view hears it.
+    /// Every view hears it, each pane's too.
     fn tell_all(&self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
-        for feature in self.features.all() {
-            feature.heard(heard, window, cx);
+        for view in self.features.all().chain(self.workspace.views()) {
+            view.heard(heard, window, cx);
         }
     }
 
@@ -156,7 +163,11 @@ impl Shell {
             thread.choosing = thread.choosing.or(open.choosing);
             thread.reviewing |= open.reviewing;
         }
-        Stack { dialog: self.dialog, column: self.column, pane: None, thread }
+        let pane = match Showing::global(cx).panes().keys() {
+            Pane::Companion(pane) => Some(pane),
+            Pane::Thread => None,
+        };
+        Stack { dialog: self.dialog, column: self.column, pane, thread }
     }
 
     /// The view that hears the layer's keys. Of the page's, the message box hears its menu, its own keys and recalling
@@ -166,7 +177,7 @@ impl Shell {
             Layer::Dialog(kind) => self.dialog_view(kind),
             Layer::Column(Column::Threads) => self.features.at(Place::Threads),
             Layer::Column(Column::Details) => self.features.at(Place::Details),
-            Layer::Pane(_) => None,
+            Layer::Pane(pane) => self.workspace.view(pane),
             Layer::Page(PageLayer::Menu | PageLayer::MessageBox | PageLayer::Typing) => {
                 self.features.at(Place::MessageBox)
             }
@@ -183,13 +194,21 @@ impl Shell {
         self.view_of(self.stack(cx).keys())
     }
 
-    /// GPUI focused something in the view, as a click on it does: it has the keys.
+    /// GPUI focused something in the view, as a click on it does: it has the keys, and of the page's, its pane does.
     fn focused(&mut self, id: EntityId, cx: &mut Context<Self>) {
         let column = match self.features.get(id).and_then(|feature| feature.place) {
             Some(Place::Threads) => Some(Column::Threads),
             Some(Place::Details) => Some(Column::Details),
-            Some(Place::Dialog) | None => return,
-            Some(_) => None,
+            Some(Place::Dialog) => return,
+            Some(_) => {
+                self.pane_focused(Pane::Thread, cx);
+                None
+            }
+            None => {
+                let Some(pane) = self.workspace.pane_of(id) else { return };
+                self.pane_focused(Pane::Companion(pane), cx);
+                None
+            }
         };
         if self.column != column {
             self.column = column;
@@ -274,8 +293,8 @@ impl Shell {
         let mut context =
             KeyContext { draft: matches!(Showing::global(cx).page(), Page::New(_)), ..KeyContext::default() };
         let keyed = self.keyed(cx).map(|feature| feature.id);
-        for feature in self.features.all() {
-            feature.context(&mut context, keyed == Some(feature.id), cx);
+        for view in self.features.all().chain(self.workspace.views()) {
+            view.context(&mut context, keyed == Some(view.id), cx);
         }
         context
     }
@@ -288,22 +307,30 @@ impl Shell {
     /// As [`Shell::can`], but `None` where no part of the app does the command yet.
     fn does(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
         match entry_of(command).owner {
-            Owner::Shell => self.shell_can(command, window),
-            owner => self.features.owning(owner).map(|feature| feature.available(command, cx)),
+            Owner::Shell => self.shell_can(command, window, cx),
+            owner => self.owning(owner, cx).map(|view| view.available(command, cx)),
+        }
+    }
+
+    /// The view the table names by this owner: of a pane's commands, the pane that has the keys, or has them again
+    /// once the projects list goes. A command of the shell's goes to the shell, so none is found here.
+    fn owning(&self, owner: Owner, cx: &App) -> Option<&Registered> {
+        match owner {
+            Owner::Pane => self.workspace.view(self.stack(cx).keyed_companion()?),
+            owner => self.features.owning(owner),
         }
     }
 
     /// Whether each of the shell's own commands that is built can run.
-    fn shell_can(&self, command: Command, window: &Window) -> Option<bool> {
+    fn shell_can(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
         match command {
             Command::Quit | Command::ThreadsColumn | Command::DetailsColumn => Some(true),
             Command::Palette | Command::Keys => {
                 let kind = Self::shows(command)?;
                 self.dialog_view(kind).map(|_| self.dialog != Some(kind))
             }
-            Command::Focus(toward @ (PaneDirection::Left | PaneDirection::Right)) => {
-                Some(self.beside(toward, window).is_some())
-            }
+            Command::Focus(toward) => Some(self.focus_to(toward, window, cx).is_some()),
+            command if Self::runs_pane(command) => Some(self.pane_works(command, window, cx)),
             _ => None,
         }
     }
@@ -318,8 +345,8 @@ impl Shell {
         match entry_of(command).owner {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
-                if let Some(feature) = self.features.owning(owner) {
-                    feature.run(command, window, cx);
+                if let Some(view) = self.owning(owner, cx) {
+                    view.run(command, window, cx);
                 }
             }
         }
@@ -335,12 +362,8 @@ impl Shell {
                     self.put_up(Opening::Plain(kind), window, cx);
                 }
             }
-            Command::Focus(toward) => {
-                if let Some(column) = self.beside(toward, window) {
-                    self.column = column;
-                    self.give_keys(window, cx);
-                }
-            }
+            Command::Focus(toward) => self.focus(toward, window, cx),
+            command if Self::runs_pane(command) => self.run_pane(command, window, cx),
             _ => {}
         }
     }
@@ -400,7 +423,7 @@ impl Shell {
                 let unavailable = search::unavailable(command, &standing(command));
                 Offered {
                     command,
-                    title: match self.features.owning(entry.owner) {
+                    title: match self.owning(entry.owner, cx) {
                         Some(owner) => owner.title(command, cx),
                         None => entry.title,
                     },
@@ -424,22 +447,6 @@ impl Shell {
         };
         let hints = self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default();
         KeysOrigin { heading: here.heading(), own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
-    }
-
-    /// What has the keys after Alt and that arrow: the column on that side of the page, or the page from a column.
-    /// `None` where nothing shows on that side.
-    fn beside(&self, toward: PaneDirection, window: &Window) -> Option<Option<Column>> {
-        let shared = self.frame.share(window.viewport_size().width);
-        let shows = |column| match column {
-            Column::Threads => shared.threads > px(0.),
-            Column::Details => shared.details > px(0.),
-        };
-        match (self.column, toward) {
-            (None, PaneDirection::Left) => shows(Column::Threads).then_some(Some(Column::Threads)),
-            (None, PaneDirection::Right) => shows(Column::Details).then_some(Some(Column::Details)),
-            (Some(Column::Threads), PaneDirection::Right) | (Some(Column::Details), PaneDirection::Left) => Some(None),
-            _ => None,
-        }
     }
 
     /// A column hidden while it has the keys gives them back to the page.
@@ -606,18 +613,14 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
-        let shared = self.frame.share(window.viewport_size().width);
-        let page =
-            self.features.at(Place::Page).map(|page| page.view.clone().cached(StyleRefinement::default().size_full()));
+        let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
         let middle = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().children(page))
-            .children(self.at(Place::Activity))
-            .children(self.at(Place::MessageBox))
+            .child(self.workspace(window, cx))
             .child(self.keys_line(cx));
         let mut row = div().size_full().flex().flex_row();
         if shared.threads > px(0.) {
