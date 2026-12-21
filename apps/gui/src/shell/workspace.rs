@@ -522,12 +522,17 @@ impl Shell {
             }
         });
         // The title and its detail read as one, "terminal · …/folder", the detail cut at its start where room runs out.
-        let named = div().min_w_0().flex().gap(UNIT).child(div().flex_none().child(title)).when_some(
-            said.detail,
-            |named, detail| {
-                named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
-            },
-        );
+        // Without one the title gives way itself, as the terminal cuts it: a path at its start, which keeps the file's
+        // name, and any other title at its end.
+        let by_path = Pane::Companion(pane).named_by_path();
+        let title = div()
+            .min_w_0()
+            .map(|title| if by_path { title.text_ellipsis_start() } else { title.text_ellipsis() })
+            .when(said.detail.is_some(), |title| title.flex_none())
+            .child(title);
+        let named = div().min_w_0().flex().gap(UNIT).child(title).when_some(said.detail, |named, detail| {
+            named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
+        });
         // Keys are lit among quiet words, as the keys line lights them, but on the warning's fill, where only one color
         // reads.
         let quiet = if said.asking { ink } else { colors.muted };
