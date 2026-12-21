@@ -5,6 +5,7 @@ mod activity;
 mod branches;
 mod chooser;
 mod details;
+mod issues;
 mod message_box;
 mod page;
 mod palette;
@@ -29,6 +30,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<settings::Settings, S>(window, cx);
     features.add::<usage::Usage, S>(window, cx);
     features.add::<schedules::Schedules, S>(window, cx);
+    features.add::<issues::Issues, S>(window, cx);
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
     features.add::<palette::Palette, S>(window, cx);

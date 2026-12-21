@@ -156,8 +156,7 @@ impl Settings {
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => not_yet("Projects, with each project's defaults, setup and environment,"),
             // Put up in Settings' place as the page opens.
-            Section::Keybindings | Section::Archive | Section::ScheduledTasks => Vec::new(),
-            Section::SourceControl => not_yet("Linear"),
+            Section::Keybindings | Section::Archive | Section::ScheduledTasks | Section::SourceControl => Vec::new(),
             Section::Environments => not_yet("The machines page"),
         }
     }
@@ -251,7 +250,8 @@ impl Settings {
             };
             // Put up where the app has that view; where it has none yet, the page says so.
             if let Some(kind) = kind {
-                cx.emit(Ask::PutUp(Opening::Plain(kind)));
+                let opening = if kind == DialogKind::Issues { Opening::LinearKey } else { Opening::Plain(kind) };
+                cx.emit(Ask::PutUp(opening));
             }
         }
     }

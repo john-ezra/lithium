@@ -15,6 +15,11 @@ impl SecretInput {
         self.value.is_empty()
     }
 
+    /// Whether nothing but spaces is typed.
+    pub fn is_blank(&self) -> bool {
+        self.value.trim().is_empty()
+    }
+
     /// Why what was pasted was refused, while that is so.
     pub fn issue(&self) -> Option<&'static str> {
         self.invalid.then_some("Paste a single line without control characters.")

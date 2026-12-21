@@ -41,6 +41,7 @@ pub mod group;
 pub mod history;
 pub mod home;
 pub mod inbox;
+pub mod issues;
 pub mod keys;
 pub mod limits;
 pub mod link;

@@ -238,6 +238,8 @@ pub enum Opening {
     /// Settings as it was left, on its first page with the section marked: where a view Settings put up in its place
     /// goes back to, as the terminal goes back.
     BackToSettings(Section),
+    /// Issues, at the personal API key that connects Linear, as Settings > Source control & issues opens it.
+    LinearKey,
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
@@ -252,6 +254,7 @@ impl Opening {
             Self::Settings(_) | Self::BackToSettings(_) => DialogKind::Settings,
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Private(..) => DialogKind::Private,
+            Self::LinearKey => DialogKind::Issues,
         }
     }
 }
