@@ -4,10 +4,11 @@
 
 use crate::daemons::Daemons;
 use crate::dialog;
-use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
-use crate::keys::{DialogKind, Hint, Owner};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
+use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{self, LINE, Look, MARGIN, SMALL, UNIT, hsla};
 use crate::shown::Showing;
+use crate::tabs;
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement,
     Keystroke, ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
@@ -44,6 +45,8 @@ pub struct Usage {
     chosen: Chosen,
     /// Since the dialog was last put up.
     asked: Option<Asked<Ticket>>,
+    /// What it shows is longer than its room, as last laid out, which the keys line names a key for.
+    overflows: bool,
 }
 
 /// Seconds since the Unix epoch.
@@ -99,7 +102,7 @@ impl Usage {
             return look::note(machine.unwrap_or_default(), cx).into_any_element();
         }
         let pasts = Past::ALL.into_iter().enumerate().map(|(at, past)| {
-            dialog::choice(("past", at), past.name(), past == self.chosen.past, cx).on_click(cx.listener(
+            tabs::plain(("past", at), past.name(), past == self.chosen.past, cx).on_click(cx.listener(
                 move |usage, _, _, cx| {
                     usage.chosen.past = past;
                     cx.notify();
@@ -111,7 +114,7 @@ impl Usage {
 
     fn title(&self, cx: &mut Context<Self>) -> Div {
         let tabs = Tab::ALL.into_iter().enumerate().map(|(at, tab)| {
-            dialog::boxed(("tab", at), tab.name(), tab == self.chosen.tab, cx).on_click(cx.listener(
+            tabs::boxed(("tab", at), tab.name(), tab == self.chosen.tab, cx).on_click(cx.listener(
                 move |usage, _, _, cx| {
                     usage.show_tab(tab);
                     cx.notify();
@@ -189,7 +192,7 @@ impl Usage {
         let colors = Look::global(cx).colors;
         let broken = &spent.breakdown;
         let choices = [Breakdown::Model, Breakdown::Bar].into_iter().enumerate().map(|(at, by)| {
-            dialog::choice(("breakdown", at), broken.names[at], by == broken.chosen, cx).on_click(cx.listener(
+            tabs::plain(("breakdown", at), broken.names[at], by == broken.chosen, cx).on_click(cx.listener(
                 move |usage, _, _, cx| {
                     usage.chosen.breakdown = by;
                     cx.notify();
@@ -423,6 +426,10 @@ impl View for Usage {
         true
     }
 
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { opened_by: Some(Command::Usage), ..KeyState::default() }
+    }
+
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         let measure = self.chosen.tab.measure();
         let mut hints = vec![Hint::own("tab", self.chosen.beside(1).hint())];
@@ -432,7 +439,7 @@ impl View for Usage {
         if measure.and_then(|measure| self.spent(measure)).is_some_and(|spent| spent.is_ok()) {
             hints.push(Hint::own("b", self.chosen.turns_to()));
         }
-        if self.scroll.max_offset().y > px(0.) {
+        if self.overflows {
             hints.push(Hint::own("↑↓", "scroll"));
         }
         hints.push(Hint::own("esc", "close"));
@@ -468,12 +475,21 @@ impl Feature for Usage {
     const PLACE: Place = Place::Dialog;
 
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self { focus: cx.focus_handle(), scroll: ScrollHandle::new(), chosen: Chosen::default(), asked: None }
+        let (focus, scroll) = (cx.focus_handle(), ScrollHandle::new());
+        Self { focus, scroll, chosen: Chosen::default(), asked: None, overflows: false }
     }
 }
 
 impl Render for Usage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Whether it scrolls is known only once laid out, and the keys line is drawn before, so it is drawn again then.
+        cx.on_next_frame(window, |usage, _, cx| {
+            let overflows = usage.scroll.max_offset().y > px(0.);
+            if overflows != usage.overflows {
+                usage.overflows = overflows;
+                cx.notify();
+            }
+        });
         // As much of the window as the palette's list takes, where what is longer scrolls.
         let room = window.viewport_size().height * 0.6;
         let body = div()

@@ -911,7 +911,7 @@ The window is a shell and the views that fill it. The shell, `apps/gui/src/shell
 
 The daemons are reached only through the client library's `Client`, which `apps/gui/src/daemons.rs` starts on the daemon at the usual socket, or at `LITHIUM_SOCKET`. Where no daemon answers yet it tries again every two seconds, quietly, and links when one appears. Its notices come on the library's own thread; that module carries each to the app's thread, keeps the snapshot views read, and hands the notice to the shell, which passes it to every view. Nothing redraws the whole window but a change of look.
 
-The text input, Markdown and diff views come from `gpui-component`, drawn in Lithium's palette (`look.rs`); everything else the app draws is its own. `dialog.rs` holds what any dialog draws with: its frame and bar, and choices side by side, plain or boxed.
+The text input, Markdown and diff views come from `gpui-component`, drawn in Lithium's palette (`look.rs`); everything else the app draws is its own. `dialog.rs` holds what any dialog draws with: its frame and bar. `tabs.rs` draws choices side by side, plain or boxed, as a dialog names its views.
 
 ### Measuring
 

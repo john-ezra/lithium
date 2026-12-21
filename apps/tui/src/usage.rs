@@ -12,7 +12,7 @@ use crate::limits;
 use crate::theme::toned;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::keys::Hint;
+use lithium_client::keys::{Command, Hint};
 use lithium_client::limits::{AccountLimits, AccountShows, Gauge, NO_LIMITS_HERE, of_accounts};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
@@ -319,6 +319,10 @@ impl Dialog for Usage {
         true
     }
 
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Usage)
+    }
+
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.window.to_first();
         self.asked = Some(ask(around));
@@ -334,9 +338,9 @@ impl Dialog for Usage {
         }
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, _: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         match () {
-            () if key.matches("escape") => return DialogOutcome::Close,
+            () if back || key.matches("escape") => return DialogOutcome::Close,
             () if key.matches("tab") => self.show_tab(self.chosen.beside(1)),
             () if key.matches("shift+tab") => self.show_tab(self.chosen.before()),
             () if self.chosen.tab.measure().is_some() && key.matches("left") => self.chosen.step_past(-1),
