@@ -265,6 +265,8 @@ impl Shell {
     /// which [`Self::focused`] hears; anywhere else, what has the keys takes the focus back, so that what is typed goes
     /// there. GPUI tells of no move of its focus in general, but draws the whole window again on each one, so the shell
     /// looks as it draws, and acts once the draw has told the views of it. A confirmation holds the focus itself.
+    /// This is the second half of a click: the first, before the click lands, gives the keys to the pane it is in
+    /// (`clicked_in`), so the record this follows is already the click's own.
     fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = window.focused(cx).map(|focused| focused.downgrade());
         if focused == self.focused {

@@ -469,7 +469,8 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     /// What GPUI focuses while the view has the keys. Focusing it, as a click on the view does, gives it the keys.
     /// Focus that lands anywhere outside it while the view has the keys, as on a reply's text or a button, is taken
     /// back to it once the frame is drawn, so a view that shows a field of its own names the field here while it has
-    /// it up, and one whose field takes a click says so before the next frame, as the goal dialog's does.
+    /// it up, and one whose field takes a click says so before the next frame, as the goal dialog's does. The shell
+    /// reads it once as the view is made, to hear focus enter the view, so what it names then wraps the whole view.
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
         None
     }

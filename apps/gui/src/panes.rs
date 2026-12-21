@@ -20,11 +20,13 @@
 //!      while it chooses among its rows, the command that ends the choosing; `holds_keys`, while a field or a question
 //!      of its own keeps the keys that would else run the thread's commands; and `running`, for a terminal whose
 //!      program may be running, which then keeps the key that quits.
-//!    - [`View::focus`] returns one handle, made in the constructor and the same from then on, which the view's
-//!      outermost element tracks with `track_focus` and focuses on a click (`on_mouse_down`), so that it wraps every
-//!      field or widget inside the view. The shell reads it once, as the pane is made, to hear GPUI's focus move to
-//!      that handle or anything within it, which is how a click gives the pane the keys; a handle made later is never
-//!      heard. The shell focuses it to give the pane the keys.
+//!    - [`View::focus`] returns, as the pane is made, a handle made in the constructor, which the view's outermost
+//!      element tracks with `track_focus` and focuses on a click (`on_mouse_down`), so that it wraps every field or
+//!      widget inside the view. The shell reads it then, once, to hear GPUI's focus move to that handle or anything
+//!      within it; a handle made later is never heard. While a field of the view's own is up, as find's line or a
+//!      comment being written, it returns that field instead, which is where typing goes: the shell focuses what it
+//!      returns to give the pane the keys, and gives the focus back to it when a click within the pane lands on
+//!      anything else, as a reply's text.
 //!    - [`View::key`] takes the keys the view uses itself. A pane is offered keys there, never through
 //!      [`View::key_at`], which is the page's.
 //!    - [`View::hints`] names its keys, which the shell draws at the pane's foot whether or not it has the keys; a
@@ -107,7 +109,7 @@ pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
         PaneOf::Child(at) => pane(cx.new(|cx| ChildPane::new(at, window, cx)), window, cx),
         PaneOf::PullRequest(id) => pane(cx.new(|cx| PullRequest::new(id, window, cx)), window, cx),
-        PaneOf::File(id) => pane(cx.new(|cx| Viewer::new(id, window, cx)), window, cx),
+        PaneOf::File(id) => pane(cx.new(|cx| Viewer::new(id, cx)), window, cx),
     }
 }
 

@@ -16,7 +16,7 @@ use crate::shown::Showing;
 use finding::Find;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    Render, Styled, Subscription, Window, div,
+    Render, Styled, Window, div,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::conversation::links::{local, within};
@@ -53,21 +53,14 @@ pub struct Viewer {
     rows: Source,
     /// Of a Markdown file, once read.
     preview: Option<Preview>,
-    _focused: Subscription,
 }
 
 impl EventEmitter<Ask> for Viewer {}
 
 impl Viewer {
     /// Of the file, read as the pane opens.
-    pub fn new(id: FileId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(id: FileId, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        // The shell gives the pane the keys by focusing its one handle; while find is up, they are find's.
-        let focused = cx.on_focus(&focus, window, |viewer, window, cx| {
-            if let Some(find) = &viewer.find {
-                window.focus(&find.focus(cx), cx);
-            }
-        });
         let mut viewer = Self {
             id,
             focus,
@@ -79,7 +72,6 @@ impl Viewer {
             find: None,
             rows: Source::new(),
             preview: None,
-            _focused: focused,
         };
         viewer.read(cx);
         viewer
@@ -305,8 +297,9 @@ impl View for Viewer {
         Some(PaneBar { title: Some(title), detail: None, parts: parts.into_iter().collect(), asking: false })
     }
 
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
+    /// Find's line while it is up.
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.find.as_ref().map_or_else(|| self.focus.clone(), |find| find.focus(cx)))
     }
 
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
