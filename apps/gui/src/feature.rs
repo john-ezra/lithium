@@ -54,10 +54,11 @@
 //!
 //! A dialog is a feature at [`Place::Dialog`] whose [`View::OWNERS`] name each kind of dialog it is shown as. Anything
 //! puts one up with [`Ask::PutUp`] and an [`Opening`] that says what it is to show, and the dialog sets itself up from
-//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`]. The layer under it takes every
-//! click, so nothing behind a dialog can be reached while it is up. A confirmation, [`Ask::Confirm`], is drawn by the
-//! shell itself, with its named choices, and the view that asked hears [`Heard::Confirmed`] with the choice made if the
-//! user goes on.
+//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`], and however it goes, by asking, by
+//! another dialog put up or by the key that put it up, it lets go in [`View::put_away`] of what it held only while it
+//! showed, as a secret typed. The layer under it takes every click, so nothing behind a dialog can be reached while it
+//! is up. A confirmation, [`Ask::Confirm`], is drawn by the shell itself, with its named choices, and the view that
+//! asked hears [`Heard::Confirmed`] with the choice made if the user goes on.
 //!
 //! # Keys
 //!
@@ -286,6 +287,11 @@ pub enum Opening {
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
+    /// The chooser, choosing the model and mode new threads of the project start on, from Settings' projects page,
+    /// which it goes back to as [`Opening::Project`].
+    Defaults(ProjectAt),
+    /// Settings, open at the projects page on the project's row for its new threads.
+    Project(ProjectAt),
     /// Pictures shown large, one at a time.
     Large(Enlarged),
 }
@@ -305,8 +311,8 @@ impl Opening {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
-            Self::Chooser(..) => DialogKind::Chooser,
-            Self::Settings(_) => DialogKind::Settings,
+            Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
+            Self::Settings(_) | Self::Project(_) => DialogKind::Settings,
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
@@ -425,6 +431,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
+    /// here of what it held only while it showed, as something typed.
+    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
 /// A view the window has one of, in one place, made once as the window opens.
@@ -464,6 +474,7 @@ trait Held {
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
+    fn put_away(&self, window: &mut Window, cx: &mut App);
 }
 
 impl<V: View> Held for Entity<V> {
@@ -513,6 +524,10 @@ impl<V: View> Held for Entity<V> {
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.opened(opening, window, cx));
+    }
+
+    fn put_away(&self, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.put_away(window, cx));
     }
 }
 
@@ -577,6 +592,10 @@ impl Registered {
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
         self.held.opened(opening, window, cx);
+    }
+
+    pub fn put_away(&self, window: &mut Window, cx: &mut App) {
+        self.held.put_away(window, cx);
     }
 
     pub fn owns(&self, owner: Owner) -> bool {
