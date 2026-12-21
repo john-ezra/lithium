@@ -128,6 +128,10 @@ impl View for Private {
         cx.notify();
     }
 
+    fn has_input(&self, _cx: &App) -> bool {
+        !self.input.is_empty()
+    }
+
     fn heard(&mut self, _heard: crate::feature::Heard, _window: &mut Window, cx: &mut Context<Self>) {
         if self.target.is_some() {
             cx.notify();

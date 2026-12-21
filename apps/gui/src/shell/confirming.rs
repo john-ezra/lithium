@@ -12,17 +12,29 @@ use gpui::{Context, EntityId, IntoElement, Keystroke, ParentElement, Styled, Win
 use lithium_client::confirm::{Choosing, KEYS};
 use lithium_client::keys::Hint;
 
-/// A confirmation asked by the view `by`, and the choice the user is on.
+/// A confirmation asked for someone, and the choice the user is on.
 pub(super) struct Confirming {
-    by: EntityId,
+    by: Asker,
     confirmation: Confirmation,
     choosing: Choosing,
 }
 
+/// Who asked, and hears what the user chose.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asker {
+    View(EntityId),
+    /// The shell, before the app ends with unsent work.
+    Quit,
+}
+
 impl Confirming {
-    pub(super) fn new(by: EntityId, confirmation: Confirmation) -> Self {
+    pub(super) fn new(by: Asker, confirmation: Confirmation) -> Self {
         let choosing = Choosing::new(confirmation.choices.len());
         Self { by, confirmation, choosing }
+    }
+
+    pub(super) fn quits(&self) -> bool {
+        self.by == Asker::Quit
     }
 }
 
@@ -52,10 +64,14 @@ impl Shell {
     /// The user chose: the view that asked hears which, unless it was the first, which backs out.
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
-        if choice > 0
-            && let Some(asker) = self.features.get(by)
-        {
-            asker.heard(Heard::Confirmed(choice), window, cx);
+        match by {
+            _ if choice == 0 => {}
+            Asker::Quit => cx.quit(),
+            Asker::View(by) => {
+                if let Some(asker) = self.features.get(by) {
+                    asker.heard(Heard::Confirmed(choice), window, cx);
+                }
+            }
         }
         cx.notify();
     }

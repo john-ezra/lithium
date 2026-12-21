@@ -77,6 +77,11 @@ impl Accounts {
         self.asking.is_some()
     }
 
+    /// Whether something is typed where a launch option is asked.
+    pub fn has_input(&self, cx: &App) -> bool {
+        self.asking.is_some() && !self.field.read(cx).value().is_empty()
+    }
+
     pub fn take_said(&mut self) -> Option<String> {
         self.said.take()
     }

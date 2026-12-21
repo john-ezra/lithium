@@ -8,6 +8,7 @@
 mod asks;
 mod confirming;
 mod navigation;
+mod quitting;
 mod routing;
 mod workspace;
 
@@ -23,7 +24,7 @@ use crate::keys::{
 use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
-use confirming::Confirming;
+use confirming::{Asker, Confirming};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, ParentElement,
@@ -128,6 +129,7 @@ impl Shell {
             workspace: workspace::Workspace::new(state),
             _subscriptions: subscriptions,
         };
+        Self::ask_before_closing(window, cx);
         shell.give_keys(window, cx);
         shell
     }
@@ -371,7 +373,7 @@ impl Shell {
 
     fn run_own(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::Quit => cx.quit(),
+            Command::Quit => _ = self.quit(cx),
             Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
             Command::Threads => self.show_threads(window, cx),
             Command::Back | Command::Forward => self.step(command, window, cx),

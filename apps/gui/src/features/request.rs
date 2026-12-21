@@ -242,6 +242,11 @@ impl View for Request {
         }
     }
 
+    /// An answer begun to what asks now, or kept for a request the user looked away from.
+    fn has_input(&self, cx: &App) -> bool {
+        self.answers.pending() || self.review.as_ref().is_some_and(|(_, review)| review.answering(&self.written(cx)))
+    }
+
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Shown | Heard::Link | Heard::Notice(Notice::Thread(_) | Notice::Changed(Part::Machines)) => {

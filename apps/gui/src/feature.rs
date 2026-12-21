@@ -348,6 +348,13 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     fn heard(&mut self, _heard: Heard, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Whether it holds something the user typed and has not sent that only it keeps: a field of a dialog, a name
+    /// asked for, an answer begun. Quitting asks first where any view does, or the library holds anything typed that
+    /// no daemon has taken, as [`lithium_client::confirm::QUIT`] says. A dialog is asked only while it is up.
+    fn has_input(&self, _cx: &App) -> bool {
+        false
+    }
+
     /// A dialog is put up with this opening, of one of its kinds. It sets itself up from it here, starting afresh.
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
@@ -387,6 +394,7 @@ trait Held {
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
+    fn has_input(&self, cx: &App) -> bool;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
 }
 
@@ -429,6 +437,10 @@ impl<V: View> Held for Entity<V> {
 
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.heard(heard, window, cx));
+    }
+
+    fn has_input(&self, cx: &App) -> bool {
+        self.read(cx).has_input(cx)
     }
 
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
@@ -489,6 +501,10 @@ impl Registered {
 
     pub fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App) {
         self.held.heard(heard, window, cx);
+    }
+
+    pub fn has_input(&self, cx: &App) -> bool {
+        self.held.has_input(cx)
     }
 
     pub fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App) {
