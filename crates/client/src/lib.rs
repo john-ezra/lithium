@@ -83,6 +83,7 @@ pub mod settings;
 pub mod skills;
 pub mod slash;
 pub mod standing;
+pub mod startup;
 pub mod terminal_pane;
 pub mod theme;
 pub mod thread_list;

@@ -24,7 +24,7 @@ use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of,
+    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of, owner_of,
 };
 use crate::look::{self, HAIRLINE, Look, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
@@ -130,7 +130,7 @@ impl Shell {
         }
         let mut shell = Self {
             features,
-            frame: Frame::default(),
+            frame: Frame::new(state),
             dialog: None,
             column: None,
             down: None,
@@ -316,7 +316,7 @@ impl Shell {
         if list.key_state(cx).asking {
             return false;
         }
-        let own = |command| (entry_of(command).owner == Owner::List).then(|| list.available(command, cx));
+        let own = |command| (owner_of(command) == Owner::List).then(|| list.available(command, cx));
         let command =
             runs.or_else(|| match keys::bindings(cx).pressed(press, CommandPlace::List, own, &self.key_context(cx)) {
                 KeyResolution::Runs(command) => Some(command),
@@ -346,7 +346,7 @@ impl Shell {
 
     /// As [`Shell::can`], but `None` where no part of the app does the command yet.
     fn does(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
-        match entry_of(command).owner {
+        match owner_of(command) {
             Owner::Shell => self.shell_can(command, window, cx),
             owner => match self.answering(command, cx) {
                 Some(view) => Some(view.available(command, cx)),
@@ -377,7 +377,7 @@ impl Shell {
     fn answered(&self, answers: Answers<PaneOf>, command: Command, cx: &App) -> Option<&Registered> {
         match answers {
             Answers::Pane(pane) => self.workspace.view(pane),
-            Answers::Owner => self.features.doing(entry_of(command).owner, command, cx),
+            Answers::Owner => self.features.doing(owner_of(command), command, cx),
         }
     }
 
@@ -433,7 +433,7 @@ impl Shell {
         if self.stack(cx) != before {
             self.give_keys(window, cx);
         }
-        match entry_of(command).owner {
+        match owner_of(command) {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
                 // A command of the list's that runs from the page shows the list, with the keys, first.

@@ -294,6 +294,8 @@ pub enum Opening {
     LinearKey,
     /// Choosing the machine's providers: on a first launch, then what to do first.
     Welcome { on: Machine, first: bool },
+    /// Before that, on a first launch that finds no daemon running, how to start one.
+    Startup,
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
@@ -305,6 +307,9 @@ pub enum Opening {
     Defaults(ProjectAt),
     /// Settings, open at the projects page on the project's row for its new threads.
     Project(ProjectAt),
+    /// Settings as [`Opening::Project`] opens it, choosing the project's defaults there at once, as setting a project's
+    /// defaults from the projects column does.
+    ProjectDefaults(ProjectAt),
     /// Pictures shown large, one at a time.
     Large(Enlarged),
 }
@@ -325,8 +330,8 @@ impl Opening {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::Project(_) => DialogKind::Settings,
-            Self::Welcome { .. } => DialogKind::Welcome,
+            Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
+            Self::Welcome { .. } | Self::Startup => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,

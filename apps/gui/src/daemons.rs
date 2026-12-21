@@ -34,6 +34,8 @@ pub struct Daemons {
     client: Option<Arc<Client>>,
     /// Why the client could not start, the last time it tried.
     failed: Option<Disconnected>,
+    /// Whether, that time, nothing listened at the socket: no daemon ran.
+    absent: bool,
     snapshot: Arc<Snapshot>,
 }
 
@@ -59,6 +61,11 @@ impl Daemons {
 
     pub fn entity(cx: &App) -> Entity<Self> {
         cx.global::<Held>().0.clone()
+    }
+
+    /// Whether no daemon ran on this machine the last time the client tried to start, as it has yet to.
+    pub fn absent(&self) -> bool {
+        self.client.is_none() && self.absent
     }
 
     /// Through which a view sends, once the client has started.
@@ -139,7 +146,7 @@ impl Observer for Forward {
 /// bring the snapshot up to date and go to whatever hears it. Nothing is drawn again here: each view redraws itself
 /// from what it hears. With `on`, a linked machine's name, it opens on that machine.
 pub fn start(on: Option<String>, cx: &mut App) {
-    let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
+    let daemons = cx.new(|_| Daemons { client: None, failed: None, absent: false, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
     cx.spawn(async move |cx| {
         let Some((client, mut notices)) = started(&daemons, on, cx).await else { return };
@@ -167,6 +174,8 @@ async fn started(
     cx: &mut AsyncApp,
 ) -> Option<(Arc<Client>, UnboundedReceiver<Notice>)> {
     let socket = local_socket_path().to_string_lossy().into_owned();
+    // As the terminal interface's, a launch on a linked machine offers no login service here.
+    let here = on.is_none();
     loop {
         let (told, notices) = mpsc::unbounded();
         let (socket, on) = (socket.clone(), on.clone());
@@ -183,11 +192,12 @@ async fn started(
                 });
                 return Some((client, notices));
             }
-            Err(StartFailed { reason, outage }) => {
+            Err(StartFailed { reason, outage, absent }) => {
                 let failed = Disconnected { reason, outage };
                 daemons.update(cx, |daemons, cx| {
                     if daemons.failed.as_ref() != Some(&failed) {
                         daemons.failed = Some(failed);
+                        daemons.absent = absent && here;
                         cx.emit(Told::Link);
                     }
                 });
