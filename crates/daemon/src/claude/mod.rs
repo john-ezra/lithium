@@ -214,7 +214,7 @@ impl Claude {
         Self { starts_within: within, ..self }
     }
 
-    /// `launching` is read as each adapter starts, the account's variables over the environment it has.
+    /// Read the account's launch arguments at the start of each process.
     pub fn on(&self, launching: LaunchSetup) -> Self {
         Self { launching, ..self.clone() }
     }
@@ -283,7 +283,14 @@ impl Claude {
     async fn inspect(&self, folder: Option<PathBuf>, limits: bool) -> Result<(LiveAdapter, Value), String> {
         let folder = folder.map_or_else(std::env::current_dir, Ok).map_err(|error| error.to_string())?;
         let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-        self.agent(&folder, Conversation::New).start(on, None, limits).await.map_err(|err| err.0)
+        // Discovery failures can become tool results for an agent on another machine.
+        self.agent(&folder, Conversation::New).start(on, None, limits).await.map_err(|err| {
+            if crate::child::holds_stderr(&err.0) || err.0.starts_with(REFUSED) {
+                "Claude Code could not start.".to_owned()
+            } else {
+                err.0
+            }
+        })
     }
 
     /// `folder` must be absolute and valid UTF-8.
@@ -586,17 +593,30 @@ impl LiveAdapter {
     /// begins, or a request, is held for the turn.
     async fn call(&mut self, request: Value) -> Option<CallAnswer> {
         self.calls += 1;
-        timeout(ANSWER_WITHIN, self.exchange(&self.calls.to_string(), request)).await.ok()?
+        timeout(ANSWER_WITHIN, self.exchange(&self.calls.to_string(), request)).await.ok()?.ok()
     }
 
-    async fn exchange(&mut self, id: &str, request: Value) -> Option<CallAnswer> {
+    async fn exchange(&mut self, id: &str, request: Value) -> Result<CallAnswer, TurnFailed> {
         self.adapter.send(&control(id, request));
         loop {
-            let line = self.adapter.line().await.ok()??;
+            let Ok(Some(line)) = self.adapter.line().await else {
+                return Err(TurnFailed(self.adapter.stopped(None).await));
+            };
             if let Some(answer) = translate::answer(&line, id) {
-                return Some(answer);
+                return Ok(answer);
+            }
+            if let Some(reason) = translate::startup_failure(&line) {
+                return Err(TurnFailed(format!("{REFUSED}\n\n{reason}")));
             }
             self.observe(&line);
+            // A server can wait for an elicitation reply before it finishes connecting.
+            if line.contains("\"control_request\"")
+                && let Some(step) = translate::request(&line)
+                && let Some(answer) = self.answers(&step)
+            {
+                self.adapter.send(&answer);
+                continue;
+            }
             // A turn's lines are all held once its first is.
             if !self.held.is_empty() {
                 self.held.push_back(line);
@@ -604,7 +624,6 @@ impl LiveAdapter {
             }
             match translate::between(&line) {
                 BetweenTurns::Turn | BetweenTurns::Asked => self.held.push_back(line),
-                BetweenTurns::Failed => return None,
                 between => self.hear(between),
             }
         }
@@ -631,6 +650,7 @@ impl LiveAdapter {
                 eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
                 Some(denial(request, &removal_denied(warning)))
             }
+            Step::Decline(id) => Some(response(id, json!({"action":"decline"}))),
             Step::Unsupported(id) => Some(json!({"type":"control_response","response":{
                 "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
             }})),
@@ -842,9 +862,9 @@ impl ClaudeAgent {
             let initialize = json!({"subtype":"initialize", "appendSystemPrompt":guidance});
             let result = timeout(within, kept.exchange("initialize", initialize)).await;
             let init = match result {
-                Ok(Some(CallAnswer::With(init))) => init,
-                Ok(Some(CallAnswer::Refused)) => return Err(TurnFailed(REFUSED.to_owned())),
-                Ok(None) => return Err(TurnFailed(kept.adapter.stopped(None).await)),
+                Ok(Ok(CallAnswer::With(init))) => init,
+                Ok(Ok(CallAnswer::Refused)) => return Err(TurnFailed(REFUSED.to_owned())),
+                Ok(Err(error)) => return Err(error),
                 Err(_) if attempt == 0 && thread.is_some() => continue,
                 Err(_) => break,
             };
@@ -857,9 +877,9 @@ impl ClaudeAgent {
                 let server = json!({"type":"stdio","command":command,"args":args,"env":env});
                 let register = json!({"subtype":"mcp_set_servers","servers":{"lithium":server}});
                 match timeout(REGISTERS_WITHIN, kept.exchange("tools", register)).await {
-                    Ok(Some(CallAnswer::With(reply))) if reply["errors"].as_object().is_some_and(|e| e.is_empty()) => {}
-                    Ok(Some(_)) => eprintln!("lithiumd: Claude Code could not connect to Lithium's tools"),
-                    Ok(None) => return Err(TurnFailed(kept.adapter.stopped(None).await)),
+                    Ok(Ok(CallAnswer::With(reply))) if reply["errors"].as_object().is_some_and(|e| e.is_empty()) => {}
+                    Ok(Ok(_)) => eprintln!("lithiumd: Claude Code could not connect to Lithium's tools"),
+                    Ok(Err(error)) => return Err(error),
                     Err(_) if attempt == 0 => continue,
                     Err(_) => break,
                 }
@@ -1124,7 +1144,7 @@ impl ClaudeAgent {
                     kept.adapter.send(&denial(&request, PLAN_SHOWN));
                 }
                 // Answered above.
-                Step::Refuse { .. } | Step::Unsupported(_) => {}
+                Step::Refuse { .. } | Step::Decline(_) | Step::Unsupported(_) => {}
                 Step::Session(session) => {
                     if self.session.as_ref() != Some(&session) {
                         turn.keep(&session);

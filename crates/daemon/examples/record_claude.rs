@@ -232,8 +232,8 @@ fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
     use std::io::BufRead;
     let [program, args @ ..] = command else { return Err("--tee needs a command".to_owned()) };
     let file = std::fs::OpenOptions::new().append(true).open(recording).map_err(|error| error.to_string())?;
-    let file = Arc::new(Mutex::new(file));
-    let note = |file: &Mutex<std::fs::File>, side: &str, line: &str| {
+    let file = Arc::new(Mutex::new((file, false)));
+    let note = |file: &Mutex<(std::fs::File, bool)>, side: &str, line: &str| {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else { return };
         let keep = match (side, message["type"].as_str()) {
             ("sent", Some("user" | "control_response")) => true,
@@ -245,7 +245,12 @@ fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
         if !keep {
             return;
         }
-        let mut file = file.lock().expect("the recording");
+        let mut recording = file.lock().expect("the recording");
+        let (file, started) = &mut *recording;
+        *started |= side == "sent" && message["type"] == "user";
+        if !*started {
+            return;
+        }
         let _ = writeln!(file, "{{\"{side}\":{line}}}");
     };
     let mut child = std::process::Command::new(program)

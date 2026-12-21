@@ -70,6 +70,7 @@ pub enum Step {
     Background(Background),
     /// The failure's reason is in words for the user. The adapter is then ready for the next message.
     TurnEnded(Result<(), String>),
+    Decline(String),
     Unsupported(String),
     Skipped(SkipReason),
     /// What a call of one of [`TODO_TOOLS`] that ran did to the list, which [`Todos`] keeps.
@@ -644,7 +645,6 @@ struct StreamedMessage {
 
 #[derive(Debug, PartialEq)]
 pub enum CallAnswer {
-    /// As much of it as the daemon asked for.
     With(serde_json::Value),
     Refused,
 }
@@ -664,8 +664,8 @@ pub fn answer(line: &str, id: &str) -> Option<CallAnswer> {
     struct Reply<'a> {
         request_id: &'a str,
         subtype: &'a str,
-        #[serde(borrow)]
-        response: Option<&'a serde_json::value::RawValue>,
+        #[serde(default)]
+        response: serde_json::Value,
     }
     let envelope: Envelope = serde_json::from_str(line).ok()?;
     let reply = envelope.response;
@@ -674,11 +674,7 @@ pub fn answer(line: &str, id: &str) -> Option<CallAnswer> {
     }
     // Errors can quote account data or tool credentials.
     Some(match reply.subtype {
-        "success" => CallAnswer::With(
-            reply
-                .response
-                .map_or(serde_json::Value::Null, |value| serde_json::from_str(value.get()).unwrap_or_default()),
-        ),
+        "success" => CallAnswer::With(reply.response),
         _ => CallAnswer::Refused,
     })
 }
@@ -692,6 +688,7 @@ pub fn request(line: &str) -> Option<Step> {
                 | Step::Questions { .. }
                 | Step::Proposed { .. }
                 | Step::Refuse { .. }
+                | Step::Decline(_)
                 | Step::Unsupported(_)
         )
     };
@@ -985,6 +982,9 @@ impl Translator {
                         steps.push(Step::Item(item::Step::Fail { key: call }));
                     }
                 }
+            }
+            Message::ControlRequest { request_id, request: Control::Elicitation } => {
+                steps.push(Step::Decline(request_id))
             }
             Message::ControlRequest { request_id, request: Control::Other } => {
                 steps.push(Step::Unsupported(request_id))
@@ -1313,14 +1313,28 @@ enum Message {
 #[derive(Deserialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 enum Control {
+    Elicitation,
     CanUseTool {
         tool_name: String,
         input: Input,
         #[serde(flatten)]
-        options: RequestOptions,
+        options: Box<RequestOptions>,
     },
     #[serde(other)]
     Other,
+}
+
+/// A policy refusal can arrive in place of the initialization response.
+pub fn startup_failure(line: &str) -> Option<String> {
+    if !line.contains("\"startup_failure_reason\"") {
+        return None;
+    }
+    let Message::Result { subtype, is_error, result, errors, startup_failure_reason: Some(_), .. } =
+        serde_json::from_str(line).ok()?
+    else {
+        return None;
+    };
+    outcome(&subtype, is_error, result, errors).err()
 }
 
 fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<String>) -> Result<(), String> {

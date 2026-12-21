@@ -1713,7 +1713,11 @@ async fn a_start_claude_code_refuses_fails_the_turn_with_its_reason_and_says_the
     let path = SocketPath::new();
     let refused = json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
         "errors": [why], "startup_failure_reason": "org_config_refused"});
-    start_daemon(&path, scripted(vec![vec![vec![refused.to_string()]]], Arc::default()));
+    let claude = through_small_pipes(1 << 16, move |mut lines, mut output| async move {
+        next(&mut lines).await;
+        write(&mut output, &[refused.to_string()], "").await;
+    });
+    start_daemon(&path, claude);
 
     let thread = converse_in_time(&path.0, &["First"]).await;
 
@@ -3049,6 +3053,19 @@ async fn selecting_auto_leaves_every_request_claude_passes_back_to_the_user() {
         let answered = &given[0][2]["response"];
         assert_eq!((&answered["request_id"], &answered["response"]["behavior"]), (&json!("ask-bash"), &json!("deny")));
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_model_lookup_keeps_claudes_standard_error_out_of_delegation() {
+    let claude = Claude::spawning(|| {
+        let mut command = Command::new("sh");
+        command.args(["-c", "read -r request; echo PRIVATE_DIAGNOSTIC >&2; exit 1"]);
+        Ok(command)
+    });
+    let ModelList::Unavailable { reason } = claude.lister()().await else { panic!("unexpected model list") };
+    assert!(!reason.contains("PRIVATE_DIAGNOSTIC"));
+    claude.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
