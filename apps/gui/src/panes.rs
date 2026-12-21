@@ -68,7 +68,8 @@
 //!   that must outlive its pane; the client library keeps what must.
 //! - It lays the pane out where the library's arrangement places it, with a hairline between panes, and draws a bar along
 //!   its top that names it and fills while the pane has the keys, as the terminal interface marks the pane with the keys.
-//!   The view draws everything under the bar, in whatever room it is given.
+//!   A view that says more there, as a terminal says its folder, its program's status and its keys, gives it in
+//!   [`View::bar`]. The view draws everything under the bar, in whatever room it is given.
 //! - It gives the pane the keys, as above, and takes them from a column for any change to the panes.
 //! - The view closes its pane with [`crate::feature::Ask::Close`], and opens another with
 //!   [`crate::feature::Ask::OpenPane`]. Opened while a launcher shows, the pane takes the launcher's place, the

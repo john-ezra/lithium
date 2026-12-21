@@ -9,14 +9,14 @@ mod preview;
 mod source;
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Heard, KeyState, View, Word};
+use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View, Word};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, MARGIN};
 use crate::shown::Showing;
 use finding::Find;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    Render, Styled, Window, div,
+    Render, Styled, Subscription, Window, div,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::NotSent;
@@ -53,16 +53,24 @@ pub struct Viewer {
     rows: Source,
     /// Of a Markdown file, once read.
     preview: Option<Preview>,
+    _focused: Subscription,
 }
 
 impl EventEmitter<Ask> for Viewer {}
 
 impl Viewer {
     /// Of the file, read as the pane opens.
-    pub fn new(id: FileId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(id: FileId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        // The shell gives the pane the keys by focusing its one handle; while find is up, they are find's.
+        let focused = cx.on_focus(&focus, window, |viewer, window, cx| {
+            if let Some(find) = &viewer.find {
+                window.focus(&find.focus(cx), cx);
+            }
+        });
         let mut viewer = Self {
             id,
-            focus: cx.focus_handle(),
+            focus,
             state: State::Reading,
             asked: None,
             line: None,
@@ -71,6 +79,7 @@ impl Viewer {
             find: None,
             rows: Source::new(),
             preview: None,
+            _focused: focused,
         };
         viewer.read(cx);
         viewer
@@ -278,7 +287,7 @@ impl View for Viewer {
 
     /// The file named from its thread's folder where it is inside it, and its machine where that is another than the
     /// thread shown's, as the terminal's bar names them.
-    fn heading(&self, cx: &App) -> Option<(String, String)> {
+    fn bar(&self, cx: &App) -> Option<PaneBar> {
         let path = self.id.path();
         let snapshot = Daemons::global(cx).snapshot();
         let folder = self.thread(cx).and_then(|thread| snapshot.thread(thread)).map(|of| of.thread().folder.clone());
@@ -291,11 +300,13 @@ impl View for Viewer {
             State::Refused(_) => Read::Refused,
             State::Read(file) => Read::Lines(file.count()),
         };
-        Some((title, viewer::status(read, &self.standing(cx), on.as_deref(), down)))
+        let status = viewer::status(read, &self.standing(cx), on.as_deref(), down);
+        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
+        Some(PaneBar { title: Some(title), detail: None, parts: parts.into_iter().collect(), asking: false })
     }
 
-    fn focus(&self, cx: &App) -> Option<FocusHandle> {
-        Some(self.find.as_ref().map_or_else(|| self.focus.clone(), |find| find.focus(cx)))
+    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.focus.clone())
     }
 
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
