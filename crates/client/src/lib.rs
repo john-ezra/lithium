@@ -16,8 +16,10 @@
 //! and commands in.
 
 pub mod addresses;
+pub mod agents;
 pub mod amounts;
 pub mod asking;
+pub mod beside;
 pub mod branches;
 pub mod browse;
 mod catch_up;
