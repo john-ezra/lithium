@@ -3,7 +3,7 @@ use super::{Awaiting, List, StatusLine, TITLE_LEAST, Target, named};
 use crate::confirm::Confirm;
 use crate::feature::{Answer, Ask, Context};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped};
-use lithium_client::data::{RemovableWorktree, SendId, UncommittedCounts};
+use lithium_client::data::{RemovableWorktree, SendId};
 use lithium_client::listing::{self, REMOVE_DROPPED};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
@@ -100,10 +100,10 @@ impl Confirmation {
         match (&self.target, &self.offer) {
             (Target::Project(_), _) => Confirm::new("Keep", "Remove"),
             (Target::Draft(_), _) => Confirm::new("Keep", "Discard"),
-            (Target::Thread(_), Offer::Worktree(_)) => {
-                Confirm::new("Keep", "Delete thread").also("Delete with worktree")
+            (Target::Thread(_), offer) => {
+                let words = listing::deletion_choices(matches!(offer, Offer::Worktree(_)));
+                words[2..].iter().fold(Confirm::new(words[0], words[1]), |choice, also| choice.also(also))
             }
-            _ => Confirm::new("Keep", "Delete"),
         }
     }
 }
@@ -133,12 +133,8 @@ impl List {
 
     pub fn deleted(&mut self, app: &App, thread: ThreadAt, not_removed: Option<&str>) -> Option<SendId> {
         let Deletion { title, remove_worktree, started_by } = self.removal.deleting.remove(&thread)?;
-        let named = named(app, &title);
-        let what = if remove_worktree && not_removed.is_none() { format!("{named} and its worktree") } else { named };
-        let mut said = format!("Deleted {what}.");
-        if let Some(why) = not_removed {
-            said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
-        }
+        let shown = not_removed.map(|why| shown_reason(app, why));
+        let said = listing::deleted_said(&named(app, &title), remove_worktree, shown.as_deref());
         self.said = Some(StatusLine { text: said, refusing: not_removed.is_some() });
         started_by
     }
@@ -265,13 +261,10 @@ impl List {
             .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
         let said = listing::deletion_says(&self.copy.read(), &self.family(), thread);
         let mut says: Vec<_> = said.iter().flat_map(|line| colored(app, line, inside, muted)).collect();
-        if let Offer::Worktree(RemovableWorktree { folder, uncommitted }) = offer {
-            let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
-            let offer = format!(
-                "It is the only thread in its worktree, {name}, which “Delete with worktree” removes too. Its branch stays either way."
-            );
-            says.extend(colored(app, &offer, inside, muted));
-            if let Some(losing) = losing(*uncommitted) {
+        if let Offer::Worktree(removable) = offer {
+            let (offer, losing) = listing::worktree_offer(removable);
+            says.extend(colored(app, &one_line(app, &offer), inside, muted));
+            if let Some(losing) = losing {
                 says.extend(colored(app, &losing, inside, theme.warning));
             }
         }
@@ -432,23 +425,4 @@ fn question(app: &App, before: &str, title: &str, after: &str, inside: usize) ->
 
 fn colored(app: &App, text: &str, inside: usize, color: Color) -> Vec<(String, Color)> {
     wrapped(app, text, inside).into_iter().map(|line| (line, color)).collect()
-}
-
-fn losing(uncommitted: Option<UncommittedCounts>) -> Option<String> {
-    let Some(UncommittedCounts { changed, untracked }) = uncommitted else {
-        return Some("Git could not say what removing it would lose.".to_owned());
-    };
-    let counted = |count: u64, one: &str, many: &str| match count {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        count => Some(format!("{count} {many}")),
-    };
-    let lost: Vec<String> = [
-        counted(changed, "uncommitted change", "uncommitted changes"),
-        counted(untracked, "untracked file", "untracked files"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!lost.is_empty()).then(|| format!("Removing it loses {}.", lost.join(" and ")))
 }

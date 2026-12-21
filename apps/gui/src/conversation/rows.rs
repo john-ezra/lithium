@@ -6,16 +6,18 @@
 use super::Conversation;
 use super::cards;
 use super::choosing::Mark;
+use super::finding::{self, Find};
 use super::folding::Folding;
 use crate::look::{self, LINE, Look, SMALL, UNIT, one_line};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, StyledText, div, px,
 };
-use gpui_component::text::{TextView, TextViewState};
+use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use lithium_client::comments;
 use lithium_client::conversation::steps::{self, Fold, Run};
+use lithium_client::conversation::waiting::Waiting;
 use lithium_client::conversation::words::{self, size_in_words};
 use lithium_client::conversation::{input, todos};
 use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
@@ -44,6 +46,9 @@ pub(super) struct Drawing<'a> {
     /// Milliseconds since the Unix epoch.
     pub now: u64,
     pub marked: Option<Mark>,
+    /// The message or code block last copied, while it is still the one marked.
+    pub copied: Option<Mark>,
+    pub find: &'a Find,
 }
 
 impl Drawing<'_> {
@@ -60,6 +65,11 @@ impl Rows {
 
     pub(super) fn row(&self, id: ItemId) -> Option<usize> {
         self.at.get(&id).copied()
+    }
+
+    /// The Markdown a reply or an opened thought is drawn from.
+    pub(super) fn said(&self, id: ItemId) -> Option<&Entity<TextViewState>> {
+        self.rows.get(self.row(id)?)?.said.as_ref().map(|(said, _)| said)
     }
 
     /// The items the thread holds beyond the rows, each a row of its own.
@@ -128,6 +138,37 @@ impl Rows {
     }
 }
 
+/// The conversation's foot: the messages waiting their turn, in the order they will go, each muted on its bar with the
+/// word for how it waits under it, and the one the message box edits on the accent's bar.
+pub(super) fn foot(waiting: &[Waiting], cx: &Context<Conversation>) -> AnyElement {
+    if waiting.is_empty() {
+        return div().into_any_element();
+    }
+    let colors = Look::global(cx).colors;
+    let messages = waiting.iter().map(|waiting| {
+        let message = div()
+            .border_l(px(2.))
+            .border_color(if waiting.edited { colors.accent } else { colors.muted })
+            .bg(colors.surface)
+            .px(UNIT * 3.)
+            .py(UNIT * 2.)
+            .line_height(LINE)
+            .text_color(colors.muted)
+            .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
+            .children(
+                waiting
+                    .message
+                    .attachments
+                    .iter()
+                    .map(|attachment| div().child(held(attachment).unwrap_or_else(|e| e))),
+            );
+        let word = (!waiting.word.is_empty())
+            .then(|| div().pl(UNIT * 3.).line_height(LINE).italic().text_color(colors.muted).child(waiting.word));
+        div().child(message).children(word)
+    });
+    div().flex().flex_col().gap(LINE).pb(LINE).children(messages).into_any_element()
+}
+
 fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState>, usize) {
     let held = text.to_owned();
     (cx.new(|cx| TextViewState::markdown(&held, cx)), text.len())
@@ -180,14 +221,14 @@ fn body(
                 .py(UNIT * 2.)
                 .line_height(LINE)
                 .children(from_parent)
-                .children((!typed.is_empty()).then(|| div().child(typed)))
+                .children((!typed.is_empty()).then(|| div().child(found_in(typed, item.id, drawing, cx))))
                 .children(attachments(item, colors.muted))
                 .into_any_element()
         }
         ItemKind::AssistantText => div()
             .pl(UNIT * 3.)
             .when_some(drawing.chosen(Mark::Message(item.id), cx), |said, chosen| said.bg(chosen))
-            .children(said.map(TextView::new))
+            .children(said.map(|said| reply(item, said, drawing, cx)))
             .children(attachments(item, colors.muted))
             .into_any_element(),
         ItemKind::Thinking => {
@@ -214,6 +255,55 @@ fn body(
             note(said, colors.muted, colors.muted).children(attachments(item, colors.muted)).into_any_element()
         }
     }
+}
+
+/// A reply as Markdown. Once it has ended, each code block at its top carries, beside its language, a word that copies
+/// it, as choosing it and pressing enter does, which shows where the choosing rests on the block.
+fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut Context<Conversation>) -> TextView {
+    let view = TextView::new(said);
+    let starts: Vec<usize> = match item.state {
+        ItemState::Open => Vec::new(),
+        _ => words::code_blocks(&item.text).into_iter().map(|block| block.written.start).collect(),
+    };
+    if starts.is_empty() {
+        return view;
+    }
+    let (id, marked, copied, colors) = (item.id, drawing.marked, drawing.copied, Look::global(cx).colors);
+    let conversation = cx.weak_entity();
+    // The room above the code the kit keeps for the language it names there, so that the first line stays clear.
+    let corner = TextViewStyle::default().code_block(StyleRefinement::default().pt(px(28.)));
+    view.style(corner).code_block_actions(move |block, _, _| {
+        let at = block.span.and_then(|span| starts.iter().position(|start| *start == span.start));
+        let copy = at.map(|at| {
+            let mark = Mark::Code(id, at);
+            let conversation = conversation.clone();
+            div()
+                .id(("copy", at))
+                .px(UNIT)
+                .cursor_pointer()
+                .when(marked == Some(mark), |word| word.bg(colors.highlight).text_color(colors.foreground))
+                .child(if copied == Some(mark) { "copied" } else { "copy" })
+                .on_click(move |_, _, cx| {
+                    _ = conversation.update(cx, |conversation, cx| conversation.copy_code(id, at, cx));
+                })
+        });
+        let language = block.lang().filter(|language| !language.is_empty());
+        div()
+            .flex()
+            .gap(UNIT * 2.)
+            .text_size(SMALL)
+            .text_color(colors.muted)
+            .children(language)
+            .children(copy)
+            .into_any_element()
+    })
+}
+
+/// A message's text, with what find found in it marked.
+fn found_in(text: String, id: ItemId, drawing: &Drawing, cx: &Context<Conversation>) -> StyledText {
+    let found = drawing.find.in_message(id);
+    let marks = found.into_iter().map(|(range, stepped)| (range, finding::marked(stepped, cx)));
+    StyledText::new(text).with_highlights(marks.collect::<Vec<_>>())
 }
 
 /// The oldest request still open about the call, which shows in the call's place.

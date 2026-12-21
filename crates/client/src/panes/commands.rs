@@ -1,6 +1,7 @@
 //! Whether each command of the panes can run where the keys are now, as every app decides it.
 
 use super::{Companion, Panes};
+use crate::data::TerminalNumber;
 use crate::keys::{Command, Stack};
 
 /// What decides it, as the app stands.
@@ -46,4 +47,12 @@ pub fn works(command: Command, standing: &Standing) -> bool {
         Command::TerminalNew => in_terminal && reachable,
         _ => false,
     }
+}
+
+/// The terminal a new one opens as: the least number that is neither running nor shown, as T3 Code numbers a new one.
+pub fn new_terminal(taken: impl IntoIterator<Item = TerminalNumber>) -> TerminalNumber {
+    let taken: std::collections::BTreeSet<TerminalNumber> = taken.into_iter().collect();
+    taken
+        .into_iter()
+        .fold(TerminalNumber(1), |next, number| if number == next { TerminalNumber(next.0 + 1) } else { next })
 }

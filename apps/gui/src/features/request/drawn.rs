@@ -2,7 +2,6 @@
 //! in a block of the box's width with the warning's line down its left, as the terminal draws its panel.
 
 use super::Request;
-use crate::conversation::held;
 use crate::dialog;
 use crate::feature::Ask;
 use crate::keys::{self, Command};
@@ -21,9 +20,6 @@ use lithium_client::review::{
 
 /// The block's line, as wide as the message box's.
 const BAR: f32 = 3.;
-
-/// The most the details of an approval run down before they scroll.
-const DETAILS: f32 = 240.;
 
 pub(super) fn request(request: &Request, cx: &mut Context<Request>) -> Div {
     let outer = div().w_full().flex().justify_center().px(MARGIN * 2.).pb(MARGIN / 2.);
@@ -113,25 +109,11 @@ fn approval_drawn(
     approval: &Approval,
     cx: &mut Context<Request>,
 ) -> Div {
-    let look = Look::global(cx);
-    let (colors, mono) = (look.colors, look.mono.clone());
     let title = match review.asker(asking) {
         Some(asker) => format!("{}: {}", one_line(&asker), asking.shown.text),
         None => asking.shown.text.clone(),
     };
-    let details: Vec<String> =
-        asking.shown.attachments.iter().map(|attachment| held(attachment).unwrap_or_else(|instead| instead)).collect();
-    let details = (!details.is_empty()).then(|| {
-        div()
-            .id("details")
-            .max_h(px(DETAILS))
-            .overflow_y_scroll()
-            .pl(UNIT * 4.)
-            .font_family(mono)
-            .text_color(colors.muted)
-            .line_height(LINE)
-            .child(details.join("\n"))
-    });
+    let details = request.details.drawn(&asking.shown, cx);
     let answers: AnyElement = match approval.writing {
         true => line(&request.feedback, cx).into_any_element(),
         false => {
