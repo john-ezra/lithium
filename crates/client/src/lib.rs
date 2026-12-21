@@ -51,6 +51,7 @@ pub mod machines_page;
 pub mod message_box;
 pub mod models;
 pub mod new_thread;
+pub mod page_bar;
 pub mod pairing;
 pub mod palette;
 pub mod panes;
