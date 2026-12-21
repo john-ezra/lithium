@@ -457,10 +457,23 @@ impl Shell {
             opening => opening,
         };
         let kind = opening.kind();
+        if self.dialog_view(kind).is_none() {
+            return;
+        }
+        if self.dialog != Some(kind) {
+            self.put_away_dialog(window, cx);
+        }
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
         self.give_keys(window, cx);
+    }
+
+    /// The dialog shown goes, hearing that it does.
+    fn put_away_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.take().and_then(|kind| self.dialog_view(kind)) {
+            dialog.put_away(window, cx);
+        }
     }
 
     /// Each command the palette lists, as it stands under the palette: those no part of the app does yet are left out.

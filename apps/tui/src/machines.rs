@@ -160,7 +160,7 @@ impl PairCommand {
     }
 }
 
-pub const THIS_MACHINE: &str = "This machine";
+pub use lithium_client::settings::environment::THIS_MACHINE;
 
 /// Follows the member's name. For a member with no known address.
 pub const CANNOT_BE_DIALED: &str = "cannot be dialed";
