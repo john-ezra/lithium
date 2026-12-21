@@ -36,8 +36,7 @@ const GAP: &str = "  ";
 /// Narrower than this, a window's meter is left out.
 const METER_LEAST: usize = 8;
 
-/// What every machine was asked for when the dialog opened, as the library keeps it, and the sentences it says of
-/// their sources, each in one line.
+/// The library's sentences about which machines the figures include, each fitted to one line.
 fn sources(app: &App, asked: &Asked<Ticket>) -> Vec<String> {
     asked.sources().iter().map(|source| one_line(app, source)).collect()
 }
