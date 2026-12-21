@@ -12,6 +12,7 @@ mod choosing;
 mod commands;
 mod finding;
 mod folding;
+mod gallery;
 mod linking;
 mod rows;
 
@@ -20,7 +21,8 @@ pub(crate) use rows::held;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane, entry_of};
-use crate::look::{LINE, MARGIN, one_line};
+use crate::look::{LINE, MARGIN, UNIT, one_line};
+use crate::pictures::Pictures;
 use crate::preferences;
 use crate::shown::Showing;
 use choosing::Mark;
@@ -68,6 +70,8 @@ pub struct Conversation {
     copied: Option<Mark>,
     /// Whether it last drew its lines to a readable length, so that a change of the thread width measures every row.
     kept_to_lane: bool,
+    /// Those of what it shows that show as pictures, whose bytes the thread's daemon gives.
+    pictures: Pictures,
     find: Find,
     /// While choosing among the links the replies name, those found and which is marked.
     links: Option<linking::Links>,
@@ -95,10 +99,12 @@ impl Conversation {
             marked: None,
             copied: None,
             kept_to_lane: preferences::keeps_lane(cx),
+            pictures: Pictures::default(),
             find: Find::new(window, cx),
             links: None,
             found_at: None,
         };
+        cx.on_release(|conversation, cx| conversation.pictures.release(cx)).detach();
         conversation.draw_since(cx);
         conversation
     }
@@ -395,17 +401,28 @@ impl View for Conversation {
                 cx.notify();
             }
             heard if preferences::moved(heard) => self.follow_preferences(cx),
-            Heard::Link => cx.notify(),
+            Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
+                if self.pictures.answered(*ticket, outcome, cx) {
+                    cx.notify();
+                }
+            }
+            Heard::Link => {
+                self.pictures.retry();
+                cx.notify();
+            }
             _ => {}
         }
     }
 }
 
 impl Render for Conversation {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
-        let lane = preferences::lane(cx);
-        let row = cx.processor(move |conversation: &mut Self, at: usize, _window, cx| {
+        self.pictures.frame(window, cx);
+        // Within the lane, past a message's bar and its padding.
+        let lane = preferences::lane_within(self.list.viewport_bounds().size.width - MARGIN * 4., cx);
+        let room = (lane - UNIT * 8.).max(LINE);
+        let row = cx.processor(move |conversation: &mut Self, at: usize, window, cx| {
             let Some(thread) = conversation.thread.clone() else { return div() };
             let drawing = Drawing {
                 at: conversation.at,
@@ -413,13 +430,18 @@ impl Render for Conversation {
                 folding: &conversation.folding,
                 now,
                 marked: conversation.marked,
+                pictures: &conversation.pictures,
+                room,
                 copied: conversation.copied,
                 find: &conversation.find,
             };
             let drawn = match at == conversation.rows.len() {
-                true => rows::foot(&conversation.waiting(&thread, cx), cx),
+                true => rows::foot(&conversation.waiting(&thread, cx), &drawing, cx),
                 false => conversation.rows.draw(at, &drawing, cx),
             };
+            if conversation.pictures.wants() {
+                cx.defer_in(window, |conversation, _, cx| conversation.pictures.ask(conversation.at, cx));
+            }
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(lane).child(drawn))
         });
         let find = self.find_line(cx).map(|line| {

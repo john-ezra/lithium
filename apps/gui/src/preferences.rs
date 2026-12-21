@@ -10,7 +10,7 @@ use crate::daemons::Daemons;
 use crate::feature::{Heard, Word};
 use crate::look::LANE;
 use crate::shown::Showing;
-use gpui::{App, Global, Length, relative};
+use gpui::{App, Global, Length, Pixels, relative};
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::data::{ToolCalls, Values};
@@ -61,6 +61,14 @@ pub fn lane(cx: &App) -> Length {
     match keeps_lane(cx) {
         true => LANE.into(),
         false => relative(1.).into(),
+    }
+}
+
+/// How far a line of the page runs in `width`, as [`lane`] says.
+pub fn lane_within(width: Pixels, cx: &App) -> Pixels {
+    match keeps_lane(cx) {
+        true => width.min(LANE),
+        false => width,
     }
 }
 
