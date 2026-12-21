@@ -89,6 +89,27 @@ impl Outage {
     }
 }
 
+/// How what is said of a daemon that cannot be reached is meant, which its color shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownTone {
+    News,
+    /// Something is the user's to do.
+    Wanting,
+    Fault,
+}
+
+/// What a view of what the machine's daemon has says of it while the link to it is down for `outage`, `updating`
+/// where its update is under way.
+pub fn down_word(outage: Outage, updating: bool, machine: Machine) -> (&'static str, DownTone) {
+    match outage {
+        _ if updating => ("updating", DownTone::News),
+        Outage::Newer if machine == Machine::HERE => ("reopening", DownTone::News),
+        Outage::Older | Outage::Newer => ("needs update", DownTone::Wanting),
+        Outage::Untried | Outage::Retrying => ("reconnecting", DownTone::Fault),
+        Outage::Refused => ("disconnected", DownTone::Fault),
+    }
+}
+
 /// The new connection follows no thread and not the workspace. What the app sends after it hears this goes over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnected;

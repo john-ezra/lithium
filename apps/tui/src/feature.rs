@@ -19,7 +19,7 @@ use lithium_client::data::{
 };
 use lithium_client::group::GroupKey;
 use lithium_client::keys::{Command, DialogKind, entry_of};
-use lithium_client::link::Outage;
+use lithium_client::link::{self, DownTone, Outage};
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::panes::Companion;
 use lithium_client::response::Response;
@@ -29,13 +29,13 @@ use std::sync::Arc;
 
 /// What a view of what the machine's daemon has says of it while the link is down.
 pub fn down_word(daemons: &Daemons, machine: Machine) -> Option<(&'static str, Tone)> {
-    Some(match daemons.down(machine)?.outage {
-        _ if daemons.updating(machine) => ("updating", Tone::News),
-        Outage::Newer if machine == Machine::HERE => ("reopening", Tone::News),
-        Outage::Older | Outage::Newer => ("needs update", Tone::Wanting),
-        Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Fault),
-        Outage::Refused => ("disconnected", Tone::Fault),
-    })
+    let (word, tone) = link::down_word(daemons.down(machine)?.outage, daemons.updating(machine), machine);
+    let tone = match tone {
+        DownTone::News => Tone::News,
+        DownTone::Wanting => Tone::Wanting,
+        DownTone::Fault => Tone::Fault,
+    };
+    Some((word, tone))
 }
 
 /// How what is said is meant, which its color shows.
