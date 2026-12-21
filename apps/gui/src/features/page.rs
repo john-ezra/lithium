@@ -22,8 +22,11 @@ impl Feature for Page {
 
 impl Render for Page {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let stands = match Daemons::global(cx).link() {
-            Link::NotLinked => "not linked",
+        let daemons = Daemons::global(cx);
+        let stands = match daemons.link() {
+            Link::Starting => "linking".to_owned(),
+            Link::Down(_) => "not linked".to_owned(),
+            Link::Linked => daemons.snapshot().machines().into_iter().next().map(|this| this.name).unwrap_or_default(),
         };
         let bar =
             div().flex().flex_row().justify_between().child(look::heading("New thread")).child(look::note(stands, cx));

@@ -1,4 +1,5 @@
-//! The projects and their threads, in the column on the left. With no daemon linked it says so, and lists nothing.
+//! The projects and their threads, in the column on the left: for now each project this machine's daemon lists, by
+//! name, or why there are none.
 
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, Feature, Place};
@@ -36,8 +37,15 @@ impl Feature for Threads {
 
 impl Render for Threads {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let said = match Daemons::global(cx).link() {
-            Link::NotLinked => "No daemon linked yet",
+        let daemons = Daemons::global(cx);
+        let mut titles: Vec<String> =
+            daemons.snapshot().list().projects.values().map(|project| project.title.clone()).collect();
+        titles.sort_by_key(|title| title.to_lowercase());
+        let said = match daemons.link() {
+            Link::Starting => Some("Linking to the daemon".to_owned()),
+            Link::Down(reason) => Some(reason),
+            Link::Linked if titles.is_empty() => Some("No projects yet".to_owned()),
+            Link::Linked => None,
         };
         div()
             .size_full()
@@ -47,6 +55,7 @@ impl Render for Threads {
             .gap(UNIT * 2.)
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(Ask::TakeKeys)))
             .child(look::heading("Projects"))
-            .child(look::note(said, cx))
+            .children(said.map(|said| look::note(said, cx)))
+            .children(titles.into_iter().map(|title| div().truncate().child(title)))
     }
 }

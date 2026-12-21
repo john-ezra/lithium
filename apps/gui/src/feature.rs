@@ -5,17 +5,20 @@
 //! and which owners of the shared command table it is ([`Feature::OWNERS`]), draws itself ([`gpui::Render`]), says
 //! which of its commands can run now ([`Feature::available`]), runs them ([`Feature::run`]), takes the keys no command
 //! took while it has the keys ([`Feature::key`]), names those keys for the keys line ([`Feature::hints`]), and redraws
-//! itself with `cx.notify()` when what it draws from moves. A dialog is told which of its kinds it is put up as
-//! ([`Feature::opened`]). Adding one is a new module and one line in [`crate::features::register`].
+//! itself with `cx.notify()` when what it draws from moves. It hears every notice of the daemons' once the snapshot
+//! holds what it tells ([`Feature::heard`]), the answers to what it sent among them, and the window is drawn again after
+//! each. A dialog is told which of its kinds it is put up as ([`Feature::opened`]). Adding one is a new module and one
+//! line in [`crate::features::register`].
 //!
 //! A feature never reaches past itself. What it wants of the shell around it, such as putting up a dialog or taking
 //! the keys, it emits as an [`Ask`]; GPUI delivers it once the feature has returned, and the shell carries it out.
-//! What it knows of the daemons it reads from [`crate::daemons::Daemons`], which names nothing of GPUI's.
+//! What it knows of the daemons it reads from [`crate::daemons::Daemons`]'s snapshot, and it sends through its client.
 
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Keystroke, Render, Subscription, Window,
 };
+use lithium_client::client::Notice;
 use std::any::TypeId;
 
 /// Where the shell shows a feature. Each place but [`Place::Dialog`] holds one feature.
@@ -80,6 +83,10 @@ pub trait Feature: Render + EventEmitter<Ask> + Sized + 'static {
 
     /// A dialog is put up as this kind, which it owns. It starts afresh here.
     fn opened(&mut self, _kind: DialogKind, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Every notice goes to every feature, which takes what concerns it: the answers under its own tickets, and what
+    /// moved of the threads and parts it draws.
+    fn heard(&mut self, _notice: &Notice, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
 /// A feature as the shell holds it, whatever its type.
@@ -105,6 +112,7 @@ trait Held {
     fn hints(&self, cx: &App) -> Vec<Hint>;
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
     fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App);
+    fn heard(&self, notice: &Notice, window: &mut Window, cx: &mut App);
 }
 
 impl<F: Feature> Held for Entity<F> {
@@ -131,6 +139,10 @@ impl<F: Feature> Held for Entity<F> {
     fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App) {
         self.update(cx, |feature, cx| feature.opened(kind, window, cx));
     }
+
+    fn heard(&self, notice: &Notice, window: &mut Window, cx: &mut App) {
+        self.update(cx, |feature, cx| feature.heard(notice, window, cx));
+    }
 }
 
 impl Registered {
@@ -156,6 +168,10 @@ impl Registered {
 
     pub fn opened(&self, kind: DialogKind, window: &mut Window, cx: &mut App) {
         self.held.opened(kind, window, cx);
+    }
+
+    pub fn heard(&self, notice: &Notice, window: &mut Window, cx: &mut App) {
+        self.held.heard(notice, window, cx);
     }
 }
 
@@ -186,6 +202,10 @@ impl Features {
     /// The one feature shown at a place, where one is registered.
     pub fn at(&self, place: Place) -> Option<&Registered> {
         self.all.iter().find(|feature| feature.place == place)
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Registered> {
+        self.all.iter()
     }
 
     pub fn get(&self, id: TypeId) -> Option<&Registered> {

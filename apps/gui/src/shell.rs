@@ -4,7 +4,7 @@
 //! offers each key down the stack of what has the keys, runs its own commands, and carries out what features ask.
 
 use crate::Places;
-use crate::daemons;
+use crate::daemons::{self, Daemons};
 use crate::feature::{Ask, Asked, Features, Place, Registered};
 use crate::features;
 use crate::focus::{Layer, Stack};
@@ -45,7 +45,7 @@ pub struct Shell {
     stack: Stack,
     /// Focused while nothing that takes typing has the keys, so that keys still reach the window.
     own: FocusHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl Shell {
@@ -66,12 +66,17 @@ impl Shell {
                 keys::read_again(cx);
             }
         });
+        let heard = cx.subscribe_in(&Daemons::entity(cx), window, |shell: &mut Self, _, notice, window, cx| {
+            for feature in shell.features.all() {
+                feature.heard(notice, window, cx);
+            }
+        });
         let mut shell = Self {
             features,
             frame: Frame::default(),
             stack: Stack::default(),
             own: cx.focus_handle(),
-            _subscriptions: [keys, appearance, activation],
+            _subscriptions: [keys, appearance, activation, heard],
         };
         shell.give_keys(window, cx);
         shell
