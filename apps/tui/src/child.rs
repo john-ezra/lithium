@@ -25,6 +25,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
 use lithium_client::keys::{Command, Hint, Reach, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::page_bar;
 use lithium_client::pictures;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
@@ -316,7 +317,7 @@ impl CompanionPane for ChildPane {
         let named = named.collect::<Vec<_>>().join(" · ");
         let status = match (model.down(self.id.machine), thread.as_deref()) {
             (Some(down), _) => down.to_owned(),
-            (None, Some(_)) if !model.follows(self.id) => "refreshing".to_owned(),
+            (None, Some(_)) if !model.follows(self.id) => page_bar::REFRESHING.to_owned(),
             // As T3 Code's status line says of a settled thread, over how it stands, since a thread beside the page has
             // no row on the Settled shelf to show it.
             (None, Some(thread)) if thread.place.settled.is_some() => "settled".to_owned(),
