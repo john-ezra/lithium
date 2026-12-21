@@ -3,6 +3,7 @@
 //! everything the app knows of the daemons apart from drawing.
 
 mod choices;
+mod conversation;
 mod daemons;
 mod dialog;
 mod feature;

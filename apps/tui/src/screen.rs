@@ -45,7 +45,6 @@ use crate::shown::{EndedStart, LeavePermit, PageContents, Showing, UnstartedThre
 use crate::terminal::{TerminalFocused, TerminalInput, TerminalPage};
 use crate::theme::{self, Look, Switched};
 use crate::viewer::{self, FileId};
-use crate::visibility;
 use crate::waker::Wake;
 use lithium_client::daemons::{
     self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
@@ -65,6 +64,7 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
+use lithium_client::settings::StoredToolCalls;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -103,7 +103,7 @@ pub fn build(
     home: Option<String>,
     machines: Machines,
     notifications: Notifications,
-    visibility: visibility::StoredVisibility,
+    visibility: StoredToolCalls,
     mut look: Look,
     keys: Keys,
     interface: Interface,
@@ -569,7 +569,7 @@ struct Screen {
     pressed: Option<(MouseButton, Option<Click>, (u16, u16))>,
     notifications: Notifications,
     host_status: crate::program_status::Host,
-    visibility: visibility::StoredVisibility,
+    visibility: StoredToolCalls,
     keys: Rc<RefCell<Keys>>,
     /// What was asked of a daemon and awaits its answer, by the ticket the answer comes back under.
     asked: Asked,
