@@ -62,6 +62,7 @@ use lithium_client::keys::{
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::page_bar;
 use lithium_client::panes::layout::{self, Area, PaneLayout};
 use lithium_client::panes::{self, Companion, FileId, Focus, Pane, PullRequestId};
 use lithium_client::response::Response;
@@ -1761,26 +1762,9 @@ impl Screen {
                 threads_key: reached(Command::Threads),
                 side_chats_key: reached(Command::Agents),
             },
-            child: children.source.and_then(|(at, kind)| {
-                let child = listed.threads.get(&at)?;
-                let name = if child.title.is_empty() { &child.agent } else { &child.title };
-                use lithium_client::family::ActivityKind;
-                let reason = match kind {
-                    ActivityKind::TerminalOpen => "terminal open",
-                    ActivityKind::TerminalWorking | ActivityKind::TerminalBlocked => {
-                        let terminal = crate::terminal::label(*child.activity.terminals.first()?);
-                        return Some((at.machine, format!("{terminal} · {name}")));
-                    }
-                    ActivityKind::Asking => "asking",
-                    ActivityKind::Unconfirmed => "status unknown",
-                    ActivityKind::Waiting => child.activity.waiting_on.as_deref().unwrap_or("waiting"),
-                    ActivityKind::Working => "working",
-                    ActivityKind::Running => {
-                        child.activity.commands.first().map_or("command running", |c| &c.description)
-                    }
-                };
-                Some((at.machine, format!("{reason} · {name}")))
-            }),
+            child: children
+                .source
+                .and_then(|(at, kind)| Some((at.machine, page_bar::child_said(kind, listed.threads.get(&at)?)?))),
             down: self.daemons.down(self.on),
             not_listed: self.list.not_listed(app),
             updates: self.dialogs.borrow().settings.updates.unseen(),

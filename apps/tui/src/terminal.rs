@@ -13,8 +13,7 @@ use crate::keys_line::{self, Line, NamedKeys};
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
 use lithium_client::data::{
-    Foreground, ProgramKind, ProgramState, TerminalEvent, TerminalHint, TerminalId, TerminalNumber, TerminalSize,
-    Thread, ThreadId, ThreadState,
+    TerminalEvent, TerminalHint, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadState,
 };
 use lithium_client::keys::{Command, Hint, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
@@ -27,30 +26,8 @@ use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub(crate) fn status(hint: TerminalHint) -> String {
-    let word = match hint.program {
-        Some(ProgramState::Idle) => "program idle",
-        Some(ProgramState::Working) => "working",
-        Some(ProgramState::Blocked(Some(ProgramKind::Permission))) => "needs permission",
-        Some(ProgramState::Blocked(Some(ProgramKind::Question))) => "has a question",
-        Some(ProgramState::Blocked(Some(ProgramKind::Auth))) => "needs sign-in",
-        Some(ProgramState::Blocked(None)) => "blocked",
-        Some(ProgramState::Done) => "result ready",
-        Some(ProgramState::Error) => "program failed",
-        None => match hint.shell {
-            Foreground::Running => "command running",
-            Foreground::Exited(Some(code)) => return format!("command exited {code}"),
-            Foreground::Exited(None) => "command ended",
-            Foreground::Prompt => "at prompt",
-            Foreground::Unknown => "activity unknown",
-        },
-    };
-    hint.progress.map_or_else(|| word.to_owned(), |percent| format!("{word} {percent}%"))
-}
-
-pub(crate) fn label(hint: TerminalHint) -> String {
-    format!("terminal {} · {}", hint.number.0, status(hint))
-}
+use lithium_client::page_bar;
+pub(crate) use lithium_client::page_bar::terminal_status as status;
 
 /// Program-controlled text belongs in a labelled detail, away from any keys or approval prompts.
 pub(crate) fn detail(app: &App, thread: &Thread, hint: TerminalHint) -> Option<String> {
@@ -595,7 +572,7 @@ impl CompanionPane for TerminalPage {
             close: bindings.key_of(Command::TerminalClose, works),
             several: drawing.terminals > 1,
         };
-        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some("refreshing"));
+        let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some(page_bar::REFRESHING));
         TerminalPage::draw(self, app, &folder, &thread, down, &keys, model.has_keys());
     }
 
