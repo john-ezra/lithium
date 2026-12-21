@@ -7,10 +7,25 @@ use super::roster::{MemberName, Shared};
 use super::{Machines, named, said};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::net::TcpStream;
 
+const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
+
+/// A machine that is up refuses at once, so silence is most often a firewall dropping the connection.
 pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
-    TcpStream::connect(address).await.map_err(|error| {
+    let Ok(connected) = tokio::time::timeout(ANSWERED_WITHIN, TcpStream::connect(address)).await else {
+        let from = super::reachable::leaves_from(address.ip())
+            .map_or_else(|| "this machine's address".to_owned(), |ip| ip.to_string());
+        return Err(format!(
+            "Nothing at {address} answered within {} seconds, so a firewall there may be dropping connections to port \
+             {port}. With ufw on Linux, allow this machine there with: sudo ufw allow proto tcp from {from} to any \
+             port {port}",
+            ANSWERED_WITHIN.as_secs(),
+            port = address.port(),
+        ));
+    };
+    connected.map_err(|error| {
         format!(
             "Cannot reach {address} ({error}). On the other machine, open Settings > Environments, \
              select the first row and check Listening at."

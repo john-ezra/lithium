@@ -48,7 +48,7 @@ pub enum Asked {
     Refresh,
     Devices,
     Allow(String),
-    Pair { name: String, address: SocketAddr, code: PairingCode },
+    Pair { name: String, addresses: Vec<SocketAddr>, code: PairingCode },
     PairTailnet(String),
     CreateGroup,
     TransferHub(String),
@@ -65,7 +65,7 @@ impl Asked {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
             Asked::Allow(name) => daemons.make_pairing_code(name),
-            Asked::Pair { name, address, code } => daemons.pair_machine(name, address, code),
+            Asked::Pair { name, addresses, code } => daemons.pair_machine(name, addresses, code),
             Asked::PairTailnet(device) => daemons.pair_tailnet_device(device, None, None),
             Asked::CreateGroup => daemons.hub(HubAction::Create),
             Asked::TransferHub(name) => daemons.hub(HubAction::Move { name }),
@@ -80,7 +80,7 @@ impl Asked {
     /// What is said once the daemon answers that it is done.
     fn done(&self) -> Option<String> {
         match self {
-            Asked::Pair { name, address, .. } => Some(machines::paired(name, *address)),
+            Asked::Pair { name, addresses, .. } => Some(machines::paired(name, addresses)),
             Asked::Forget(name) => Some(machines::forgot(name)),
             Asked::Revoke(code) => Some(machines::revoked(*code)),
             _ => None,
@@ -151,7 +151,7 @@ const LABEL: usize = "Dialed by the group at".len();
 enum MachinesPrompt {
     Address,
     Code(SocketAddr),
-    Name(SocketAddr, PairingCode),
+    Name(Vec<SocketAddr>, PairingCode),
     Allowed,
     CreateGroup,
     TransferHub(String),
@@ -509,7 +509,7 @@ impl MachinesPage {
             }
             (Asked::PairTailnet(_), Ok(MachinesResponse::Paired { name, address })) => {
                 self.settling = !self.listed_since_asked;
-                Some((machines::paired(&name, address), false))
+                Some((machines::paired(&name, &[address]), false))
             }
             _ => Some(failed(doing, NOT_ASKED)),
         };
@@ -758,16 +758,16 @@ impl MachinesPage {
                 let typed = typed.trim();
                 let next = match asking.clone() {
                     MachinesPrompt::Address if is_pairing_link(typed) => {
-                        read_pairing_link(typed).map(|(address, code)| MachinesPrompt::Name(address, code))
+                        read_pairing_link(typed).map(|(addresses, code)| MachinesPrompt::Name(addresses, code))
                     }
                     MachinesPrompt::Address => {
                         typed.parse().map(MachinesPrompt::Code).map_err(|_| ADDRESS_FAULT.to_owned())
                     }
-                    MachinesPrompt::Code(address) => {
-                        PairingCode::read(typed).map(|code| MachinesPrompt::Name(address, code)).map_err(str::to_owned)
-                    }
-                    MachinesPrompt::Name(address, code) => {
-                        return self.pair(Asked::Pair { name: typed.to_owned(), address, code });
+                    MachinesPrompt::Code(address) => PairingCode::read(typed)
+                        .map(|code| MachinesPrompt::Name(vec![address], code))
+                        .map_err(str::to_owned),
+                    MachinesPrompt::Name(addresses, code) => {
+                        return self.pair(Asked::Pair { name: typed.to_owned(), addresses, code });
                     }
                     MachinesPrompt::Allowed => {
                         return self.pair(Asked::Allow(typed.to_owned()));
@@ -932,7 +932,7 @@ impl MachinesPage {
         let question = match asking {
             MachinesPrompt::Address => "Pairing link or address (IP:port): ".to_owned(),
             MachinesPrompt::Code(address) => format!("Pairing code from {address}: "),
-            MachinesPrompt::Name(address, _) => format!("Name for the machine at {address}: "),
+            MachinesPrompt::Name(addresses, _) => format!("Name for the machine at {}: ", addresses_or(addresses, "")),
             MachinesPrompt::Allowed => "Name for the machine joining with this code: ".to_owned(),
             MachinesPrompt::CreateGroup => {
                 let question = "Create a group with this machine as its hub? It will manage membership, shared settings and projects.";
@@ -1208,9 +1208,7 @@ impl MachinesPage {
                     0,
                 ),
                 Some(Reachability { listening, .. }) => {
-                    for address in listening {
-                        lines.text(&format!("    {}", pairing_link(*address, &code.code)));
-                    }
+                    lines.text(&format!("    {}", pairing_link(listening, &code.code)));
                     let pair = format!(
                         "On {name}, pair with a pairing link, or with an address of {} and the code.",
                         addresses_or(listening, "")

@@ -50,10 +50,11 @@ const LINK_SCHEME: &str = "lithium://";
 
 pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
 
-/// `lithium://`, the address, `#`, and the code as shown, as `lithium://192.0.2.7:7300#ABCDE-FGHJK-...`. It carries no
-/// name.
-pub fn pairing_link(address: SocketAddr, code: &PairingCode) -> String {
-    format!("{LINK_SCHEME}{address}#{}", code.written())
+/// `lithium://`, the addresses between commas, `#`, and the code as shown, as
+/// `lithium://100.64.0.7:7300,192.168.1.7:7300#ABCDE-FGHJK-...`. It carries no name.
+pub fn pairing_link(addresses: &[SocketAddr], code: &PairingCode) -> String {
+    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+    format!("{LINK_SCHEME}{}#{}", addresses.join(","), code.written())
 }
 
 pub fn is_pairing_link(typed: &str) -> bool {
@@ -61,17 +62,18 @@ pub fn is_pairing_link(typed: &str) -> bool {
 }
 
 /// The error never holds what was typed, which holds the code.
-pub fn read_pairing_link(typed: &str) -> Result<(SocketAddr, PairingCode), String> {
+pub fn read_pairing_link(typed: &str) -> Result<(Vec<SocketAddr>, PairingCode), String> {
     let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
-    let Some((address, code)) = carried else {
-        return Err("a pairing link is lithium://, an address, #, and a code".to_owned());
+    let Some((addresses, code)) = carried else {
+        return Err("a pairing link is lithium://, addresses between commas, #, and a code".to_owned());
     };
-    let address = address.trim_end_matches('/').parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
-    Ok((address, PairingCode::read(code)?))
+    let addresses = addresses.trim_end_matches('/').split(',').map(str::parse).collect::<Result<_, _>>();
+    Ok((addresses.map_err(|_| ADDRESS_FAULT.to_owned())?, PairingCode::read(code)?))
 }
 
-pub fn paired(name: &str, address: SocketAddr) -> String {
-    format!("Paired: {} is in this machine's group, dialed at {address}.", printable_line(name))
+pub fn paired(name: &str, addresses: &[SocketAddr]) -> String {
+    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+    format!("Paired: {} is in this machine's group, dialed at {}.", printable_line(name), addresses.join(", "))
 }
 
 pub fn forgot(name: &str) -> String {
@@ -103,7 +105,7 @@ pub enum PairCommand {
     Allow(String),
     Pair {
         name: String,
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
         code: PairingCode,
     },
     List,
@@ -137,7 +139,7 @@ impl PairCommand {
         match self {
             Self::Hub(action) => link.hub(action).await,
             Self::Allow(name) => link.make_pairing_code(name).await,
-            Self::Pair { name, address, code } => link.pair_machine(name, address, code).await,
+            Self::Pair { name, addresses, code } => link.pair_machine(name, addresses, code).await,
             Self::List => link.list_machines().await,
             Self::Forget(name) => link.forget_machine(name).await,
             Self::Switch { name, on } => link.switch_machine(name, on).await,
@@ -152,7 +154,7 @@ impl PairCommand {
 
     fn done(&self) -> Option<String> {
         match self {
-            Self::Pair { name, address, .. } => Some(paired(name, *address)),
+            Self::Pair { name, addresses, .. } => Some(paired(name, addresses)),
             Self::Forget(name) => Some(forgot(name)),
             Self::Revoke(code) => Some(revoked(*code)),
             _ => None,
@@ -254,8 +256,8 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         ["--move-hub", name] => Ok(PairCommand::Hub(HubAction::Move { name: name.into() })),
         ["--recover-hub", "--confirm"] => Ok(PairCommand::Hub(HubAction::Recover)),
         ["--join-replacement", name, link] => {
-            let (address, code) = read_pairing_link(link)?;
-            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), address, code }))
+            let (addresses, code) = read_pairing_link(link)?;
+            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), addresses, code }))
         }
         ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
         ["--list"] => Ok(PairCommand::List),
@@ -281,11 +283,11 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             // The argument is not shown: a code given where the address goes would be printed.
             let address: SocketAddr = address.parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
             let code = PairingCode::read(code)?;
-            Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
+            Ok(PairCommand::Pair { name: reached.to_owned(), addresses: vec![address], code })
         }
         [reached, link] if !reached.starts_with('-') => {
-            let (address, code) = read_pairing_link(link)?;
-            Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
+            let (addresses, code) = read_pairing_link(link)?;
+            Ok(PairCommand::Pair { name: reached.to_owned(), addresses, code })
         }
         [] => Err("choose a pairing action".to_owned()),
         [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on")] => {
@@ -405,15 +407,12 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
                      with this machine's kind and how it can be reached."
                 );
             } else {
-                let links: Vec<_> =
-                    listening.iter().map(|address| format!("    {}", pairing_link(*address, &code))).collect();
                 let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
                 said += &format!(
-                    "On {name}, run lithium pair with the name it is to know this machine by and {}, which holds an \
-                     address of this machine's and the code:\n\n{}\n\nor with an address of this machine's and the \
-                     code.\nThis daemon listens for other machines at {}.",
-                    if links.len() == 1 { "this pairing link" } else { "one of these pairing links" },
-                    links.join("\n"),
+                    "On {name}, run lithium pair with the name it is to know this machine by and this pairing link, \
+                     which holds this machine's addresses, tried in turn, and the code:\n\n    {}\n\nor with an \
+                     address of this machine's and the code.\nThis daemon listens for other machines at {}.",
+                    pairing_link(&listening, &code),
                     addresses.join(", "),
                 );
             }
@@ -424,7 +423,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::Switch { name, on }, MachinesResponse::Switched { told, not_told }) => {
             Ok(switched(&name, on, told, not_told))
         }
-        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, address)),
+        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, &[address])),
         (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
             Ok(reachability(kind, by, &listening))
         }
@@ -586,4 +585,23 @@ fn tailnet_listed(devices: &[TailnetDevice]) -> String {
         listed += "\nUse lithium pair --tailscale <device> to pair with a machine accepting connections.";
     }
     listed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pairing_link, read_pairing_link};
+    use lithium_protocol::machines::PairingCode;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn a_pairing_link_carries_every_address_in_order_and_reads_back_whole() {
+        let code = PairingCode::from_bytes([7; 16]);
+        let addresses: Vec<SocketAddr> = vec!["100.64.0.7:7300".parse().unwrap(), "192.168.1.7:7300".parse().unwrap()];
+        let link = pairing_link(&addresses, &code);
+        assert_eq!(link, format!("lithium://100.64.0.7:7300,192.168.1.7:7300#{}", code.written()));
+        assert_eq!(read_pairing_link(&link), Ok((addresses, code.clone())));
+        let one = format!("lithium://192.168.1.7:7300/#{}", code.written());
+        assert_eq!(read_pairing_link(&one), Ok((vec!["192.168.1.7:7300".parse().unwrap()], code.clone())));
+        assert!(read_pairing_link(&format!("lithium://192.168.1.7:7300,home#{}", code.written())).is_err());
+    }
 }

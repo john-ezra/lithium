@@ -68,7 +68,7 @@ impl Daemon {
     }
 
     async fn pair(&self, name: &str, address: SocketAddr, code: &PairingCode) -> MachinesAnswer {
-        self.ask(MachinesRequest::Pair { name: name.to_owned(), address, code: code.clone() }).await
+        self.ask(MachinesRequest::Pair { name: name.to_owned(), addresses: vec![address], code: code.clone() }).await
     }
 
     async fn list(&self) -> Vec<Member> {
@@ -177,7 +177,7 @@ async fn a_restarted_member_keeps_a_deleted_threads_usage_once_even_with_the_hub
     let terminals = crate::Terminals::with_shell(["/bin/false"]);
     let owner =
         Arc::new(crate::daemon::Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
-    let pair = MachinesRequest::Pair { name: "Hub".into(), address, code: hub.allow("Owner").await };
+    let pair = MachinesRequest::Pair { name: "Hub".into(), addresses: vec![address], code: hub.allow("Owner").await };
     assert_eq!(said_of(&owner.machines, pair).await, MachinesAnswer::Done);
 
     let mut changes = viewer.machines.follow_catalogue();

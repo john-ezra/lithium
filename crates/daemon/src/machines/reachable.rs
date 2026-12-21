@@ -184,7 +184,7 @@ impl Machines {
         let mut published = Vec::new();
         for bound in lock(&self.listening).iter() {
             let found: Vec<IpAddr> = if bound.ip().is_unspecified() {
-                ["100.100.100.100", "192.0.2.1"].into_iter().filter_map(leaves_from).collect()
+                [[100, 100, 100, 100], [192, 0, 2, 1]].map(IpAddr::from).into_iter().filter_map(leaves_from).collect()
             } else {
                 vec![bound.ip()]
             };
@@ -295,7 +295,7 @@ impl Machines {
 }
 
 /// Connecting a UDP socket sends nothing, and gives it the local address the route to `to` leaves from.
-fn leaves_from(to: &str) -> Option<IpAddr> {
+pub(super) fn leaves_from(to: IpAddr) -> Option<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect((to, 9)).ok()?;
     socket.local_addr().ok().map(|local| local.ip())

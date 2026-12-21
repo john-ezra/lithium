@@ -244,7 +244,7 @@ impl Machines {
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
-            MachinesRequest::Pair { name, address, code } => self.pair_code(name, address, &code, false).await,
+            MachinesRequest::Pair { name, addresses, code } => self.pair_code(name, addresses, &code, false).await,
             MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
                 MachinesAnswer::Machines { members, dialed_at, codes }
             }),
@@ -381,22 +381,27 @@ impl Machines {
     async fn pair_code(
         &self,
         name: String,
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
         code: &PairingCode,
         replace: bool,
     ) -> Result<MachinesAnswer, String> {
         named(&name)?;
-        if address.port() == 0 {
-            return Err("an address needs a port other than 0".to_owned());
+        if addresses.is_empty() || addresses.iter().any(|address| address.port() == 0) {
+            return Err("a pairing needs an address, and each a port other than 0".to_owned());
         }
         if !replace && self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
-        let own = self.key()?;
-        tokio::time::timeout(PAIRED_WITHIN, self.call(address, &own, &pre_shared_key(code), name, replace))
-            .await
-            .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
-        Ok(MachinesAnswer::Done)
+        let (own, psk, mut failed) = (self.key()?, pre_shared_key(code), Vec::new());
+        for address in addresses {
+            let call = self.call(address, &own, &psk, name.clone(), replace);
+            match tokio::time::timeout(PAIRED_WITHIN, call).await {
+                Ok(Ok(())) => return Ok(MachinesAnswer::Done),
+                Ok(Err(why)) => failed.push(why),
+                Err(_) => failed.push(format!("the daemon at {address} did not finish pairing within ten seconds")),
+            }
+        }
+        Err(failed.join("\n"))
     }
 
     pub(crate) fn list(&self) -> Result<MachinesListed, String> {
