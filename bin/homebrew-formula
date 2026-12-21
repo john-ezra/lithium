@@ -15,10 +15,14 @@ if [[ $(cat "$archive.sha256") != "$digest  $file" ]]; then
     echo "Checksum mismatch for $file" >&2
     exit 1
 fi
-case "$name" in
-    lithium) class=Lithium other=lithiumd desc="Terminal and daemon for coding agents across machines" ;;
-    lithiumd) class=Lithiumd other=lithium desc="Daemon for running coding agents across machines" ;;
-esac
+if [[ $name == lithium ]]; then
+    class=Lithium other=lithiumd desc="Terminal and daemon for coding agents across machines"
+    # Homebrew would otherwise rewrite and re-sign the bundled OpenTUI library.
+    rpath=$'  preserve_rpath\n'
+else
+    class=Lithiumd other=lithium desc="Daemon for running coding agents across machines"
+    rpath=
+fi
 cat <<RUBY
 class $class < Formula
   desc "$desc"
@@ -26,7 +30,7 @@ class $class < Formula
   url "https://github.com/john-ezra/lithium/releases/download/v$version/$file"
   version "$version"
   sha256 "$digest"
-
+${rpath}
   depends_on arch: :arm64
   depends_on :macos
 
