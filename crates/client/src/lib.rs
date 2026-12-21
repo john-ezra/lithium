@@ -48,6 +48,7 @@ pub mod models;
 pub mod new_thread;
 pub mod palette;
 pub mod panes;
+pub mod pull_request;
 pub mod response;
 pub mod review;
 pub mod revision;
