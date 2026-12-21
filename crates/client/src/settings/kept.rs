@@ -1,8 +1,9 @@
 //! The preferences an app keeps on this machine, in Lithium's state directory, so that every app on the machine reads
 //! the same: in `interface.json`, `every_project` whether the list shows a folder for each project, `loaded_skills`
 //! whether details list skills (on by default), `readable_line_length` whether a thread keeps to the lane (on by
-//! default), `update_channel` the release channel this machine's daemon chose (Stable by default), and
-//! `check_updates_on_startup` whether opening an interface checks the group (off by default); and in `tool-calls`, as
+//! default), `update_channel` the release channel this machine's daemon chose (Stable by default),
+//! `check_updates_on_startup` whether opening an interface checks the group (off by default), and `last_project` the
+//! project the user last sent a message in, which an unreadable one leaves as none; and in `tool-calls`, as
 //! one word, which tool calls a conversation shows. A key that is missing, or a file that is missing, cannot be read,
 //! or is not that shape, means its default. A write changes one key and keeps every other as it was, including keys
 //! this does not know, which an app keeps there of its own.
@@ -13,8 +14,9 @@
 use crate::data::Values;
 use crate::data::{Channel, Profile, ToolCalls};
 use crate::files::write_whole;
+use crate::home::LastProject;
 use crate::local::edit_interface;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -34,12 +36,19 @@ struct KeptFile {
     check_updates_on_startup: bool,
     #[serde(default = "on")]
     readable_line_length: bool,
+    #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
+    last_project: Option<LastProject>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
 
 fn on() -> bool {
     true
+}
+
+/// So that one it cannot read costs none of the rest.
+fn last_project<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<LastProject>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 impl Default for KeptFile {
@@ -50,6 +59,7 @@ impl Default for KeptFile {
             update_channel: Channel::Stable,
             check_updates_on_startup: false,
             readable_line_length: true,
+            last_project: None,
             rest: Map::new(),
         }
     }
@@ -76,6 +86,17 @@ impl Kept {
     /// For where no state directory can be named.
     pub fn kept_nowhere() -> Self {
         Self { kept: KeptFile::default(), state: None }
+    }
+
+    /// Written once, with nothing changed, where no app on the machine has written it: so that it says this is the
+    /// first launch of an app here, and from then on that it is not, even where setup was skipped without a change.
+    pub fn initialize(&self) -> std::io::Result<bool> {
+        let Some(state) = &self.state else { return Ok(false) };
+        if state.join(INTERFACE).try_exists()? {
+            return Ok(false);
+        }
+        edit_interface(state, |_: &mut KeptFile| {})?;
+        Ok(true)
     }
 
     /// Read again, as another app on the machine may have changed it.
@@ -136,6 +157,18 @@ impl Kept {
         }
         self.kept.check_updates_on_startup = enabled;
         true
+    }
+
+    /// The project the user last sent a message in, from which home places a new thread.
+    pub fn last_project(&self) -> Option<&LastProject> {
+        self.kept.last_project.as_ref()
+    }
+
+    pub fn use_project(&mut self, project: LastProject) {
+        if self.kept.last_project.as_ref() != Some(&project) {
+            self.kept.last_project = Some(project.clone());
+            self.write(|kept| kept.last_project = Some(project));
+        }
     }
 
     fn write(&self, change: impl FnOnce(&mut KeptFile)) -> bool {

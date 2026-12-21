@@ -21,7 +21,7 @@ use gpui::{
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::NotSent;
 use lithium_client::keys::{PaneKeys, Reach};
-use lithium_client::link::{DROPPED, Down, UNREACHED};
+use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::opener::local;
 use lithium_client::panes::FileId;
@@ -283,11 +283,9 @@ impl View for Viewer {
         let snapshot = Daemons::global(cx).snapshot();
         let folder = self.thread(cx).and_then(|thread| snapshot.thread(thread)).map(|of| of.thread().folder.clone());
         let title = folder.as_deref().map_or(path.as_str(), |folder| viewer::within(folder, &path)).to_owned();
-        let machines = snapshot.machines();
-        let name = |machine: Machine| machines.iter().find(|state| state.machine == machine);
-        let on = self.id.by().and_then(|by| name(by.machine)).map(|state| state.name.clone());
-        let shown = name(Showing::global(cx).machine());
-        let down = shown.and_then(|state| Some(Down::of(state.down.as_ref()?, state.machine, state.updating).word()));
+        let on = self.id.by().and_then(|by| snapshot.machines().into_iter().find(|state| state.machine == by.machine));
+        let on = on.map(|state| state.name);
+        let down = Daemons::global(cx).down_word(Showing::global(cx).machine()).map(|(word, _)| word);
         let read = match &self.state {
             State::Reading => Read::Reading,
             State::Refused(_) => Read::Refused,

@@ -81,41 +81,6 @@ pub enum Outage {
     Refused,
 }
 
-/// How a machine's daemon stands while the link to it is down, as a view says it in a word.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Down {
-    /// An update asked from here is being installed on it.
-    Updating,
-    /// This machine's daemon is newer, and the app is being replaced to speak with it.
-    Reopening,
-    NeedsUpdate,
-    Reconnecting,
-    Disconnected,
-}
-
-impl Down {
-    /// Of the machine whose link is down, `updating` where an update asked from here is being installed on it.
-    pub fn of(down: &Disconnected, machine: crate::machine::Machine, updating: bool) -> Self {
-        match down.outage {
-            _ if updating => Self::Updating,
-            Outage::Newer if machine == crate::machine::Machine::HERE => Self::Reopening,
-            Outage::Older | Outage::Newer => Self::NeedsUpdate,
-            Outage::Untried | Outage::Retrying => Self::Reconnecting,
-            Outage::Refused => Self::Disconnected,
-        }
-    }
-
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Updating => "updating",
-            Self::Reopening => "reopening",
-            Self::NeedsUpdate => "needs update",
-            Self::Reconnecting => "reconnecting",
-            Self::Disconnected => "disconnected",
-        }
-    }
-}
-
 impl Outage {
     /// Whether the link, or the one an app that replaces this one makes, is still to come back, so that what the
     /// daemon had yet to show it took waits to be sent again.
@@ -397,6 +362,14 @@ impl Link {
 
     pub async fn connect_on(path: &Path, on: &str) -> io::Result<Self> {
         Ok(Self::reach(path, Some(on), LocalUser::current(), HELLO_WITHIN).await?)
+    }
+
+    /// As [`Link::connect`], or [`Link::connect_on`] where `on` names a member, saying why it could not as a drop is
+    /// told: whether trying again can bring it.
+    pub async fn reach_told(path: &Path, on: Option<&str>) -> Result<Self, Disconnected> {
+        Self::reach(path, on, LocalUser::current(), HELLO_WITHIN)
+            .await
+            .map_err(|failed| Disconnected { reason: failed.error.to_string(), outage: failed.outage })
     }
 
     pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
