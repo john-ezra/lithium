@@ -66,6 +66,11 @@ impl Page {
         Self { model: Environment::new(target, target, machine_named(target, cx)), field, asks: None }
     }
 
+    /// Whether something is typed, or changed and not yet saved, as the terminal's environment counts it unsent.
+    pub fn has_input(&self) -> bool {
+        self.model.editing()
+    }
+
     pub fn opened(&self) -> ProjectAt {
         self.model.opened()
     }
