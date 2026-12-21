@@ -195,6 +195,14 @@ pub fn shown(read: &PullRequestDetail, all: bool) -> impl Iterator<Item = &Discu
     read.discussions.iter().filter(move |discussion| all || kept(discussion)).rev()
 }
 
+/// What was written on the pull request, `on` a review thread or none, put aside; nothing for nothing written.
+fn keep(id: PullRequestId, on: Option<String>, text: &str) {
+    DRAFTS.with_borrow_mut(|drafts| match text.trim().is_empty() {
+        true => drop(drafts.remove(&(id, on))),
+        false => drop(drafts.insert((id, on), text.to_owned())),
+    });
+}
+
 pub struct PullRequestState {
     id: PullRequestId,
     face: Face,
@@ -409,11 +417,7 @@ impl PullRequestState {
             return Pressed::took(Some(Request::Read));
         }
         if press.matches("c") {
-            self.face = match self.face {
-                Face::Summary => Face::Changes,
-                Face::Changes => Face::Summary,
-            };
-            return Pressed::took((self.face == Face::Changes && !self.reads_changes).then_some(Request::Changes));
+            return Pressed::took(self.turn());
         }
         if self.face == Face::Changes {
             return Pressed::default();
@@ -475,11 +479,7 @@ impl PullRequestState {
         if press.matches("escape") {
             let writing = matches!(asking, Prompt::Write(_));
             if let Prompt::Write(on) = asking {
-                let key = (self.id, on.clone());
-                DRAFTS.with_borrow_mut(|drafts| match text.trim().is_empty() {
-                    true => drop(drafts.remove(&key)),
-                    false => drop(drafts.insert(key, text.to_owned())),
-                });
+                keep(self.id, on.clone(), text);
             }
             self.asking = None;
             return Pressed::took(writing.then_some(Request::StopWriting));
@@ -511,6 +511,19 @@ impl PullRequestState {
             Prompt::Write(_) => Pressed { took: !idle && !press.matches("ctrl+c"), ..Pressed::default() },
             _ => Pressed { took: !press.matches("ctrl+c"), ..Pressed::default() },
         }
+    }
+
+    /// The other face shows, as C or a click on how much it changes turns it, while it asks nothing. Asks for its changes
+    /// where they show for the first time.
+    pub fn turn(&mut self) -> Option<Request> {
+        if self.asking.is_some() {
+            return None;
+        }
+        self.face = match self.face {
+            Face::Summary => Face::Changes,
+            Face::Changes => Face::Summary,
+        };
+        (self.face == Face::Changes && !self.reads_changes).then_some(Request::Changes)
     }
 
     /// The confirmation it asks for now, of a merge chosen or a close.
@@ -690,13 +703,15 @@ impl PullRequestState {
 
     /// The pane closes, and what it asks with it, but for a box being written in, whose words are put aside.
     pub fn released(&mut self, text: &str) {
-        if let Some(Prompt::Write(on)) = &self.asking
-            && !text.trim().is_empty()
-        {
-            let key = (self.id, on.clone());
-            DRAFTS.with_borrow_mut(|drafts| drafts.insert(key, text.to_owned()));
-        }
+        self.typed(text);
         self.asking.take_if(|asking| !matches!(asking, Prompt::Write(_)));
+    }
+
+    /// What the box being written in holds, put aside as it is typed, for an app whose pane keeps nothing once closed.
+    pub fn typed(&self, text: &str) {
+        if let Some(Prompt::Write(on)) = &self.asking {
+            keep(self.id, on.clone(), text);
+        }
     }
 
     /// The keys of the summary and of what it asks, the most useful first. `threads` says whether any review thread is

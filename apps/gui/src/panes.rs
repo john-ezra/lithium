@@ -38,6 +38,7 @@
 
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
+use crate::pull_request::PullRequest;
 use crate::shown::PaneOf;
 #[cfg(doc)]
 use crate::shown::Showing;
@@ -48,9 +49,9 @@ use gpui::{
 use lithium_client::keys::{PaneKeys, Reach};
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.
-#[expect(clippy::match_single_binding, reason = "each kind's view adds its arm above the stand-in")]
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
     match of {
+        PaneOf::PullRequest(id) => pane(cx.new(|cx| PullRequest::new(id, window, cx)), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),
     }
 }

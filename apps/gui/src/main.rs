@@ -16,6 +16,7 @@ mod listing;
 mod look;
 mod panes;
 mod preferences;
+mod pull_request;
 mod shell;
 mod shown;
 mod tabs;
