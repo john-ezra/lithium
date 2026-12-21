@@ -493,6 +493,12 @@ pub struct WriterOffer {
 }
 
 impl DaemonOffer {
+    /// Whether its daemon runs `agent`: one of its providers or, as the built-in test agent, one that takes the user's
+    /// choice.
+    pub fn runs(&self, agent: &str) -> bool {
+        self.agent_names.iter().chain(&self.choosing).any(|name| name == agent)
+    }
+
     pub fn name_of(&self, agent: &str) -> String {
         let account = self.accounts.iter().find(|account| account.id == agent);
         account.map_or(agent, |account| account.name.as_str()).to_owned()
@@ -1410,13 +1416,7 @@ impl Daemons {
         // A cached folder says nothing about installed providers. Never discard a chosen model
         // because the destination's first listing is still in flight.
         let known = self.list.read().listed.contains(&machine);
-        // An agent it runs is one of its providers or, as the built-in test agent, one that takes the user's choice.
-        let runs = |agent: &String| {
-            !known
-                || offered
-                    .as_ref()
-                    .is_some_and(|offered| offered.agent_names.contains(agent) || offered.choosing.contains(agent))
-        };
+        let runs = |agent: &String| !known || offered.as_ref().is_some_and(|offered| offered.runs(agent));
         self.unsent.change_new(|new| new.moved(folder, runs));
     }
 
