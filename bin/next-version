@@ -30,17 +30,12 @@ else
     fi
 fi
 
-protocol() {
-    git show "$1:crates/protocol/src/lib.rs" | sed -nE 's/^pub const PROTOCOL_VERSION: u32 = ([0-9]+);$/\1/p'
-}
-previous=$(protocol "$latest")
-current=$(protocol "$candidate")
-if [[ -z $previous || -z $current ]]; then
-    echo "Cannot read the protocol version at $latest and $candidate" >&2
-    exit 1
-fi
-if [[ $previous == "$current" ]]; then
-    echo "0.$minor.$((patch + 1))"
-else
-    echo "0.$((minor + 1)).0"
-fi
+line=$(git show "$candidate:Cargo.toml" | sed -nE 's/^release-line = "(0\.[0-9]+)"$/\1/p')
+case "$line" in
+    "0.$minor") echo "$line.$((patch + 1))" ;;
+    "0.$((minor + 1))") echo "$line.0" ;;
+    *)
+        echo "Expected release-line in Cargo.toml at $candidate to be 0.$minor or 0.$((minor + 1))." >&2
+        exit 1
+        ;;
+esac
