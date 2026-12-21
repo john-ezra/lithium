@@ -106,6 +106,11 @@ impl Command {
     pub fn sends(self) -> bool {
         matches!(self, Self::Queue | Self::SendNow | Self::SendAndNew | Self::SendInBackground)
     }
+
+    /// Run once for a key held down, its repeats doing nothing.
+    pub fn once(self) -> bool {
+        matches!(self, Self::Quit | Self::Review | Self::CopyReference | Self::ToggleRead)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

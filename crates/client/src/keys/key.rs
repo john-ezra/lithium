@@ -248,11 +248,13 @@ pub struct Press {
     /// key written with a Latin letter also works from a layout of another script: Ctrl and ㅊ on a Korean layout is
     /// `ctrl+c`.
     pub base_layout: Option<char>,
+    /// Sent again as the key is held down.
+    pub repeat: bool,
 }
 
 impl Press {
     pub fn of(key: Key) -> Self {
-        Self { code: key.code, modifiers: key.modifiers, base_layout: None }
+        Self { code: key.code, modifiers: key.modifiers, base_layout: None, repeat: false }
     }
 
     pub fn is(&self, key: Key) -> bool {

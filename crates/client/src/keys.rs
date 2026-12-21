@@ -1,12 +1,18 @@
 //! Which commands there are and which keys run them, for every app: the one table of commands, the user's keybindings
-//! file, and the resolving of a press to the command it runs and of a command to the keys that run it now. An app
-//! turns its toolkit's key event into a [`Press`] and says where the keys are; what a command does stays with the app.
+//! file, the layers that can have the keys and the order a press goes down them, and the resolving of a press to the
+//! command it runs and of a command to the keys that run it now. An app turns its toolkit's key event into a [`Press`],
+//! says what is up and which commands its features can run, and carries out what its layers hear; what a command does
+//! stays with the app.
 
+mod focus;
 mod key;
+mod route;
 mod table;
 mod when;
 
+pub use focus::{Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, takes_keys_in_panes};
 pub use key::{Key, KeyCode, Modifiers, Press};
+pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_shown, route, works};
 pub use table::{
     COMMANDS, Command, CommandEntry, CommandPlace, DialogKind, Owner, PageOrder, PaneDirection, Placed, Reach, Scroll,
     entry_of,
