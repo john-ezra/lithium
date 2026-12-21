@@ -4,7 +4,7 @@
 //! [`Session`], feeds the emulator what the daemon sends, and asks the session what follows.
 
 use crate::data::{
-    Foreground, ProgramKind, ProgramState, TerminalHint, TerminalId, TerminalNumber, TerminalSize, ThreadId,
+    Foreground, ProgramKind, ProgramState, TerminalHint, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId,
 };
 use crate::keys::{Command, Scroll};
 
@@ -60,6 +60,17 @@ pub fn status(hint: TerminalHint) -> String {
 
 pub fn label(hint: TerminalHint) -> String {
     format!("terminal {} · {}", hint.number.0, status(hint))
+}
+
+/// What the terminal's program last reported: where it came from, its title and its message, as the program gave them,
+/// for each app to put on one line of its own. Text a program controls belongs in a labelled detail like this, away
+/// from any keys or approval prompts.
+pub fn detail(thread: &Thread, hint: TerminalHint) -> Option<String> {
+    let activity = thread.reports(hint.number)?;
+    let report = activity.primary()?;
+    let source = activity.app(report).or_else(|| (!report.id.is_empty()).then_some(report.id.as_str()));
+    let text = [source, report.title.as_deref(), report.message.as_deref()].into_iter().flatten().collect::<Vec<_>>();
+    Some(text.join(" · ")).filter(|text| !text.is_empty())
 }
 
 /// Whether one of the commands the table gives a terminal's pane can run in it. Where there is no history to scroll

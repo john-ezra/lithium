@@ -81,15 +81,17 @@
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Keystroke, Render, Subscription,
-    Window,
+    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Image, Keystroke, Render,
+    Subscription, Window,
 };
 use lithium_client::client::Notice;
-use lithium_client::data::{ItemId, OrganizeAction, SendId};
+use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
+use lithium_client::unsent::DraftOf;
+use std::sync::Arc;
 
 /// What a view has up that changes where a key goes. Each view sets only what it has, and leaves the rest as
 /// [`KeyState::default`] has it.
@@ -199,6 +201,9 @@ pub enum Word {
     Organize(ThreadAt, OrganizeAction),
     /// The projects list says the project, by the name it showed by, is removed.
     Removed(String),
+    /// The message box sends the `/goal` command the goal dialog made, to the page's thread or as the first message of
+    /// the new thread the page shows, where it still can.
+    Goal(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
@@ -285,6 +290,19 @@ pub enum Opening {
     Defaults(ProjectAt),
     /// Settings, open at the projects page on the project's row for its new threads.
     Project(ProjectAt),
+    /// Pictures shown large, one at a time.
+    Large(Enlarged),
+}
+
+/// Pictures shown large, as [`lithium_client::pictures::Large`] looks through them: each with its line of words, and
+/// what it shows where it has come. Of a draft, each is one of the draft's files, which can be taken off it from there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Enlarged {
+    pub pictures: Vec<(String, Option<Arc<Image>>)>,
+    /// Which shows first.
+    pub at: usize,
+    /// Whose draft they are of, and the draft's file each one is.
+    pub draft: Option<(DraftOf, Vec<Upload>)>,
 }
 
 impl Opening {
@@ -296,6 +314,7 @@ impl Opening {
             Self::Welcome { .. } => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
+            Self::Large(_) => DialogKind::Large,
         }
     }
 }
@@ -303,7 +322,6 @@ impl Opening {
 /// What a view wants of the shell, carried out in the order asked once the view has returned, as the terminal
 /// interface's features ask of its screen.
 #[derive(Clone, Debug, PartialEq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Ask {
     /// The view asking goes: its dialog is put away, or its pane closes; of a column, the keys go back to the page.
     Close,
@@ -323,13 +341,15 @@ pub enum Ask {
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
     New { machine: Machine, folder: String, text: Option<String> },
+    /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
+    ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },
-    /// The new thread the page shows starts, with what its box holds as its first message: `alone` in no project, and
-    /// with `then_new` a new thread's page follows once it has, in place of the thread it makes.
-    Start { alone: bool, then_new: bool },
+    /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in
+    /// no project, and with `then_new` a new thread's page follows once it has, in place of the thread it makes.
+    Start { alone: bool, then_new: bool, text: Option<String> },
     /// Said on the page, under its bar.
     Note(String),
     /// What is said on the page goes.

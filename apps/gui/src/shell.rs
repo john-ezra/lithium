@@ -670,6 +670,10 @@ impl Shell {
             .justify_center()
             .items_start()
             .pt(px(96.))
+            // A picture shown large covers the whole window, as the terminal's does.
+            .when(self.dialog == Some(DialogKind::Large) && self.confirming.is_none(), |layer| {
+                layer.p_0().items_stretch()
+            })
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())
     }
