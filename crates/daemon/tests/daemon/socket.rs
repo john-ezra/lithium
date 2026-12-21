@@ -813,9 +813,26 @@ async fn a_client_of_another_protocol_gets_the_daemons_hello_and_nothing_more() 
     start_daemon(&path, agents(Duration::ZERO));
     let mut client = Client::connect(&path.0).await;
 
-    client.write(&encode(&Hello { protocol: Hello::current().protocol + 1 })).await;
+    client.write(&encode(&Hello { protocol: Hello::current().protocol + 1, capabilities: Vec::new() })).await;
 
     assert_eq!(decode::<Hello>(&client.line().await.unwrap()).unwrap(), Hello::current());
+    assert_eq!(client.line().await, None);
+}
+
+/// An old app must be able to confirm a restart without applying any other change on incompatible terms.
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_across_machine_protocols_allows_updates_alone() {
+    use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let mut client = Client::connect(&path.0).await;
+    let opening = serde_json::json!({"machines": MACHINES_VERSION + 1, "capabilities": ["release_v1", "future"]});
+    let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    client.write(&[encode(&opening), encode(&status), encode(&MachinesRequest::List)].concat()).await;
+    decode::<Hello>(&client.line().await.unwrap()).unwrap();
+    decode::<MachinesHello>(&client.line().await.unwrap()).unwrap();
+    let answer: MachinesAnswer = decode(&client.line().await.expect("update status")).unwrap();
+    assert!(matches!(answer, MachinesAnswer::Release { .. }));
     assert_eq!(client.line().await, None);
 }
 
