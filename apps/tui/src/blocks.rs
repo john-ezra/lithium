@@ -1,9 +1,9 @@
 //! What Lithium needs alongside OpenTUI's rendered Markdown: source locations in a file, and code blocks and images
 //! in a reply.
 
-use crate::links;
+use lithium_client::pictures::{self, Named};
 use opentui::prelude::{Markdown, Widget};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -22,14 +22,6 @@ pub struct CodeBlock {
     pub code: String,
 }
 
-/// An image a reply holds that names a file the interface shows as a picture.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Image {
-    /// As [`links::picture_path`] reads the image's address.
-    pub path: String,
-    pub alt: String,
-}
-
 pub struct Reply<'a> {
     /// What OpenTUI's Markdown is given: the reply, with a code block of [`PICTURES`] after each block at its top that
     /// holds images, since a code block is the one thing OpenTUI's Markdown lets another draw. A paragraph of nothing
@@ -39,7 +31,7 @@ pub struct Reply<'a> {
     /// give.
     pub code_blocks: Vec<CodeBlock>,
     /// The images of each block that holds any, in the order the blocks come.
-    pub galleries: Vec<Vec<Image>>,
+    pub galleries: Vec<Vec<Named>>,
 }
 
 /// OpenTUI clips each block's top at the screen edge but keeps its height and one row between blocks.
@@ -71,72 +63,30 @@ pub fn starts(markdown: &str) -> impl Iterator<Item = usize> + '_ {
 use lithium_client::conversation::words;
 pub use lithium_client::conversation::words::preview;
 
-/// A reply still being written reads as what it holds so far: an image counts once its address has closed.
+/// A reply still being written reads as what it holds so far, as [`pictures::said`] says.
 pub fn read(markdown: &str) -> Reply<'_> {
-    let (mut code_blocks, mut galleries) = (Vec::new(), Vec::new());
-    let (mut drawn, mut copied) = (String::new(), 0);
-    let (mut depth, mut blocks) = (0usize, 0usize);
-    let mut codes = words::code_blocks(markdown).into_iter();
-    // Of the block at the top being read: its images, and whether it is a paragraph of nothing else.
-    let (mut images, mut alone) = (Vec::new(), false);
-    // Of the image being read: how deep in images, its address, and its alt text.
-    let (mut within, mut address, mut alt) = (0usize, String::new(), String::new());
-    for (event, range) in Parser::new_ext(markdown, READ_AS).into_offset_iter() {
-        match event {
-            Event::Start(tag) => {
-                if depth == 0 {
-                    blocks += 1;
-                    alone = matches!(tag, Tag::Paragraph);
-                } else if let Tag::Image { dest_url, .. } = &tag {
-                    if within == 0 {
-                        (address, alt) = (dest_url.to_string(), String::new());
-                    }
-                    within += 1;
-                } else if within == 0 {
-                    alone = false;
-                }
-                depth += 1;
-            }
-            Event::End(end) => {
-                depth -= 1;
-                if let TagEnd::Image = end {
-                    within -= 1;
-                    if within == 0 {
-                        match links::picture_path(&address) {
-                            Some(path) => images.push(Image { path, alt: std::mem::take(&mut alt) }),
-                            None => alone = false,
-                        }
-                    }
-                }
-                if depth > 0 {
-                    continue;
-                }
-                if let TagEnd::CodeBlock = end
-                    && let Some(read) = codes.next()
-                {
-                    code_blocks.push(CodeBlock { block: blocks - 1, code: read.code });
-                }
-                if !images.is_empty() {
-                    let kept = if alone { range.start } else { range.end };
-                    drawn.push_str(&markdown[copied..kept]);
-                    drawn.push_str(&format!("\n\n```{PICTURES}\n{}\n```\n\n", galleries.len()));
-                    copied = range.end;
-                    blocks += usize::from(!alone);
-                    galleries.push(std::mem::take(&mut images));
-                }
-            }
-            Event::Text(text) if within > 0 => alt.push_str(&text),
-            Event::Code(text) if within > 0 => alt.push_str(&text),
-            Event::SoftBreak | Event::HardBreak if within > 0 => alt.push(' '),
-            Event::Text(text) => alone &= text.trim().is_empty(),
-            Event::SoftBreak | Event::HardBreak => {}
-            Event::Rule if depth == 0 => blocks += 1,
-            _ => alone &= within > 0,
-        }
+    let said = pictures::said(markdown);
+    let mut drawn = String::new();
+    let mut copied = 0;
+    for (at, gallery) in said.iter().enumerate() {
+        let kept = if gallery.alone { gallery.block.start } else { gallery.block.end };
+        drawn.push_str(&markdown[copied..kept]);
+        drawn.push_str(&format!("\n\n```{PICTURES}\n{at}\n```\n\n"));
+        copied = gallery.block.end;
     }
-    let drawn = match galleries.is_empty() {
+    // Each block of pictures is one more block at the top, but where it stands for a paragraph it leaves out.
+    let tops: Vec<usize> = starts(markdown).collect();
+    let code_blocks = words::code_blocks(markdown)
+        .into_iter()
+        .filter_map(|read| {
+            let top = tops.iter().position(|start| *start == read.written.start)?;
+            let added = said.iter().filter(|gallery| !gallery.alone && gallery.block.end <= read.written.start).count();
+            Some(CodeBlock { block: top + added, code: read.code })
+        })
+        .collect();
+    let drawn = match said.is_empty() {
         true => Cow::Borrowed(markdown),
         false => Cow::Owned(drawn + &markdown[copied..]),
     };
-    Reply { drawn, code_blocks, galleries }
+    Reply { drawn, code_blocks, galleries: said.into_iter().map(|gallery| gallery.pictures).collect() }
 }

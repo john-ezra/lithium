@@ -12,16 +12,17 @@ mod placement;
 
 use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
+use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
 use crate::look::{LANE, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::pictures::Standing;
 use crate::shown::PaneOf;
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, Image,
-    ImageFormat, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, img, px, relative,
+    InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lithium_client::chooser;
@@ -36,6 +37,7 @@ use lithium_client::message_box::slash::{self, Here, Typed};
 use lithium_client::message_box::{
     self, PLACEHOLDER, Primary, RunSettings, SendMode, Sending, Stands, Stopping, attach,
 };
+use lithium_client::pictures::{Shape, THUMBNAIL_ROWS};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
@@ -44,6 +46,12 @@ use std::sync::Arc;
 
 /// The block's line, as wide as the terminal's heavy bar.
 const BAR: f32 = 3.;
+
+/// The mark that takes a thing off the draft, beside it.
+const REMOVE: Pixels = px(16.);
+
+/// The count of a draft's images before those its strip shows, which keeps room for four figures.
+const COUNT: Pixels = px(32.);
 
 /// A send that cannot go yet is the button faded into the box, at the opacity T3 Code gives it.
 const IDLE: f32 = 0.64;
@@ -66,8 +74,10 @@ pub struct MessageBox {
     recalled: Option<(ThreadAt, recall::Position)>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
-    /// The draft's images as drawn, each by its name and size, made once.
-    pictures: Vec<(String, usize, Arc<Image>)>,
+    /// The draft's images as drawn, each by its name and size, made once; none where it cannot be shown.
+    pictures: Vec<Thumbnail>,
+    /// How wide what the draft carries is laid out, as last drawn, by which the strip of its images shows as many as fit.
+    tray_wide: Pixels,
     _typing: Subscription,
     _moving: Subscription,
     /// The folder of the new thread whose Git standing was last asked, which the row under the box says.
@@ -189,7 +199,7 @@ impl MessageBox {
         let snapshot = Daemons::global(cx).snapshot();
         self.draft = snapshot.draft(of);
         self.runs = runs_on(page, cx);
-        self.pictures = pictures(&self.draft.files, std::mem::take(&mut self.pictures));
+        self.pictures = pictures(&self.draft.files, std::mem::take(&mut self.pictures), cx);
         let held = self.draft.shown();
         if let Some(at) = self.typed.iter().position(|typed| *typed == held) {
             self.typed.drain(..=at);
@@ -563,7 +573,20 @@ impl MessageBox {
         list
     }
 
-    /// What the draft carries: its images, then its other files and contexts, each with a mark that takes it off.
+    /// The draft's images shown large, from the one at `index` among its files, or else the last.
+    fn enlarge(&self, index: Option<usize>, cx: &mut Context<Self>) {
+        let images: Vec<(usize, &Upload)> = lithium_client::pictures::drafted(&self.draft).collect();
+        let at = index.and_then(|index| images.iter().position(|(held, _)| *held == index));
+        let at = at.unwrap_or(images.len().saturating_sub(1));
+        let pictures = images.iter().map(|(_, file)| (attach::upload_label(file), thumbnail(&self.pictures, file)));
+        let files = images.iter().map(|(_, file)| (*file).clone()).collect();
+        let enlarged = Enlarged { pictures: pictures.collect(), at, draft: Some((self.of, files)) };
+        cx.emit(Ask::PutUp(Opening::Large(enlarged)));
+    }
+
+    /// What the draft carries, as the terminal shows it: its images as thumbnails in a row, the latest that fit after
+    /// the count of those before them, each opening large where it is clicked; and under them its other files and its
+    /// contexts as chips. Each has a mark that takes it off.
     fn tray(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.draft.carries() {
             return None;
@@ -572,30 +595,58 @@ impl MessageBox {
         let remove = |id: (&'static str, usize), index: Option<usize>, cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .px(UNIT)
+                .w(REMOVE)
+                .flex()
+                .justify_center()
                 .text_color(colors.muted)
                 .cursor_pointer()
                 .child("×")
                 .on_click(cx.listener(move |this, _, _, cx| this.unattach(index, cx)))
         };
         let inset = gpui_component::Size::Medium.input_px();
-        let mut tray = div().pl(inset).flex().flex_wrap().items_center().gap(UNIT * 2.).text_size(SMALL);
-        for (index, file) in self.draft.files.iter().enumerate() {
-            let label = attach::upload_label(file);
-            let picture =
-                self.pictures.iter().find(|(name, size, _)| *name == file.name && *size == file.bytes.0.len());
-            let chip = div().flex().items_center().gap(UNIT).px(UNIT * 2.).border_1().border_color(colors.border);
-            let chip = match picture {
-                Some((_, _, image)) => {
-                    chip.child(img(image.clone()).size(px(48.))).child(remove(("unattach", index), Some(index), cx))
-                }
-                None => chip.child(div().text_color(colors.foreground).child(label)).child(remove(
-                    ("unattach", index),
-                    Some(index),
-                    cx,
-                )),
+        let thumbnailed: Vec<(usize, &Upload)> = self
+            .draft
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| lithium_client::pictures::thumbnailed(file))
+            .collect();
+        let side = LINE * f32::from(THUMBNAIL_ROWS);
+        let each = f64::from(side + REMOVE + UNIT * 2.);
+        let room = f64::from(self.tray_wide - inset + UNIT * 2.);
+        let shown = lithium_client::pictures::strip(thumbnailed.len(), room, each, |_| f64::from(COUNT + UNIT * 2.));
+        let earlier = thumbnailed.len() - shown;
+        let count = (earlier > 0).then(|| {
+            let count = div().w(COUNT).flex_none().text_color(colors.muted);
+            count.child(lithium_client::pictures::earlier(earlier))
+        });
+        let mut strip = div().flex().items_center().gap(UNIT * 2.).children(count);
+        for &(index, file) in &thumbnailed[earlier..] {
+            let standing = match thumbnail(&self.pictures, file) {
+                Some(image) => Standing::Shown(image, None),
+                None => Standing::Failed,
             };
-            tray = tray.child(chip);
+            let label = format!("[{}]", attach::upload_label(file));
+            let picture = crate::pictures::drawn(standing, Shape::Square(THUMBNAIL_ROWS), side, &label, false, cx);
+            let opens = div()
+                .id(("thumbnail", index))
+                .cursor_pointer()
+                .child(picture)
+                .on_click(cx.listener(move |this, _, _, cx| this.enlarge(Some(index), cx)));
+            strip = strip.child(div().flex().items_center().child(opens).child(remove(
+                ("unattach", index),
+                Some(index),
+                cx,
+            )));
+        }
+        let mut chips = div().flex().flex_wrap().items_center().gap(UNIT * 2.);
+        for (index, file) in self.draft.files.iter().enumerate() {
+            if lithium_client::pictures::thumbnailed(file) {
+                continue;
+            }
+            let chip = div().flex().items_center().gap(UNIT).px(UNIT * 2.).border_1().border_color(colors.border);
+            let label = div().text_color(colors.foreground).child(attach::upload_label(file));
+            chips = chips.child(chip.child(label).child(remove(("unattach", index), Some(index), cx)));
         }
         let files = self.draft.files.len();
         for (at, context) in self.draft.contexts.iter().enumerate() {
@@ -609,9 +660,25 @@ impl MessageBox {
                 .border_color(colors.border)
                 .child(div().text_color(colors.foreground).child(context.chip()));
             // Contexts go only from the last, as backspace takes them in the terminal.
-            tray = tray.child(if last { chip.child(remove(("unattach", files + at), None, cx)) } else { chip });
+            chips = chips.child(if last { chip.child(remove(("unattach", files + at), None, cx)) } else { chip });
         }
-        Some(tray)
+        let measured = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                _ = measured.update(cx, |this, cx| {
+                    if this.tray_wide != bounds.size.width {
+                        this.tray_wide = bounds.size.width;
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let chipped = files > thumbnailed.len() || !self.draft.contexts.is_empty();
+        let tray = div().relative().pl(inset).flex().flex_col().gap(UNIT * 2.).text_size(SMALL).child(measure);
+        Some(tray.when(!thumbnailed.is_empty(), |tray| tray.child(strip)).when(chipped, |tray| tray.child(chips)))
     }
 
     /// The model, its options and the mode, each running the command that chooses it, and the button.
@@ -703,29 +770,43 @@ fn folder_of(thread: Option<&lithium_client::data::Thread>, new: &lithium_client
     thread.map_or_else(|| new.working_folder().to_owned(), |thread| thread.folder.clone())
 }
 
-/// The images among `files`, each made once and kept from `before` while it stays attached.
-fn pictures(files: &[Upload], mut before: Vec<(String, usize, Arc<Image>)>) -> Vec<(String, usize, Arc<Image>)> {
-    files
+/// A draft's image as drawn, by the name and size of its file: none where its bytes are not an image that shows.
+struct Thumbnail {
+    name: String,
+    size: usize,
+    image: Option<Arc<Image>>,
+}
+
+/// The image the file shows as, where it shows as one.
+fn thumbnail(pictures: &[Thumbnail], file: &Upload) -> Option<Arc<Image>> {
+    let held = pictures.iter().find(|held| held.name == file.name && held.size == file.bytes.0.len());
+    held.and_then(|held| held.image.clone())
+}
+
+/// The images among `files`, each made once and kept from `before` while it stays attached; GPUI holds each decoded
+/// while it is, and lets it go once it is not.
+fn pictures(files: &[Upload], mut before: Vec<Thumbnail>, cx: &mut App) -> Vec<Thumbnail> {
+    let now = files
         .iter()
-        .filter_map(|file| {
-            let format = match file.media_type.as_str() {
-                "image/png" => ImageFormat::Png,
-                "image/jpeg" => ImageFormat::Jpeg,
-                "image/gif" => ImageFormat::Gif,
-                "image/webp" => ImageFormat::Webp,
-                "image/bmp" => ImageFormat::Bmp,
-                "image/svg+xml" => ImageFormat::Svg,
-                _ => return None,
-            };
+        .filter(|file| lithium_client::pictures::thumbnailed(file))
+        .map(|file| {
             let size = file.bytes.0.len();
-            let kept = before.iter().position(|(name, held, _)| *name == file.name && *held == size);
-            let image = match kept {
-                Some(at) => before.remove(at).2,
-                None => Arc::new(Image::from_bytes(format, file.bytes.0.clone())),
-            };
-            Some((file.name.clone(), size, image))
+            match before.iter().position(|held| held.name == file.name && held.size == size) {
+                Some(at) => before.remove(at),
+                None => {
+                    let image = crate::pictures::image(file.bytes.0.clone());
+                    if let Some(image) = &image {
+                        image.claim_asset(cx);
+                    }
+                    Thumbnail { name: file.name.clone(), size, image }
+                }
+            }
         })
-        .collect()
+        .collect();
+    for gone in before.into_iter().filter_map(|gone| gone.image) {
+        gone.release_asset(cx);
+    }
+    now
 }
 
 /// What the page's next message runs on, as the library holds it. The details column says it from here too, so that
@@ -755,6 +836,7 @@ impl View for MessageBox {
             command if slash::name(command).is_some() => {
                 carried(command) && self.here(cx, |here| slash::reason(command, here)).is_none()
             }
+            Command::OpenImage => lithium_client::pictures::opens(&self.draft),
             command => self.stands(cx).available(command),
         }
     }
@@ -772,6 +854,7 @@ impl View for MessageBox {
                 }
                 self.replaced(cx);
             }
+            Command::OpenImage => self.enlarge(None, cx),
             Command::NewLocal => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
             Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
@@ -905,6 +988,7 @@ impl Feature for MessageBox {
             recalled: None,
             side_chats: Vec::new(),
             pictures: Vec::new(),
+            tray_wide: px(0.),
             _typing: typing,
             _moving: moving,
             placed: None,

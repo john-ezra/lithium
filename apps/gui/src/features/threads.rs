@@ -425,12 +425,13 @@ impl Render for Threads {
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
         let measured = cx.entity().downgrade();
+        // GPUI does not hear a notice to draw again while it draws, so the rows are drawn again once it is done.
         let measure = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 _ = measured.update(cx, |threads, cx| {
                     if threads.wide != bounds.size.width {
                         threads.wide = bounds.size.width;
-                        cx.notify();
+                        cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 });
             },

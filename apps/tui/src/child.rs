@@ -25,6 +25,8 @@ use lithium_client::daemons::Ticket;
 use lithium_client::data::{ItemId, ItemKind, Thread, ThreadState};
 use lithium_client::keys::{Command, Hint, Reach, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::page_bar;
+use lithium_client::pictures;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -315,7 +317,7 @@ impl CompanionPane for ChildPane {
         let named = named.collect::<Vec<_>>().join(" · ");
         let status = match (model.down(self.id.machine), thread.as_deref()) {
             (Some(down), _) => down.to_owned(),
-            (None, Some(_)) if !model.follows(self.id) => "refreshing".to_owned(),
+            (None, Some(_)) if !model.follows(self.id) => page_bar::REFRESHING.to_owned(),
             // As T3 Code's status line says of a settled thread, over how it stands, since a thread beside the page has
             // no row on the Settled shelf to show it.
             (None, Some(thread)) if thread.place.settled.is_some() => "settled".to_owned(),
@@ -395,7 +397,7 @@ impl Feature for ChildPane {
             Command::Image => self.side_chat && self.writing.is_focused() && self.draft(model).edit.is_none(),
             Command::OpenImage => {
                 let draft = self.draft(model);
-                self.side_chat && self.writing_box.is_visible() && draft.edit.is_none() && Tray::has_images(&draft)
+                self.side_chat && self.writing_box.is_visible() && pictures::opens(&draft)
             }
             Command::DeleteSideChat => self.side_chat && model.up(self.id.machine) && model.follows(self.id),
             Command::AddToChat => self.added(model).is_some(),

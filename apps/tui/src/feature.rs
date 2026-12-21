@@ -18,7 +18,6 @@ use lithium_client::data::{
     ThreadId,
 };
 use lithium_client::down;
-pub use lithium_client::down::apart as apart_said;
 use lithium_client::group::GroupKey;
 use lithium_client::home;
 use lithium_client::keys::{Command, DialogKind, entry_of};
