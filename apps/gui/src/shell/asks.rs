@@ -35,7 +35,7 @@ impl Asked for Shell {
             }
             Ask::Run(command) => {
                 if self.shows_dialog(by) {
-                    self.dialog = None;
+                    self.put_away_dialog(window, cx);
                     self.give_keys(window, cx);
                 }
                 if self.works(command, window, cx) {
@@ -85,7 +85,7 @@ impl Shell {
             return self.close_pane(pane, window, cx);
         }
         if self.shows_dialog(by) {
-            self.dialog = None;
+            self.put_away_dialog(window, cx);
         } else if let Some(Place::Threads | Place::Details) = place {
             self.column = None;
         }
