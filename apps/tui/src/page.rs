@@ -25,11 +25,13 @@ use lithium_client::daemons::Daemons;
 use lithium_client::data::{
     Action, GitStanding, GoalStatus, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState,
 };
+use lithium_client::down::{CATCHING_UP, Down, choose_provider};
 use lithium_client::group::NO_PROJECT;
+use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
 use lithium_client::keys::PageLayer;
 use lithium_client::keys::{Command, Hint};
 use lithium_client::limits::{Form, LimitsText};
-use lithium_client::link::{Disconnected, Outage};
+use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
 use lithium_client::message_box::{Primary, RunSettings, Stands};
@@ -311,7 +313,7 @@ pub struct Note {
 
 impl From<String> for Note {
     fn from(said: String) -> Self {
-        Self { said, tone: Tone::Fault }
+        Self { said, tone: Tone::Error }
     }
 }
 
@@ -411,8 +413,6 @@ struct Footing {
 const REWINDING: &str = "rewinding conversation";
 
 const RUNS_ALONE: &str = "Runs on its own";
-
-const BUILD_IN: &str = "What should we build in ";
 
 /// What the page asks, the key to start another way, and a blank row.
 const HERO_ROWS: u16 = 3;
@@ -750,16 +750,15 @@ impl Page {
             (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
-        let pair = self.unplaced(unsent) && model.controller_setup().is_some();
-        // As T3 Code offers its project picker below the headline of a thread without one.
-        let aside = match () {
-            () if pair => Some(Hint::own("enter", "connect via Tailscale or a code")),
-            () if alone => facts.hint(Command::Project, "choose a project"),
-            () if choosing => facts.hint(Command::NewWithoutProject, "start without a project"),
-            () => None,
+        let asking = self.asking(model, facts, None);
+        let aside = asking.as_ref().and_then(NewPage::aside).and_then(|aside| match aside.command() {
+            None => Some(Hint::own("enter", aside.words())),
+            Some(command) => facts.hint(command, aside.words()),
+        });
+        let headline_key = match asking.as_ref().and_then(NewPage::chooses) {
+            Some(Command::Pair) => key_named("enter"),
+            _ => facts.key(Command::Project).and_then(|key| key_named(&key)),
         };
-        let headline_key =
-            if pair { key_named("enter") } else { facts.key(Command::Project).and_then(|key| key_named(&key)) };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.rules.takes(&hint.key));
         let finding = matches!(&*self.shown, PageContents::Thread(conversation) if conversation.borrow().finding());
@@ -970,16 +969,11 @@ impl Page {
     fn about_daemon(&self, app: &App, model: &Model, facts: &PageFacts) -> Vec<Note> {
         let link = match &facts.down {
             Some(disconnected) => {
-                let tone = model.down_tone(model.on()).unwrap_or(Tone::Fault);
+                let tone = model.down_tone(model.on()).unwrap_or(Tone::Error);
                 Some(Note { said: down_said(app, model, facts, disconnected), tone })
             }
-            None if !model.reachable() => {
-                Some("Catching up with the daemon; nothing is sent until then.".to_owned().into())
-            }
-            None if model.needs_provider() => {
-                let key = facts.key(Command::Model).map(|key| format!(" ({key})")).unwrap_or_default();
-                Some(format!("Choose a provider{key} to start a conversation.").into())
-            }
+            None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
+            None if model.needs_provider() => Some(choose_provider(facts.key(Command::Model).as_deref()).into()),
             None => None,
         };
         let not_listed = facts.not_listed.iter().cloned().map(Note::from);
@@ -1099,27 +1093,36 @@ impl Page {
         facts: &PageFacts,
         room: usize,
     ) -> (Vec<Span<'static>>, Option<Range<usize>>) {
-        let Some(new) = self.new_shown(model.unsent()) else { return (Vec::new(), None) };
         let project = facts.project.as_deref().map(|project| one_line(app, project));
-        let asks = match project {
-            _ if self.shown.starting() && new.worktree => "Setting up worktree…",
-            _ if self.shown.starting() => "Thinking",
-            _ if model.alone() => "What should we work on?",
-            _ if new.folder.is_empty() && facts.awaiting_projects => "",
-            _ if new.folder.is_empty() => {
-                let label =
-                    model.controller_setup().map_or("Add a project to start", crate::machines_page::pairing_title);
+        let Some(asking) = self.asking(model, facts, project.as_deref()) else { return (Vec::new(), None) };
+        let asks = match asking.headline() {
+            Headline::Unplaced(label) => {
                 let asks = cut_end(app, label, room);
                 let chooses = 0..columns(app, &asks);
                 return (vec![asks.into()], Some(chooses));
             }
-            Some(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
+            Headline::BuildIn(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
                 let chooses = columns(app, BUILD_IN)..columns(app, &format!("{BUILD_IN}{project}"));
                 return (vec![BUILD_IN.into(), project.bold(), "?".into()], Some(chooses));
             }
-            _ => "What should we build?",
+            Headline::BuildIn(_) => BUILD,
+            headline => headline.words().0,
         };
         (vec![cut_end(app, asks, room).into()], None)
+    }
+
+    /// How the new thread the page shows stands for what it asks, and nothing for a thread.
+    fn asking<'a>(&self, model: &'a Model, facts: &PageFacts, project: Option<&'a str>) -> Option<NewPage<'a>> {
+        let new = self.new_shown(model.unsent())?;
+        Some(NewPage {
+            starting: self.shown.starting(),
+            worktree: new.worktree,
+            alone: model.alone(),
+            unplaced: new.folder.is_empty(),
+            awaiting: facts.awaiting_projects,
+            project,
+            pairing: model.controller_setup(),
+        })
     }
 
     /// Only the widgets whose colors stay as they are drawn.
@@ -1440,32 +1443,23 @@ fn about_shown(app: &App, mut lines: Vec<(String, Tone)>, room: usize, rows: usi
     let count = lines.len();
     let ended = |(at, (line, tone)): (usize, (String, Tone))| {
         let end = if at + 1 < count { "\n" } else { "" };
-        format!("{line}{end}").fg(tone.color(&theme))
+        format!("{line}{end}").fg(crate::theme::toned(&theme, tone))
     };
     lines.into_iter().enumerate().map(ended).collect()
 }
 
-fn down_said(app: &App, model: &Model, facts: &PageFacts, Disconnected { reason, outage }: &Disconnected) -> String {
+fn down_said(app: &App, model: &Model, facts: &PageFacts, disconnected: &Disconnected) -> String {
     let on = model.on();
     let name = one_line(app, &model.machine_name(on));
-    if model.updating(on) {
-        return format!("Updating {name}… Nothing is sent until it is back, and what you type stays in the box.");
-    }
-    if on != Machine::HERE
-        && let Some(apart) = feature::apart_said(&name, *outage)
-    {
-        let key = facts.key(Command::Updates).map(|key| format!(" ({key})")).unwrap_or_default();
-        return format!("{apart}{key}. What you type stays in the box.");
-    }
-    let reason = shown_reason(app, reason);
-    match outage {
-        Outage::Newer => "Lithium was updated. Reopening…".to_owned(),
-        Outage::Untried | Outage::Retrying | Outage::Older => format!(
-            "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in the box."
-        ),
-        Outage::Refused => format!(
-            "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
-             stays in the box."
-        ),
-    }
+    let (reason, updates_key) = (shown_reason(app, &disconnected.reason), facts.key(Command::Updates));
+    let down = Down {
+        machine: on,
+        name: &name,
+        disconnected,
+        reason: &reason,
+        updating: model.updating(on),
+        updates_key: updates_key.as_deref(),
+        reopens: true,
+    };
+    down.said()
 }

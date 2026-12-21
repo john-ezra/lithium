@@ -81,11 +81,13 @@ impl Threads {
     }
 
     /// Of the list's commands, and of the shell's that step among its rows, whether one runs now. The list's own act on
-    /// the row chosen, so only while it has the keys, but for starting a thread without a project.
+    /// the row chosen, so only while it has the keys, but for starting a thread without a project and adding one.
     pub(super) fn works(&self, command: Command, cx: &App) -> bool {
         let read = Listed::of(cx);
         match command {
             Command::NewWithoutProject => self.starts_alone(&read).is_some(),
+            // Offered from the page too, as the first launch's "Open a project" is: it acts on no row.
+            Command::AddProject => listing::offers(command, &self.chosen(&read)),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
             command if command.cycles() => self.destination(&read, command, cx).is_some(),
             Command::ArchiveSettled => {

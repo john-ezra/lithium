@@ -31,11 +31,13 @@ pub mod conversation;
 pub mod daemons;
 pub mod data;
 pub mod details;
+pub mod down;
 pub mod family;
 pub mod files;
 pub mod find;
 pub mod group;
 pub mod history;
+pub mod home;
 pub mod inbox;
 pub mod keys;
 pub mod limits;
@@ -61,6 +63,7 @@ pub mod theme;
 pub mod thread_list;
 pub mod unsent;
 pub mod usage;
+pub mod welcome;
 
 /// Lithium's version, which every app carries: the one the repository's manifest sets for all its parts.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
