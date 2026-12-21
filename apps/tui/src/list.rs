@@ -676,11 +676,6 @@ fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
     listing::organized_words(change)
 }
 
-pub(crate) fn capitalized(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-}
-
 pub(crate) use lithium_client::listing::{settle_change, settling};
 
 pub(crate) fn runs(state: ThreadState) -> bool {
