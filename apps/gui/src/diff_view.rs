@@ -3,6 +3,9 @@
 //! third of the room at most, a hairline, and the chosen file's change, which wraps a long line rather than cutting
 //! it; or what is said in their place. What shows and what its keys do are the client library's [`DiffState`], which
 //! the pane holds; this lays the change out, scrolls it, and measures the room it is given.
+//!
+//! The change's lines are selected with the mouse and copied without their numbers and marks, as [`crate::selecting`]
+//! says. So a line is pressed only once the button is let go on it with nothing selected, as in the terminal.
 
 mod rows;
 
@@ -16,9 +19,9 @@ use gpui::{
 };
 use lithium_client::diff::{DiffState, Moved, SIDE_BY_SIDE_LEAST, Scrolled, Tone};
 use lithium_client::keys::Press;
-use rows::{Laid, OnPress};
+use rows::{Laid, OnClick};
 
-/// A view that shows a diff through a [`DiffView`] of its own, and hears a file or a line pressed.
+/// A view that shows a diff through a [`DiffView`] of its own, and hears a file pressed or a line clicked.
 pub trait ShowsDiff: 'static + Sized {
     /// Its view of the diff and the diff it shows, each held apart from the other.
     fn diff_parts(&mut self) -> (&mut DiffView, &DiffState);
@@ -29,6 +32,7 @@ pub trait ShowsDiff: 'static + Sized {
 pub struct DiffView {
     files: UniformListScrollHandle,
     change: ListState,
+    /// The chosen file's change as last laid out, kept while the diff is read again.
     laid: Option<Laid>,
     /// The room it is given, and how wide a column of the monospace face is, as it last drew.
     room: Bounds<Pixels>,
@@ -37,7 +41,7 @@ pub struct DiffView {
     scrolls: bool,
     /// The diff was read again, so it is laid out again even where it shows the same file the same way.
     reread: bool,
-    /// The file last laid out and where it was scrolled to, kept while a read shows no file.
+    /// The file last laid out and where it was scrolled to, kept while no file shows.
     kept: Option<(String, ListOffset)>,
 }
 
@@ -72,15 +76,27 @@ impl DiffView {
         self.reread = true;
     }
 
-    /// Back to the first file and its change's start, forgetting where a file was scrolled to, as other changes show.
+    /// Back to the first file and its change's start, forgetting where a file was scrolled to and what was selected, as
+    /// other changes show.
     pub fn afresh(&mut self) {
+        self.laid = None;
         self.kept = None;
         self.scroll(Scrolled::Afresh);
     }
 
+    /// What is selected of the chosen file's change, as its lines have it.
+    pub fn selected(&self, cx: &App) -> Option<String> {
+        self.laid.as_ref()?.selecting.selected(cx)
+    }
+
     /// The chosen file's change laid out, again only where what it shows has changed. The same file read again stays
-    /// where it was scrolled to, as the terminal's does, even through a read that showed no file while it was waited on.
-    pub fn lay_out(&mut self, diff: &DiffState, cx: &App) {
+    /// where it was scrolled to, as the terminal's does, even through a read that showed no file while it was waited
+    /// on. What was selected stays exactly while the same file shows the same way with its hunks byte for byte as they
+    /// were, however often it is read, and goes otherwise, so that nothing stale is copied.
+    pub fn lay_out<V: ShowsDiff>(&mut self, diff: &DiffState, cx: &mut Context<V>) {
+        if diff.reading() {
+            return;
+        }
         let Some(file) = diff.chosen_file() else {
             if let Some(before) = self.laid.take() {
                 self.kept = Some((before.path, self.change.logical_scroll_top()));
@@ -96,8 +112,15 @@ impl DiffView {
             return;
         }
         self.reread = false;
-        let laid = Laid::of(file, diff.chosen(), side_by_side, comments, cx);
-        let before = self.laid.take().map(|before| (before.path, self.change.logical_scroll_top()));
+        let (before, selecting) = match self.laid.take() {
+            Some(before) => {
+                let same = before.selects_in(file, side_by_side);
+                (Some((before.path, self.change.logical_scroll_top())), same.then_some(before.selecting))
+            }
+            None => (None, None),
+        };
+        let selecting = selecting.unwrap_or_else(|| rows::selecting(file, cx));
+        let laid = Laid::of(file, diff.chosen(), side_by_side, comments, selecting, cx);
         let kept = before.or_else(|| self.kept.take());
         self.change.reset(laid.rows.len());
         if let Some((path, top)) = kept
@@ -138,7 +161,7 @@ impl DiffView {
     }
 
     /// The line marked stays in sight as the mark moves.
-    pub fn reveal_mark(&mut self, diff: &DiffState, cx: &App) {
+    pub fn reveal_mark<V: ShowsDiff>(&mut self, diff: &DiffState, cx: &mut Context<V>) {
         self.lay_out(diff, cx);
         let row = diff.marked_at().and_then(|at| self.laid.as_ref()?.row_of(at));
         if let Some(row) = row {
@@ -209,7 +232,13 @@ impl DiffView {
                     Tone::Quiet => colors.muted,
                     Tone::Fault => colors.error,
                 };
-                div().px(UNIT * 2.).pt(UNIT).font_family(sans).text_color(color).child(said).into_any_element()
+                let said = div().px(UNIT * 2.).pt(UNIT).font_family(sans).text_color(color).child(said);
+                // While the diff is read again its selection stays in the window, which forgets one that a frame leaves
+                // out.
+                match &self.laid {
+                    Some(laid) => laid.selecting.over(said, &self.change),
+                    None => said.into_any_element(),
+                }
             }
             None => self.files_and_change(diff, cx).into_any_element(),
         };
@@ -257,18 +286,26 @@ impl DiffView {
             let entity = cx.entity();
             let (view, diff) = shows.diff_parts();
             let Some(laid) = view.laid.as_ref() else { return div().into_any_element() };
-            let click = |line: usize| -> OnPress {
+            let click = |line: usize| -> OnClick {
                 let entity = entity.clone();
-                Box::new(move |_, window, cx| entity.update(cx, |shows, cx| shows.click_line(line, window, cx)))
+                Box::new(move |_, window, cx| {
+                    entity.update(cx, |shows, cx| {
+                        if shows.diff_parts().0.selected(cx).is_none() {
+                            shows.click_line(line, window, cx);
+                        }
+                    });
+                })
             };
             laid.draw(at, diff.marked().as_ref(), &click, cx)
         });
+        let rows = list(self.change.clone(), move |at, window, cx| row(at, window, cx)).size_full();
+        let rows = self.laid.as_ref().map(|laid| laid.selecting.over(rows, &self.change));
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(listed)
             .child(div().flex_none().h(HAIRLINE).bg(colors.border))
-            .child(list(self.change.clone(), move |at, window, cx| row(at, window, cx)).flex_1().min_h_0())
+            .children(rows)
     }
 }

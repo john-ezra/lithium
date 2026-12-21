@@ -27,6 +27,7 @@ mod pictures;
 mod preferences;
 mod pull_request;
 mod reopen;
+mod selecting;
 mod shell;
 mod shown;
 mod tabs;
