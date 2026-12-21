@@ -143,9 +143,7 @@ pub enum Heard<'a> {
     /// The user went on with what this view asked to confirm, by the choice at this place among the confirmation's
     /// [`Confirmation::choices`], never the first, which backs out. Only the view that asked hears it; where the user
     /// backs out, nothing is heard.
-    Confirmed(
-        #[expect(dead_code, reason = "read by the threads column's deletion with a worktree, which comes next")] usize,
-    ),
+    Confirmed(usize),
 }
 
 /// What a view says for other views, carried by the shell to every one of them as [`Heard::Word`], as the terminal

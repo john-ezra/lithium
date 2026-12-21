@@ -5,6 +5,7 @@ mod activity;
 mod branches;
 mod chooser;
 mod details;
+mod git_actions;
 mod message_box;
 mod page;
 mod palette;
@@ -31,4 +32,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<palette::Palette, S>(window, cx);
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
+    features.add::<git_actions::Actions, S>(window, cx);
 }

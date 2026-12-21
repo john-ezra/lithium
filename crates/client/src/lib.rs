@@ -34,6 +34,7 @@ pub mod details;
 pub mod family;
 pub mod files;
 pub mod find;
+pub mod git_actions;
 pub mod group;
 pub mod history;
 pub mod inbox;
