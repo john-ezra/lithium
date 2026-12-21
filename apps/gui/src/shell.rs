@@ -628,7 +628,7 @@ impl Shell {
             .text_size(SMALL)
             .text_color(colors.muted)
             .children(named);
-        div().w_full().flex().justify_center().px(MARGIN * 2.).pb(MARGIN).child(line)
+        div().w_full().flex_none().flex().justify_center().px(MARGIN * 2.).pb(MARGIN).child(line)
     }
 
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
@@ -659,14 +659,7 @@ impl Render for Shell {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
         let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
-        let middle = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(self.workspace(window, cx))
-            .child(self.keys_line(cx));
+        let middle = div().flex_1().min_w_0().h_full().flex().flex_col().child(self.workspace(window, cx));
         let mut row = div().size_full().flex().flex_row();
         if shared.threads > px(0.) {
             row = row.child(self.column(Column::Threads, shared.threads, cx)).child(self.divider(Column::Threads, cx));

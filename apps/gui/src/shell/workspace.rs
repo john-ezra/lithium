@@ -11,7 +11,7 @@ use super::dividers::Grip;
 use crate::daemons::Daemons;
 use crate::feature::{Place, Registered};
 use crate::keys::{Column, Command, PaneDirection};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT};
+use crate::look::{HAIRLINE, Look, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
@@ -90,11 +90,6 @@ fn whole(pixels: Pixels) -> u16 {
 }
 
 impl Shell {
-    /// The height of the keys line under the panes.
-    fn foot() -> Pixels {
-        LINE + MARGIN
-    }
-
     /// What the panes keep side by side, for the columns to give way to, where more than one is to show so.
     pub(super) fn panes_wanted(window: &Window, cx: &App) -> Option<u32> {
         Self::wanted_by(Showing::global(cx).panes(), window)
@@ -103,12 +98,12 @@ impl Shell {
     /// As [`Shell::panes_wanted`], were the panes arranged so.
     fn wanted_by(panes: &Panes, window: &Window) -> Option<u32> {
         let (across, down) = layout::least(panes.tree(), &MEASURES);
-        let height = whole(window.viewport_size().height - Self::foot());
+        let height = whole(window.viewport_size().height);
         let together = panes.has_companions() && !panes.zoomed() && down <= height;
         together.then_some(u32::from(across))
     }
 
-    /// The room the panes have: the middle of the window, between the columns and above the keys line.
+    /// The room the panes have: the middle of the window, between the columns, from its top to its bottom.
     pub(super) fn space(&self, window: &Window, cx: &App) -> Space {
         self.space_for(Showing::global(cx).panes(), window)
     }
@@ -119,7 +114,7 @@ impl Shell {
         let shared = self.frame.share(viewport.width, Self::wanted_by(panes, window));
         let dividers = [shared.threads, shared.details].into_iter().filter(|wide| *wide > px(0.)).count();
         let width = viewport.width - shared.threads - shared.details - HAIRLINE * dividers as f32;
-        Space { width: whole(width), height: whole(viewport.height - Self::foot()), measures: MEASURES }
+        Space { width: whole(width), height: whole(viewport.height), measures: MEASURES }
     }
 
     fn laid(&self, window: &Window, cx: &App) -> PaneLayout {
@@ -401,6 +396,12 @@ impl Shell {
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
         // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
         let reviewing = self.stack(cx).thread.reviewing;
+        // The keys line sits at the foot of the thread's pane, as the terminal draws it in the page, naming the keys of
+        // whichever pane has them; when the thread's pane is not shown, at the foot of the one pane that is.
+        let footed = match laid.area(Pane::Thread) {
+            Some(_) => Pane::Thread,
+            None => Showing::global(cx).panes().keys(),
+        };
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -415,7 +416,8 @@ impl Shell {
                     .bg(colors.background)
                     .flex()
                     .flex_col();
-                match pane {
+                let foot = (*pane == footed).then(|| self.keys_line(cx).into_any_element());
+                let at = match pane {
                     Pane::Thread => {
                         let page = self
                             .features
@@ -423,21 +425,20 @@ impl Shell {
                             .map(|page| page.view.clone().cached(StyleRefinement::default().size_full()));
                         let at = at.child(div().flex_1().min_h_0().children(page));
                         match thread_over {
-                            true => at.into_any_element(),
+                            true => at,
                             false => at
                                 .children(self.at(Place::Activity))
                                 .children(self.at(Place::Request))
-                                .children(self.at(Place::MessageBox).filter(|_| !reviewing))
-                                .into_any_element(),
+                                .children(self.at(Place::MessageBox).filter(|_| !reviewing)),
                         }
                     }
                     Pane::Companion(companion) => {
                         let view = self.workspace.view(*companion).map(|held| held.view.clone());
                         at.child(self.bar(*companion, keyed == Some(*companion), cx))
                             .child(div().flex_1().min_h_0().children(view))
-                            .into_any_element()
                     }
-                }
+                };
+                at.children(foot).into_any_element()
             })
             .collect();
         let keys = Showing::global(cx).panes().keys();
