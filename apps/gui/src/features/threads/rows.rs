@@ -2,6 +2,7 @@
 //! the status line at its foot. A click on a row chooses it and does what enter does.
 
 use super::{DRAFT, Threads, WORDS_FROM};
+use crate::daemons::Daemons;
 use crate::listing::Listed;
 use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
 use crate::shown::Showing;
@@ -30,12 +31,22 @@ impl Threads {
         let read = Listed::of(cx);
         let asking = listing::asking_besides(read.list(), read.family(), None);
         let title = if self.archive { "Archived threads" } else { "Projects" };
+        let roster = read.snapshot().roster();
+        let down = Daemons::global(cx).down_words().into_iter().map(|(machine, word, tone)| {
+            let said = roster.paired_name(machine).map_or_else(|| word.to_owned(), |name| format!("{name} {word}"));
+            (said, look::tone(tone, cx))
+        });
+        let asking = (asking > 0).then(|| (format!("{asking} asking"), colors.warning));
+        let status = down.chain(asking).enumerate().flat_map(|(at, (said, color))| {
+            let between = (at > 0).then(|| div().text_color(colors.muted).child(" · "));
+            between.into_iter().chain([div().text_color(color).child(said)])
+        });
         div()
             .px(MARGIN)
             .flex()
             .justify_between()
             .child(look::heading(title).text_color(if keyed { colors.accent } else { colors.foreground }))
-            .when(asking > 0, |bar| bar.child(div().text_color(colors.warning).child(format!("{asking} asking"))))
+            .child(div().flex().children(status))
     }
 
     /// The status line, where it says something.
