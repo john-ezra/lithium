@@ -61,7 +61,7 @@ pub(super) fn configure(
     arguments: &[String],
     purpose: &Purpose<'_>,
 ) -> Result<Option<Scratch>, String> {
-    // As the Agent SDK set them: `DEBUG=1` in a shell has `claude` write a debug log of every session.
+    // `DEBUG=1` in a shell has `claude` write a debug log of every session.
     command.env_remove("DEBUG").env("BUN_ENABLE_CRASH_REPORTING", "0");
     command.current_dir(&agent.folder).env("PWD", &agent.folder).env(CLIENT_APP.0, CLIENT_APP.1).args([
         "-p",

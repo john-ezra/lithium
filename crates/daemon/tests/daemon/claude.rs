@@ -983,25 +983,75 @@ async fn a_claude_process_that_does_not_stop_when_interrupted_is_ended_and_the_n
     assert_eq!(launched(&launches), ["", "session-1"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_interrupted_while_claude_starts_ends_at_once() {
-    let path = SocketPath::new();
-    let starting = || {
+/// A shell script in `claude`'s place.
+fn shell(script: &'static str) -> Claude {
+    Claude::spawning(move || {
         let mut command = Command::new(lithium_testing::tool("sh"));
-        command.env("PATH", lithium_testing::tools_path()).args(["-c", "cat > /dev/null"]);
+        command.env("PATH", lithium_testing::tools_path()).args(["-c", script]);
         Ok(command)
-    };
-    start_daemon(&path, Claude::spawning(starting));
+    })
+}
+
+/// Stops the turn of the message waiting, and gives what the thread says of the stop.
+async fn stopped(client: &mut Client, thread: &mut Thread, within: Duration) -> String {
+    client.follow_until(thread, |thread| !thread.waiting.is_empty()).await;
+    // Long enough for the daemon to be waiting on `claude`.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let turn = thread.waiting[0].id;
+    client.send(request::Interrupt { thread: thread.id, turn }).await;
+    let ended =
+        client.follow_until(thread, |thread| thread.turns.last() == Some(&turn) && thread.running_turn.is_none());
+    tokio::time::timeout(within, ended).await.expect("the turn went on after its stop");
+    thread.items.last().unwrap().text.clone()
+}
+
+const AT_ONCE: Duration = Duration::from_secs(4);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_while_claude_starts_ends_at_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell("cat > /dev/null"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-
     client.say(thread.id, "First").await;
-    client.follow_until(&mut thread, |thread| thread.starting.is_some()).await;
-    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
-    client.follow_until(&mut thread, |thread| !thread.turns.is_empty() && thread.running_turn.is_none()).await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+}
 
-    // One Claude had not stopped for in five seconds says so.
-    let expected = [(UserMessage, "First", false), (Interruption, "You interrupted this turn.", false)];
-    assert_eq!(conversation(&thread), expected);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_while_claude_has_yet_to_change_its_model_ends_at_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell(ANSWERING_ALL_BUT_A_MODEL));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let on = |model| Some(chosen(Some(model), RuntimeMode::FullAccess, false));
+    client.exchange_on(&mut thread, "First", on("sonnet")).await;
+    client.say_on(thread.id, "Second", on("opus")).await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+}
+
+const ANSWERING_ALL_BUT_A_MODEL: &str = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+while read -r message; do
+    case "$message" in *'"type":"user"'*) ;; *) continue ;; esac
+    uuid=${message##*'"uuid":"'}
+    uuid=${uuid%%'"'*}
+    printf '{"type":"system","subtype":"init","session_id":"s","user_message_uuids":["%s"]}\n' "$uuid"
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"One","user_message_uuids":["%s"]}\n' "$uuid"
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_that_never_stops_writing_is_ended_once_its_turn_is_stopped() {
+    let path = SocketPath::new();
+    let flooding = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+read -r _
+yes '{"type":"system","subtype":"status"}'"#;
+    start_daemon(&path, shell(flooding));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.say(thread.id, "First").await;
+    let said = stopped(&mut client, &mut thread, Duration::from_secs(20)).await;
+    assert!(said.contains("the daemon ended the turn without it"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

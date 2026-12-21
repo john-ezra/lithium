@@ -94,7 +94,7 @@ const CONNECTING: &str = "Connecting to Claude";
 const NOT_STARTED: &str =
     "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.";
 
-const INTERRUPTED: &str = "Interrupted before Claude had started.";
+const INTERRUPTED: &str = "Interrupted before Claude had the message.";
 
 const NOT_BYPASSING: &str =
     "Lithium could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
@@ -912,11 +912,11 @@ impl ClaudeAgent {
                 self.kept = Some(kept);
                 return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
             }
-            if reuse
-                && let Some(model) = kept.set_model(&on.model).await
-                && let Some(flags) = kept.set_flags(&on).await
-            {
-                let content = kept.content(prompt).await;
+            let readying = async {
+                let (model, flags) = (kept.set_model(&on.model).await?, kept.set_flags(&on).await?);
+                Some((model, flags, kept.content(prompt).await))
+            };
+            if reuse && let Some((model, flags, content)) = unless_stopped(Some(&mut *turn), readying).await? {
                 let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
                     Ok(content) => content,
                     Err(failed) => {
@@ -945,7 +945,7 @@ impl ClaudeAgent {
             kept.calls += 1;
             kept.adapter.send(&kept.totals.resume(kept.calls));
         }
-        let content = kept.content(prompt).await;
+        let content = unless_stopped(Some(&mut *turn), kept.content(prompt)).await?;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
         kept.adapter.send(&message);
@@ -1437,13 +1437,12 @@ impl Agent for ClaudeAgent {
 const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before that message, as there is none for a \
                          turn before the daemon started";
 
-/// Claude Code reads no interrupt before it has started. Dropping `starting` ends it.
-async fn unless_stopped<T>(turn: Option<&mut Turn>, starting: impl Future<Output = T>) -> Result<T, TurnFailed> {
-    let Some(turn) = turn else { return Ok(starting.await) };
-    let stopped = async { while turn.from_user().await != FromUser::Interrupt {} };
+/// Until Claude has the turn's message, an interrupt is all the user can send, and there is nothing of Claude's to stop.
+async fn unless_stopped<T>(turn: Option<&mut Turn>, readying: impl Future<Output = T>) -> Result<T, TurnFailed> {
+    let Some(turn) = turn else { return Ok(readying.await) };
     tokio::select! {
-        () = stopped => Err(TurnFailed(INTERRUPTED.to_owned())),
-        started = starting => Ok(started),
+        _ = turn.from_user() => Err(TurnFailed(INTERRUPTED.to_owned())),
+        ready = readying => Ok(ready),
     }
 }
 
