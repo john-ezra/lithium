@@ -1,0 +1,44 @@
+#!/bin/bash
+# Generate a tap formula from one finished Stable archive. The signing runner never executes the archive.
+set -euo pipefail
+archive=${1:?expected a macOS archive}
+file=${archive##*/}
+if [[ ! $file =~ ^(lithiumd?)-([0-9]+\.[0-9]+\.[0-9]+)-macos-arm64\.tar\.gz$ ]]; then
+    echo "Expected a Stable Apple silicon terminal or daemon archive." >&2
+    exit 1
+fi
+name=${BASH_REMATCH[1]}
+version=${BASH_REMATCH[2]}
+sum=$(shasum -a 256 < "$archive")
+digest=${sum%% *}
+if [[ $(cat "$archive.sha256") != "$digest  $file" ]]; then
+    echo "Checksum mismatch for $file" >&2
+    exit 1
+fi
+case "$name" in
+    lithium) class=Lithium other=lithiumd desc="Terminal and daemon for coding agents across machines" ;;
+    lithiumd) class=Lithiumd other=lithium desc="Daemon for running coding agents across machines" ;;
+esac
+cat <<RUBY
+class $class < Formula
+  desc "$desc"
+  homepage "https://github.com/john-ezra/lithium"
+  url "https://github.com/john-ezra/lithium/releases/download/v$version/$file"
+  version "$version"
+  sha256 "$digest"
+
+  depends_on arch: :arm64
+  depends_on :macos
+
+  conflicts_with "$other", because: "both provide lithiumd"
+
+  def install
+    libexec.install "bin", "lib", "licenses", "LICENSE.md"
+    bin.install_symlink Dir[libexec/"bin/*"]
+  end
+
+  test do
+    assert_equal "lithiumd #{version}", shell_output("#{bin}/lithiumd --version").strip
+  end
+end
+RUBY

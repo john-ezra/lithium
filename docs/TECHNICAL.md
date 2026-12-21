@@ -132,6 +132,19 @@ Known gaps:
 - After an update, the old interface waits on the new one.
 - `install.ps1` replaces `current` in two steps, so for a moment there is none.
 
+### Homebrew on Apple silicon
+
+Starting with the first Stable release that includes Homebrew formulae, you can install from a local tap. The terminal formula includes the daemon. To install just the daemon, set `package=lithiumd` instead. Choose one because both supply the same daemon command.
+
+```sh
+brew tap-new --no-git local/lithium
+package=lithium
+curl -fL "https://github.com/john-ezra/lithium/releases/latest/download/$package.rb" -o "$(brew --repository local/lithium)/Formula/$package.rb"
+brew install "local/lithium/$package"
+```
+
+The tap stays on your computer. For a later Stable release, repeat the download with the same package name and run `brew upgrade "local/lithium/$package"`. Finish active work and restart the daemon to use the new build. Homebrew checks the signed archive against the SHA-256 in the formula. Installing the formula does not start a service.
+
 ### mise
 
 Each line of the mise settings in the README's steps answers to something:
@@ -1036,6 +1049,7 @@ To publish a Stable release manually, turn off `AUTOMATIC_RELEASES` before mergi
 2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace`, then on Linux run it again in `apps/gui` with [the app's cargo](#the-desktop-app), whose lockfile records the crates it shares at the version too. Leave the version changes uncommitted.
 3. Run `bin/package` on each machine, and `bin/package-gui` on each Linux machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
 4. Collect the eight archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there, run the programs in each terminal and daemon archive on its platform, and run `bin/lithium-gui --version` from each of the app's, unpacked into an empty folder.
-5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all sixteen files. GitHub CLI uploads them before publishing.
+5. For each signed macOS archive, run `bin/homebrew-formula <archive>` and save the output as `lithium.rb` for the terminal or `lithiumd.rb` for the daemon. Check each with `ruby -c`. Only Stable carries these formulae.
+6. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to the sixteen archive and checksum files and the two Homebrew formulae. GitHub CLI uploads them before publishing.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.
