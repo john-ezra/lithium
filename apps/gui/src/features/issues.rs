@@ -297,7 +297,7 @@ impl Render for Issues {
         let roster = Daemons::global(cx).snapshot().roster();
         let machine = roster.several().then(|| roster.name(self.on()));
         let title = self.state.heading(&here, machine.as_deref(), &DesktopFit);
-        let down = Daemons::global(cx).down_word(self.on()).map(|(word, _)| word);
+        let down = Daemons::global(cx).down_word(self.on(), cx).map(|(word, _)| word);
         let beside = self.state.beside(down).to_owned();
         let (summary, tone) = self.state.summary(&DesktopFit);
         let failed = self.state.failed(&DesktopFit);
