@@ -322,17 +322,18 @@ impl Groups {
         }
     }
 
-    /// Once [`Groups::stop`] is called.
+    /// Refuse new groups before the existing ones start to end.
+    pub(crate) fn begin_stop(&self) {
+        self.lock().stopping = true;
+    }
+
     pub(crate) fn stopping(&self) -> bool {
         self.lock().stopping
     }
 
     pub(crate) async fn stop(&self) {
-        let entries: Vec<_> = {
-            let mut state = self.lock();
-            state.stopping = true;
-            state.groups.keys().copied().collect()
-        };
+        self.begin_stop();
+        let entries: Vec<_> = self.lock().groups.keys().copied().collect();
         let mut ending = tokio::task::JoinSet::new();
         for entry in entries {
             let groups = self.clone();
