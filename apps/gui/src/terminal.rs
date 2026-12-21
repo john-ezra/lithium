@@ -366,7 +366,7 @@ fn down(machine: Machine, cx: &App) -> Option<&'static str> {
     let daemons = Daemons::global(cx);
     let state = daemons.snapshot().machines().into_iter().find(|state| state.machine == machine);
     match state.as_ref().and_then(|state| state.down.as_ref().map(|down| (down, state.updating))) {
-        Some((down, updating)) => Some(down.outage.word(updating, machine == Machine::HERE).0),
+        Some((down, updating)) => Some(lithium_client::down::word(machine, down.outage, updating, false).0),
         None if daemons.link() != Link::Linked || state.is_none() => Some("refreshing"),
         None => None,
     }

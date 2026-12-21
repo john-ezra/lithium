@@ -10,6 +10,7 @@ mod feature;
 mod features;
 mod fonts;
 mod frame;
+mod home;
 mod keys;
 mod listing;
 mod look;
