@@ -33,6 +33,7 @@ impl Probed {
             programs: vec![PROBE.into()],
             libraries: Vec::new(),
             git: Vec::new(),
+            desktop: None,
         };
         Self { places, directory }
     }
