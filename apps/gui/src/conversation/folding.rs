@@ -63,6 +63,12 @@ impl Folding {
         self.cards_at.get(&task).copied()
     }
 
+    /// The item under whose closed fold the item is hidden, if one is.
+    pub(super) fn hiding_fold(&self, id: ItemId) -> Option<ItemId> {
+        let folds = self.places.iter().filter_map(|place| place.fold.as_ref());
+        folds.filter(|(_, opened)| !opened).find(|(fold, _)| fold.hides.contains(&id)).map(|(fold, _)| fold.under)
+    }
+
     pub(super) fn set_visibility(&mut self, visibility: Visibility) -> bool {
         std::mem::replace(&mut self.visibility, visibility) != visibility
     }
