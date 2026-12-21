@@ -9,10 +9,10 @@
 //! thread's panes, and keeps every other as it was, including keys the interface does not know, so that of two
 //! interfaces each writes what it last changed.
 
-use crate::frame::Column;
 use crate::panes::{Panes, StoredChild};
 use lithium_client::data::Channel;
 use lithium_client::data::SendId;
+use lithium_client::keys::Column;
 use lithium_client::local::edit_interface;
 use lithium_client::settings::Kept;
 use serde::{Deserialize, Deserializer, Serialize};
