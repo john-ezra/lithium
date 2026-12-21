@@ -117,9 +117,11 @@ impl Shell {
         let Some(client) = daemons.client() else {
             return self.showing(|showing| showing.note("The daemon is not linked yet".to_owned()), window, cx);
         };
-        let ticket = client.open(at);
-        self.let_wanted_go(cx);
-        self.wanted = Some(Wanted { at, ticket, find });
+        // Released before the open, which holds the thread anew: the thread wanted before may be this one.
+        if let Some(wanted) = self.wanted.take() {
+            client.release(wanted.at);
+        }
+        self.wanted = Some(Wanted { at, ticket: client.open(at), find });
     }
 
     /// A thread wanted before is no longer, so the library holds it no longer for the page.
@@ -127,7 +129,7 @@ impl Shell {
         if let Some(wanted) = self.wanted.take()
             && let Some(client) = Daemons::global(cx).client()
         {
-            client.let_go(wanted.at);
+            client.release(wanted.at);
         }
     }
 

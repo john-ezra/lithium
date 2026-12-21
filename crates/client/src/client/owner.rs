@@ -14,7 +14,7 @@ use crate::response::thread::ThreadResponse;
 use crate::revision::Revision;
 use crate::unsent::Draft;
 use lithium_protocol::SendId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -108,9 +108,12 @@ pub(super) struct Owner {
     published: Arc<Published>,
     /// What the app said it shows.
     pub(super) shown: daemons::Shown,
-    /// Each thread opened, forked or started for the app, followed until the app shows it or lets it go, as the app
-    /// can say it shows one only once it has heard it was opened, which may be long after the library is told.
+    /// Each thread the app asked to open, or that was forked or started for it, followed until the app shows it or
+    /// releases it, as the app can say it shows one only once it has heard it was opened, which may be long after the
+    /// library is told.
     opened: Vec<ThreadAt>,
+    /// Of the commands still heard that make a thread the app learns of from their answer, the daemon's tickets.
+    making: HashSet<daemons::Ticket>,
     /// Of each ticket the app was given for a daemon's, every one, as the library may give the one asking twice.
     heard: HashMap<daemons::Ticket, Vec<Ticket>>,
     /// Told once what the commands just run did is published.
@@ -176,6 +179,7 @@ pub(super) fn start(
         published,
         shown,
         opened: Vec::new(),
+        making: HashSet::new(),
         heard: HashMap::new(),
         outcomes: Vec::new(),
         copies: HashMap::new(),
@@ -241,9 +245,34 @@ impl Owner {
         self.outcomes.push(Notice::Answered { ticket, outcome, last: true });
     }
 
-    /// The app is done with the thread, which is no longer followed for it.
-    pub(super) fn let_go(&mut self, at: ThreadAt) {
+    /// As [`Self::went`], of a command that makes a thread whose number the app learns from its answer: the thread is
+    /// held for the app as one it opens is.
+    pub(super) fn made(&mut self, ticket: Ticket, went: Went) {
+        let asked = match went {
+            Went::Asked(asked) => Some(asked),
+            Went::Done(_) => None,
+        };
+        self.went(ticket, went);
+        self.making.extend(asked.filter(|asked| self.heard.contains_key(asked)));
+    }
+
+    /// Followed for the app until it shows the thread or releases it.
+    pub(super) fn hold(&mut self, at: ThreadAt) {
+        if !self.opened.contains(&at) {
+            self.opened.push(at);
+        }
+    }
+
+    /// The app will not show the thread, which is followed from now on only while what it shows or anything typed or
+    /// sent on it needs it.
+    pub(super) fn release(&mut self, at: ThreadAt) {
         self.opened.retain(|opened| *opened != at);
+    }
+
+    /// Of a thread the daemon no longer has, or holds as another conversation: nothing typed or sent on it can reach
+    /// it, and a thread made under its number later is another.
+    fn discard(&mut self, at: ThreadAt) {
+        self.release(at);
         self.daemons.let_go(at);
     }
 
@@ -255,6 +284,7 @@ impl Owner {
         tickets.retain(|heard| *heard != ticket);
         if tickets.is_empty() {
             self.heard.remove(&asked);
+            self.making.remove(&asked);
             self.daemons.stop_reading(asked);
         }
     }
@@ -263,9 +293,9 @@ impl Owner {
         let told = match notice {
             daemons::Notice::Response { ticket, response } => {
                 if let Response::Thread(ThreadResponse::Opened(id)) = response
-                    && self.heard.contains_key(&ticket)
+                    && self.making.contains(&ticket)
                 {
-                    self.opened.push(ThreadAt::new(ticket.machine(), id));
+                    self.hold(ThreadAt::new(ticket.machine(), id));
                 }
                 let last = !self.daemons.tells_more(ticket);
                 return self.answer(ticket, Outcome::Response(response), last);
@@ -280,14 +310,18 @@ impl Owner {
             daemons::Notice::Reconnected(machine) => Notice::Reconnected(machine),
             daemons::Notice::Reopened(at) => Notice::Reopened(at),
             daemons::Notice::Started(at) => {
-                self.opened.push(at);
+                self.hold(at);
                 Notice::Started(at)
             }
             daemons::Notice::NotStarted => {
                 Notice::NotStarted { reason: self.daemons.start_refused().unwrap_or_default().to_owned() }
             }
             daemons::Notice::NotReopened(at) => match self.daemons.not_reopened(at) {
-                Some(why) => Notice::NotReopened { at, why: why.clone() },
+                Some(why) => {
+                    let why = why.clone();
+                    self.discard(at);
+                    Notice::NotReopened { at, why }
+                }
                 None => return,
             },
             daemons::Notice::NotStopped { at, task } => {
@@ -302,7 +336,10 @@ impl Owner {
                 Some(why) => Notice::NotChanged { at, item, why: why.clone() },
                 None => return,
             },
-            daemons::Notice::Gone(at) => Notice::Gone(at),
+            daemons::Notice::Gone(at) => {
+                self.discard(at);
+                Notice::Gone(at)
+            }
             daemons::Notice::Went(machine) => Notice::Went(machine),
         };
         self.tell(told);
@@ -323,7 +360,10 @@ impl Owner {
     /// file's text, is copied only where more than one ticket hears it.
     fn answer(&mut self, asked: daemons::Ticket, outcome: Outcome, last: bool) {
         let tickets = match last {
-            true => self.heard.remove(&asked),
+            true => {
+                self.making.remove(&asked);
+                self.heard.remove(&asked)
+            }
             false => self.heard.get(&asked).cloned(),
         };
         let Some((&final_ticket, others)) = tickets.as_deref().and_then(<[Ticket]>::split_last) else { return };
