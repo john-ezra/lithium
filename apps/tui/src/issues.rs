@@ -157,14 +157,6 @@ impl Issues {
     }
 }
 
-pub fn badge(links: &[IssueLink]) -> String {
-    match links {
-        [] => String::new(),
-        [link] => link.display_key.clone(),
-        links => format!("{} issues", links.len()),
-    }
-}
-
 impl Issues {
     /// What the screen does once the dialog has asked something, of the user's key or the daemon's answer.
     fn asked(&mut self, asked: Option<Request>, around: &mut dyn DialogSurroundings) -> DialogOutcome {

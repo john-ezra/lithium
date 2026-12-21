@@ -25,7 +25,6 @@ use lithium_client::response::schedule::ScheduleResponse;
 use lithium_client::schedules::{
     Chosen, DELETE_CHOICES, Field, Tasks, Typed, WEEKDAYS, delete_question, last_run, under, when,
 };
-use lithium_client::settings::Section;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How often the times said of the tasks are said again, as the terminal ages them.
@@ -114,7 +113,7 @@ impl Schedules {
     fn chosen(&mut self, chosen: Option<Chosen>, window: &mut Window, cx: &mut Context<Self>) {
         match chosen {
             Some(Chosen::Act(act)) => self.send(act, cx),
-            Some(Chosen::Back) => cx.emit(Ask::PutUp(Opening::BackToSettings(Section::ScheduledTasks))),
+            Some(Chosen::Back) => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
             Some(Chosen::Delete(task)) => {
                 self.deleting = Some(task.id);
                 let question = delete_question(&look::one_line(&task.title));

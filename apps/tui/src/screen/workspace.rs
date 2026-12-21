@@ -3,17 +3,16 @@
 
 use super::*;
 use crate::companions::{self, PaneDrawFacts};
-use crate::launcher::Offer;
+use crate::launcher::{Aside, Offer};
 use lithium_client::data::TerminalNumber;
 use lithium_client::keys::Hint;
-use lithium_client::panes::{Axis, Panes, kept};
+use lithium_client::panes::{Adjustment, Arrangement, Axis, NoRoom, Panes, kept, menu, offers};
 
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
 pub(super) const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
 
 pub(super) struct Layout {
-    current: Panes,
-    undo: Option<Panes>,
+    pub(super) current: Arrangement,
     /// Why the pane that has the keys was not split, until the next key or click.
     refused: View,
     refused_text: Text,
@@ -21,19 +20,11 @@ pub(super) struct Layout {
 
 // Let focus and drawing inspect the tree. Every change to it goes through this module.
 impl std::ops::Deref for Layout {
-    type Target = Panes;
+    type Target = Arrangement;
 
-    fn deref(&self) -> &Panes {
+    fn deref(&self) -> &Arrangement {
         &self.current
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Adjustment {
-    Edge(PaneDirection),
-    Exchange(Pane),
-    Rotate,
-    Equalize,
 }
 
 impl Layout {
@@ -41,37 +32,11 @@ impl Layout {
         let refused_text = Text::new(app, "").wrap(WrapMode::None);
         let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
         main.add(&refused);
-        Self { current: Panes::default(), undo: None, refused, refused_text }
+        Self { current: Arrangement::default(), refused, refused_text }
     }
 
     pub(super) fn clear_refusal(&self) {
         self.refused.visible(false);
-    }
-
-    pub(super) fn can_undo(&self) -> bool {
-        self.undo.is_some()
-    }
-
-    pub(super) fn begin_resize(&mut self) {
-        self.undo = Some(self.current.clone());
-    }
-
-    pub(super) fn resize(&mut self, dir: PaneDirection, step: u16, width: u16, height: u16) -> bool {
-        layout::fits(self.tree(), frame::space(width, height))
-            && self.current.resize(dir, step, frame::space(width, height))
-    }
-
-    pub(super) fn cancel_drag(&mut self, original: Panes) {
-        self.current = original;
-    }
-
-    pub(super) fn drag(&mut self, layout: Panes, finished: Option<Panes>) {
-        self.current = layout;
-        if let Some(original) = finished
-            && self.current != original
-        {
-            self.undo = Some(original);
-        }
     }
 }
 
@@ -157,7 +122,7 @@ impl Screen {
 
     /// A question of the screen's own goes unanswered with the arrangement it was asked over, whatever it asked.
     pub(super) fn reset_arrangement(&mut self) {
-        self.panes.undo = None;
+        self.panes.current.forget_undo();
         self.controls.reset();
         self.confirming.withdraw();
     }
@@ -181,29 +146,18 @@ impl Screen {
 
     fn resize_pane(&mut self, app: &App, toward: PaneDirection) {
         let (width, height) = self.panes_room(app);
-        let before = self.panes.current.clone();
-        if self.panes.current.resize(toward, RESIZE_STEP, frame::space(width, height)) {
-            self.panes.undo = Some(before);
+        if self.panes.current.resize(toward, menu::RESIZE_STEP, frame::space(width, height)) {
             self.reveal(app);
         }
     }
 
     pub(super) fn arrange_panes(&mut self, app: &App, change: Adjustment) {
         let (w, h) = self.panes_room(app);
-        let before = self.panes.current.clone();
-        match change {
-            Adjustment::Edge(dir) => self.panes.current.move_to(dir, frame::space(w, h)),
-            Adjustment::Exchange(target) => self.panes.current.swap(target),
-            Adjustment::Rotate => self.panes.current.rotate(),
-            Adjustment::Equalize => self.panes.current.equalize(),
+        let proposed = self.panes.propose(change, frame::space(w, h));
+        let room = frame::space(self.share_for(app, proposed.panes(), false).middle, h);
+        if self.panes.current.adopt(proposed, room).is_err() {
+            return self.refuse_layout(app, NoRoom::SAID);
         }
-        if !layout::fits(self.panes.tree(), frame::space(self.panes_room(app).0, h))
-            && !matches!(change, Adjustment::Exchange(_))
-        {
-            self.panes.current = before;
-            return self.refuse_layout(app, "Not enough room for this arrangement.");
-        }
-        self.panes.undo = Some(before);
         self.reveal(app);
     }
 
@@ -214,16 +168,15 @@ impl Screen {
     }
 
     pub(super) fn restore_layout(&mut self, app: &App) {
-        if let Some(before) = self.panes.undo.take() {
-            let now = self.panes.companions();
-            let was = before.companions();
+        let now = self.panes.companions();
+        if self.panes.current.undo() {
+            let was = self.panes.companions();
             for c in now.iter().filter(|c| !was.contains(c)) {
                 self.release_companion(app, *c);
             }
             for c in was.iter().filter(|c| !now.contains(c)) {
                 self.engage(app, *c);
             }
-            self.panes.current = before;
         }
         self.reveal(app);
     }
@@ -253,18 +206,9 @@ impl Screen {
 
     fn split(&mut self, app: &App, toward: PaneDirection) {
         let (middle, height) = self.panes_room(app);
-        let before = self.panes.current.clone();
         let spare = self.share(app, false).details;
-        let split = self.panes.current.split(toward, frame::space(middle, height)).or_else(|axis| {
-            if spare > 0 && axis == Axis::Across {
-                self.panes.current.split(toward, frame::space(middle + spare, height))
-            } else {
-                Err(axis)
-            }
-        });
-        let refused = match split {
+        let refused = match self.panes.current.split(toward, frame::space(middle, height), spare) {
             Ok(empty) => {
-                self.panes.undo = Some(before);
                 self.engage(app, empty);
                 return self.reveal(app);
             }
@@ -372,7 +316,6 @@ impl Screen {
         }
     }
 
-    /// As T3 Code numbers a new one: the least that neither runs nor shows.
     fn next_terminal(&self) -> TerminalNumber {
         let running = match &*self.page.shown {
             PageContents::Thread(conversation) => conversation.borrow().thread().terminals.clone(),
@@ -555,7 +498,8 @@ impl Screen {
     }
 
     pub(super) fn restore_panes(&mut self, app: &App) {
-        self.panes.current = self.remembered_panes();
+        let remembered = self.remembered_panes();
+        self.panes.current.restore(remembered);
         // So that each companion engaged has its room.
         self.frame(app);
         for companion in self.panes.companions() {
@@ -725,61 +669,23 @@ impl Screen {
         }
     }
 
-    /// After the views, the terminals that run hidden, the thread's pull requests in the order linked, then its children
-    /// newest first, as the agents dialog lists them. The pull request T3 Code's panel would open takes its letter.
     fn offers(&self, app: &App) -> Vec<Offer> {
-        let views = [
-            (Companion::Changes, Command::Changes, "Changes", "c"),
-            (Companion::Terminal(self.next_terminal()), Command::Terminal, "New terminal", "t"),
-        ];
-        let views = views.into_iter().filter(|(_, command, ..)| self.works(app, *command));
-        let views = views.map(|(companion, _, name, letter)| Offer {
-            companion,
-            name: name.to_owned(),
-            aside: Aside::Letter(letter),
-        });
-        let mut others: Vec<Offer> = Vec::new();
-        if let PageContents::Thread(conversation) = &*self.page.shown {
-            let conversation = conversation.borrow();
-            let thread = conversation.thread();
-            if self.works(app, Command::Terminal) {
-                for &number in &thread.terminals {
-                    let companion = Companion::Terminal(number);
-                    let name = format!(
-                        "Terminal {} · {} · {}",
-                        number.0,
-                        one_line(app, &self.machines.name(self.on)),
-                        one_line(app, &thread.folder)
-                    );
-                    others.push(Offer { companion, name, aside: Aside::Kind("running") });
-                }
-            }
-            let current = thread.current_pull_request().map(PullRequestId::of);
-            for link in thread.shown_pull_requests() {
-                let title = link.snapshot.as_ref().map(|snapshot| one_line(app, &snapshot.title)).unwrap_or_default();
-                let name = if title.is_empty() {
-                    format!("Pull request #{}", link.number)
-                } else {
-                    format!("#{} {title}", link.number)
-                };
-                let id = PullRequestId::of(link);
-                let aside = if current == Some(id) { Aside::Letter("p") } else { Aside::Kind("pull request") };
-                others.push(Offer { companion: Companion::PullRequest(id), name, aside });
-            }
-            let reached = self.children();
-            for task in thread.tasks.iter().rev() {
-                let Some(id) = reached.of(task) else { continue };
-                if !others.iter().any(|child| child.companion == Companion::Child(id)) {
-                    let (companion, name) = (Companion::Child(id), task.title.clone());
-                    others.push(Offer { companion, name, aside: Aside::Kind("agent") });
-                }
-            }
-            for (id, summary) in self.list.read().side_chats(ThreadAt::new(self.on, thread.id)) {
-                let (companion, name) = (Companion::Child(id), one_line(app, &summary.title));
-                others.push(Offer { companion, name, aside: Aside::Kind("side chat") });
-            }
-        }
-        views.chain(others).filter(|offer| !self.panes.shows(offer.companion)).collect()
+        let PageContents::Thread(conversation) = &*self.page.shown else { return Vec::new() };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let (reached, list, machine) = (self.children(), self.list.read(), self.machines.name(self.on));
+        let side_chats = list.side_chats(ThreadAt::new(self.on, thread.id));
+        offers::offers(&offers::Offering {
+            thread: &thread,
+            panes: &self.panes,
+            changes: self.works(app, Command::Changes),
+            terminals: self.works(app, Command::Terminal),
+            next_terminal: self.next_terminal(),
+            machine: &machine,
+            child_of: &|task| reached.of(task),
+            side_chats: side_chats.iter().map(|(id, summary)| (*id, summary.title.as_str())).collect(),
+            line: &|text| one_line(app, text),
+        })
     }
 
     fn offer_files(&self, app: &App, offers: &mut Vec<Offer>) {

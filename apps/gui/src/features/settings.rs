@@ -87,7 +87,7 @@ struct DesktopFit;
 
 impl Fit for DesktopFit {
     fn one_line(&self, text: &str) -> String {
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
+        crate::look::one_line(text)
     }
 
     fn wrapped(&self, text: &str) -> Vec<String> {
@@ -156,8 +156,11 @@ impl Settings {
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => not_yet("Projects, with each project's defaults, setup and environment,"),
             // Put up in Settings' place as the page opens.
-            Section::Keybindings | Section::Archive | Section::ScheduledTasks | Section::SourceControl => Vec::new(),
-            Section::Environments => not_yet("The machines page"),
+            Section::Keybindings
+            | Section::Archive
+            | Section::Environments
+            | Section::ScheduledTasks
+            | Section::SourceControl => Vec::new(),
         }
     }
 
@@ -236,11 +239,11 @@ impl Settings {
         self.scroll.scroll_to_item(0);
         window.focus(&self.focus, cx);
         if let Some(apart) = section.apart() {
-            let kind = match apart {
-                Apart::Keys => Some(DialogKind::Keys),
-                Apart::Schedules => Some(DialogKind::Schedules),
-                Apart::Linear => Some(DialogKind::Issues),
-                Apart::Machines => Some(DialogKind::Machines),
+            let opening = match apart {
+                Apart::Keys => Opening::Plain(DialogKind::Keys),
+                Apart::Schedules => Opening::Plain(DialogKind::Schedules),
+                Apart::Linear => Opening::LinearKey,
+                Apart::Machines => Opening::Plain(DialogKind::Machines),
                 // The projects list shows it, with the keys, as Settings goes.
                 Apart::Archived => {
                     cx.emit(Ask::Close);
@@ -248,11 +251,7 @@ impl Settings {
                     return;
                 }
             };
-            // Put up where the app has that view; where it has none yet, the page says so.
-            if let Some(kind) = kind {
-                let opening = if kind == DialogKind::Issues { Opening::LinearKey } else { Opening::Plain(kind) };
-                cx.emit(Ask::PutUp(opening));
-            }
+            cx.emit(Ask::PutUp(opening));
         }
     }
 
@@ -384,14 +383,19 @@ impl View for Settings {
     }
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
+        if *opening == Opening::Plain(DialogKind::Settings) {
+            // Back from a view a section put up in Settings' place: the first page again, as it was left.
+            self.page = None;
+            let focus = self.search.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
         preferences::read_again(cx);
         (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);
         self.refreshed.clear();
         self.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.at = None;
-        if let Opening::BackToSettings(section) = opening {
-            self.at = Some(Mark::Section(*section));
-        }
         if let Opening::Settings(section) = opening {
             self.at = Some(Mark::Section(*section));
             if *section != Section::General {

@@ -6,16 +6,21 @@
 use super::Conversation;
 use super::cards;
 use super::choosing::Mark;
+use super::finding::{self, Find};
 use super::folding::Folding;
+use super::gallery;
 use crate::look::{self, LINE, Look, SMALL, UNIT, one_line};
+use crate::pictures::Pictures;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, AppContext, Context, Div, Entity, FontWeight, Hsla, ImageCacheError, ImageSource, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, StyledText,
+    div, px,
 };
-use gpui_component::text::{TextView, TextViewState};
+use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use lithium_client::comments;
 use lithium_client::conversation::steps::{self, Fold, Run};
+use lithium_client::conversation::waiting::Waiting;
 use lithium_client::conversation::words::{self, size_in_words};
 use lithium_client::conversation::{input, todos};
 use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
@@ -44,6 +49,12 @@ pub(super) struct Drawing<'a> {
     /// Milliseconds since the Unix epoch.
     pub now: u64,
     pub marked: Option<Mark>,
+    pub pictures: &'a Pictures,
+    /// As wide as a picture may be.
+    pub room: Pixels,
+    /// The message or code block last copied, while it is still the one marked.
+    pub copied: Option<Mark>,
+    pub find: &'a Find,
 }
 
 impl Drawing<'_> {
@@ -60,6 +71,11 @@ impl Rows {
 
     pub(super) fn row(&self, id: ItemId) -> Option<usize> {
         self.at.get(&id).copied()
+    }
+
+    /// The Markdown a reply or an opened thought is drawn from.
+    pub(super) fn said(&self, id: ItemId) -> Option<&Entity<TextViewState>> {
+        self.rows.get(self.row(id)?)?.said.as_ref().map(|(said, _)| said)
     }
 
     /// The items the thread holds beyond the rows, each a row of its own.
@@ -112,6 +128,12 @@ impl Rows {
         } else if shown {
             blocks.push(body(item, said, drawing, cx));
         }
+        if let Some(hanging) = gallery::returned_at(at, drawing.thread, drawing.folding) {
+            let indent = if place.last_in_run { UNIT * 11. } else { UNIT * 7. };
+            let pictures = div().pl(indent).child(gallery::draw(&hanging, drawing, cx));
+            let together = div().flex().flex_col().gap(UNIT * 2.).children(blocks.pop()).child(pictures);
+            blocks.push(together.into_any_element());
+        }
         if let Some((fold, opened)) = &place.fold {
             blocks.push(fold_line(fold, *opened, drawing, cx));
         }
@@ -126,6 +148,32 @@ impl Rows {
         let row = div().flex().flex_col().gap(LINE).children(blocks);
         if within_run { row } else { row.pb(LINE) }.into_any_element()
     }
+}
+
+/// The conversation's foot: the messages waiting their turn, in the order they will go, each muted on its bar with the
+/// word for how it waits under it, and the one the message box edits on the accent's bar.
+pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
+    if waiting.is_empty() {
+        return div().into_any_element();
+    }
+    let colors = Look::global(cx).colors;
+    let messages = waiting.iter().map(|waiting| {
+        let carried = carried(&waiting.message.attachments, gallery::Hangs::Waiting(waiting.message.id), drawing, cx);
+        let message = div()
+            .border_l(px(2.))
+            .border_color(if waiting.edited { colors.accent } else { colors.muted })
+            .bg(colors.surface)
+            .px(UNIT * 3.)
+            .py(UNIT * 2.)
+            .line_height(LINE)
+            .text_color(colors.muted)
+            .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
+            .children(carried);
+        let word = (!waiting.word.is_empty())
+            .then(|| div().pl(UNIT * 3.).line_height(LINE).italic().text_color(colors.muted).child(waiting.word));
+        div().child(message).children(word)
+    });
+    div().flex().flex_col().gap(LINE).pb(LINE).children(messages).into_any_element()
 }
 
 fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState>, usize) {
@@ -180,22 +228,22 @@ fn body(
                 .py(UNIT * 2.)
                 .line_height(LINE)
                 .children(from_parent)
-                .children((!typed.is_empty()).then(|| div().child(typed)))
-                .children(attachments(item, colors.muted))
+                .children((!typed.is_empty()).then(|| div().child(found_in(typed, item.id, drawing, cx))))
+                .children(attached(item, drawing, cx))
                 .into_any_element()
         }
         ItemKind::AssistantText => div()
             .pl(UNIT * 3.)
             .when_some(drawing.chosen(Mark::Message(item.id), cx), |said, chosen| said.bg(chosen))
-            .children(said.map(TextView::new))
-            .children(attachments(item, colors.muted))
+            .children(said.map(|said| reply(item, said, drawing, cx)))
+            .children(attached(item, drawing, cx))
             .into_any_element(),
         ItemKind::Thinking => {
             let line = step_line(item.id, ("∴", colors.muted), &steps::opening(&item.text), colors.muted, drawing, cx);
             let opened = drawing.folding.opened(item.id);
-            let whole = said
-                .filter(|_| opened)
-                .map(|said| div().pl(UNIT * 4.).text_color(colors.muted).child(TextView::new(said)));
+            let whole = said.filter(|_| opened).map(|said| {
+                div().pl(UNIT * 4.).text_color(colors.muted).child(markdown_view(said, gallery::Images::none()))
+            });
             div().pl(UNIT * 3.).child(line).children(whole).into_any_element()
         }
         ItemKind::ToolCall => match open_request_about(thread, item.id) {
@@ -211,9 +259,58 @@ fn body(
         ItemKind::Failure => note(words::failure(&item.text), colors.error, colors.error).into_any_element(),
         ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared | ItemKind::Switched => {
             let said = words::note(item, one_line).unwrap_or_else(|| item.text.clone());
-            note(said, colors.muted, colors.muted).children(attachments(item, colors.muted)).into_any_element()
+            note(said, colors.muted, colors.muted).children(attached(item, drawing, cx)).into_any_element()
         }
     }
+}
+
+/// A reply as Markdown. Once it has ended, each code block at its top carries, beside its language, a word that copies
+/// it, as choosing it and pressing enter does, which shows where the choosing rests on the block.
+fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut Context<Conversation>) -> TextView {
+    let view = markdown_view(said, gallery::Images::of(item, drawing, cx));
+    let starts: Vec<usize> = match item.state {
+        ItemState::Open => Vec::new(),
+        _ => words::code_blocks(&item.text).into_iter().map(|block| block.written.start).collect(),
+    };
+    if starts.is_empty() {
+        return view;
+    }
+    let (id, marked, copied, colors) = (item.id, drawing.marked, drawing.copied, Look::global(cx).colors);
+    let conversation = cx.weak_entity();
+    // The room above the code the kit keeps for the language it names there, so that the first line stays clear.
+    let corner = TextViewStyle::default().code_block(StyleRefinement::default().pt(px(28.)));
+    view.style(corner).code_block_actions(move |block, _, _| {
+        let at = block.span.and_then(|span| starts.iter().position(|start| *start == span.start));
+        let copy = at.map(|at| {
+            let mark = Mark::Code(id, at);
+            let conversation = conversation.clone();
+            div()
+                .id(("copy", at))
+                .px(UNIT)
+                .cursor_pointer()
+                .when(marked == Some(mark), |word| word.bg(colors.highlight).text_color(colors.foreground))
+                .child(if copied == Some(mark) { "copied" } else { "copy" })
+                .on_click(move |_, _, cx| {
+                    _ = conversation.update(cx, |conversation, cx| conversation.copy_code(id, at, cx));
+                })
+        });
+        let language = block.lang().filter(|language| !language.is_empty());
+        div()
+            .flex()
+            .gap(UNIT * 2.)
+            .text_size(SMALL)
+            .text_color(colors.muted)
+            .children(language)
+            .children(copy)
+            .into_any_element()
+    })
+}
+
+/// A message's text, with what find found in it marked.
+fn found_in(text: String, id: ItemId, drawing: &Drawing, cx: &Context<Conversation>) -> StyledText {
+    let found = drawing.find.in_message(id);
+    let marks = found.into_iter().map(|(range, stepped)| (range, finding::marked(stepped, cx)));
+    StyledText::new(text).with_highlights(marks.collect::<Vec<_>>())
 }
 
 /// The oldest request still open about the call, which shows in the call's place.
@@ -285,6 +382,45 @@ fn said_line(said: &RowSaid, text: &str, cx: &Context<Conversation>) -> Div {
 /// On a bar of its color, as the terminal quotes a note.
 pub(super) fn note(said: impl Into<SharedString>, bar: Hsla, color: Hsla) -> Div {
     div().border_l(px(2.)).border_color(bar).pl(UNIT * 3.).line_height(LINE).text_color(color).child(said.into())
+}
+
+/// What the item carries: each picture in a row of them where the first is, and the rest each a line of what it is.
+fn attached(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> Vec<AnyElement> {
+    carried(&item.attachments, gallery::Hangs::Under(item.id), drawing, cx)
+}
+
+/// The attachments, each picture in a row of them hung there where the first is, and the rest each a line.
+fn carried(
+    attachments: &[Attachment],
+    hangs: gallery::Hangs,
+    drawing: &Drawing,
+    cx: &mut Context<Conversation>,
+) -> Vec<AnyElement> {
+    let colors = Look::global(cx).colors;
+    let hanging = gallery::of(hangs, drawing.thread, drawing.folding);
+    let mut pictures = hanging.map(|hanging| gallery::draw(&hanging, drawing, cx));
+    let mut attached = Vec::new();
+    for attachment in attachments {
+        match lithium_client::pictures::pictured(attachment) {
+            Some(_) => {
+                attached.extend(pictures.take().map(|pictures| div().py(UNIT).child(pictures).into_any_element()))
+            }
+            None => {
+                let said = held(attachment).unwrap_or_else(|e| e);
+                attached.push(div().text_color(colors.muted).child(said).into_any_element());
+            }
+        }
+    }
+    attached
+}
+
+/// A reply's Markdown, or a thought's, whose images show as `images` draws them. The view loads none itself, from
+/// Markdown or from HTML: GPUI would load one from what the reply names, which may be on the web.
+fn markdown_view(said: &Entity<TextViewState>, images: gallery::Images) -> TextView {
+    let none = |_: &gpui::SharedUri| {
+        ImageSource::Custom(std::sync::Arc::new(|_, _| Some(Err(ImageCacheError::Asset("not loaded".into())))))
+    };
+    TextView::new(said).image_source(none).plugin(images)
 }
 
 fn attachments(item: &Item, color: Hsla) -> Vec<Div> {

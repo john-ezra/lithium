@@ -28,7 +28,6 @@ use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
 use crate::interface::Interface;
 use crate::keys_line::KeysLine;
-use crate::launcher::Aside;
 use crate::links::{self, Target};
 use crate::list::{DraftId, List, ListChoice, PageContext, Parked, Spot, choice};
 use crate::marks::{self, Marked, Marks};
@@ -62,8 +61,9 @@ use lithium_client::keys::{
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::page_bar;
 use lithium_client::panes::layout::{self, Area, PaneLayout};
-use lithium_client::panes::{self, Companion, FileId, Focus, Pane, PullRequestId};
+use lithium_client::panes::{self, Companion, FileId, Focus, Pane, Panes, PullRequestId};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
@@ -510,9 +510,6 @@ use workspace::SIDE_CHAT_PLACEHOLDER;
 
 const DELETED: &str = "this conversation was deleted";
 
-const REWIND_DROPPED: &str = "The link to the daemon dropped before it said whether the thread was rewound, so your \
-                              prompt is back in the box; look at the thread before sending it again.";
-
 const GAVE_UP: &str = "The connection dropped before the send was confirmed. The daemon may or may not have it, so check the thread before trying again.";
 
 struct Screen {
@@ -590,9 +587,6 @@ fn column_said(column: Column, shows: bool) -> String {
         false => format!("The {name} column is hidden."),
     }
 }
-
-/// As tmux's resize-pane keys with alt move an edge.
-const RESIZE_STEP: u16 = 5;
 
 const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 const AGES_EVERY: Duration = Duration::from_secs(30);
@@ -1755,26 +1749,9 @@ impl Screen {
                 threads_key: reached(Command::Threads),
                 side_chats_key: reached(Command::Agents),
             },
-            child: children.source.and_then(|(at, kind)| {
-                let child = listed.threads.get(&at)?;
-                let name = if child.title.is_empty() { &child.agent } else { &child.title };
-                use lithium_client::family::ActivityKind;
-                let reason = match kind {
-                    ActivityKind::TerminalOpen => "terminal open",
-                    ActivityKind::TerminalWorking | ActivityKind::TerminalBlocked => {
-                        let terminal = crate::terminal::label(*child.activity.terminals.first()?);
-                        return Some((at.machine, format!("{terminal} · {name}")));
-                    }
-                    ActivityKind::Asking => "asking",
-                    ActivityKind::Unconfirmed => "status unknown",
-                    ActivityKind::Waiting => child.activity.waiting_on.as_deref().unwrap_or("waiting"),
-                    ActivityKind::Working => "working",
-                    ActivityKind::Running => {
-                        child.activity.commands.first().map_or("command running", |c| &c.description)
-                    }
-                };
-                Some((at.machine, format!("{reason} · {name}")))
-            }),
+            child: children
+                .source
+                .and_then(|(at, kind)| Some((at.machine, page_bar::child_said(kind, listed.threads.get(&at)?)?))),
             down: self.daemons.down(self.on),
             not_listed: self.list.not_listed(app),
             updates: self.dialogs.borrow().settings.updates.unseen(),
@@ -1955,9 +1932,14 @@ impl Screen {
     }
 
     fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
+        self.share_for(app, &self.panes, zoomed)
+    }
+
+    /// As [`Screen::share`], were the panes arranged so.
+    fn share_for(&self, app: &App, panes: &Panes, zoomed: bool) -> frame::Columns {
         let (width, height) = app.size();
-        let (columns, rows) = layout::least(self.panes.tree(), &frame::MEASURES);
-        let together = self.panes.has_companions() && !zoomed && rows <= height;
+        let (columns, rows) = layout::least(panes.tree(), &frame::MEASURES);
+        let together = panes.has_companions() && !zoomed && rows <= height;
         let wants = frame::WantedColumns {
             threads: self.interface.shows(Column::Threads),
             details: self.interface.shows(Column::Details),
@@ -2092,7 +2074,7 @@ impl Screen {
             }
             self.handoffs.remove(&id);
             let Briefing::Ready(text) = result else {
-                self.tell(id, "No briefing was completed. No new thread was started.");
+                self.tell(id, lithium_client::handoff::FAILED);
                 continue;
             };
             let project = self
@@ -2108,9 +2090,9 @@ impl Screen {
                 && !self.daemons.unsent().holds(id)
             {
                 self.open_draft(app, draft);
-                self.note("Review the briefing before sending it to the new thread.".to_owned());
+                self.note(lithium_client::handoff::REVIEW.to_owned());
             } else {
-                self.tell(id, "The briefing is ready in a new draft in the thread list.");
+                self.tell(id, lithium_client::handoff::READY);
                 self.list_changed(app);
             }
         }
@@ -2165,13 +2147,11 @@ impl Screen {
     /// The prompt goes back to the box, unless the thread was not rewound, when the reason is told.
     fn rewound(&mut self, app: &App, id: ThreadAt, prompt: String, refused: Option<&str>) {
         match refused {
-            Some(reason) => self.tell(id, &format!("Not rewound: {reason}")),
+            Some(reason) => self.tell(id, &lithium_client::rewind::refused(reason)),
             None => {
                 let of = DraftOf::Thread(id);
                 let draft = self.daemons.unsent().draft(of);
-                let held = draft.shown();
-                let text = if held.is_empty() { prompt } else { format!("{held}\n\n{prompt}") };
-                self.daemons.type_into(of, text);
+                self.daemons.type_into(of, lithium_client::rewind::returned(&draft.shown(), prompt));
                 self.show_draft(app, of);
             }
         }
@@ -2457,7 +2437,7 @@ impl Screen {
     }
 
     fn send_notice(&self, of: DraftOf, why: &str) -> String {
-        match crate::thread_edit::refused_goal(self.daemons.refused_action(of)) {
+        match lithium_client::goal::refused(self.daemons.refused_action(of)) {
             Some(_) => format!("{why} Reopen Goal to recover the objective."),
             None => why.to_owned(),
         }
@@ -2573,7 +2553,7 @@ impl Screen {
                 // Whether or not it was done, the words are not lost.
                 PendingRequest::Rewind { thread, prompt } => {
                     self.rewound(app, ThreadAt::new(machine, thread), prompt, None);
-                    self.tell(ThreadAt::new(machine, thread), REWIND_DROPPED);
+                    self.tell(ThreadAt::new(machine, thread), lithium_client::rewind::DROPPED);
                 }
                 PendingRequest::Heard { .. } | PendingRequest::Delete(_) => {}
             }

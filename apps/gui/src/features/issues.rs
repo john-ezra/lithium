@@ -24,7 +24,7 @@ use lithium_client::issues::{self, Awaited, Here, LOADING, NO_ISSUES, PASTE_KEY,
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
 use lithium_client::response::linear::LinearResponse;
-use lithium_client::settings::{Fit, Section};
+use lithium_client::settings::Fit;
 use std::sync::Arc;
 
 /// An issue's key, in a column of its own, as "ENG-123".
@@ -103,7 +103,7 @@ impl Issues {
         match request {
             Some(Request::Back) if self.state.shows_key() => {
                 self.let_go(cx);
-                cx.emit(Ask::PutUp(Opening::BackToSettings(Section::SourceControl)));
+                cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings)));
             }
             Some(Request::Back) => {
                 self.let_go(cx);

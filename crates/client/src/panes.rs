@@ -5,12 +5,16 @@
 //!
 //! A split owns its geometry. Moving a view between panes keeps its live content and input intact.
 
+mod arrangement;
 mod commands;
 mod focus;
 pub mod kept;
 pub mod layout;
+pub mod menu;
 mod named;
+pub mod offers;
 
+pub use arrangement::{Adjustment, Arrangement, NoRoom, Proposed};
 pub use commands::{Standing, new_terminal, works};
 pub use focus::{Focus, focus_to};
 pub use layout::{Area, Measures, PaneLayout, Space};
@@ -535,8 +539,9 @@ impl Panes {
     }
 
     /// A pane zoomed gives way to every pane first, as tmux's resize-pane does, which changes what shows even where no
-    /// edge moves.
-    pub fn resize(&mut self, toward: PaneDirection, by: u16, space: Space) -> bool {
+    /// edge moves. The edge moves `steps` of the app's step ([`Measures::step`]).
+    pub fn resize(&mut self, toward: PaneDirection, steps: u16, space: Space) -> bool {
+        let by = steps.saturating_mul(space.measures.step_along(Axis::of(toward)));
         let unzoomed = std::mem::take(&mut self.zoomed);
         self.tree.resize(self.keys, toward, by, space) == Some(true) || unzoomed
     }
