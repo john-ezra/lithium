@@ -539,6 +539,18 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     linked.opened(start()).await.unwrap();
 }
 
+#[test]
+fn a_lan_listener_tells_the_group_real_addresses_at_its_port() {
+    let path = SocketPath::new();
+    let daemon = Daemon::start(&path, "lan:0");
+    let answer = daemon.ask(&MachinesRequest::Reachability);
+    let MachinesAnswer::Reachability { listening, .. } = &answer else { panic!("{answer:?}") };
+    assert!(
+        !listening.is_empty() && listening.iter().all(|at| !at.ip().is_unspecified() && at.port() != 0),
+        "{answer:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_controller_preserves_queued_messages_until_it_can_run_work_again() {
     let path = SocketPath::new();

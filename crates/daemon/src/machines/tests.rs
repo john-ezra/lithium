@@ -414,3 +414,13 @@ async fn moving_the_agent_folder_keeps_the_instruction_file_the_user_chose() {
     let now = configure(Configure::Use(moved.display().to_string())).await;
     assert_eq!(now.instructions.as_deref(), Some("personal.md"));
 }
+
+#[test]
+fn a_lan_place_takes_a_port_and_answers_only_nearby_machines() {
+    assert_eq!(listen_place("lan"), Ok(ListenAddress::Lan { port: SHARED_PORT }));
+    assert_eq!(listen_place("lan:0"), Ok(ListenAddress::Lan { port: 0 }));
+    assert!(listen_place("lanx").is_err());
+    let near = ["192.168.1.2", "10.0.0.5", "127.0.0.1", "100.101.2.3", "169.254.0.9", "8.8.8.8", "100.128.0.1"]
+        .map(|ip| nearby(ip.parse().unwrap()));
+    assert_eq!(near, [true, true, true, true, true, false, false]);
+}

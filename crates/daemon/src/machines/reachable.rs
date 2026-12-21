@@ -6,9 +6,10 @@ use super::roster::Roster;
 use super::{Bound, ListenAddress, Machines, files, lock};
 use crate::tailscale;
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, ReachableBy, SHARED_PORT};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -18,6 +19,9 @@ const NOWHERE: &str = "this machine has nowhere to listen for other machines: LI
                        naming an IP address and a port where other machines reach it";
 
 const NOT_SERVING: &str = "the daemon does not serve other machines";
+
+/// A laptop moves between networks, and its address with it.
+const ADDRESSES_CHECKED_EVERY: Duration = Duration::from_secs(60);
 
 /// What is in force of [`Own`]. `by` is `None` where it was never set and the daemon was started with no place to
 /// listen.
@@ -157,8 +161,19 @@ impl Machines {
                 machines.reachable.standing.send_modify(|_| ());
             }
             machines.publish();
-            while let Some((change, answer)) = asked.recv().await {
-                let _ = answer.send(machines.put_in_force(&mut listeners, change).await);
+            let mut moved = tokio::time::interval(ADDRESSES_CHECKED_EVERY);
+            loop {
+                tokio::select! {
+                    asked = asked.recv() => {
+                        let Some((change, answer)) = asked else { return };
+                        let _ = answer.send(machines.put_in_force(&mut listeners, change).await);
+                    }
+                    _ = moved.tick() => {
+                        if lock(&machines.listening).iter().any(|bound| bound.ip().is_unspecified()) {
+                            machines.publish();
+                        }
+                    }
+                }
             }
         }
     }
@@ -168,7 +183,27 @@ impl Machines {
     }
 
     pub(crate) fn reachability(&self) -> (Standing, Vec<SocketAddr>) {
-        (*self.reachable.standing.borrow(), lock(&self.listening).clone())
+        (*self.reachable.standing.borrow(), self.published())
+    }
+
+    /// Where other machines dial this one. A listener at every address is dialed at this machine's Tailscale address,
+    /// then at the one its default route leaves from.
+    pub(super) fn published(&self) -> Vec<SocketAddr> {
+        let mut published = Vec::new();
+        for bound in lock(&self.listening).iter() {
+            let found: Vec<IpAddr> = if bound.ip().is_unspecified() {
+                ["100.100.100.100", "192.0.2.1"].into_iter().filter_map(leaves_from).collect()
+            } else {
+                vec![bound.ip()]
+            };
+            for ip in found {
+                let address = SocketAddr::new(ip, bound.port());
+                if !published.contains(&address) {
+                    published.push(address);
+                }
+            }
+        }
+        published
     }
 
     pub(crate) fn follow_reachability(&self) -> watch::Receiver<Standing> {
@@ -227,10 +262,7 @@ impl Machines {
         let (standing, listening) = self.reachability();
         roster.is_kind(own, standing.kind);
         if !listening.is_empty() {
-            let mut addresses = listening;
-            addresses.sort();
-            addresses.dedup();
-            roster.listens_at(own, addresses);
+            roster.listens_at(own, listening);
         }
         Ok(())
     }
@@ -272,4 +304,11 @@ impl Machines {
             listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone()));
         }
     }
+}
+
+/// Connecting a UDP socket sends nothing, and gives it the local address the route to `to` leaves from.
+fn leaves_from(to: &str) -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect((to, 9)).ok()?;
+    socket.local_addr().ok().map(|local| local.ip())
 }
