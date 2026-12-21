@@ -1,31 +1,24 @@
-//! What the window shows: the page, the panes beside it, and what is said on the page. The shell alone changes it, as
+//! What the window shows: the page, the panes around its thread's own, and what is said on the page. The shell alone changes it, as
 //! features ask, tells the client library each time so that it follows what shows, and tells every feature through
 //! [`crate::feature::Heard::Shown`]. A feature reads it with [`Showing::global`].
 
 use gpui::{App, Global};
 use lithium_client::daemons::{Page, Shown};
-use lithium_client::data::{ItemId, TerminalNumber};
+use lithium_client::data::ItemId;
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::panes::{Companion, Panes};
 use std::collections::HashMap;
 
-/// What a pane beside the page shows, by which it is opened, found and closed: a pane showing the same is the same
-/// pane. As the terminal interface's companions; the pane slices add the kinds they draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
-pub enum PaneOf {
-    /// The changes of the page's thread.
-    Changes,
-    Terminal(TerminalNumber),
-    /// A thread delegated from the page's, to read, or a side chat of it, to write to.
-    Child(ThreadAt),
-    /// A new pane, which offers what it can show.
-    Launcher,
-}
+/// What a pane beside the thread's own shows, by which it is opened, found and closed: a pane showing the same is the
+/// same pane. It is the client library's [`Companion`], as the terminal interface names it and as each thread's
+/// arrangement is kept for every app; [`crate::panes`] says which view draws each kind.
+pub type PaneOf = Companion;
 
 #[derive(Debug)]
 pub struct Showing {
     page: Page,
-    panes: Vec<PaneOf>,
+    /// The arrangement of the page's thread's panes: the tree of them, which has the keys, and whether it is zoomed.
+    panes: Panes,
     /// Said under the page's bar, oldest first, until the page changes or a feature clears them.
     notes: Vec<String>,
     /// What find shows in the page's thread, at the message named.
@@ -38,7 +31,13 @@ impl Global for Showing {}
 
 impl Default for Showing {
     fn default() -> Self {
-        Self { page: Page::New(Machine::HERE), panes: Vec::new(), notes: Vec::new(), find: None, kept: HashMap::new() }
+        Self {
+            page: Page::New(Machine::HERE),
+            panes: Panes::default(),
+            notes: Vec::new(),
+            find: None,
+            kept: HashMap::new(),
+        }
     }
 }
 
@@ -59,8 +58,7 @@ impl Showing {
         }
     }
 
-    #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
-    pub fn panes(&self) -> &[PaneOf] {
+    pub fn panes(&self) -> &Panes {
         &self.panes
     }
 
@@ -75,15 +73,17 @@ impl Showing {
     /// What the client library is to follow: the page's thread, the threads of the panes beside it, and those whose
     /// questions are being answered, which no pane shows yet.
     pub(crate) fn shown(&self) -> Shown {
-        let panes = self.panes.iter().filter_map(|pane| if let PaneOf::Child(at) = pane { Some(*at) } else { None });
+        let children = |pane| if let PaneOf::Child(at) = pane { Some(at) } else { None };
+        let panes = self.panes.companions().into_iter().filter_map(children);
         Shown { page: self.page, panes: panes.collect(), answering: Vec::new() }
     }
 
-    /// The page shows something else, and what was said on it goes, but for what was kept for its thread.
-    pub(crate) fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>) {
+    /// The page shows something else, with its thread's panes as `panes` arranges them, and what was said on it goes,
+    /// but for what was kept for its thread.
+    pub(crate) fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>, panes: Panes) {
         if self.page != page {
             self.notes = page.thread().and_then(|at| self.kept.remove(&at)).unwrap_or_default();
-            self.panes.clear();
+            self.panes = panes;
         }
         self.page = page;
         self.find = find;
@@ -110,12 +110,8 @@ impl Showing {
         }
     }
 
-    /// Says whether it was not open already.
-    pub(crate) fn open_pane(&mut self, pane: PaneOf) -> bool {
-        let new = !self.panes.contains(&pane);
-        if new {
-            self.panes.push(pane);
-        }
-        new
+    /// The page's panes as `change` rearranges them.
+    pub(crate) fn arrange<R>(&mut self, change: impl FnOnce(&mut Panes) -> R) -> R {
+        change(&mut self.panes)
     }
 }

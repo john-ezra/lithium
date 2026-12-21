@@ -25,34 +25,34 @@ use crate::dialogs::Dialogs;
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, Standing};
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
-use crate::frame::{self, Area, Columns, Room};
+use crate::frame::{self, Columns, Room};
 use crate::interface::{Interface, LastProject};
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
 use crate::links::{self, Target};
-use crate::list::{DraftId, List, ListChoice, PageContext, Parked, SPIN_EVERY, Spot};
+use crate::list::{DraftId, List, ListChoice, PageContext, Parked, Spot, choice};
 use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::Notifications;
 use crate::opener;
 use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
-use crate::panes::{Companion, Pane};
 use crate::picture;
-use crate::pull_request::{self, PullRequestId};
+use crate::pull_request;
 use crate::reopen::{Found, Left};
 use crate::search;
 use crate::shown::{EndedStart, LeavePermit, PageContents, Showing, UnstartedThread};
 use crate::terminal::{TerminalFocused, TerminalInput, TerminalPage};
 use crate::theme::{self, Look, Switched};
-use crate::viewer::{self, FileId};
+use crate::viewer;
 use crate::waker::Wake;
 use lithium_client::daemons::{
     self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
 };
 use lithium_client::data::{
-    BranchList, GitStanding, ItemId, Selection, SendId, Thread, ThreadId, ThreadState, ThreadSummary, Upload,
+    BranchList, GitStanding, ItemId, Selection, SendId, Thread, ThreadState, ThreadSummary, Upload,
 };
 use lithium_client::group::GroupKey;
+use lithium_client::history::Visited;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::{
     self, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection, Placed,
@@ -61,10 +61,13 @@ use lithium_client::keys::{
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::panes::layout::{self, Area, PaneLayout};
+use lithium_client::panes::{self, Companion, FileId, Focus, Pane, PullRequestId};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::settings::StoredToolCalls;
+use lithium_client::standing::SPIN_EVERY;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -201,7 +204,7 @@ pub fn build(
             controls,
             confirming,
             panes,
-            laid: frame::PaneLayout::default(),
+            laid: PaneLayout::default(),
             companions,
             rules,
             dialogs: Rc::new(RefCell::new(dialogs)),
@@ -221,7 +224,7 @@ pub fn build(
             beside,
             columns: Columns::default(),
             interface,
-            visited: None,
+            visited: Visited::default(),
             page_drawn: Revision::default(),
             drafts_shown: HashMap::new(),
             focused: true,
@@ -501,15 +504,6 @@ enum Seat {
     Page,
 }
 
-/// Where the keys go from what has them.
-enum Focus {
-    List,
-    Pane(Pane),
-    /// To the panes, across their edge on that side.
-    Panes(PaneDirection),
-    Details,
-}
-
 #[cfg(test)]
 use workspace::SIDE_CHAT_PLACEHOLDER;
 
@@ -531,7 +525,7 @@ struct Screen {
     controls: arrange::Controls,
     confirming: confirming::Confirming,
     panes: workspace::Layout,
-    laid: frame::PaneLayout,
+    laid: PaneLayout,
     companions: Companions,
     rules: Text,
     /// Lent out, with the screen around them, while one of them acts.
@@ -556,7 +550,7 @@ struct Screen {
     columns: Columns,
     interface: Interface,
     /// The last turn of the thread shown to end while the user had it on screen.
-    visited: Option<ItemId>,
+    visited: Visited,
     /// Of everything the library holds, as the page and the dialog last drew from it.
     page_drawn: Revision,
     /// What each box on screen last showed of its draft.
@@ -1088,23 +1082,9 @@ impl Screen {
     /// the projects list, which shows for it, and the details, which take the keys only where a row of theirs does
     /// something.
     fn focus_to(&self, toward: PaneDirection) -> Option<Focus> {
-        if self.stack().covered() {
-            return match (self.stack().keys(), toward) {
-                (Layer::Column(Column::Threads), PaneDirection::Right) if !self.list.asks_the_user() => {
-                    Some(Focus::Panes(PaneDirection::Left))
-                }
-                (Layer::Column(Column::Details), PaneDirection::Left) => Some(Focus::Panes(PaneDirection::Right)),
-                _ => None,
-            };
-        }
-        match (self.laid.beside(self.panes.keys(), toward), toward) {
-            (Some(pane), _) => Some(Focus::Pane(pane)),
-            (None, PaneDirection::Left) if !self.starting() => Some(Focus::List),
-            (None, PaneDirection::Right) if self.columns.details > 0 && self.details.takes_keys() => {
-                Some(Focus::Details)
-            }
-            _ => None,
-        }
+        let details = self.columns.details > 0 && self.details.takes_keys();
+        let asks = self.list.asks_the_user();
+        panes::focus_to(self.stack(), &self.laid, self.panes.keys(), toward, !self.starting(), asks, details)
     }
 
     /// A thread without a project is one whose project is its daemon's scratch folder.
@@ -1179,7 +1159,7 @@ impl Screen {
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
             Command::Jump(_) => {
-                let choice = self.destination(command).and_then(Spot::choice);
+                let choice = self.destination(command).and_then(choice);
                 self.list_chose(app, choice);
             }
             Command::ThreadActionsCurrent => {
@@ -1983,7 +1963,7 @@ impl Screen {
 
     fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
         let (width, height) = app.size();
-        let (columns, rows) = frame::least(self.panes.tree());
+        let (columns, rows) = layout::least(self.panes.tree(), &frame::MEASURES);
         let together = self.panes.has_companions() && !zoomed && rows <= height;
         let wants = frame::WantedColumns {
             threads: self.interface.shows(Column::Threads),
@@ -2385,15 +2365,8 @@ impl Screen {
         {
             self.interface.remember(&starts, Some(start));
         }
-        if self.visited == ended {
-            return;
-        }
-        if let Some(turn) = ended.filter(|_| unseen)
-            && self.daemons.mark_seen(ThreadAt::new(self.on, id), turn).is_err()
-        {
-            return;
-        }
-        self.visited = ended;
+        let at = ThreadAt::new(self.on, id);
+        self.visited.visit(ended, unseen, |turn| self.daemons.mark_seen(at, turn).is_ok());
     }
 
     /// Whether the pane's controls or a question of the screen's own has the keys, so that nothing under them is typed

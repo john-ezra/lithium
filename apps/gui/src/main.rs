@@ -13,6 +13,7 @@ mod frame;
 mod keys;
 mod listing;
 mod look;
+mod panes;
 mod preferences;
 mod shell;
 mod shown;

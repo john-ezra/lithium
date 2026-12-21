@@ -28,12 +28,11 @@ use gpui::{
 };
 use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, Part};
-use lithium_client::conversation::{
-    Visibility,
-    commands::{settling, title, toggles_read},
-};
+use lithium_client::conversation::Visibility;
+use lithium_client::conversation::commands::{title, toggles_read};
 use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
+use lithium_client::listing::settling;
 use lithium_client::machine::ThreadAt;
 use lithium_client::revision::Revision;
 use rows::{Drawing, Rows};

@@ -1,6 +1,5 @@
 //! The conversation's commands about its thread, as the terminal's: stop it, copy a reference to it, mark it read or
-//! unread, and settle it. What each asks and says is the library's, in
-//! [`lithium_client::conversation::commands`].
+//! unread, and settle it. What each asks and says is the library's.
 
 use super::Conversation;
 use crate::daemons::Daemons;
@@ -8,6 +7,7 @@ use crate::feature::{Ask, Word};
 use crate::shown::Showing;
 use gpui::{App, ClipboardItem, Context};
 use lithium_client::conversation::commands::{self, ReadChange};
+use lithium_client::listing::settle_change;
 use lithium_client::machine::Machine;
 use lithium_client::message_box::{self, Stopping};
 use lithium_client::unsent::DraftOf;
@@ -68,6 +68,6 @@ impl Conversation {
     /// The projects list asks the daemon, as it does for its own rows, and tells of the answer.
     pub(super) fn settle(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = &self.thread else { return };
-        cx.emit(Ask::Say(Word::Organize(self.at, commands::settle_change(&thread.place))));
+        cx.emit(Ask::Say(Word::Organize(self.at, settle_change(&thread.place))));
     }
 }

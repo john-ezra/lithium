@@ -13,7 +13,7 @@ use futures::channel::mpsc;
 use gpui::{
     App, Div, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled, WindowAppearance, div, px,
 };
-use lithium_client::palette::{Given, Mode, Palette, Rgb, code_style};
+use lithium_client::palette::{Given, Mode, Palette, Rgb, Tone, code_style};
 use lithium_client::theme;
 
 /// The one size text is read at, and set in the chrome: lists, headings, the message box and the conversation.
@@ -266,4 +266,9 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 /// What is said of a part with nothing in it yet, or in the margin of what is: muted, at the reading size.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
+}
+
+/// The palette's color for what the client library says is drawn in that tone.
+pub fn tone(tone: Tone, cx: &App) -> Hsla {
+    hsla(Look::global(cx).palette.tone(tone))
 }

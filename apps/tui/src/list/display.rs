@@ -1,12 +1,14 @@
-use super::rows::{Row, Visible};
+use super::rows::Visible;
 use super::{GUTTER, List, Presentation, TITLE_LEAST};
 use crate::feature::Model;
 use crate::fit::{columns, cut_end, one_line, wrapped};
-use lithium_client::data::{Head, PullRequestBadge, PullRequestStanding, ThreadSummary};
+use crate::theme::toned;
+use lithium_client::data::{Head, PullRequestStanding, ThreadSummary};
 use lithium_client::family::Activity;
-use lithium_client::limits::duration;
+use lithium_client::listing::{self, NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::standing::{ThreadStanding, Tone, running_badge};
+use lithium_client::palette::Tone;
+use lithium_client::standing::{self, ThreadStanding, running_badge};
 use lithium_client::thread_list::{ThreadList, branch_named};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -19,14 +21,7 @@ pub trait StandingWord {
 
 impl StandingWord for ThreadStanding {
     fn drawn(self, theme: &Theme) -> (&'static str, Color) {
-        let color = match self.tone() {
-            Tone::Foreground => theme.foreground,
-            Tone::Muted => theme.muted,
-            Tone::Success => theme.success,
-            Tone::Warning => theme.warning,
-            Tone::Error => theme.error,
-        };
-        (self.word(), color)
+        painted((self.word(), self.tone()), theme)
     }
 }
 
@@ -38,29 +33,13 @@ const MARK_COLUMNS: usize = 2;
 
 const WORD_LEAST: usize = 48;
 
-const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
-
-const NO_THREADS: &[&str] = &["No threads yet"];
-const NO_PROJECTS: &[&str] = &["No projects yet"];
-
-pub fn standing_word(standing: PullRequestStanding, theme: &Theme) -> (&'static str, Color) {
-    match standing {
-        PullRequestStanding::Open => ("open", theme.success),
-        PullRequestStanding::Draft => ("draft", theme.muted),
-        PullRequestStanding::Merged => ("merged", theme.accent),
-        PullRequestStanding::Closed => ("closed", theme.error),
-    }
+/// The theme's color for a word the client library says in that tone.
+fn painted<T>((word, tone): (T, Tone), theme: &Theme) -> (T, Color) {
+    (word, toned(theme, tone))
 }
 
-fn pull_requests_word(badge: PullRequestBadge, theme: &Theme) -> (String, Color) {
-    let (named, standing) = match badge {
-        PullRequestBadge::One { number, standing } => (format!("#{number}"), standing),
-        PullRequestBadge::Several { count, standing } => (format!("{count} PRs"), Some(standing)),
-    };
-    match standing.map(|standing| standing_word(standing, theme)) {
-        Some((word, color)) => (format!("{named} {word}"), color),
-        None => (named, theme.muted),
-    }
+pub fn standing_word(standing: PullRequestStanding, theme: &Theme) -> (&'static str, Color) {
+    painted(standing::pull_request_word(standing), theme)
 }
 
 pub fn branch_shown(app: &App, head: Option<&Head>, worktree: bool) -> String {
@@ -122,8 +101,8 @@ impl List {
         let Visible { rows, open, marked: cursor } = self.visible(&list, &family, presentation.keyboard());
         let empty = match () {
             () if self.shows_archive() && rows.is_empty() => Some(&NO_ARCHIVED[..]),
-            () if list.projects.is_empty() && !self.shows_archive() => Some(NO_PROJECTS),
-            () if rows.is_empty() => Some(NO_THREADS),
+            () if list.projects.is_empty() && !self.shows_archive() => Some(&[NO_PROJECTS][..]),
+            () if rows.is_empty() => Some(&[NO_THREADS][..]),
             () => None,
         };
         if let Some(empty) = empty {
@@ -240,16 +219,9 @@ impl List {
                         shows
                     };
                     let project = project.map(|title| one_line(app, title)).filter(|title| shows(title));
-                    let kept = match thread.place.archived {
-                        Some(at) => match (self.now)().saturating_sub(at / 1000) {
-                            seconds if seconds < 60 => "archived just now".to_owned(),
-                            seconds => format!("archived {} ago", duration(seconds)),
-                        },
-                        None if thread.place.pinned.is_some() => "pinned".to_owned(),
-                        None => String::new(),
-                    };
+                    let kept = listing::kept(&thread.place, (self.now)());
                     let shows_kept = !kept.is_empty() && shows(&kept);
-                    let pulls = thread.pull_request.map(|badge| pull_requests_word(badge, &theme));
+                    let pulls = thread.pull_request.map(|badge| painted(standing::pull_requests_word(badge), &theme));
                     let pulls = pulls.filter(|(word, _)| shows(word));
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || (!narrow && shows(&branch));

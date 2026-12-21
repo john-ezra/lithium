@@ -1,8 +1,9 @@
 //! What the conversation's commands about its thread ask and say, apart from any app: whether the thread can be marked
-//! read or unread and which, what a copied reference to it holds, and what settling it asks of its daemon. Stopping it
-//! is the message box's rule, [`crate::message_box::stopping`], since its button stops the thread too.
+//! read or unread and which, and what a copied reference to it holds. Stopping it is the message box's rule,
+//! [`crate::message_box::stopping`], since its button stops the thread too, and settling it the list's,
+//! [`crate::listing::settling`], since its rows settle threads too.
 
-use crate::data::{Action, ItemId, ItemKind, OrganizeAction, Thread, ThreadPlace};
+use crate::data::{Action, ItemId, ItemKind, Thread};
 use crate::keys::Command;
 
 /// What marking the thread read or unread asks of its daemon.
@@ -24,16 +25,6 @@ pub fn toggles_read(thread: &Thread, reachable: bool) -> bool {
 pub fn read_change(thread: &Thread) -> Option<ReadChange> {
     let turn = thread.ended?;
     Some(if thread.unseen() { ReadChange::Seen(turn) } else { ReadChange::Unread })
-}
-
-/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon to allow.
-pub fn settling(place: &ThreadPlace) -> Action {
-    if place.settled.is_some() { Action::Unsettle } else { Action::Settle }
-}
-
-/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon.
-pub fn settle_change(place: &ThreadPlace) -> OrganizeAction {
-    if place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
 }
 
 /// What a command of the conversation is called for this thread, where that says more than the command table's title.

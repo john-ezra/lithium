@@ -5,7 +5,8 @@
 //! key goes among what is shown, in [`keys`]; Lithium's palette and the user's choice of theme, in [`palette`] and
 //! [`theme`]; which columns show beside the page, in [`columns`]; how a thread stands, on its page and in a list, with
 //! its word, color and mark, in [`standing`]; what a conversation shows of a thread and how it folds the agent's work,
-//! in [`conversation`]; and what a provider's limits and the group's usage come to, in [`limits`] and [`usage`].
+//! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; and each
+//! thread's workspace of panes, in [`panes`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
@@ -13,6 +14,7 @@
 //! and commands in.
 
 pub mod amounts;
+pub mod asking;
 pub mod branches;
 mod catch_up;
 pub mod change;
@@ -29,16 +31,19 @@ pub mod family;
 pub mod files;
 pub mod find;
 pub mod group;
+pub mod history;
 pub mod inbox;
 pub mod keys;
 pub mod limits;
 pub mod link;
+pub mod listing;
 pub mod local;
 pub mod machine;
 pub mod message_box;
 pub mod models;
 pub mod new_thread;
 pub mod palette;
+pub mod panes;
 pub mod response;
 pub mod revision;
 pub mod schedules;

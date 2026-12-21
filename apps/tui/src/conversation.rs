@@ -11,15 +11,14 @@ use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable
 use crate::frame::Room;
 use crate::large;
 use crate::links::Target;
-use crate::list::ThreadStanding;
-use crate::panes::Companion;
+use crate::list::{ThreadStanding, settle_change, settling};
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
 use crate::theme::{self, BAR, LEFT, RIGHT, Themed};
 use crate::window::Window;
 use crate::{attach, page};
 use lithium_client::change::ThreadChange;
 use lithium_client::comments;
-use lithium_client::conversation::commands::{self, ReadChange, settle_change, settling};
+use lithium_client::conversation::commands::{self, ReadChange};
 use lithium_client::conversation::words;
 use lithium_client::conversation::{Visibility, activity, steps};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
@@ -30,6 +29,7 @@ use lithium_client::data::{
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::message_box;
+use lithium_client::panes::Companion;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;

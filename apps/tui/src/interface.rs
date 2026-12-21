@@ -1,19 +1,20 @@
 //! `interface.json` in the state directory holds `threads_column` and `details_column`, in `panes` the panes of each
-//! thread that has companions, under the identifier of the start that made it, and in `last_project` the project the
-//! user last sent a message in. `last_threads` stores one start ID per project visited, like the keys in `panes`. It
-//! also holds the preferences every app on the machine keeps, which [`Kept`] reads and writes.
-//! A missing column key means its column shows. A file that is missing,
-//! cannot be read, or is not that shape means all of those, and that no thread has panes and no project was used. A
-//! thread's panes that cannot be read are taken as none, and so is a last project. The interface reads it on launch
-//! and rechecks permission when Settings opens and before a startup lookup. A write changes one key, or one
+//! thread that has companions, as [`lithium_client::panes::kept`] keeps them for every app, and in `last_project` the
+//! project the user last sent a message in. `last_threads` stores one start ID per project visited, like the keys in
+//! `panes`. It also holds the preferences every app on the machine keeps, which [`Kept`] reads and writes.
+//! A missing column key means its column shows. A file that is missing, cannot be read, or is not that shape means all
+//! of those, and that no project was used. A last project that cannot be read is taken as none. The interface reads it
+//! on launch and rechecks permission when Settings opens and before a startup lookup. A write changes one key, or one
 //! thread's panes, and keeps every other as it was, including keys the interface does not know, so that of two
 //! interfaces each writes what it last changed.
 
-use crate::panes::{Panes, StoredChild};
 use lithium_client::data::Channel;
 use lithium_client::data::SendId;
 use lithium_client::keys::Column;
+use lithium_client::listing;
 use lithium_client::local::edit_interface;
+use lithium_client::panes::kept::Layouts;
+use lithium_client::panes::{Panes, StoredChild};
 use lithium_client::settings::Kept;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -28,8 +29,6 @@ struct InterfaceFile {
     threads_column: bool,
     #[serde(default = "on")]
     details_column: bool,
-    #[serde(default, deserialize_with = "threads", skip_serializing_if = "Map::is_empty")]
-    panes: Map<String, Value>,
     #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
     last_project: Option<LastProject>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -40,14 +39,6 @@ struct InterfaceFile {
 
 fn on() -> bool {
     true
-}
-
-/// So that panes it cannot read cost none of the rest.
-fn threads<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Map<String, Value>, D::Error> {
-    match Value::deserialize(deserializer)? {
-        Value::Object(threads) => Ok(threads),
-        _ => Ok(Map::new()),
-    }
 }
 
 /// `machine` is this machine's daemon's name for a member of its group, and `None` is this machine.
@@ -68,7 +59,6 @@ impl Default for InterfaceFile {
         Self {
             threads_column: true,
             details_column: true,
-            panes: Map::new(),
             last_project: None,
             last_threads: Vec::new(),
             rest: Map::new(),
@@ -95,29 +85,33 @@ impl InterfaceFile {
             Column::Details => self.details_column = shows,
         }
     }
-
-    fn set_panes(&mut self, thread: &str, panes: Option<&Value>) {
-        match panes {
-            Some(panes) => self.panes.insert(thread.to_owned(), panes.clone()),
-            None => self.panes.remove(thread),
-        };
-    }
 }
 
 pub struct Interface {
     kept: InterfaceFile,
+    layouts: Layouts,
     preferences: Kept,
     state: Option<PathBuf>,
 }
 
 impl Interface {
     pub fn in_state(state: &Path) -> Self {
-        Self { kept: InterfaceFile::read(state), preferences: Kept::in_state(state), state: Some(state.to_owned()) }
+        Self {
+            kept: InterfaceFile::read(state),
+            layouts: Layouts::in_state(state),
+            preferences: Kept::in_state(state),
+            state: Some(state.to_owned()),
+        }
     }
 
     /// For where no state directory can be named.
     pub fn kept_nowhere() -> Self {
-        Self { kept: InterfaceFile::default(), preferences: Kept::kept_nowhere(), state: None }
+        Self {
+            kept: InterfaceFile::default(),
+            layouts: Layouts::kept_nowhere(),
+            preferences: Kept::kept_nowhere(),
+            state: None,
+        }
     }
 
     /// Initialize the ordinary preferences once, even when the user skips setup without changing a setting.
@@ -193,16 +187,12 @@ impl Interface {
 
     /// A child's pane names the child by the number of its task.
     pub fn panes(&self, thread: SendId) -> Option<Panes<StoredChild>> {
-        serde_json::from_value(self.kept.panes.get(&thread.to_string())?.clone()).ok()
+        self.layouts.panes(thread)
     }
 
     /// `None` keeps none for the thread.
     pub fn keep_panes(&mut self, thread: SendId, panes: Option<&Panes<StoredChild>>) {
-        let (thread, panes) = (thread.to_string(), panes.and_then(|panes| serde_json::to_value(panes).ok()));
-        if self.kept.panes.get(&thread) != panes.as_ref() {
-            self.kept.set_panes(&thread, panes.as_ref());
-            self.write(|kept| kept.set_panes(&thread, panes.as_ref()));
-        }
+        self.layouts.keep(thread, panes);
     }
 
     /// Most recently visited last, so a late machine listing cannot take precedence.
@@ -211,15 +201,9 @@ impl Interface {
     }
 
     pub fn remember(&mut self, starts: &[SendId], current: Option<SendId>) {
-        let change = |file: &mut InterfaceFile| {
-            file.last_threads.retain(|id| !starts.contains(id));
-            file.last_threads.extend(current);
-        };
-        if current.is_none() && !self.kept.last_threads.iter().any(|id| starts.contains(id)) {
-            return;
+        if listing::remember(&mut self.kept.last_threads, starts, current) {
+            self.write(|file| _ = listing::remember(&mut file.last_threads, starts, current));
         }
-        change(&mut self.kept);
-        self.write(change);
     }
 
     pub fn last_project(&self) -> Option<&LastProject> {
