@@ -232,6 +232,8 @@ pub enum Opening {
     Settings(Section),
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
+    /// The welcome, choosing the machine's providers.
+    Providers(Machine),
 }
 
 impl Opening {
@@ -241,6 +243,7 @@ impl Opening {
             Self::Chooser(..) => DialogKind::Chooser,
             Self::Settings(_) => DialogKind::Settings,
             Self::Private(..) => DialogKind::Private,
+            Self::Providers(_) => DialogKind::Welcome,
         }
     }
 }

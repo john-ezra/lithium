@@ -5,10 +5,12 @@
 
 use super::Shell;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Asked, Heard, Place};
+use crate::feature::{Ask, Asked, Heard, Opening, Place};
+use crate::features::chooser::Page as ChooserPage;
 use crate::keys::Owner;
 use crate::shown::Showing;
 use gpui::{App, Context, EntityId, Window};
+use lithium_client::chooser;
 use lithium_client::client::{Notice, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ItemId;
@@ -177,6 +179,9 @@ impl Shell {
 
     fn start(&mut self, alone: bool, then_new: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Page::New(machine) = Showing::global(cx).page() else { return };
+        if chooser::needs_provider(&ChooserPage::of(None, cx)) {
+            return self.put_up(Opening::Providers(machine), window, cx);
+        }
         match Daemons::global(cx).client() {
             Some(client) => {
                 client.start_new(machine, alone);

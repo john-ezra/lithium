@@ -3,7 +3,7 @@
 
 mod activity;
 mod branches;
-mod chooser;
+pub(crate) mod chooser;
 mod details;
 mod message_box;
 mod page;
@@ -13,6 +13,7 @@ mod request;
 mod settings;
 mod threads;
 mod usage;
+mod welcome;
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
@@ -28,6 +29,7 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<usage::Usage, S>(window, cx);
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
+    features.add::<welcome::Welcome, S>(window, cx);
     features.add::<palette::Palette, S>(window, cx);
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);

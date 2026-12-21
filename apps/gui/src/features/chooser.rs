@@ -5,12 +5,14 @@
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
+use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::look::TEXT;
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
-    ScrollHandle, Window,
+    ScrollHandle, Styled, Window,
 };
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Taken};
 use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
@@ -36,14 +38,14 @@ pub struct Chooser {
 }
 
 /// What the chooser reads of the page: the thread named, or else the page's thread or new thread.
-pub(super) struct Page<'a> {
+pub(crate) struct Page<'a> {
     snapshot: &'a Snapshot,
     on: Machine,
     shown: Option<ThreadAt>,
 }
 
 impl<'a> Page<'a> {
-    pub(super) fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
+    pub(crate) fn of(thread: Option<ThreadAt>, cx: &'a App) -> Self {
         let showing = Showing::global(cx);
         let shown = thread.or(showing.page().thread());
         let on = shown.map_or(showing.machine(), |at| at.machine);
@@ -210,7 +212,7 @@ impl View for Chooser {
         let page = Page::of(None, cx);
         match command {
             Command::Model if chooser::needs_provider(&page) => {
-                cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Accounts)));
+                cx.emit(Ask::PutUp(Opening::Providers(page.on())));
             }
             Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
             Command::CycleHost => {
@@ -347,7 +349,7 @@ impl Render for Chooser {
                 Row::Choice(choice) => {
                     let (name, description) = choosing.named(models, &choice);
                     let chosen = choosing.chosen(models, &choice);
-                    Line::Choice { name, description, chosen, on_cursor: choosing.on_cursor(&choice) }
+                    Line::Choice { name, description, beside: None, chosen, on_cursor: choosing.on_cursor(&choice) }
                 }
             })
             .collect();
@@ -359,6 +361,6 @@ impl Render for Chooser {
             chooser.choose(cx);
         };
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
-        choices::panel(title, cx).track_focus(&self.focus).child(rows)
+        dialog::frame(title, None::<&str>, cx).text_size(TEXT).track_focus(&self.focus).child(rows)
     }
 }
