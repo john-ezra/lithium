@@ -1,10 +1,12 @@
 //! The page's message box apart from drawing it: what Enter and the box's own commands do as the page stands, what its
 //! button says, what stops the thread from it, and what the line under it says the next message runs on; and, in its
-//! modules, Lithium's slash commands, the menu that completes the box, the prompts it recalls and the files it attaches.
-//! Each app reads [`Stands`] from what it holds, acts on what these say, and draws.
+//! modules, Lithium's slash commands, the menu that completes the box, the prompts it recalls, the files it attaches
+//! and what is said when what it sent did not take. Each app reads [`Stands`] from what it holds, acts on what these
+//! say, and draws.
 
 pub mod attach;
 pub mod menu;
+pub mod not_taken;
 pub mod recall;
 pub mod slash;
 

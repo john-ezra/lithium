@@ -48,6 +48,7 @@ use lithium_client::daemons::{
     self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
 };
 use lithium_client::data::{BranchList, GitStanding, ItemId, SendId, Thread, ThreadState, ThreadSummary, Upload};
+use lithium_client::gone;
 use lithium_client::group::GroupKey;
 use lithium_client::history::Visited;
 use lithium_client::home::LastProject;
@@ -58,6 +59,7 @@ use lithium_client::keys::{
 };
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::message_box::not_taken;
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::panes::layout::{self, Area, PaneLayout};
@@ -506,10 +508,6 @@ enum Seat {
 #[cfg(test)]
 use workspace::SIDE_CHAT_PLACEHOLDER;
 
-const DELETED: &str = "this conversation was deleted";
-
-const GAVE_UP: &str = "The connection dropped before the send was confirmed. The daemon may or may not have it, so check the thread before trying again.";
-
 struct Screen {
     searched: Option<palette::SearchTarget>,
     page: Page,
@@ -667,7 +665,7 @@ impl Screen {
             Notice::Started(at) => self.started(app, at),
             Notice::NotStarted => {
                 let reason = shown_reason(app, self.daemons.start_refused().unwrap_or_default());
-                self.start_refused(app, format!("Cannot start the thread: {reason}"));
+                self.start_refused(app, not_taken::not_started(&reason, self.daemons.refused_action(DraftOf::New)));
             }
             Notice::NotReopened(at) => match self.daemons.not_reopened(at) {
                 Some(NotReopened::Refused(reason)) => {
@@ -2412,7 +2410,7 @@ impl Screen {
     /// followed: opened from the list, it shows as any thread does.
     fn another(&mut self, app: &App, id: ThreadAt, folder: &str) {
         let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
-        self.let_go(app, id, format!("what it holds as thread {} is another conversation, in {folder}", id.id.0));
+        self.let_go(app, id, gone::another(id.id, &folder));
         self.marks.page(app);
     }
 
@@ -2429,30 +2427,20 @@ impl Screen {
         self.list_changed(app);
     }
 
-    fn send_notice(&self, of: DraftOf, why: &str) -> String {
-        match lithium_client::goal::refused(self.daemons.refused_action(of)) {
-            Some(_) => format!("{why} Reopen Goal to recover the objective."),
-            None => why.to_owned(),
-        }
-    }
-
     /// The library restores messages sent from the box, leaving independent actions out of the draft.
     fn not_kept(&mut self, app: &App, id: ThreadAt, reason: &str) {
         self.show_draft(app, DraftOf::Thread(id));
-        let why = format!("The daemon could not keep the send: {}", shown_reason(app, reason));
-        self.tell(id, &self.send_notice(DraftOf::Thread(id), &why));
+        let said = not_taken::not_kept(&shown_reason(app, reason), self.daemons.refused_action(DraftOf::Thread(id)));
+        self.tell(id, &said);
         self.marks.page(app);
     }
 
     /// The library put an edit not made back in the thread's box.
     fn not_changed(&mut self, app: &App, id: ThreadAt, not_changed: NotChanged) {
-        match not_changed {
-            NotChanged::Edit(reason) => {
-                self.show_draft(app, DraftOf::Thread(id));
-                self.tell(id, &format!("{}. The edit is back in the box.", shown_reason(app, &reason)));
-            }
-            NotChanged::Removal(reason) => self.tell(id, &format!("Not removed: {}.", shown_reason(app, &reason))),
+        if let NotChanged::Edit(_) = not_changed {
+            self.show_draft(app, DraftOf::Thread(id));
         }
+        self.tell(id, &not_taken::not_changed(&not_changed, |reason| shown_reason(app, reason)));
         self.marks.page(app);
     }
 
@@ -2460,7 +2448,7 @@ impl Screen {
         if let Some(started_by) = self.daemons.thread(id).and_then(|thread| thread.started_by) {
             self.forget(started_by);
         }
-        self.let_go(app, id, DELETED.to_owned());
+        self.let_go(app, id, gone::DELETED.to_owned());
         self.list_changed(app);
     }
 
@@ -2468,7 +2456,7 @@ impl Screen {
     /// good.
     fn given_back(&mut self, app: &App, id: ThreadAt) {
         self.show_draft(app, DraftOf::Thread(id));
-        self.tell(id, &self.send_notice(DraftOf::Thread(id), GAVE_UP));
+        self.tell(id, &not_taken::given_up(self.daemons.refused_action(DraftOf::Thread(id))));
         self.marks.page(app);
     }
 
@@ -2535,7 +2523,7 @@ impl Screen {
             self.given_back(app, ThreadAt::new(machine, thread));
         }
         if start_given_back {
-            self.start_refused(app, GAVE_UP.to_owned());
+            self.start_refused(app, not_taken::given_up(self.daemons.refused_action(DraftOf::New)));
         }
         for (ticket, by) in self.asked.disconnected(machine) {
             self.heard_by(app, &by, ticket, machine, feature::Answer::Dropped);

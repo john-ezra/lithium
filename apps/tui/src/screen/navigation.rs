@@ -365,17 +365,12 @@ impl Screen {
         match self.conversation_of(id).zip(self.page.shown.leave()) {
             Some((conversation, leave)) => {
                 let thread = conversation.borrow().thread();
-                // Not the thread's own folder, which may be a worktree deleted with it, or one made for it alone where
-                // it had no project.
                 let on = self.list.on(id.machine);
-                let folder =
-                    on.project(thread.project).map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
-                let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
+                let project_folder = on.project(thread.project).map(|project| project.folder.as_str());
+                let new = Showing::New(Box::new(gone::in_place_of(&thread, project_folder)));
                 self.replace_shown(app, leave, id.machine, new);
                 self.empty_box(app);
-                self.page.notes = vec![
-                    format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.").into(),
-                ];
+                self.page.notes = vec![gone::on_page(&why).into()];
             }
             // As the page stops being the thread, its pane closes, so that nothing keyed on the number can reach what
             // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
@@ -385,17 +380,14 @@ impl Screen {
                 self.navigation.find_after.take_if(|(waits, ..)| *waits == id);
                 if let Some(pane) = self.companions.children().get(&id) {
                     let (title, _) = pane.named(&self.list, self.on);
-                    let named = match title.is_empty() {
-                        true => "the thread of a pane".to_owned(),
-                        false => format!("the thread “{title}”"),
-                    };
+                    let said = gone::of_pane(&title, &why);
                     self.take_away(app, Companion::Child(id));
                     self.frame(app);
                     match self.stack().covered() {
                         true => self.marks.panes(app),
                         false => self.give_keys(app),
                     }
-                    self.note(format!("The daemon no longer has {named}: {why}. Its pane is closed."));
+                    self.note(said);
                 }
             }
         }
