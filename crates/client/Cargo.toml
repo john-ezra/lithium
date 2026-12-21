@@ -10,6 +10,7 @@ license.workspace = true
 jiff.workspace = true
 lithium-local.workspace = true
 lithium-protocol.workspace = true
+lithium-update.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -75,6 +75,7 @@ impl Asked for Shell {
                 }
             }
             Ask::Say(word) => self.tell_all(Heard::Word(&word), window, cx),
+            Ask::Reopen(notes) => self.reopen(notes, window, cx),
         }
     }
 }

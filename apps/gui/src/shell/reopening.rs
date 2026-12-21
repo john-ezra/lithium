@@ -1,9 +1,11 @@
 //! The shell's part in replacing the app after an update ([`crate::reopen`]): it hears that this machine's daemon
-//! runs a newer Lithium, waits for what the user has begun, says what is left for the new app, and takes up what the
-//! app before this one left, as the terminal interface does.
+//! runs a newer Lithium, or Settings asks, waits for what the user has begun, says what is left for the new app, and
+//! takes up what the app before this one left, as the terminal interface does.
 
 use super::Shell;
 use crate::daemons::Daemons;
+use crate::feature::{Heard, SaidIn, Word};
+use crate::keys::DialogKind;
 use crate::reopen::{self, PROGRAM};
 use crate::shown::Showing;
 use gpui::{Context, Window};
@@ -26,13 +28,22 @@ impl Shell {
         }
     }
 
-    /// Once nothing the user has begun would be cut short: no dialog, no question and nothing typed that the file the
-    /// app leaves cannot carry.
+    /// Asked by Settings, once this machine is updated or by hand: the new app is to say `notes`.
+    pub(super) fn reopen(&mut self, notes: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if reopen::asked(notes, cx) {
+            self.reopen_when_free(window, cx);
+        }
+    }
+
+    /// Once nothing the user has begun would be cut short: no dialog but Settings showing its updates, no confirmation,
+    /// no question in the projects column, and nothing typed that the file the app leaves cannot carry.
     fn reopen_when_free(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !reopen::is_due(cx) {
             return;
         }
-        if self.dialog.is_some() || self.confirming.is_some() || self.holds_input(cx) {
+        let dialog = self.dialog.and_then(|kind| self.dialog_view(kind));
+        let covered = self.dialog.is_some() && !dialog.is_some_and(|dialog| dialog.lets_reopen(cx));
+        if covered || self.confirming.is_some() || self.list_asks(cx) || self.holds_input(cx) {
             cx.spawn_in(window, async move |shell, cx| {
                 cx.background_executor().timer(AGAIN).await;
                 shell.update_in(cx, |shell, window, cx| shell.reopen_when_free(window, cx))
@@ -50,11 +61,17 @@ impl Shell {
 
     fn found(&mut self, found: Result<PathBuf, String>, window: &mut Window, cx: &mut Context<Self>) {
         let Err(why) = found.and_then(|program| reopen::replace(program, &self.left(cx), cx)) else { return };
-        reopen::gave_up(cx);
-        Daemons::give_up(not_taken_over(PROGRAM, &why), cx);
-        // On this machine's page, what is said of its daemon says it.
-        if Showing::global(cx).machine() != Machine::HERE {
-            self.showing(|showing| showing.note(not_reopened(&why)), window, cx);
+        let lost = Daemons::global(cx).down(Machine::HERE).is_some_and(|down| down.outage == Outage::Newer);
+        reopen::failed(lost, cx);
+        if lost {
+            Daemons::give_up(not_taken_over(PROGRAM, &why), cx);
+        }
+        // Where its daemon is given up on, this machine's page says so already, in what it says of the daemon.
+        let said = not_reopened(&why);
+        if self.dialog == Some(DialogKind::Settings) {
+            self.tell_all(Heard::Word(&Word::Say(SaidIn::Settings, said)), window, cx);
+        } else if !lost || Showing::global(cx).machine() != Machine::HERE {
+            self.showing(|showing| showing.note(said), window, cx);
         }
     }
 
@@ -62,12 +79,16 @@ impl Shell {
     fn left(&self, cx: &Context<Self>) -> Left {
         let daemons = Daemons::global(cx);
         let showing = Showing::global(cx);
+        let roster = daemons.snapshot().roster();
         Left {
             version: lithium_client::VERSION.to_owned(),
-            machine: daemons.snapshot().roster().paired_name(showing.machine()),
+            machine: roster.paired_name(showing.machine()),
             thread: showing.page().thread().map(|at| at.id),
+            explicit_draft: showing.asked(),
+            parked: Left::put_aside(&daemons.snapshot().new_thread().aside, &roster),
+            notes: reopen::notes(cx),
             untaken: daemons.client().map(|client| client.untaken()).unwrap_or_default(),
-            ..Left::default()
+            file: None,
         }
     }
 
@@ -81,8 +102,13 @@ impl Shell {
         let untaken = left.take_untaken();
         let starts = untaken.starts();
         let daemons = Daemons::global(cx);
-        daemons.client().expect("started, as read above").take_up(untaken);
-        let machine = daemons.snapshot().roster().of_paired(left.machine.as_deref());
+        let client = daemons.client().expect("started, as read above");
+        client.take_up(untaken);
+        let roster = daemons.snapshot().roster();
+        for parked in left.take_parked(&roster) {
+            client.park(parked);
+        }
+        let machine = roster.of_paired(left.machine.as_deref());
         let mut said: Vec<String> = left.updated().into_iter().chain(std::mem::take(&mut left.notes)).collect();
         if let Some(file) = left.file.take()
             && let Err(error) = std::fs::remove_file(&file)

@@ -14,7 +14,7 @@ mod updates;
 
 use crate::daemons::Daemons;
 use crate::dialog;
-use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::notify;
@@ -33,7 +33,7 @@ use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
-    self, Apart, Choice, Fit, General, Host, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
+    self, Apart, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
 };
 use std::collections::HashMap;
 
@@ -345,6 +345,7 @@ impl Settings {
     }
 
     fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_asked();
         match act {
             Act::Chose(Choice::EditGroup(group)) => self.group_defaults = group,
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
@@ -374,10 +375,16 @@ impl Settings {
                     accounts.chose(row, window, cx);
                 }
             }
+            Act::Updates(updates::Act::Manage(Manage::Install(only))) => {
+                if let Some(confirmation) = self.updates.confirm_install(only) {
+                    cx.emit(Ask::Confirm(confirmation));
+                }
+            }
             Act::Updates(act) => {
                 if let Some(said) = self.updates.act(act, cx) {
                     self.said = Some(said);
                 }
+                self.reopen_if_asked(cx);
             }
             Act::Notify(mode) => self.said = notify::choose(mode, cx).map(str::to_owned),
             Act::Configure(action) => {
@@ -400,6 +407,24 @@ impl Settings {
         }
         let _ = window;
         cx.notify();
+    }
+
+    /// A confirmation takes the keys while it is up, so a choice or a key here means none is: what a part asked and the
+    /// user backed out of is forgotten, so that going on with a later question runs only what that one asked.
+    fn forget_asked(&mut self) {
+        self.updates.forget_asked();
+        self.configuration.forget_asked();
+        self.projects.forget_asked();
+        if let Some(accounts) = &mut self.accounts {
+            accounts.forget_asked();
+        }
+    }
+
+    /// Where the updates page asked for the app to be replaced with the one installed here, the shell is asked to.
+    fn reopen_if_asked(&mut self, cx: &mut Context<Self>) {
+        if let Some(notes) = self.updates.reopen_asked() {
+            cx.emit(Ask::Reopen(notes));
+        }
     }
 
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -507,6 +532,7 @@ impl View for Settings {
     }
 
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.forget_asked();
         if self.page == Some(Section::Projects) {
             let focus = self.focus.clone();
             if let Some((taken, said)) = self.projects.key(keystroke, &mut self.cursor, &focus, window, cx) {
@@ -661,6 +687,10 @@ impl View for Settings {
             || self.projects.has_input(cx)
     }
 
+    fn lets_reopen(&self, _cx: &App) -> bool {
+        self.page == Some(Section::Updates)
+    }
+
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
@@ -674,6 +704,7 @@ impl View for Settings {
                     self.said = Some(said);
                 } else {
                     self.updates.answered(*ticket, outcome, cx);
+                    self.reopen_if_asked(cx);
                     self.configuration.answered(*ticket, outcome, cx);
                 }
                 cx.notify();
@@ -690,7 +721,13 @@ impl View for Settings {
                 }
                 cx.notify();
             }
+            Heard::Word(Word::Say(SaidIn::Settings, said)) => {
+                self.said = Some(said.clone());
+                cx.notify();
+            }
             Heard::Confirmed(_) => {
+                self.updates.confirmed(cx);
+                self.reopen_if_asked(cx);
                 for ask in self.configuration.confirmed(cx) {
                     cx.emit(ask);
                 }

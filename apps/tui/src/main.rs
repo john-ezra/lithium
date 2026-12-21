@@ -122,6 +122,7 @@ Options:
   --agent <name>  Choose the agent for a new thread
   --thread <id>   Open an existing thread
   --resume <file> Bring back what an update kept
+  -V, --version   Show the version
   -h, --help      Show help
 
 Run 'lithium <command> --help' for details.";
@@ -129,16 +130,23 @@ Run 'lithium <command> --help' for details.";
 fn main() -> ExitCode {
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
     log_panics_by_place_only("lithium");
-    if let Err(unread) = refuse_unread_settings() {
-        report(&failure(&unread));
-        return ExitCode::FAILURE;
-    }
     let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
     let Ok(args) = args else {
         report("lithium: an argument is not UTF-8");
         return ExitCode::FAILURE;
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    // Answered before anything is read, as an update asks it of the program it installed before replacing this one.
+    if let [version] = &args[..]
+        && matches!(*version, "-V" | "--version")
+    {
+        say(&format!("lithium {}", lithium_client::VERSION));
+        return ExitCode::SUCCESS;
+    }
+    if let Err(unread) = refuse_unread_settings() {
+        report(&failure(&unread));
+        return ExitCode::FAILURE;
+    }
     match &args[..] {
         ["pair", rest @ ..] => invoke("lithium pair", machines::HELP, rest, machines::command, pair),
         ["preferences", rest @ ..] => {

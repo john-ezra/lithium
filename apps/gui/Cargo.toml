@@ -49,8 +49,6 @@ gpui-component = { version = "=1.1.0", features = [
 gpui-base = "=1.1.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 lithium-client = { path = "../../crates/client" }
-# Finds the Lithium an update installed, which the app replaces itself with, as the terminal interface does.
-lithium-update = { path = "../../crates/update" }
 # The terminal interface's terminal emulator, used without its drawing: it keeps a terminal's screen and history and
 # encodes keys and pastes, and the app draws the screen. It loads OpenTUI's native library, which bin/fetch-opentui
 # fetches; nothing in it opens a connection. See `src/terminal/emulator.rs`.

@@ -385,7 +385,7 @@ impl Shell {
     pub(super) fn focus_to(&self, toward: PaneDirection, window: &Window, cx: &App) -> Option<Focus> {
         let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
         let list = shared.threads > px(0.);
-        let asks = self.features.at(Place::Threads).is_some_and(|list| list.key_state(cx).asking);
+        let asks = self.list_asks(cx);
         let keys = Showing::global(cx).panes().keys();
         let details = shared.details > px(0.);
         lithium_client::panes::focus_to(self.stack(cx), &self.laid(window, cx), keys, toward, list, asks, details)

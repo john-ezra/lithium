@@ -7,12 +7,14 @@
 use crate::daemons::Untaken;
 use crate::files::write_whole;
 use crate::handoff;
+use crate::machine::Roster;
 use crate::new_thread::NewThread;
-use crate::unsent::Draft;
+use crate::unsent::{Aside, Draft, Parked};
 use lithium_protocol::ThreadId;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Read by a newer Lithium than the one that wrote it, so a field added to it needs a default.
 #[derive(Default, Serialize, Deserialize)]
@@ -74,11 +76,52 @@ impl Left {
         untaken
     }
 
+    /// The new threads put aside, each with what its box held, as an app leaves them for the one that takes its place.
+    pub fn put_aside(aside: &Aside, roster: &Roster) -> Vec<LeftDraft> {
+        let left = |parked: &Parked| LeftDraft {
+            machine: roster.paired_name(parked.machine),
+            new: NewThread::clone(&parked.new),
+            input: Draft::clone(&parked.input),
+        };
+        aside.parked.iter().map(|(_, parked)| left(parked)).collect()
+    }
+
+    /// The new threads put aside that this holds, to be put aside again, oldest first. Those on a machine that has
+    /// left the group go, as they do when it leaves.
+    pub fn take_parked(&mut self, roster: &Roster) -> Vec<Parked> {
+        let parked = std::mem::take(&mut self.parked).into_iter().filter_map(|LeftDraft { machine, new, input }| {
+            Some(Parked { machine: roster.of_paired(machine.as_deref())?, new: Arc::new(new), input: Arc::new(input) })
+        });
+        parked.collect()
+    }
+
     /// What the page says of the update, where the app that left this was of another version.
     pub fn updated(&self) -> Option<String> {
         (!self.version.is_empty() && self.version != crate::VERSION)
             .then(|| format!("Lithium is updated to {}.", crate::VERSION))
     }
+}
+
+/// The `program` the installer now selects, where it is another version than this one, in the folder of the version
+/// it installed. `running` is this program as it started, since an update can remove its folder. It is asked its
+/// version first, so that one that cannot start is found while the app it is to replace is still open to say so and
+/// keeps everything: once that app has ended, a launcher-started one has nowhere to say it, and a terminal shows only
+/// the loader's error. Run away from the app's thread, as asking mise starts it.
+pub fn installed_since(running: &Path, program: &str) -> Result<PathBuf, String> {
+    let (version, folder) = lithium_update::Installer::of(Path::new("mise"), running)?.selected()?;
+    if version == crate::VERSION {
+        return Err(format!("the Lithium installed here is still {version}"));
+    }
+    let found = folder.join("bin").join(format!("{program}{}", std::env::consts::EXE_SUFFIX));
+    let answered = std::process::Command::new(&found).arg("--version").output();
+    let answered = answered.map_err(|error| format!("cannot run {}: {error}", found.display()))?;
+    let said = String::from_utf8_lossy(&answered.stdout);
+    if !answered.status.success() || said.trim() != format!("{program} {version}") {
+        let why = String::from_utf8_lossy(&answered.stderr);
+        let why = why.lines().find(|line| !line.trim().is_empty()).map_or(answered.status.to_string(), str::to_owned);
+        return Err(format!("{} {version} does not start: {why}", found.display()));
+    }
+    Ok(found)
 }
 
 /// Said where the new program did not open: `program` is the command that opens the app.

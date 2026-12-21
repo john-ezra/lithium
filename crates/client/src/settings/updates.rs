@@ -322,8 +322,9 @@ impl<T: Copy + Eq> Updates<T> {
         }
     }
 
-    pub fn question(&self, action: Manage, fit: &dyn Fit) -> Option<Vec<String>> {
-        let Manage::Install(only) = action else { return None };
+    /// What installing the selected updates asks before it goes on: the question, and what going on costs. `only` is
+    /// the row asked of, where one is.
+    pub fn install_asked(&self, only: Option<usize>) -> Option<(String, String)> {
         let mut names = Vec::new();
         let mut skipped = Vec::new();
         let mut threads = Vec::new();
@@ -346,21 +347,25 @@ impl<T: Copy + Eq> Updates<T> {
         }
         let turn = if turns == 1 { "turn" } else { "turns" };
         let terminal = if terminals == 1 { "terminal" } else { "terminals" };
-        let mut text = format!(
-            "Update {}? Restarting ends {turns} active {turn} and all processes in {terminals} {terminal}.",
-            names.join(", ")
-        );
+        let question = format!("Update {}?", names.join(", "));
+        let mut costs = format!("Restarting ends {turns} active {turn} and all processes in {terminals} {terminal}.");
         if only.is_none() && !skipped.is_empty() {
-            text.push_str(&format!(" Skipping {}.", skipped.join(", ")));
+            costs.push_str(&format!(" Skipping {}.", skipped.join(", ")));
         }
         if !threads.is_empty() {
             threads.truncate(4);
-            text.push_str(&format!(" Affected threads include {}.", threads.join(", ")));
+            costs.push_str(&format!(" Affected threads include {}.", threads.join(", ")));
         }
         if self.rows.iter().any(|row| row.selected && row.machine.is_none()) {
-            text.push_str(" Lithium then reopens where you are, and keeps what you typed.");
+            costs.push_str(" Lithium then reopens where you are, and keeps what you typed.");
         }
-        Some(fit.wrapped(&fit.one_line(&text)))
+        Some((question, costs))
+    }
+
+    pub fn question(&self, action: Manage, fit: &dyn Fit) -> Option<Vec<String>> {
+        let Manage::Install(only) = action else { return None };
+        let (question, costs) = self.install_asked(only)?;
+        Some(fit.wrapped(&fit.one_line(&format!("{question} {costs}"))))
     }
 
     pub fn run(&mut self, action: Manage, cx: &mut dyn Releases<Ticket = T>) {

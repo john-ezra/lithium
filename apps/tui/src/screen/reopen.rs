@@ -74,14 +74,7 @@ impl Screen {
             machine: self.machines.paired_name(self.on),
             thread: self.shown_id().map(|id| id.id),
             explicit_draft: self.staging.explicit_draft,
-            parked: self
-                .daemons
-                .unsent()
-                .aside()
-                .parked
-                .iter()
-                .map(|(_, parked)| reopen::left_draft(parked, &self.machines))
-                .collect(),
+            parked: Left::put_aside(&self.daemons.unsent().aside(), &self.machines.read()),
             notes: self.dialogs.borrow().settings.updates.not_updated(),
             untaken: self.daemons.untaken(),
             file: None,
@@ -92,11 +85,12 @@ impl Screen {
     pub(super) fn take_up(&mut self, app: &App, left: Left) {
         let mut left = left;
         self.daemons.take_up(left.take_untaken());
-        let updated = left.updated();
-        let Left { explicit_draft, parked, notes, .. } = left;
-        for parked in parked.into_iter().filter_map(|draft| reopen::parked(draft, &self.machines)) {
+        let parked = left.take_parked(&self.machines.read());
+        for parked in parked {
             self.daemons.park(parked);
         }
+        let updated = left.updated();
+        let Left { explicit_draft, notes, .. } = left;
         match self.shown_id() {
             Some(id) => self.take_up_edit(app, id),
             None => self.staging.explicit_draft = explicit_draft,

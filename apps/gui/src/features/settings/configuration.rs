@@ -64,6 +64,10 @@ impl Configuration {
         }
     }
 
+    pub fn forget_asked(&mut self) {
+        self.confirming = None;
+    }
+
     /// The page opens, reading this machine's library, or the group's machines where there is a group.
     pub fn open(&mut self, cx: &mut Context<Settings>) {
         self.confirming = None;

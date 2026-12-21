@@ -1,9 +1,10 @@
 //! The updates page, whose rules are the client library's ([`lithium_client::settings::Updates`]): each machine's
-//! version and release channel, switched here, and a check for a newer release. The desktop app installs nothing yet,
-//! so the page offers no install and says what `lithium update` does instead.
+//! version and release channel, switched here, a check for a newer release, and installing it, asked first, after
+//! which the app replaces itself with the one installed here, as the terminal interface does.
 
 use super::{DesktopFit, Line};
 use crate::daemons::Daemons;
+use crate::feature::Confirmation;
 use crate::preferences;
 use gpui::App;
 use lithium_client::client::{Client, Outcome, Snapshot, Ticket};
@@ -38,12 +39,17 @@ pub struct Updates {
     model: lithium_client::settings::Updates<Ticket>,
     /// How many machines the page was last told the check as the app opened found an update for.
     told: usize,
+    /// The install asked about, of the row given or of every machine ready, until the user goes on.
+    confirming: Option<Option<usize>>,
+    /// Whether the rules asked for the app to be replaced with the one installed here.
+    reopen: bool,
 }
 
 /// What the page asks, through the client, and what it reads of the snapshot.
 struct Releasing<'a> {
     client: &'a Client,
     snapshot: &'a Snapshot,
+    reopen: &'a mut bool,
 }
 
 impl Releases for Releasing<'_> {
@@ -61,8 +67,9 @@ impl Releases for Releasing<'_> {
         self.client.stop_hearing(ticket);
     }
 
-    /// Never asked, as the page offers no install.
-    fn reopen(&mut self) {}
+    fn reopen(&mut self) {
+        *self.reopen = true;
+    }
 
     fn group_told(&mut self) -> Revision {
         self.snapshot.group_told().0
@@ -86,19 +93,41 @@ impl Updates {
         let daemons = Daemons::global(cx);
         if let Some(client) = daemons.client() {
             let snapshot = daemons.snapshot();
-            ask(&mut self.model, &mut Releasing { client, snapshot });
+            ask(&mut self.model, &mut Releasing { client, snapshot, reopen: &mut self.reopen });
         }
     }
 
+    /// The confirmation shows which machines are selected, so the rows say they are ready, as they are again where the
+    /// user backs out.
     pub fn lines(&self, cx: &App) -> Vec<Line> {
         let startup = (super::Act::Updates(Act::StartupChecks), preferences::checks_updates_on_startup(cx));
-        let mut lines = self.model.lines(&DesktopFit, false, false, startup);
-        lines.push(Line::Said(
-            "The desktop app does not install updates yet. lithium update upgrades this machine from its channel, \
-             and asks before restarting the daemon."
-                .to_owned(),
-        ));
-        lines
+        self.model.lines(&DesktopFit, true, false, startup)
+    }
+
+    /// Where the rules asked for the app to be replaced with the one installed here, once: what the new app is to
+    /// say, as which other machines were not updated.
+    pub fn reopen_asked(&mut self) -> Option<Vec<String>> {
+        std::mem::take(&mut self.reopen).then(|| self.model.not_updated())
+    }
+
+    /// Installing asks first, as the terminal interface does, with the machines it would update ready as it asks.
+    pub fn confirm_install(&mut self, only: Option<usize>) -> Option<Confirmation> {
+        self.model.select(only);
+        let (question, costs) = self.model.install_asked(only)?;
+        self.confirming = Some(only);
+        Some(Confirmation::new(question, costs, ["Cancel", "Install"]))
+    }
+
+    pub fn forget_asked(&mut self) {
+        self.confirming = None;
+    }
+
+    /// The user went on with installing, which runs for the machines selected as the question was asked.
+    pub fn confirmed(&mut self, cx: &App) {
+        let Some(only) = self.confirming.take() else { return };
+        if self.model.install_asked(only).is_some() {
+            self.with(cx, |model, releasing| model.run(Manage::Install(only), releasing));
+        }
     }
 
     /// The page opens: the versions are read, where nothing is under way.

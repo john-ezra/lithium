@@ -219,6 +219,10 @@ impl Accounts {
     }
 
     /// The removal asked was confirmed.
+    pub fn forget_asked(&mut self) {
+        self.removing = None;
+    }
+
     pub fn confirmed(&mut self, cx: &App) {
         if let Some(account) = self.removing.take() {
             self.change(AccountChange::Remove { account }, cx);
