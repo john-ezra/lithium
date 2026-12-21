@@ -8,9 +8,10 @@
 //! them back.
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
+use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::keys::Hint;
 use crate::look::{self, LINE, Look, MARGIN, UNIT};
+use crate::preferences;
 use crate::shown::{PaneOf, Showing};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -101,6 +102,9 @@ impl Details {
         let snapshot = Daemons::global(cx).snapshot();
         let page = Showing::global(cx).page();
         let current = of.is_some_and(|of| of.follows());
+        let runs_on = super::message_box::runs_on(page, cx)
+            .map(|runs| RunsOn { model: runs.model_and_options(), mode: runs.mode });
+        let skills = skills.filter(|_| preferences::in_force(cx).loaded_skills.unwrap_or(true));
         let accounts = match page {
             Page::Thread(_) => Vec::new(),
             Page::New(machine) => snapshot
@@ -110,7 +114,7 @@ impl Details {
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
         };
-        Facts { thread, current, runs_on: None::<RunsOn>, accounts, now: now(), skills }
+        Facts { thread, current, runs_on, accounts, now: now(), skills }
     }
 }
 
@@ -165,8 +169,12 @@ impl View for Details {
         let moved = match heard {
             Heard::Notice(Notice::Thread(at)) => page.thread() == Some(*at),
             Heard::Notice(Notice::Changed(part)) => {
-                matches!(part, Part::Offers | Part::Models | Part::NewThread | Part::Drafts | Part::Machines)
+                matches!(
+                    part,
+                    Part::Offers | Part::Models | Part::NewThread | Part::Drafts | Part::Machines | Part::Group
+                )
             }
+            Heard::Word(Word::Preferences) => true,
             Heard::Notice(Notice::Reconnected(_) | Notice::Dropped { .. }) => true,
             Heard::Shown | Heard::Link => true,
             _ => false,
@@ -262,7 +270,8 @@ impl Pen<'_, '_> {
         let head = |right: Option<(String, Tone)>| heading.map(|name| (name, right));
         match section {
             Section::Title(title) => {
-                self.row(true, look::heading(title).line_clamp(details::TITLE_ROWS), None);
+                let title = clamped(title, details::TITLE_ROWS).font_weight(FontWeight::SEMIBOLD);
+                self.row(true, title, None);
             }
             // The app has none of these yet.
             Section::Panes | Section::Terminals | Section::Agents | Section::Tasks(_) => {}
@@ -276,7 +285,8 @@ impl Pen<'_, '_> {
             }
             Section::Model(RunsOn { model, mode }) => {
                 self.head(head(None));
-                let model = (!model.is_empty()).then(|| self.muted(model).line_clamp(details::MODEL_ROWS));
+                let muted = self.colors().muted;
+                let model = (!model.is_empty()).then(|| clamped(model, details::MODEL_ROWS).text_color(muted));
                 let mode = (!mode.is_empty()).then(|| self.muted(mode));
                 self.row(false, div().children(model).children(mode), None);
             }
@@ -341,7 +351,8 @@ impl Pen<'_, '_> {
         let row = match choice {
             Some(choice) => {
                 self.choices.push((at, choice.clone()));
-                let chosen = self.cx.listener(move |details: &mut Details, _, _, cx| details.choose(choice.clone(), cx));
+                let chosen =
+                    self.cx.listener(move |details: &mut Details, _, _, cx| details.choose(choice.clone(), cx));
                 row.cursor_pointer().on_click(chosen).into_any_element()
             }
             None => row.into_any_element(),
@@ -376,7 +387,7 @@ impl Pen<'_, '_> {
     fn issue(&self, Issue { key, title, choice }: Issue) -> (Div, Option<Choice>) {
         let title = (!title.is_empty()).then(|| {
             let colors = self.colors();
-            div().line_height(LINE).line_clamp(details::TITLE_ROWS).text_color(colors.muted).child(title)
+            clamped(title, details::TITLE_ROWS).text_color(colors.muted)
         });
         (div().child(div().line_height(LINE).truncate().child(key)).children(title), choice)
     }
@@ -395,7 +406,8 @@ impl Pen<'_, '_> {
     fn gauges(&self, windows: Vec<Gauge>) -> Div {
         let colors = self.colors();
         let gauge = |Gauge { name, used, reset }: Gauge| {
-            let percent = used.map(|(used, tone)| div().text_color(look::tone(tone, self.cx)).child(format!("{used}%")));
+            let percent =
+                used.map(|(used, tone)| div().text_color(look::tone(tone, self.cx)).child(format!("{used}%")));
             let meter = used.map(|(used, tone)| div().py(UNIT).child(look::meter(used, tone, self.cx)));
             div()
                 .child(spread(div().text_color(colors.muted).child(name), percent))
@@ -438,10 +450,19 @@ impl Pen<'_, '_> {
     }
 }
 
+/// Wrapped to no more than `rows` lines, the last cut short where it must be.
+fn clamped(text: String, rows: usize) -> Div {
+    div().line_height(LINE).line_clamp(rows).text_ellipsis().child(text)
+}
+
 /// What a row names at its left, cut short where it must be, and what is said of it at its right, whole.
 fn spread(left: impl IntoElement, right: Option<impl IntoElement>) -> Div {
     let left = div().min_w_0().truncate().child(left);
-    div().flex().justify_between().gap(UNIT * 2.).line_height(LINE).child(left).children(right.map(|right| {
-        div().flex_none().child(right)
-    }))
+    div()
+        .flex()
+        .justify_between()
+        .gap(UNIT * 2.)
+        .line_height(LINE)
+        .child(left)
+        .children(right.map(|right| div().flex_none().child(right)))
 }
