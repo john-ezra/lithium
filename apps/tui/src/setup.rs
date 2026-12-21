@@ -17,6 +17,9 @@ use lithium_client::keys::Hint;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
+use lithium_client::settings::projects::{
+    SETUP_COMMAND_KEYS, SETUP_PLACEHOLDER, SETUP_SAID, SETUP_WAITS, SETUP_WAITS_KEYS, setup_actions, setup_title,
+};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -32,22 +35,6 @@ enum Field {
     Command,
     Waits,
 }
-
-const COMMAND_KEYS: &[Hint] = &[Hint::own("enter", "save"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
-const WAITS_KEYS: &[Hint] = &[
-    Hint::own("enter", "save"),
-    Hint::own("space", "on or off"),
-    Hint::own("↑↓", "field"),
-    Hint::own("esc", "cancel"),
-];
-
-const SAID: &str = "Runs in each new worktree made for a thread of this project, with LITHIUM_PROJECT_ROOT and \
-                    LITHIUM_WORKTREE_PATH set. Leave it empty to run nothing.";
-
-const WAITS: &str = "Wait for it to finish before the agent starts";
-
-/// The name T3 Code gives the script it makes for this.
-const NAMED: &str = "Setup";
 
 pub struct SetupPage {
     pub view: View,
@@ -75,7 +62,7 @@ impl SetupPage {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let said = Text::new(app, "").padding_x(1).margin_edge(Edge::Bottom, 1);
         let command_mark = Text::new(app, "").shrink(0.0).wrap(WrapMode::None);
-        let command = Input::new(app).placeholder("npm ci").grow(1.0);
+        let command = Input::new(app).placeholder(SETUP_PLACEHOLDER).grow(1.0);
         let command_row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         let command_row = command_row.child(&command_mark).child(&command);
         let waits_text = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
@@ -113,7 +100,7 @@ impl SetupPage {
         self.waits = setup.is_some_and(|setup| setup.agent_waits);
         self.actions = project.actions.clone();
         self.field = Field::Command;
-        self.title.set_text(format!("Setup command · {name}"));
+        self.title.set_text(setup_title(name));
         self.view.visible(true);
         self.command.focus();
         self.draw(app);
@@ -143,27 +130,9 @@ impl SetupPage {
         None
     }
 
-    /// The setup command keeps its id and whatever else the project's record says of it; a new one is named as T3
-    /// Code names it.
+    /// The project's actions with the setup command as typed.
     fn actions(&self) -> Vec<ProjectAction> {
-        let command = self.command.value().trim().to_owned();
-        let mut actions = self.actions.clone();
-        let at = actions.iter().position(|action| action.run_on_worktree_create);
-        match (at, command.is_empty()) {
-            (Some(at), true) => {
-                actions.remove(at);
-            }
-            (Some(at), false) => (actions[at].command, actions[at].agent_waits) = (command, self.waits),
-            (None, true) => {}
-            (None, false) => {
-                let taken = |id: &str| actions.iter().any(|action| action.id == id);
-                let id = (1..).map(|n| if n == 1 { "setup".to_owned() } else { format!("setup-{n}") });
-                let id = id.into_iter().find(|id| !taken(id)).expect("some id is free");
-                let (name, run_on_worktree_create, agent_waits) = (NAMED.to_owned(), true, self.waits);
-                actions.push(ProjectAction { id, name, command, run_on_worktree_create, agent_waits });
-            }
-        }
-        actions
+        setup_actions(&self.actions, &self.command.value(), self.waits)
     }
 
     pub fn draw(&mut self, app: &App) {
@@ -172,14 +141,14 @@ impl SetupPage {
         self.command.in_theme(&theme);
         let width = usize::from(self.room.width());
         let inside = width.saturating_sub(2);
-        self.said.set_text(wrapped(app, SAID, inside).join("\n")).fg(theme.muted);
+        self.said.set_text(wrapped(app, SETUP_SAID, inside).join("\n")).fg(theme.muted);
         let chosen = |field| if self.field == field { "› " } else { "  " };
         self.command_mark.set_text(chosen(Field::Command)).fg(theme.foreground);
         let check = if self.waits { "[x]" } else { "[ ]" };
-        let waits = cut_end(app, &format!("{}{check} {WAITS}", chosen(Field::Waits)), inside);
+        let waits = cut_end(app, &format!("{}{check} {SETUP_WAITS}", chosen(Field::Waits)), inside);
         let color = if self.field == Field::Waits { theme.foreground } else { theme.muted };
         self.waits_text.set_text(waits).fg(color);
-        let keys = if self.field == Field::Command { COMMAND_KEYS } else { WAITS_KEYS };
+        let keys = if self.field == Field::Command { SETUP_COMMAND_KEYS } else { SETUP_WAITS_KEYS };
         self.keys.set_text(self.named.row(app, keys.to_vec(), width));
     }
 }

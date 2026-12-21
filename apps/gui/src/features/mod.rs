@@ -15,6 +15,7 @@ mod message_box;
 mod page;
 mod palette;
 mod private;
+mod projects;
 mod request;
 mod rewind;
 mod schedules;
@@ -22,6 +23,7 @@ mod settings;
 mod threads;
 mod usage;
 mod welcome;
+mod writer;
 
 use crate::feature::{Asked, Features};
 use gpui::{Context, Window};
@@ -39,6 +41,8 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<issues::Issues, S>(window, cx);
     features.add::<chooser::Chooser, S>(window, cx);
     features.add::<branches::BranchPicker, S>(window, cx);
+    features.add::<projects::Projects, S>(window, cx);
+    features.add::<writer::Writer, S>(window, cx);
     features.add::<palette::Palette, S>(window, cx);
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);

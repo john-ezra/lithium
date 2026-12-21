@@ -1,12 +1,13 @@
-use super::{List, Spot, StandingWord, capitalized};
-use crate::fit::{folder_as_shown, one_line, wrapped};
-use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};
+use super::{List, Spot, StandingWord};
+use crate::fit::{one_line, wrapped};
+use crate::settings::{ProjectHeld, TerminalFit};
 use lithium_client::data::{Project, ProjectId, SendId, ThreadId, ThreadSummary};
 use lithium_client::group::{self, Group, GroupKey, PickableProject};
 use lithium_client::home::{self, Finding, LastProject};
 use lithium_client::listing::{self, Row, cycle};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::search::Listing;
+use lithium_client::settings::projects;
 use lithium_client::thread_list::ThreadList;
 use opentui::prelude::{App, Color, Theme};
 use std::sync::Arc;
@@ -124,68 +125,17 @@ impl List {
         Some((one_line(app, &title), on))
     }
 
-    /// A matching repository can briefly have two preferred folders before registration settles.
-    /// Keep its settings together throughout.
+    /// Every project as the projects page in Settings shows it, as [`projects::held`] gathers it.
     pub fn in_settings(&self, app: &App, up: &dyn Fn(Machine) -> bool) -> Vec<ProjectHeld> {
         let list = self.copy.read();
-        self.groups(&list)
-            .into_iter()
-            .map(|group| {
-                let preferred = group.homes().first().map(|(at, _)| *at);
-                let mut places = group.members().filter(|(at, _)| self.machines.hosts_projects(at.machine));
-                let home = places.next().map(|(at, project)| (at, project.clone()));
-                let name = one_line(app, group.title());
-                let checkouts = group
-                    .members()
-                    .map(|(at, project)| CheckoutHeld {
-                        at,
-                        machine: one_line(app, &self.machines.name(at.machine)),
-                        folder: one_line(app, &folder_as_shown(&project.folder, self.home.as_deref())),
-                    })
-                    .collect();
-                let homes = self.homes_offered(app, &group, preferred, up);
-                ProjectHeld { name, home, checkouts, homes }
-            })
-            .collect()
-    }
-
-    fn homes_offered(
-        &self,
-        app: &App,
-        group: &Group,
-        preferred: Option<ProjectAt>,
-        up: &dyn Fn(Machine) -> bool,
-    ) -> Vec<HomeOffered> {
-        if group.key == GroupKey::NoProject {
-            return Vec::new();
-        }
-        let places: Vec<_> = group.members().filter(|(at, _)| self.machines.hosts_projects(at.machine)).collect();
-        if places.len() < 2 && preferred.is_some() {
-            return Vec::new();
-        }
-        places
-            .into_iter()
-            .map(|(at, kept)| {
-                let machine = one_line(app, &beginning(&self.machines.name(at.machine)));
-                let folder = one_line(app, &folder_as_shown(&kept.folder, self.home.as_deref()));
-                let is_home = Some(at) == preferred;
-                let said = if up(at.machine) { folder } else { format!("{folder} · offline") };
-                let refused = is_home.then(|| format!("{machine} is already preferred."));
-                HomeOffered { at, machine, said, is_home, refused }
-            })
-            .collect()
+        let fit = TerminalFit { app, inside: 0 };
+        projects::held(&self.groups(&list), &self.machines.read(), self.home.as_deref(), up, &fit)
     }
 
     pub fn available_for_settings(&self, at: ProjectAt, up: &dyn Fn(Machine) -> bool) -> ProjectAt {
-        if up(at.machine) {
-            return at;
-        }
         let list = self.copy.read();
-        let Some(group) = self.key_of(at).and_then(|key| self.group(&list, key)) else { return at };
-        group
-            .members()
-            .find(|(other, _)| self.machines.hosts_projects(other.machine) && up(other.machine))
-            .map_or(at, |(other, _)| other)
+        let group = self.key_of(at).and_then(|key| self.group(&list, key));
+        projects::available(group.as_ref(), &self.machines.read(), at, up)
     }
 
     pub fn can_prefer(&self, of: ProjectAt, to: ProjectAt) -> bool {
@@ -198,8 +148,7 @@ impl List {
         }
         let (title, _) = self.project_named(app, of)?;
         let machine = one_line(app, &self.machines.name(to.machine));
-        let question = format!("Prefer {machine} for new threads in “{title}”? Existing threads stay where they are.");
-        Some(wrapped(app, &question, inside))
+        Some(wrapped(app, &projects::prefer_question(&machine, &title), inside))
     }
 
     /// Pick a destination only when making a fresh draft. Never retarget an existing draft
@@ -335,9 +284,4 @@ impl List {
             None => Some((self.page.machine, self.page.folder.clone())),
         }
     }
-}
-
-/// A machine's name where it begins a row or a sentence: only this machine's is in words of Lithium's own.
-fn beginning(name: &str) -> String {
-    if name == "this machine" { capitalized(name) } else { name.to_owned() }
 }
