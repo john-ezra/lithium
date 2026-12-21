@@ -33,6 +33,10 @@ pub fn take_login_environment() {
     };
     for (name, value) in TAKEN.into_iter().zip(values) {
         let Some(mut value) = value else { continue };
+        // A daemon launched by an app already has that app's socket location.
+        if super::on_open() && matches!(name, "XDG_RUNTIME_DIR" | "TMPDIR") {
+            continue;
+        }
         if name == "PATH"
             && let Some(own) = std::env::var_os("PATH")
             && let Ok(joined) = std::env::join_paths(merged(&value, &own))

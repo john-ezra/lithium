@@ -66,8 +66,8 @@ pub use linear::{
     TeamIssues,
 };
 pub use local::{
-    Home, LONGEST_SOCKET_PATH, LoginService, RESTART_PENDING, edit_interface, refuse_unread_settings, started_as,
-    temporary_path_for_sockets,
+    Home, LONGEST_SOCKET_PATH, LoginService, ON_OPEN, RESTART_PENDING, edit_interface, lock_userdata,
+    refuse_unread_settings, started_as, temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
 use places::{HOME, private_home};

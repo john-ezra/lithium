@@ -39,7 +39,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 - **Follow running work.** See which commands an agent is waiting for and which keep running in the background, including on other machines.
 - **Watch pull requests.** Ask your agent to watch for failed checks and new reviews while you work on something else.
 
-A background service on each machine keeps work running when you close Lithium's terminal interface. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.
+Each machine keeps working when you close Lithium. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.
 
 ## Installing
 
@@ -115,9 +115,9 @@ lithium-gui launcher install
 
 ![Startup, providers and the first project or conversation on Linux](docs/FIRST-LAUNCH.png)
 
-Run `lithium`. On macOS, set your terminal to send Option as Alt.
+Run `lithium` in a terminal or open the desktop app. On macOS, set your terminal to send Option as Alt.
 
-1. Choose **Start now and at login** to keep agents working after the interface closes. On Linux this enables user lingering, so all your user services can run after logout. For manual startup, run `lithiumd` in a separate terminal before opening Lithium.
+1. Lithium starts the daemon automatically. Agents keep working after you close the app. To make a machine available before you open Lithium, turn on **Start at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service).
 2. To [join an existing group](#connect-your-machines), press `J` in the provider picker, or `Enter` on an unpaired controller. For local agents, press `Space` to select providers and `Enter` to enable them. Sign in through each provider’s CLI. Press `Esc` to skip provider setup.
 3. Open a project, start a conversation without one, or [connect another machine](#connect-your-machines).
 

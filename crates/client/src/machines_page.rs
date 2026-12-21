@@ -990,7 +990,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     ),
                     false => (
                         format!("Turn off startup at login on {name}?"),
-                        format!("After reboot you may need to start lithiumd on {name} before you can reconnect."),
+                        format!("After a reboot, open Lithium on {name} before reconnecting."),
                         "Disable startup",
                     ),
                 }
@@ -1552,7 +1552,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     fn startup_line(&self, lines: &mut Lines, width: Width) {
         let (state, hint) = match &self.startup {
             Some(Startup::Known { enabled: true, .. }) => ("On", ""),
-            Some(Startup::Known { enabled: false, .. }) => ("Off", "Start lithiumd manually after reboot"),
+            Some(Startup::Known { enabled: false, .. }) => ("Off", "Starts when you open Lithium"),
             Some(Startup::Pending(_, true)) => ("Saving…", ""),
             Some(Startup::Failed(_)) => ("Unavailable", ""),
             _ if self.lost => ("Unknown", ""),
