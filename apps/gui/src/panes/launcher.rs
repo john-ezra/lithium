@@ -85,7 +85,13 @@ impl View for Launcher {
         let search = keys::bindings(cx).key_of(Command::ChoosePane, |_| true);
         let part =
             |key| BarPart { key: Some((key, Command::ChoosePane)), words: "search".into(), short: "search".into() };
-        Some(PaneBar { title: None, detail: None, parts: search.map(part).into_iter().collect(), asking: false })
+        // "New pane" as the terminal's bar says it, where lists of panes name it "Empty pane".
+        Some(PaneBar {
+            title: Some("New pane".into()),
+            detail: None,
+            parts: search.map(part).into_iter().collect(),
+            asking: false,
+        })
     }
 
     /// What it offers comes of the thread's terminals, pull requests and tasks, the list's side chats and the panes
