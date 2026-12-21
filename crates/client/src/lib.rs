@@ -6,9 +6,10 @@
 //! [`theme`]; which columns show beside the page, in [`columns`]; how a thread stands, on its page and in a list, with
 //! its word, color and mark, in [`standing`]; what a conversation shows of a thread and how it folds the agent's work,
 //! in [`conversation`]; what a provider's limits and the group's usage come to, in [`limits`] and [`usage`]; each
-//! thread's workspace of panes, in [`panes`]; what the details column says beside the page, in [`details`]; and where
-//! a file or web address a thread names leads, in [`addresses`]; and which images show as pictures, how large, and how
-//! they are looked through large, in [`pictures`].
+//! thread's workspace of panes, in [`panes`]; what the details column says beside the page, in [`details`]; where a
+//! file or web address a thread names leads, in [`addresses`]; which images show as pictures, how large, and how they
+//! are looked through large, in [`pictures`]; how a file shows in the read-only viewer, in [`viewer`]; and which
+//! program opens a file or an address for the user, in [`opener`].
 //! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
 //! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
@@ -61,6 +62,7 @@ pub mod machines_page;
 pub mod message_box;
 pub mod models;
 pub mod new_thread;
+pub mod opener;
 pub mod page_bar;
 pub mod pairing;
 pub mod palette;
@@ -84,6 +86,7 @@ pub mod theme;
 pub mod thread_list;
 pub mod unsent;
 pub mod usage;
+pub mod viewer;
 pub mod welcome;
 pub mod writer;
 
