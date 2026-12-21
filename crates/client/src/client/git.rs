@@ -42,8 +42,8 @@ impl Client {
 
 impl Snapshot {
     /// Where the folder stands in Git, as its daemon last said.
-    pub fn head(&self, at: &FolderAt) -> Option<GitStanding> {
-        self.git.told.heads.get(at).cloned()
+    pub fn head(&self, at: FolderAt) -> Option<GitStanding> {
+        self.git.told.heads.get(&at).cloned()
     }
 
     /// Whether no folder's head is being asked for, so that one may be.
@@ -51,13 +51,13 @@ impl Snapshot {
         self.git.head_unasked
     }
 
-    pub fn branches(&self, at: &FolderAt) -> Option<BranchList> {
-        self.git.told.branches.get(at).cloned()
+    pub fn branches(&self, at: FolderAt) -> Option<BranchList> {
+        self.git.told.branches.get(&at).cloned()
     }
 
     /// The branch the folder is moving to, until the daemon answers: of a remote branch, the local one it takes.
-    pub fn switching(&self, at: &FolderAt) -> Option<String> {
-        self.git.switching.get(at).cloned()
+    pub fn switching(&self, at: FolderAt) -> Option<String> {
+        self.git.switching.get(&at).cloned()
     }
 }
 

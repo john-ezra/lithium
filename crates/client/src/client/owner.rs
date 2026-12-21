@@ -9,6 +9,8 @@ use crate::daemons::{self, Daemons, ThreadCopy};
 use crate::inbox::{Inbox, Waker};
 use crate::link::{Link, Links};
 use crate::machine::{Machine, Machines, ThreadAt};
+use crate::response::Response;
+use crate::response::thread::ThreadResponse;
 use crate::revision::Revision;
 use crate::unsent::Draft;
 use lithium_protocol::SendId;
@@ -69,7 +71,7 @@ impl Sent for bool {
 
 impl Sent for Arc<Draft> {
     fn went(self) -> Went {
-        Went::Done(Outcome::Draft(self))
+        Went::Done(Outcome::Draft(Arc::unwrap_or_clone(self)))
     }
 }
 
@@ -106,6 +108,9 @@ pub(super) struct Owner {
     published: Arc<Published>,
     /// What the app said it shows.
     pub(super) shown: daemons::Shown,
+    /// Each thread opened, forked or started for the app, followed until the app shows it or lets it go, as the app
+    /// can say it shows one only once it has heard it was opened, which may be long after the library is told.
+    opened: Vec<ThreadAt>,
     /// Of each ticket the app was given for a daemon's, every one, as the library may give the one asking twice.
     heard: HashMap<daemons::Ticket, Vec<Ticket>>,
     /// Told once what the commands just run did is published.
@@ -170,6 +175,7 @@ pub(super) fn start(
         observer,
         published,
         shown,
+        opened: Vec::new(),
         heard: HashMap::new(),
         outcomes: Vec::new(),
         copies: HashMap::new(),
@@ -207,7 +213,14 @@ impl Owner {
 
     /// The library follows what the app shows, what moved is published, and what the commands run came to is told.
     fn settle(&mut self) {
-        self.daemons.show(self.shown.clone());
+        let shown = &self.shown;
+        let names = |at: &ThreadAt| {
+            shown.page == daemons::Page::Thread(*at) || shown.panes.contains(at) || shown.answering.contains(at)
+        };
+        self.opened.retain(|at| !names(at));
+        let mut followed = self.shown.clone();
+        followed.answering.extend(&self.opened);
+        self.daemons.show(followed);
         self.publish(true);
         for outcome in std::mem::take(&mut self.outcomes) {
             self.observer.notice(outcome);
@@ -228,6 +241,12 @@ impl Owner {
         self.outcomes.push(Notice::Answered { ticket, outcome, last: true });
     }
 
+    /// The app is done with the thread, which is no longer followed for it.
+    pub(super) fn let_go(&mut self, at: ThreadAt) {
+        self.opened.retain(|opened| *opened != at);
+        self.daemons.let_go(at);
+    }
+
     /// Nothing more comes under the ticket.
     pub(super) fn stop_hearing(&mut self, ticket: Ticket) {
         let Some((&asked, tickets)) = self.heard.iter_mut().find(|(_, tickets)| tickets.contains(&ticket)) else {
@@ -243,6 +262,11 @@ impl Owner {
     fn heard(&mut self, notice: daemons::Notice) {
         let told = match notice {
             daemons::Notice::Response { ticket, response } => {
+                if let Response::Thread(ThreadResponse::Opened(id)) = response
+                    && self.heard.contains_key(&ticket)
+                {
+                    self.opened.push(ThreadAt::new(ticket.machine(), id));
+                }
                 let last = !self.daemons.tells_more(ticket);
                 return self.answer(ticket, Outcome::Response(response), last);
             }
@@ -255,7 +279,10 @@ impl Owner {
             }
             daemons::Notice::Reconnected(machine) => Notice::Reconnected(machine),
             daemons::Notice::Reopened(at) => Notice::Reopened(at),
-            daemons::Notice::Started(at) => Notice::Started(at),
+            daemons::Notice::Started(at) => {
+                self.opened.push(at);
+                Notice::Started(at)
+            }
             daemons::Notice::NotStarted => {
                 Notice::NotStarted { reason: self.daemons.start_refused().unwrap_or_default().to_owned() }
             }

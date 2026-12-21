@@ -6,7 +6,7 @@ use super::snapshot::{Read, moved};
 use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, MachinesListed, Reachability, Shown};
 use crate::data::{Configure, EnvironmentAction, HubAction, PreferenceAction, ProjectId, ReleaseAction};
-use crate::link::{Disconnected, Outage};
+use crate::link::Disconnected;
 use crate::machine::{self, Machine, Roster, ThreadAt};
 use crate::revision::Revision;
 use crate::skills::Destination;
@@ -164,19 +164,20 @@ impl Snapshot {
     }
 
     /// The thread a task of a thread on `on` delegated to, where its machine is known.
-    pub fn child(&self, on: Machine, task: &Task) -> Option<ThreadAt> {
-        Some(ThreadAt::new(self.group.roster.child_machine(on, task)?, task.child))
+    pub fn child(&self, on: Machine, task: Task) -> Option<ThreadAt> {
+        Some(ThreadAt::new(self.group.roster.child_machine(on, &task)?, task.child))
     }
 
     /// The name of the machine a task's child runs on, where that is not its parent's.
-    pub fn child_machine_name(&self, on: Machine, task: &Task) -> Option<String> {
-        self.group.roster.child_machine_name(on, task)
+    pub fn child_machine_name(&self, on: Machine, task: Task) -> Option<String> {
+        self.group.roster.child_machine_name(on, &task)
     }
 
     /// The name of the model the task was asked to run on, where it was asked for one.
-    pub fn child_model(&self, on: Machine, task: &Task) -> Option<String> {
-        let machine = self.group.roster.child_machine(on, task);
-        machine::child_model(machine, task, |machine, agent, id| self.model_name(machine, agent, id))
+    pub fn child_model(&self, on: Machine, task: Task) -> Option<String> {
+        let machine = self.group.roster.child_machine(on, &task);
+        let named = |machine, agent: &str, id: &str| self.model_name(machine, agent.to_owned(), id.to_owned());
+        machine::child_model(machine, &task, named)
     }
 }
 
@@ -193,13 +194,8 @@ pub struct MachineState {
     pub updating: bool,
     /// Whether it is a member up whose workspace nothing has asked for, which [`Client::connect`] asks for.
     pub dormant: bool,
-}
-
-impl MachineState {
     /// Whether no attempt to reach it has ended yet: it may be reachable, and has had no chance to say so.
-    pub fn untried(&self) -> bool {
-        self.down.as_ref().is_some_and(|down| down.outage == Outage::Untried)
-    }
+    pub untried: bool,
 }
 
 /// A few machines, compared by value.
@@ -210,7 +206,7 @@ impl Read for Vec<MachineState> {
         let state = |(machine, name, kind)| {
             let (down, updating, dormant) =
                 (daemons.down(machine), daemons.updating(machine), daemons.dormant(machine));
-            MachineState { machine, name, kind, down, updating, dormant }
+            MachineState { machine, name, kind, down, updating, dormant, untried: daemons.untried(machine) }
         };
         moved(daemons.machines().every().into_iter().map(state).collect(), before)
     }

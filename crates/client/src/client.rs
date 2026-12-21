@@ -7,12 +7,13 @@
 //! The commands and the reads are laid out by area, a file to each, as [`crate::commands`] lays out [`Daemons`]' own:
 //! each file holds the area's commands, as [`Daemons`]' own say, the part of [`Snapshot`] they show with how it is read,
 //! and the methods of [`Snapshot`] that read it. Carrying another command across is a method of a line or two in its
-//! area's file: [`Client::ask`] of one that reaches a daemon, [`Client::change`] of one that only changes what the
+//! area's file: `Client::ask` of one that reaches a daemon, `Client::change` of one that only changes what the
 //! library holds. Carrying another read is a field of the area's part, filled where the part is read, and the method
 //! beside it that reads it, or a method that works it out from what the snapshot already holds.
 //!
 //! Everything public here is plain data, an object, or a trait the app implements, so that a binding tool can carry it
-//! to Swift and Kotlin.
+//! to Swift and Kotlin, but for [`crate::thread_list::ThreadList`], which the terminal interface shares and which holds
+//! private fields beside its public ones.
 
 mod agent;
 mod drafts;
@@ -158,7 +159,7 @@ pub enum Outcome {
     /// the daemon refuse it.
     Sent(SendId),
     /// The draft the command took out of the box, which is the app's to keep.
-    Draft(Arc<Draft>),
+    Draft(Draft),
     NotSent(NotSent),
     /// The link dropped before the daemon answered.
     Dropped,
@@ -197,13 +198,13 @@ impl Client {
     /// Links to the daemon at `socket`, and to the member of its group named `on` with it, lists the group, and starts
     /// the library's thread, which tells `observer` from then on. Returns once the first snapshot is published, or why
     /// it could not be. The page shows a new thread on the machine started on until [`Client::show`] says otherwise.
-    pub fn start(socket: PathBuf, on: Option<String>, observer: Box<dyn Observer>) -> Result<Self, StartFailed> {
+    pub fn start(socket: String, on: Option<String>, observer: Box<dyn Observer>) -> Result<Self, StartFailed> {
         let (posts, taken) = mpsc::channel();
         let published = Arc::new(Mutex::default());
         let (started, starting) = mpsc::sync_channel(1);
         let owner = std::thread::Builder::new().name("lithium-client".to_owned()).spawn({
             let (posts, published) = (posts.clone(), published.clone());
-            move || match owner::start(socket, on, observer, posts, published) {
+            move || match owner::start(PathBuf::from(socket), on, observer, posts, published) {
                 Ok(owner) => {
                     _ = started.send(Ok(()));
                     owner.run(&taken);
@@ -222,7 +223,8 @@ impl Client {
         owner::read(&self.published)
     }
 
-    /// The library follows what the app shows, and leaves what nothing does.
+    /// The library follows what the app shows, and what was opened, forked or started for it until it shows that or
+    /// lets it go, and leaves what nothing does.
     pub fn show(&self, shown: Shown) {
         self.post(move |owner| owner.shown = shown);
     }

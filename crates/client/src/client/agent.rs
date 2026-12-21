@@ -59,28 +59,28 @@ impl Snapshot {
     }
 
     /// The models the agent lists on the machine, once it has listed them.
-    pub fn models(&self, machine: Machine, agent: &str) -> Option<ModelList> {
-        self.models.lists.get(&(machine, agent.to_owned())).cloned()
+    pub fn models(&self, machine: Machine, agent: String) -> Option<ModelList> {
+        self.models.lists.get(&(machine, agent)).cloned()
     }
 
     /// Where the agent's models were last listed, whether or not they differ from those before, as a view that waits for
     /// them to be listed again compares.
-    pub fn models_listed_at(&self, machine: Machine, agent: &str) -> Option<Revision> {
-        self.models.listed_at.get(&(machine, agent.to_owned())).copied()
+    pub fn models_listed_at(&self, machine: Machine, agent: String) -> Option<Revision> {
+        self.models.listed_at.get(&(machine, agent)).copied()
     }
 
     /// The model's name as the agent lists it, or its id where it does not, or has not yet.
-    pub fn model_name(&self, machine: Machine, agent: &str, id: &str) -> String {
-        models::name_in(self.models.lists.get(&(machine, agent.to_owned())), id)
+    pub fn model_name(&self, machine: Machine, agent: String, id: String) -> String {
+        models::name_in(self.models.lists.get(&(machine, agent)), &id)
     }
 
-    pub fn favorite(&self, machine: Machine, agent: &str, id: &str) -> bool {
-        models::favorite_in(&self.models.favorites, self.offers.of.get(&machine), agent, id)
+    pub fn favorite(&self, machine: Machine, agent: String, id: String) -> bool {
+        models::favorite_in(&self.models.favorites, self.offers.of.get(&machine), &agent, &id)
     }
 
     /// As the daemon last listed them, or why it would not, once asked with [`Client::ask_commands`] or told.
-    pub fn agent_commands(&self, at: &FolderAt, agent: &str) -> Option<CommandList> {
-        self.commands.lists.get(&(at.clone(), agent.to_owned())).cloned()
+    pub fn agent_commands(&self, at: FolderAt, agent: String) -> Option<CommandList> {
+        self.commands.lists.get(&(at, agent)).cloned()
     }
 }
 

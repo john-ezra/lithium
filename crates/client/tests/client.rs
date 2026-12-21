@@ -10,6 +10,7 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
+use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::{ItemKind, Selection, Thread, ThreadId};
@@ -48,7 +49,7 @@ impl Checked {
             Notice::Answered { ticket, last: true, .. } => _ = ended.insert(*ticket),
             Notice::Thread(at) => {
                 let now = snapshot.thread(*at).map(|of| {
-                    (of.revision(), of.agent.clone(), of.selection.clone(), of.follows, of.unsettled, of.rewinding)
+                    (of.revision(), of.agent(), of.selection(), of.follows(), of.unsettled(), of.rewinding())
                 });
                 if threads.insert(*at, now.clone()) == Some(now) {
                     return Some(format!("told {at:?} moved where the snapshot did not move it"));
@@ -107,7 +108,8 @@ impl App {
             faults: faults.clone(),
             seen: Mutex::default(),
         };
-        let started = Arc::new(Client::start(places.socket(), None, Box::new(observer)).unwrap());
+        let started =
+            Arc::new(Client::start(places.socket().to_string_lossy().into_owned(), None, Box::new(observer)).unwrap());
         client.set(Arc::downgrade(&started)).unwrap();
         Self { client: started, told, faults, answers: HashMap::new() }
     }
@@ -179,7 +181,7 @@ fn a_message_typed_while_the_daemon_is_down_is_sent_once_it_comes_back_and_every
     let messages: Vec<&str> =
         thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str()).collect();
     assert_eq!(messages, ["first", "second"]);
-    assert!(!app.client.snapshot().thread(at).unwrap().unsettled);
+    assert!(!app.client.snapshot().thread(at).unwrap().unsettled());
     assert!(app.client.snapshot().draft(DraftOf::Thread(at)).is_empty());
     for ticket in [added, start, second, missing, reopened] {
         let lasts = app.answers.get(&ticket).map_or(0, |answers| answers.iter().filter(|(_, last)| *last).count());
@@ -212,6 +214,35 @@ fn a_stream_that_ends_with_nothing_to_say_still_gives_its_ticket_its_one_last_an
     app.until(|notice, _| matches!(notice, Notice::Answered { ticket, last: true, .. } if *ticket == status));
 
     assert!(matches!(app.answers[&status][..], [.., (Outcome::Response(_), false), (Outcome::Ended, true)]));
+    assert_eq!(app.faults(), Vec::<String>::new());
+    drop(app);
+    daemon.stop();
+}
+
+#[test]
+fn a_thread_the_app_started_or_forked_stays_held_until_the_app_shows_it_however_long_that_takes() {
+    let places = Places::new("client-opened");
+    let daemon = Daemon::start(&places);
+    let mut app = App::start(&places);
+    let added = app.client.add_project(Machine::HERE, places.work("alpha"));
+    app.answer(added);
+    app.client.open_new_thread(NewThread::named(Some("test".to_owned()), places.work("alpha")));
+    app.client.type_into(DraftOf::New, "first".to_owned());
+    app.client.start_new(Machine::HERE, false);
+    // As an app does, which hands the notice to its own thread before it shows what it names, here after the daemon
+    // has had time to settle the thread.
+    let Notice::Started(at) = app.until(|notice, _| matches!(notice, Notice::Started(_))) else { unreachable!() };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.client.show(Shown { page: Page::Thread(at), ..Shown::default() });
+    let reply = app.replied(at, 2).items[1].id;
+
+    let fork = app.client.fork_thread(at, reply);
+    let Outcome::Response(Response::Thread(ThreadResponse::Opened(id))) = app.answer(fork) else { panic!() };
+    let forked = ThreadAt::new(Machine::HERE, id);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.client.show(Shown { page: Page::Thread(forked), ..Shown::default() });
+    app.until(|_, snapshot| snapshot.thread(forked).is_some_and(|of| of.thread().items.len() == 2));
+
     assert_eq!(app.faults(), Vec::<String>::new());
     drop(app);
     daemon.stop();

@@ -45,8 +45,8 @@ impl Client {
     }
 
     /// Answered [`super::Outcome::Draft`] with what the new thread's box held, which `draft` replaces.
-    pub fn replace_new_draft(&self, draft: Arc<Draft>) -> Ticket {
-        self.ask(move |daemons| daemons.replace_new_draft(draft))
+    pub fn replace_new_draft(&self, draft: Draft) -> Ticket {
+        self.ask(move |daemons| daemons.replace_new_draft(Arc::new(draft)))
     }
 
     /// Starts the new thread on `machine` with what its box holds as its first message: [`super::Notice::Started`]
@@ -63,8 +63,8 @@ impl Client {
 
 impl Snapshot {
     /// The new thread, on the machine the page shows.
-    pub fn new_thread(&self) -> Arc<NewThreadState> {
-        self.new_thread.clone()
+    pub fn new_thread(&self) -> NewThreadState {
+        NewThreadState::clone(&self.new_thread)
     }
 }
 
@@ -73,7 +73,7 @@ impl Snapshot {
 pub struct NewThreadState {
     /// Where it would start.
     pub machine: Machine,
-    pub choices: Arc<NewThread>,
+    pub choices: NewThread,
     /// Whether it was sent and is not yet made.
     pub starting: bool,
     /// The agent it would start on.
@@ -101,7 +101,7 @@ impl Read for NewThreadState {
         let unsent = daemons.unsent();
         let now = Self {
             machine,
-            choices: unsent.new_thread(),
+            choices: Arc::unwrap_or_clone(unsent.new_thread()),
             starting: unsent.starting(),
             agent: daemons.new_agent(machine),
             selection: daemons.new_selection(machine),

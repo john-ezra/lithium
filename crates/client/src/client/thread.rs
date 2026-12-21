@@ -11,13 +11,16 @@ use std::sync::Arc;
 
 /// The commands, each as [`daemons::Daemons`]' own says.
 impl Client {
+    /// The thread is followed until the app shows it or lets it go, however long after the answer the app does so.
+    /// So is one forked or started for the app, or a side chat opened.
     pub fn open(&self, at: ThreadAt) -> Ticket {
         self.ask(move |daemons| daemons.open(at))
     }
 
-    /// Of a thread that went or was not opened again, once the app is done with it.
+    /// Of a thread that went or was not opened again, or one opened, forked or started for the app that it will not
+    /// show, once the app is done with it.
     pub fn let_go(&self, at: ThreadAt) {
-        self.change(move |daemons| _ = daemons.let_go(at));
+        self.post(move |owner| owner.let_go(at));
     }
 
     pub fn resume_thread(&self, at: ThreadAt) -> Ticket {
@@ -122,20 +125,11 @@ pub struct OfThread {
     copy: ThreadSnapshot,
     /// Added to the copy's revisions, so that no revision of a copy that replaced another is one of the other's.
     base: Revision,
-    /// The agent its next message would run on.
-    pub agent: Option<String>,
-    pub selection: Option<Selection>,
-    /// Whether the current connection follows it, and so whether anything can be done to it.
-    pub follows: bool,
-    /// Whether something sent to it has yet to show the daemon took it.
-    pub unsettled: bool,
-    /// Whether it is being rewound, asked from here.
-    pub rewinding: bool,
-    /// Whether a compaction asked from here has yet to show in the thread or be refused.
-    pub submitting_compaction: bool,
+    standing: Standing,
 }
 
-/// What the library holds of a thread besides its copy, as [`OfThread`] shows it.
+/// What the library holds of a thread besides its copy.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Standing {
     agent: Option<String>,
     selection: Option<Selection>,
@@ -160,15 +154,12 @@ impl Standing {
 
 impl OfThread {
     pub(super) fn new(copy: ThreadSnapshot, base: Revision, standing: Standing) -> Self {
-        let Standing { agent, selection, follows, unsettled, rewinding, submitting_compaction } = standing;
-        Self { copy, base, agent, selection, follows, unsettled, rewinding, submitting_compaction }
+        Self { copy, base, standing }
     }
 
     /// Whether the library holds of it what `standing` says.
     pub(super) fn stands(&self, standing: &Standing) -> bool {
-        let Standing { agent, selection, follows, unsettled, rewinding, submitting_compaction } = standing;
-        (&self.agent, &self.selection, self.follows, self.unsettled, self.rewinding, self.submitting_compaction)
-            == (agent, selection, *follows, *unsettled, *rewinding, *submitting_compaction)
+        self.standing == *standing
     }
 
     pub fn thread(&self) -> Arc<Thread> {
@@ -187,5 +178,35 @@ impl OfThread {
             Some(drawn) => self.copy.since(drawn),
             None => Since::Afresh,
         }
+    }
+
+    /// The agent its next message would run on.
+    pub fn agent(&self) -> Option<String> {
+        self.standing.agent.clone()
+    }
+
+    /// What its next message would run on, where its agent takes a choice.
+    pub fn selection(&self) -> Option<Selection> {
+        self.standing.selection.clone()
+    }
+
+    /// Whether the current connection follows it, and so whether anything can be done to it.
+    pub fn follows(&self) -> bool {
+        self.standing.follows
+    }
+
+    /// Whether something sent to it has yet to show the daemon took it.
+    pub fn unsettled(&self) -> bool {
+        self.standing.unsettled
+    }
+
+    /// Whether it is being rewound, asked from here.
+    pub fn rewinding(&self) -> bool {
+        self.standing.rewinding
+    }
+
+    /// Whether a compaction asked from here has yet to show in the thread or be refused.
+    pub fn submitting_compaction(&self) -> bool {
+        self.standing.submitting_compaction
     }
 }

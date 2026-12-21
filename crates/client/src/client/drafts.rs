@@ -90,8 +90,8 @@ impl Client {
 
 impl Snapshot {
     /// What the box holds: empty for a thread nothing is typed or kept for.
-    pub fn draft(&self, of: DraftOf) -> Arc<Draft> {
-        self.drafts.drafts.get(&of).cloned().unwrap_or_default()
+    pub fn draft(&self, of: DraftOf) -> Draft {
+        self.drafts.drafts.get(&of).map(|draft| Draft::clone(draft)).unwrap_or_default()
     }
 
     /// The words of a command the daemon refused, or that could not reach it, kept apart from what the box holds.
