@@ -272,6 +272,11 @@ impl View for Issues {
         window.focus(&self.focus, cx);
         cx.notify();
     }
+
+    /// Put away however it went: nothing typed of the key is kept, and nothing asked is still waited for.
+    fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.let_go(cx);
+    }
 }
 
 impl Feature for Issues {
