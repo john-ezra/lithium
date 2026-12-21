@@ -7,6 +7,7 @@
 //! `A`, since each app has rows of its own beside the shared ones; a row the library makes is marked by a [`Choice`],
 //! which the app's type is made from.
 
+pub mod configuration;
 mod index;
 mod kept;
 mod pages;

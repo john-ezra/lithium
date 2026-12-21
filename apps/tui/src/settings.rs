@@ -1,8 +1,9 @@
 mod configuration;
 mod environment;
 mod updates;
-use configuration::{Action as ConfigAction, AgentSettings};
+use configuration::AgentSettings;
 use environment::{Edit, Environment};
+use lithium_client::settings::configuration::Action as ConfigAction;
 
 use crate::chooser::{ChooserLine, draw_choices, mode_name};
 use crate::click::{Clicks, PointerAction, RowClick};
@@ -10,7 +11,7 @@ use crate::confirm::Confirm;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
-use crate::fit::{cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{cut_end, one_line, pre_wrapped, shown_reason, wrapped};
 use crate::frame::{LANE, Room};
 use crate::home::Preferences;
 use crate::keys_line::KeysLine;
@@ -18,6 +19,7 @@ use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
 use crate::theme::{self, Themed};
 use crate::window::Window;
+pub use configuration::Configuring;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Account, AccountChange, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use lithium_client::data::{PreferenceAction, Profile, Values};
@@ -59,6 +61,12 @@ pub enum Act {
     },
 }
 
+impl From<ConfigAction> for Act {
+    fn from(action: ConfigAction) -> Self {
+        Act::Configure(action)
+    }
+}
+
 impl From<Manage> for Act {
     fn from(manage: Manage) -> Self {
         Act::Manage(manage)
@@ -77,8 +85,7 @@ impl Act {
             Self::Remove(_) => Some("Remove"),
             Self::MakeHome { .. } => Some("Prefer"),
             Self::Manage(Manage::Install(_)) => Some("Install"),
-            Self::Configure(ConfigAction::Delete(_)) => Some("Delete"),
-            Self::Configure(configuration::STOP_SHARING) => Some("Stop sharing"),
+            Self::Configure(action) => action.confirmation(),
             _ => None,
         }
     }
@@ -360,43 +367,25 @@ impl Settings {
             }
         }
         if self.configuration.input.is_some() {
-            return self.configuration.typed(key, back);
+            return configuration::typed(&mut self.configuration.input, key, back);
         }
         if self.page == Some(Section::Configuration)
             && self.asking.is_none()
             && (back || key.matches("escape"))
-            && let Some(action) = self
-                .configuration
-                .preview_back()
-                .or_else(|| self.configuration.native_back())
-                .or_else(|| self.configuration.conflict_back())
-                .or_else(|| self.configuration.peer_back())
-                .or_else(|| self.configuration.group_back())
+            && let Some(went) = self.configuration.back()
         {
-            self.cursor = Some(Act::Configure(action));
             self.window.to_first();
-            return None;
+            self.cursor = Some(Act::Configure(went.mark));
+            return went.reopen.then_some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
         if self.page == Some(Section::Configuration)
-            && self.asking.is_none()
-            && (back || key.matches("escape"))
-            && self.configuration.selected()
-        {
-            self.cursor = Some(Act::Configure(ConfigAction::Select(self.configuration.machine())));
-            self.window.to_first();
-            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
-        }
-        if self.page == Some(Section::Configuration)
-            && self.configuration.reading_status()
+            && self.configuration.reading()
             && (key.matches("up") || key.matches("down"))
         {
             self.window.scroll(if key.matches("up") { -1 } else { 1 });
             return None;
         }
-        if self.configuration.reading_preview() {
-            if key.matches("up") || key.matches("down") {
-                self.window.scroll(if key.matches("up") { -1 } else { 1 });
-            }
+        if self.page == Some(Section::Configuration) && self.configuration.reading_only() {
             return None;
         }
         if let Some(asking) = &mut self.asking {
@@ -447,7 +436,7 @@ impl Settings {
                             None => {
                                 match act {
                                     Act::Manage(Manage::Install(only)) => self.updates.select(only),
-                                    Act::Configure(configuration::STOP_SHARING) => self.configuration.review_stop(),
+                                    Act::Configure(action) => self.configuration.asking(action),
                                     _ => {}
                                 }
                                 self.asking = Some(Asking { act, choice: Confirm::new("Cancel", label) });
@@ -458,13 +447,7 @@ impl Settings {
                     Mark::Act(act) => {
                         if matches!(
                             act,
-                            Act::Configure(
-                                ConfigAction::Select(_)
-                                    | ConfigAction::Group(_)
-                                    | ConfigAction::Preview(_)
-                                    | ConfigAction::Native(_)
-                                    | ConfigAction::Conflict(_)
-                            )
+                            Act::Configure(action) if action.turns_page()
                         ) {
                             self.window.to_first();
                         }
@@ -510,8 +493,11 @@ impl Settings {
         let asked = asking.and_then(|act| match act {
             Act::Manage(action) => self.updates.question(action, &TerminalFit { app, inside }),
             Act::Remove(project) if list.has_listed(project.machine) => list.removal_asked(app, project, inside),
-            Act::Configure(ConfigAction::Delete(item)) => self.configuration.deletion_question(app, item, inside),
-            Act::Configure(configuration::STOP_SHARING) => self.configuration.stop_question(app, inside),
+            Act::Configure(action) => self.configuration.question(action, &TerminalFit { app, inside }).map(|asked| {
+                let mut rows = wrapped(app, &asked.question, inside);
+                rows.extend(wrapped(app, &asked.says, inside));
+                rows
+            }),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside),
             _ => None,
         });
@@ -589,7 +575,7 @@ impl Settings {
             None => "Settings".to_owned(),
             Some(_) if let Some(editor) = &self.environment => editor.title(app, held),
             Some(_) if homing.is_some() => format!("Preferred machine for {}", homing.map_or("", |held| &held.name)),
-            Some(Section::Configuration) => self.configuration.title(app),
+            Some(Section::Configuration) => self.configuration.title(&TerminalFit { app, inside }),
             Some(section) => match &held.machine {
                 Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
                 _ => section.name().to_owned(),
@@ -694,7 +680,10 @@ impl Settings {
                 let can_run = held.providers.iter().any(|host| {
                     host.machine == self.configuration.machine() && !host.controller && host.accounts.is_some()
                 });
-                self.configuration.lines(app, &mut lines, inside, can_run);
+                lines = self.configuration.lines(&fit, can_run);
+                if let Some(input) = &self.configuration.input {
+                    lines.extend(wrapped(app, &format!("{}▏", input.path), inside).into_iter().map(Line::Said));
+                }
             }
             Section::Updates => {
                 let confirming_all =
@@ -791,6 +780,14 @@ impl Fit for TerminalFit<'_> {
 
     fn wrapped(&self, text: &str) -> Vec<String> {
         wrapped(self.app, text, self.inside)
+    }
+
+    fn pre_wrapped(&self, text: &str) -> Vec<String> {
+        pre_wrapped(self.app, text, self.inside)
+    }
+
+    fn cut_name(&self, name: &str) -> String {
+        cut_end(self.app, name, (self.inside / 3).max(12))
     }
 }
 
@@ -981,7 +978,7 @@ impl Feature for Settings {
     /// Asks for the models of what it names while it shows, as only those are named, and a provider may start its
     /// program to list them: the writer's agent on the page's machine, and each project's default agent. It draws
     /// from more than any one part, so the screen draws it again whenever anything moved.
-    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         if let Some(editor) = &mut self.environment
             && editor.lost_connection(cx)
         {
@@ -993,7 +990,7 @@ impl Feature for Settings {
             return false;
         }
         if self.page == Some(Section::Configuration) {
-            self.configuration.follow_group(cx);
+            self.configuration.follow_group(&mut Configuring { app, cx });
             cx.daemons().connect(self.configuration.machine());
         }
         if let Some((pending, machine)) = self.pending_project.take() {
@@ -1106,7 +1103,9 @@ impl Feature for Settings {
             }
             return;
         }
-        if self.configuration.heard(app, ticket, &answer, cx)
+        let inside = usize::from(self.room.size().0).saturating_sub(2);
+        let fit = TerminalFit { app, inside };
+        if self.configuration.heard(&fit, ticket, updates::answered(&answer), &mut Configuring { app, cx })
             || self.updates.heard(ticket, updates::answered(&answer), &mut Releasing(cx))
         {
             return;
