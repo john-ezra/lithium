@@ -18,8 +18,8 @@
 //!    - [`View::key_state`] sets `pane`, which says what the keys need of it: its `kind` (`Reach::CHANGES`,
 //!      `Reach::TERMINAL`, `Reach::FILE` and so on), by which the table's commands for that kind reach it; `ending`,
 //!      while it chooses among its rows, the command that ends the choosing; `holds_keys`, while a field or a question
-//!      of its own must have every key; and `running`, for a terminal whose program may be running, which then keeps
-//!      the key that quits.
+//!      of its own keeps the keys that would else run the thread's commands; and `running`, for a terminal whose
+//!      program may be running, which then keeps the key that quits.
 //!    - [`View::focus`] returns one handle, made in the constructor and the same from then on, which the view's
 //!      outermost element tracks with `track_focus` and focuses on a click (`on_mouse_down`), so that it wraps every
 //!      field or widget inside the view. The shell reads it once, as the pane is made, to hear GPUI's focus move to

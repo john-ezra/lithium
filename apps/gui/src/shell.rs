@@ -320,8 +320,11 @@ impl Shell {
             Owner::Shell => self.shell_can(command, window, cx),
             owner => match self.answering(command, cx) {
                 Some(view) => Some(view.available(command, cx)),
-                // The pane with the keys keeps it from the view that does it.
-                None => self.features.owning(owner).map(|_| false),
+                // The pane with the keys keeps it from the view that does it, or is not of a kind that does it.
+                None => match owner {
+                    Owner::Pane => self.keyed_pane(cx).map(|_| false),
+                    owner => self.features.owning(owner).map(|_| false),
+                },
             },
         }
     }
