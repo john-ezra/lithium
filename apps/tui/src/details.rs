@@ -15,9 +15,9 @@ use crate::list::{StandingWord, ThreadStanding, standing_word};
 use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
-use lithium_client::data::{Thread, Todo};
+use lithium_client::data::Todo;
 use lithium_client::details::{self, AccountLimits, Choice, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn};
-use lithium_client::details::{PaneRow, Section as Said, Skill};
+use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal};
 use lithium_client::keys::{Command, Hint, Keys};
 use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
@@ -282,9 +282,7 @@ impl Pen<'_> {
             Said::Panes(rows) => self.panes(rows, said.keys).into_iter().collect(),
             Said::Issues(issues) => one(self.issues(heading, issues)),
             Said::Commands(commands) => one(self.commands(heading, commands)),
-            Said::Terminals => {
-                said.facts.thread.and_then(|thread| self.terminals(heading, thread)).into_iter().collect()
-            }
+            Said::Terminals(terminals) => one(self.terminals(heading, terminals)),
             Said::Model(runs_on) => one(self.runs_on(heading, runs_on)),
             Said::Context(context) => one(self.context(heading, context)),
             Said::Limits(limits) => one(self.limits(heading, limits)),
@@ -511,21 +509,15 @@ impl Pen<'_> {
         Section { indent: MARK_COLUMNS, ..listed }
     }
 
-    fn terminals(&self, heading: &'static str, thread: &Thread) -> Option<Section> {
-        let entries: Vec<_> = thread
-            .terminal_hints()
-            .map(|hint| {
-                let color = if hint.blocked() { self.theme.warning } else { self.theme.foreground };
-                let title = format!("{} · {}", hint.number.0, crate::terminal::status(hint));
-                let mut lines = vec![vec![cut_end(self.app, &title, self.inside).fg(color)]];
-                if let Some(text) = crate::terminal::detail(self.app, thread, hint) {
-                    lines.push(self.muted(&text));
-                }
-                lines
-            })
-            .collect();
-        let head = vec![self.heading(heading, None)];
-        (!entries.is_empty()).then(|| Section::listed(head, entries, details::COMMANDS_MOST))
+    fn terminals(&self, heading: &'static str, terminals: Listed<Terminal>) -> Section {
+        let entry = |Terminal { title, tone, detail }: Terminal| {
+            let mut lines = vec![vec![cut_end(self.app, &title, self.inside).fg(toned(self.theme, tone))]];
+            let detail = detail.map(|detail| one_line(self.app, &detail)).filter(|detail| !detail.is_empty());
+            lines.extend(detail.map(|detail| self.muted(&detail)));
+            lines
+        };
+        let entries = terminals.entries.into_iter().map(entry).collect();
+        Section::listed(vec![self.heading(heading, None)], entries, terminals.most)
     }
 
     fn commands(&self, heading: &'static str, commands: Listed<Running>) -> Section {

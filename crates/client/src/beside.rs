@@ -5,6 +5,7 @@
 
 use crate::data::{ItemKind, Thread, ThreadId, ThreadState};
 use crate::machine::{Machine, ThreadAt};
+use crate::page_bar;
 use crate::standing::ThreadStanding;
 use crate::thread_list::ThreadList;
 use crate::unsent::Draft;
@@ -37,10 +38,8 @@ pub const NOT_DELETED: &str = "Not deleted, as the daemon could not be reached."
 impl ThreadList {
     /// The thread's title, and the title of the thread it was delegated from where it has one: "Review · for Plan".
     pub fn titled(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        match parent.and_then(|parent| self.threads.get(&ThreadAt::new(on, parent))) {
-            Some(parent) if !parent.title.is_empty() => format!("{title} · for {}", parent.title),
-            _ => title.to_owned(),
-        }
+        let parent = parent.and_then(|parent| self.threads.get(&ThreadAt::new(on, parent)));
+        page_bar::titled(title, parent.map(|parent| parent.title.as_str()))
     }
 }
 
@@ -74,7 +73,7 @@ pub fn named(title: &str, agent: &str, next: Option<&str>, running: bool, name: 
 pub fn status(down: Option<&str>, thread: Option<&Thread>, follows: bool) -> String {
     match (down, thread) {
         (Some(down), _) => down.to_owned(),
-        (None, Some(_)) if !follows => "refreshing".to_owned(),
+        (None, Some(_)) if !follows => page_bar::REFRESHING.to_owned(),
         (None, Some(thread)) if thread.place.settled.is_some() => "settled".to_owned(),
         (None, Some(thread)) if thread.state() == ThreadState::Waiting => {
             thread.wait_reason().unwrap_or_else(|| "waiting".to_owned())

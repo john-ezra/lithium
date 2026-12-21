@@ -4,7 +4,7 @@ mod updates;
 use configuration::{Action as ConfigAction, AgentSettings};
 use environment::{Edit, Environment};
 
-use crate::chooser::{ChooserLine, draw_choices, mode_name};
+use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
 use crate::dialog;
@@ -19,7 +19,7 @@ use crate::notify;
 use crate::theme::{self, Themed};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, AccountChange, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_client::data::{Account, AccountChange, Defaults, RuntimeMode, Writer};
 use lithium_client::data::{PreferenceAction, Profile, Values};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::{Machine, ProjectAt};
@@ -27,6 +27,8 @@ use lithium_client::models::Catalog;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
+pub use lithium_client::settings::projects::ProjectHeld;
+use lithium_client::settings::projects::{self, ProjectRow};
 use lithium_client::settings::{self, Choice, Fit, General, OwnColors, Providers, SEARCH_ASKS};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -71,11 +73,30 @@ impl From<Choice> for Act {
     }
 }
 
+impl From<ProjectRow> for Act {
+    fn from(row: ProjectRow) -> Self {
+        match row {
+            ProjectRow::Defaults(at) => Act::Project(at),
+            ProjectRow::Setup(at) => Act::Setup(at),
+            ProjectRow::Environment(at) => Act::Environment(Edit::Open(at)),
+            ProjectRow::Home(at) => Act::Home(at),
+            ProjectRow::Remove(at) => Act::Remove(at),
+            ProjectRow::MakeHome { of, to } => Act::MakeHome { of, to },
+        }
+    }
+}
+
+impl From<Edit> for Act {
+    fn from(edit: Edit) -> Self {
+        Act::Environment(edit)
+    }
+}
+
 impl Act {
     fn confirmation(self) -> Option<&'static str> {
         match self {
-            Self::Remove(_) => Some("Remove"),
-            Self::MakeHome { .. } => Some("Prefer"),
+            Self::Remove(at) => ProjectRow::Remove(at).confirmation(),
+            Self::MakeHome { of, to } => ProjectRow::MakeHome { of, to }.confirmation(),
             Self::Manage(Manage::Install(_)) => Some("Install"),
             Self::Configure(ConfigAction::Delete(_)) => Some("Delete"),
             Self::Configure(configuration::STOP_SHARING) => Some("Stop sharing"),
@@ -128,42 +149,6 @@ pub struct SettingsValues {
     pub mode: RuntimeMode,
     pub agents_start_fast: bool,
     pub projects: Vec<ProjectHeld>,
-}
-
-/// The preferred checkout or an available alternative, with the others beside it.
-pub struct ProjectHeld {
-    /// As the list names it.
-    pub name: String,
-    /// None if no checkout can run new conversations.
-    pub home: Option<(ProjectAt, Project)>,
-    pub checkouts: Vec<CheckoutHeld>,
-    /// An empty list means there is no choice to make.
-    pub homes: Vec<HomeOffered>,
-}
-
-impl ProjectHeld {
-    /// What [`Act::Home`] names it by.
-    fn chosen_by(&self) -> Option<ProjectAt> {
-        self.home.as_ref().map(|(at, _)| *at).or_else(|| self.homes.first().map(|offered| offered.at))
-    }
-}
-
-/// A checkout that can be preferred.
-pub struct HomeOffered {
-    pub at: ProjectAt,
-    pub machine: String,
-    /// Its folder, and the project it keeps of its own there.
-    pub said: String,
-    /// Selected as the preferred checkout.
-    pub is_home: bool,
-    /// Why it cannot be chosen now.
-    pub refused: Option<String>,
-}
-
-pub struct CheckoutHeld {
-    pub at: ProjectAt,
-    pub machine: String,
-    pub folder: String,
 }
 
 type Mark = settings::Mark<Act>;
@@ -349,7 +334,7 @@ impl Settings {
         self.said = None;
         self.pending_project = None;
         if let Some(editor) = &mut self.environment {
-            if let Some(edit) = editor.key(key, back, self.cursor) {
+            if let Some(edit) = environment::key(editor, key, back, self.cursor) {
                 return Some(SettingsChoice::Act(Act::Environment(edit)));
             }
             if editor.typing() {
@@ -537,23 +522,11 @@ impl Settings {
             Some((rows, color)) => self.notice.fg(color).set_text(rows.join("\n")).visible(true),
             None => self.notice.visible(false),
         };
-        let homing =
-            self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
-        if homing.is_none_or(|held| held.homes.is_empty()) {
+        if self.homing.and_then(|of| projects::homing(&held.projects, of)).is_none() {
             self.homing = None;
         }
         let lines = if standalone { Vec::new() } else { self.lines(app, held, inside) };
-        self.refused = held
-            .projects
-            .iter()
-            .flat_map(|project| {
-                let of = project.chosen_by();
-                let refused = project.homes.iter().filter_map(move |offered| {
-                    Some((Act::MakeHome { of: of?, to: offered.at }, offered.refused.clone()?))
-                });
-                refused.collect::<Vec<_>>()
-            })
-            .collect();
+        self.refused = projects::refused(&held.projects).into_iter().map(|(row, why)| (Act::from(row), why)).collect();
         self.marks = lines
             .iter()
             .filter_map(|line| match line {
@@ -583,12 +556,11 @@ impl Settings {
                 self.put(mark);
             }
         }
-        let homing =
-            self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
+        let homing = self.homing.and_then(|of| projects::homing(&held.projects, of));
         let title = match self.page {
             None => "Settings".to_owned(),
-            Some(_) if let Some(editor) = &self.environment => editor.title(app, held),
-            Some(_) if homing.is_some() => format!("Preferred machine for {}", homing.map_or("", |held| &held.name)),
+            Some(_) if let Some(editor) = &self.environment => environment::title(editor, app, held),
+            Some(_) if let Some(homing) = homing => projects::homes_title(homing),
             Some(Section::Configuration) => self.configuration.title(app),
             Some(section) => match &held.machine {
                 Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
@@ -616,7 +588,7 @@ impl Settings {
                 usize::from(height).saturating_sub(1 + notice_rows),
             ),
             None if let Some(editor) = &self.environment => {
-                self.named.row(app, editor.hints(self.cursor), usize::from(width))
+                self.named.row(app, environment::hints(editor, self.cursor), usize::from(width))
             }
             None if self.configuration.input.is_some() => self.named.row(
                 app,
@@ -656,7 +628,7 @@ impl Settings {
             return settings::search(&self.input.value(), |section| self.page_lines(app, held, inside, section));
         };
         if let Some(editor) = &self.environment {
-            return editor.lines(app, held, inside, self.cursor);
+            return environment::lines(editor, app, held, inside, self.cursor);
         }
         self.page_lines(app, held, inside, page)
     }
@@ -715,61 +687,18 @@ impl Settings {
                 lines = settings::providers(&page, &fit);
             }
             Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast),
-            Section::Projects if self.homing.is_some() => {
-                let chosen = held.projects.iter().find(|held| held.chosen_by() == self.homing);
-                let Some((of, project)) = chosen.and_then(|project| Some((project.chosen_by()?, project))) else {
-                    return lines;
-                };
-                lines.push(Line::Said("New threads start here when this machine is available.".to_owned()));
-                lines.push(Line::Said("Other checkouts keep their own files, branches and threads.".to_owned()));
-                lines.push(Line::Said(String::new()));
-                lines.extend(project.homes.iter().map(|offered| {
-                    let act = Act::MakeHome { of, to: offered.at };
-                    choice(act, &offered.machine, offered.said.clone(), offered.is_home)
-                }));
+            Section::Projects if let Some(homing) = self.homing => {
+                if let Some(project) = projects::homing(&held.projects, homing) {
+                    lines = projects::homes(project);
+                }
             }
             Section::Projects => {
-                if held.projects.is_empty() {
-                    lines.push(Line::Said("No projects yet.".to_owned()));
-                }
-                for project in &held.projects {
-                    let ProjectHeld { name, home, checkouts, homes } = project;
-                    lines.push(Line::Heading(name.clone()));
-                    if let Some((at, project)) = home {
-                        let starts_on = starts_on(app, held, at.machine, &project.defaults);
-                        lines.push(choice(Act::Project(*at), "New threads", starts_on, false));
-                        let setup =
-                            project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
-                        lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
-                    }
-                    if let Some(at) = project.chosen_by().or_else(|| checkouts.first().map(|checkout| checkout.at)) {
-                        lines.push(choice(
-                            Act::Environment(Edit::Open(at)),
-                            "Environment",
-                            "Private files and secrets".into(),
-                            false,
-                        ));
-                    }
-                    if let Some(of) = project.chosen_by().filter(|_| !homes.is_empty()) {
-                        let on: Vec<&str> =
-                            homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
-                        let said = match on[..] {
-                            [] => "Choose a checkout".to_owned(),
-                            _ => on.join(", "),
-                        };
-                        lines.push(choice(Act::Home(of), "Preferred machine", said, false));
-                    }
-                    lines.extend(checkouts.iter().map(|CheckoutHeld { at, machine, folder }| {
-                        let label = if home.as_ref().is_none_or(|(first, _)| first != at) {
-                            format!("Checkout on {machine}")
-                        } else if at.machine == Machine::HERE {
-                            "Remove project here".to_owned()
-                        } else {
-                            format!("Remove checkout on {machine}")
-                        };
-                        choice(Act::Remove(*at), &label, folder.clone(), false)
-                    }));
-                }
+                let starts_on = |machine, defaults: &Defaults| {
+                    projects::starts_on(defaults, |model| {
+                        one_line(app, &held.models.name(machine, &model.agent, &model.model))
+                    })
+                };
+                lines = projects::projects(&held.projects, &starts_on, &fit);
             }
             // Sections shown in a view apart never open here.
             _ => {}
@@ -779,9 +708,9 @@ impl Settings {
 }
 
 /// A name on one line of the terminal, and a reason over as many as fit `inside` columns.
-struct TerminalFit<'a> {
-    app: &'a App,
-    inside: usize,
+pub(crate) struct TerminalFit<'a> {
+    pub(crate) app: &'a App,
+    pub(crate) inside: usize,
 }
 
 impl Fit for TerminalFit<'_> {
@@ -792,13 +721,6 @@ impl Fit for TerminalFit<'_> {
     fn wrapped(&self, text: &str) -> Vec<String> {
         wrapped(self.app, text, self.inside)
     }
-}
-
-fn starts_on(app: &App, held: &SettingsValues, machine: Machine, defaults: &Defaults) -> String {
-    let named = |model: &DefaultModel| one_line(app, &held.models.name(machine, &model.agent, &model.model));
-    let model = defaults.model.as_ref().map(named);
-    let said: Vec<String> = model.into_iter().chain(defaults.mode.map(|mode| mode_name(mode).to_owned())).collect();
-    if said.is_empty() { "Not set".to_owned() } else { said.join(" · ") }
 }
 
 impl Dialog for Settings {
@@ -982,9 +904,7 @@ impl Feature for Settings {
     /// program to list them: the writer's agent on the page's machine, and each project's default agent. It draws
     /// from more than any one part, so the screen draws it again whenever anything moved.
     fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
-        if let Some(editor) = &mut self.environment
-            && editor.lost_connection(cx)
-        {
+        if self.environment_lost(cx) {
             self.tell("Connection lost. Reopen this checkout after reconnecting.");
         }
         let showing_updates = cx.model().has_keys() && self.page == Some(Section::Updates);
@@ -1062,7 +982,7 @@ impl Feature for Settings {
         if let Some(editor) = &mut self.environment
             && editor.waiting_for(ticket)
         {
-            self.said = editor.heard(app, answer);
+            self.said = environment::heard(editor, app, answer);
             return;
         }
         if self.preference_request == Some(ticket) {

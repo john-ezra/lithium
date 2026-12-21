@@ -24,7 +24,7 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::sync::Arc;
 
-pub use lithium_client::chooser::{CURRENT_CHECKOUT, NEW_WORKTREE, favorite_hint, mode_name};
+pub use lithium_client::chooser::{CURRENT_CHECKOUT, NEW_WORKTREE, favorite_hint};
 
 /// The cursor's mark and the mark of what is chosen.
 const MARKS: usize = 4;
@@ -452,6 +452,7 @@ mod tests {
     use crate::screen::StartPage;
     use crate::testing::WholeList;
     use crate::testing::*;
+    use lithium_client::chooser::mode_name;
     use lithium_client::data::{
         DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, RememberedChoice, RuntimeMode,
     };

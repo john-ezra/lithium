@@ -34,8 +34,7 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
-pub(crate) use lithium_client::standing::running_badge;
-pub use lithium_client::standing::{ThreadStanding, watch_holds_for};
+pub use lithium_client::standing::ThreadStanding;
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use lithium_client::unsent::Draft;
 use opentui::input::KeyEvent;
@@ -672,11 +671,6 @@ fn named(app: &App, title: &str) -> String {
 
 fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
     listing::organized_words(change)
-}
-
-pub(crate) fn capitalized(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 pub(crate) use lithium_client::listing::{settle_change, settling};

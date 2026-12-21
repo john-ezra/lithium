@@ -10,6 +10,7 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::asking;
 use lithium_client::data::{Goal, GoalStatus, ItemId};
+use lithium_client::goal::{self, Row};
 use lithium_client::keys::{Command, Hint};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
@@ -17,11 +18,6 @@ use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::sync::Arc;
-
-pub fn refused_goal(text: Option<&str>) -> Option<&str> {
-    let objective = text?.strip_prefix("/goal ")?;
-    (!matches!(objective.to_lowercase().as_str(), "pause" | "resume" | "clear" | "edit")).then_some(objective)
-}
 
 #[derive(PartialEq)]
 enum Target {
@@ -42,13 +38,6 @@ impl Target {
             Self::Goal(id, thread.goal.clone())
         })
     }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Row {
-    Input,
-    Toggle,
-    Clear,
 }
 
 pub struct ThreadEdit {
@@ -74,7 +63,7 @@ impl ThreadEdit {
     fn initial_text(&self) -> String {
         match &self.target {
             Some(Target::Title(_, title)) => title.clone(),
-            Some(Target::Goal(_, Some(goal))) => goal.objective.replace(['\r', '\n'], " "),
+            Some(Target::Goal(_, Some(goal))) => goal::objective(goal),
             _ => String::new(),
         }
     }
@@ -114,11 +103,15 @@ impl ThreadEdit {
         }
     }
 
-    fn status(&self) -> Option<GoalStatus> {
+    fn goal(&self) -> Option<&Goal> {
         match &self.target {
-            Some(Target::Goal(_, Some(goal))) => Some(goal.status),
+            Some(Target::Goal(_, goal)) => goal.as_ref(),
             _ => None,
         }
+    }
+
+    fn status(&self) -> Option<GoalStatus> {
+        self.goal().map(|goal| goal.status)
     }
 
     fn select(&mut self, app: &App, row: Row) {
@@ -142,37 +135,12 @@ impl ThreadEdit {
         if let Some(Target::Title(thread, title)) = &self.target {
             return Ok(asking::retitled(title, &input)?.map(|title| Ask::Rename { thread: *thread, title }));
         }
-        let text = input.trim();
         let turn = model.thread_shown().and_then(|thread| thread.running_turn);
         if turn.is_some() && turn != self.turn {
-            return Err("A new turn started. Review the action before continuing.");
+            return Err(goal::TURN_STARTED);
         }
-        let argument = match self.row {
-            Row::Toggle if self.status() == Some(GoalStatus::Active) => "pause",
-            Row::Toggle => "resume",
-            Row::Clear => "clear",
-            Row::Input => {
-                match text.to_lowercase().as_str() {
-                    "" => return Err("Enter a goal."),
-                    "pause" | "resume" | "clear" | "edit" => {
-                        return Err("That word is a goal command. Enter an objective.");
-                    }
-                    _ => {}
-                }
-                if let Some(Target::Goal(_, Some(goal))) = &self.target
-                    && text == goal.objective.replace(['\r', '\n'], " ").trim()
-                {
-                    return Ok(None);
-                }
-                text
-            }
-        };
-        Ok(Some(Ask::Directive {
-            command: Command::Goal,
-            from_box: false,
-            thread: model.shown(),
-            text: format!("/goal {argument}"),
-        }))
+        let text = goal::command(self.row, self.goal(), &input)?;
+        Ok(text.map(|text| Ask::Directive { command: Command::Goal, from_box: false, thread: model.shown(), text }))
     }
 }
 
@@ -188,7 +156,7 @@ impl Dialog for ThreadEdit {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        let heading = if self.command == Command::Goal { "Here, in Goal" } else { "Here, in Rename" };
+        let heading = if self.command == Command::Goal { goal::HERE } else { "Here, in Rename" };
         (heading, self.named.all())
     }
 
@@ -205,7 +173,7 @@ impl Dialog for ThreadEdit {
         let text = self.initial_text();
         let page = around.model().page();
         let retry =
-            (self.command == Command::Goal).then(|| refused_goal(around.daemons().refused_action(page))).flatten();
+            (self.command == Command::Goal).then(|| goal::refused(around.daemons().refused_action(page))).flatten();
         let text = retry.map(str::to_owned).unwrap_or(text);
         self.view.visible(true);
         self.input.set_value(text);
@@ -241,9 +209,9 @@ impl Dialog for ThreadEdit {
                 }
             }
         } else if self.status().is_some() && (key.matches("up") || key.matches("shift+tab")) {
-            self.select(app, if self.row == Row::Clear { Row::Toggle } else { Row::Input });
+            self.select(app, self.row.up());
         } else if self.status().is_some() && (key.matches("down") || key.matches("tab")) {
-            self.select(app, if self.row == Row::Input { Row::Toggle } else { Row::Clear });
+            self.select(app, self.row.down());
         } else if self.row == Row::Input {
             return DialogOutcome::Passed;
         }
@@ -260,38 +228,20 @@ impl Dialog for ThreadEdit {
         dialog::apply_theme(app, &self.title, None, &self.keys);
         self.input.in_theme(&theme);
         let status = self.status();
-        let active = status == Some(GoalStatus::Active);
         let rename = self.command == Command::RenameCurrent;
-        self.title.set_text(match status {
-            None if rename => "Rename thread",
-            None => "Set goal",
-            Some(GoalStatus::Active) => "Goal · Active",
-            Some(GoalStatus::Paused) => "Goal · Paused",
-            Some(GoalStatus::Blocked) => "Goal · Blocked",
-            Some(GoalStatus::UsageLimited) => "Goal · Usage limit reached",
-            Some(GoalStatus::BudgetLimited) => "Goal · Token budget reached",
-            Some(GoalStatus::Complete) => "Goal · Complete",
-        });
+        self.title.set_text(if rename { "Rename thread" } else { goal::title(status) });
         let mark = |row| if self.row == row { "› " } else { "  " };
         self.mark.set_text(mark(Row::Input)).fg(theme.foreground);
-        let toggle = if active { "Pause" } else { "Resume" };
-        for (row, label, name) in [(Row::Toggle, &self.toggle, toggle), (Row::Clear, &self.clear, "Clear")] {
+        for (row, label) in [(Row::Toggle, &self.toggle), (Row::Clear, &self.clear)] {
             let color = if self.row == row { theme.foreground } else { theme.muted };
-            label.visible(status.is_some()).fg(color).set_text(format!("{}{name} goal", mark(row)));
+            label.visible(status.is_some()).fg(color).set_text(format!("{}{}", mark(row), row.named(status)));
         }
         self.turn = around.thread().and_then(|thread| thread.running_turn);
-        let stops = !rename && self.turn.is_some() && (self.row == Row::Input || self.row == Row::Toggle || active);
-        let warning = stops.then_some("This will stop the running turn.");
+        let stops = !rename && self.row.stops(status, self.turn.is_some());
+        let warning = stops.then_some(goal::STOPS);
         let notice = self.error.as_deref().into_iter().chain(warning).collect::<Vec<_>>().join("\n");
         self.notice.fg(theme.warning).visible(!notice.is_empty()).set_text(notice);
-        let save = match self.row {
-            Row::Input if rename => "rename",
-            Row::Input if status.is_some() => "save goal",
-            Row::Input => "set goal",
-            Row::Toggle if active => "pause",
-            Row::Toggle => "resume",
-            Row::Clear => "clear goal",
-        };
+        let save = if rename { "rename" } else { self.row.enter(status) };
         let mut hints = vec![Hint::own("enter", save), Hint::own("esc", "cancel")];
         if status.is_some() {
             hints.push(Hint::own("↑↓", "action"));

@@ -83,10 +83,13 @@
 //!   [`crate::feature::Heard::Confirmed`], with the choice made, once the user goes on with what it asked with
 //!   [`crate::feature::Ask::Confirm`].
 
+mod launcher;
+
 use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::feature::{Ask, Asked, KeyState, Registered, View};
 use crate::look::{Look, MARGIN};
+use crate::pull_request::PullRequest;
 use crate::shown::PaneOf;
 #[cfg(doc)]
 use crate::shown::Showing;
@@ -95,14 +98,18 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, Window, div,
 };
+use launcher::Launcher;
+pub use launcher::offered;
 use lithium_client::keys::{PaneKeys, Reach};
 
 /// The view that draws a pane showing `of`, held as the shell holds every view.
 pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -> Registered {
     match of {
+        PaneOf::Launcher(_) => pane(cx.new(Launcher::new), window, cx),
         PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),
         PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),
         PaneOf::Child(at) => pane(cx.new(|cx| ChildPane::new(at, window, cx)), window, cx),
+        PaneOf::PullRequest(id) => pane(cx.new(|cx| PullRequest::new(id, window, cx)), window, cx),
         _ => pane(cx.new(NotYet::new), window, cx),
     }
 }

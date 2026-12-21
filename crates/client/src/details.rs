@@ -3,8 +3,8 @@
 //! an entry does. Both apps draw from this, so that their columns cannot say different things; how the sections fit
 //! the room they have is each app's.
 //!
-//! Two sections are still each app's own to fill, as [`Section::Terminals`] and [`Section::Agents`] say: the list holds
-//! them where they show, and an app that has none of them yet draws nothing there.
+//! One section is still each app's own to fill, as [`Section::Agents`] says: the list holds it where it shows, and an
+//! app that has none of it yet draws nothing there.
 
 use crate::addresses;
 use crate::agents::{Agent, AgentGroup};
@@ -12,12 +12,13 @@ use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
 use crate::data::{Account, BackgroundCommand, ContextUsage, IssueLink, Limits, PullRequestLink, PullRequestStanding};
-use crate::data::{Thread, Todo};
+use crate::data::{TerminalHint, Thread, Todo};
 use crate::keys::Command;
 use crate::limits::{Fill, Gauge, LimitGauges, NOT_YET_KNOWN, fill, gauges};
 use crate::machine::ThreadAt;
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
+use crate::terminal_pane;
 
 /// Named in place of the title of a thread yet to start.
 pub const NEW: &str = "New thread";
@@ -90,8 +91,8 @@ pub enum Section<'a> {
     /// Newest first.
     Issues(Listed<Issue>),
     Commands(Listed<Running>),
-    /// The thread's terminals and how each stands: the app's own.
-    Terminals,
+    /// The thread's terminals and how each stands, which nothing chooses.
+    Terminals(Listed<Terminal>),
     /// Under the heading, the model in up to [`MODEL_ROWS`], then the mode; either may be empty.
     Model(RunsOn),
     Context(Context),
@@ -116,7 +117,7 @@ impl Section<'_> {
             Section::Panes(_) => "Panes",
             Section::Issues(_) => "Linear issues",
             Section::Commands(_) => "Commands",
-            Section::Terminals => "Terminals",
+            Section::Terminals(_) => "Terminals",
             Section::Model(_) => "Model",
             Section::Context(_) => "Context",
             Section::Limits(_) | Section::AccountLimits(_) => "Limits",
@@ -176,6 +177,14 @@ pub struct Issue {
     pub title: String,
     /// `None` where its address is not one the browser opens.
     pub choice: Option<Choice>,
+}
+
+/// One of the thread's terminals: its number and how it stands, in the warning's tone while what runs in it waits on
+/// the user, then what its program last reported, as it gave it.
+pub struct Terminal {
+    pub title: String,
+    pub tone: Tone,
+    pub detail: Option<String>,
 }
 
 /// A command the agent left running: muted, what it waits for or that it runs in the background, then the command.
@@ -256,7 +265,7 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
         facts.workspace.as_ref().map(|workspace| panes(workspace, thread)),
         thread.and_then(issues),
         current.and_then(commands),
-        current.map(|_| Section::Terminals),
+        current.and_then(terminals),
         facts.runs_on.as_ref().and_then(model),
         thread.map(|thread| Section::Context(context(thread.context))),
         limits,
@@ -317,6 +326,16 @@ fn commands(thread: &Thread) -> Option<Section<'static>> {
     };
     let entries: Vec<Running> = commands.into_iter().map(running).collect();
     (!entries.is_empty()).then_some(Section::Commands(Listed { entries, most: COMMANDS_MOST }))
+}
+
+fn terminals(thread: &Thread) -> Option<Section<'static>> {
+    let terminal = |hint: TerminalHint| Terminal {
+        title: format!("{} · {}", hint.number.0, terminal_pane::status(hint)),
+        tone: if hint.blocked() { Tone::Warning } else { Tone::Foreground },
+        detail: terminal_pane::detail(thread, hint),
+    };
+    let entries: Vec<Terminal> = thread.terminal_hints().map(terminal).collect();
+    (!entries.is_empty()).then_some(Section::Terminals(Listed { entries, most: COMMANDS_MOST }))
 }
 
 fn model(runs_on: &RunsOn) -> Option<Section<'static>> {

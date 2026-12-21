@@ -1,7 +1,7 @@
 use crate::fit::printable_line;
-use crate::machines::{NOT_ASKED, answered};
 use lithium_client::data::{Preference, PreferenceAction, PreferenceStatus};
 use lithium_client::link::Link;
+use lithium_client::pairing::{NOT_ASKED, answered};
 use lithium_client::response::machines::MachinesResponse;
 use std::path::Path;
 

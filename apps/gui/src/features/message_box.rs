@@ -12,18 +12,22 @@
 //! own composer: it writes to the side chat as the page's writes to the page's thread, and of Lithium's commands runs
 //! only those that reach a side chat.
 
+mod handoff;
+
 use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
+use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
-use crate::look::{LANE, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::look::{LINE, Look, MARGIN, SMALL, UNIT};
+use crate::pictures::Standing;
+use crate::preferences;
 use crate::shown::PaneOf;
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, Image,
-    ImageFormat, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, relative,
+    InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lithium_client::beside;
@@ -33,13 +37,14 @@ use lithium_client::daemons::Page;
 use lithium_client::data::{CommandList, OrganizeAction, Upload};
 use lithium_client::keys::Reach;
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{FolderAt, ThreadAt};
+use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::message_box::menu::{MOST_SHOWN, Menu, MenuContext, MenuKey, MenuKeyOutcome, Then};
 use lithium_client::message_box::recall::{self, Direction};
 use lithium_client::message_box::slash::{self, Here, Typed};
 use lithium_client::message_box::{
     self, PLACEHOLDER, Primary, RunSettings, SendMode, Sending, Stands, Stopping, attach,
 };
+use lithium_client::pictures::{Shape, THUMBNAIL_ROWS};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
@@ -48,6 +53,12 @@ use std::sync::Arc;
 
 /// The block's line, as wide as the terminal's heavy bar.
 const BAR: f32 = 3.;
+
+/// The mark that takes a thing off the draft, beside it.
+const REMOVE: Pixels = px(16.);
+
+/// The count of a draft's images before those its strip shows, which keeps room for four figures.
+const COUNT: Pixels = px(32.);
 
 /// A send that cannot go yet is the button faded into the box, at the opacity T3 Code gives it.
 const IDLE: f32 = 0.64;
@@ -72,8 +83,11 @@ pub struct MessageBox {
     recalled: Option<(ThreadAt, recall::Position)>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
-    /// The draft's images as drawn, each by its name and size, made once.
-    pictures: Vec<(String, usize, Arc<Image>)>,
+    handoffs: handoff::Handoffs,
+    /// The draft's images as drawn, each by its name and size, made once; none where it cannot be shown.
+    pictures: Vec<Thumbnail>,
+    /// How wide what the draft carries is laid out, as last drawn, by which the strip of its images shows as many as fit.
+    tray_wide: Pixels,
     _typing: Subscription,
     _moving: Subscription,
 }
@@ -106,7 +120,9 @@ impl MessageBox {
             menu_at: Default::default(),
             recalled: None,
             side_chats: Vec::new(),
+            handoffs: handoff::Handoffs::default(),
             pictures: Vec::new(),
+            tray_wide: px(0.),
             _typing: typing,
             _moving: moving,
         };
@@ -185,9 +201,7 @@ impl MessageBox {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
             }
             (Sending::Start { then_new }, Page::New(machine)) => {
-                let folder = daemons.snapshot().new_thread().choices.folder;
-                let alone = daemons.snapshot().offer(machine).and_then(|offer| offer.scratch) == Some(folder);
-                cx.emit(Ask::Start { alone, then_new });
+                cx.emit(Ask::Start { alone: alone(machine, cx), then_new, text: None });
             }
             (Sending::Resume, Page::Thread(at)) => _ = client.resume_thread(at),
             (Sending::Save, Page::Thread(at)) => {
@@ -246,7 +260,7 @@ impl MessageBox {
         let snapshot = Daemons::global(cx).snapshot();
         self.draft = snapshot.draft(of);
         self.runs = runs_on(page, cx);
-        self.pictures = pictures(&self.draft.files, std::mem::take(&mut self.pictures));
+        self.pictures = pictures(&self.draft.files, std::mem::take(&mut self.pictures), cx);
         let held = self.draft.shown();
         if let Some(at) = self.typed.iter().position(|typed| *typed == held) {
             self.typed.drain(..=at);
@@ -316,7 +330,7 @@ impl MessageBox {
             None => (new.choices.working_folder().to_owned(), new.agent),
         };
         let commands = self.here(cx, slash::allowed);
-        let commands = commands.into_iter().filter(|&command| carried(command) && self.reaches(command)).collect();
+        let commands = commands.into_iter().filter(|&command| self.reaches(command)).collect();
         MenuContext { machine: page.machine(), agent, folder, commands }
     }
 
@@ -395,27 +409,58 @@ impl MessageBox {
             Typed::Refused(name) => cx.emit(Ask::Note(format!("Lithium has no /{name} command"))),
             Typed::Unavailable(why) => cx.emit(Ask::Note(why.to_owned())),
             Typed::Carried(command, _) if !self.reaches(command) => cx.emit(Ask::Note(beside::NEEDS_THREAD.to_owned())),
-            Typed::Carried(command, _) if !carried(command) => {
-                cx.emit(Ask::Note(format!("/{} is not in the desktop app yet", slash::name(command).unwrap_or(""))));
-            }
             Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
                 let Some(at) = at else { return true };
                 cx.emit(Ask::Say(Word::Organize(at, OrganizeAction::Rename(title.to_owned()))));
                 self.hold(String::new(), 0, window, cx);
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
-            Typed::Carried(Command::Compact, rest) if !rest.is_empty() => {
-                cx.emit(Ask::Note("Use /compact on its own".to_owned()));
+            Typed::Carried(command @ (Command::Compact | Command::Handoff), rest) if !rest.is_empty() => {
+                cx.emit(Ask::Note(format!("Use /{} on its own", slash::name(command).unwrap_or(""))));
             }
-            Typed::Carried(Command::Compact, _) => {
-                let (Some(at), Some(client)) = (at, Daemons::global(cx).client()) else { return true };
-                client.send_command(at, "/compact".to_owned());
-                self.hold(String::new(), 0, window, cx);
+            Typed::Carried(command @ (Command::Compact | Command::Handoff), _) => {
+                if self.direct(command, cx) {
+                    self.hold(String::new(), 0, window, cx);
+                }
+            }
+            Typed::Carried(Command::Goal, rest) if !rest.is_empty() && !rest.eq_ignore_ascii_case("edit") => {
+                if self.goal(format!("/goal {rest}"), cx) {
+                    self.hold(String::new(), 0, window, cx);
+                }
             }
             Typed::Carried(command, rest) => {
+                let rest = if command == Command::Goal { "" } else { rest };
                 self.hold(rest.to_owned(), rest.len(), window, cx);
                 cx.emit(Ask::Run(command));
             }
+        }
+        true
+    }
+
+    /// A command sent to the page's thread as a message of its own, compacting it or asking for a handoff's
+    /// briefing. Whether it went.
+    fn direct(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        let (Some(at), Some(client)) = (self.page(cx).thread(), Daemons::global(cx).client()) else {
+            return false;
+        };
+        match command {
+            Command::Handoff => self.handoffs.ask(at, client),
+            _ => _ = client.send_command(at, "/compact".to_owned()),
+        }
+        true
+    }
+
+    /// A `/goal` command, sent to the page's thread or starting the page's new thread, where it still can. Whether it
+    /// went.
+    fn goal(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        if let Some(reason) = self.here(cx, |here| slash::reason(Command::Goal, here)) {
+            cx.emit(Ask::Note(reason.to_owned()));
+            return false;
+        }
+        let Some(client) = Daemons::global(cx).client() else { return false };
+        match self.page(cx) {
+            Page::Thread(at) => _ = client.send_command(at, text),
+            Page::New(machine) => cx.emit(Ask::Start { alone: alone(machine, cx), then_new: false, text: Some(text) }),
         }
         true
     }
@@ -437,6 +482,9 @@ impl MessageBox {
 
     /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
     fn answered(&mut self, ticket: Ticket, outcome: &Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handoffs.answered(ticket, outcome) {
+            return;
+        }
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
             if let Outcome::Response(Response::Files(FilesResponse::Files { entries, .. })) = outcome {
                 self.menu.found(ticket, entries.clone());
@@ -620,7 +668,20 @@ impl MessageBox {
         list
     }
 
-    /// What the draft carries: its images, then its other files and contexts, each with a mark that takes it off.
+    /// The draft's images shown large, from the one at `index` among its files, or else the last.
+    fn enlarge(&self, index: Option<usize>, cx: &mut Context<Self>) {
+        let images: Vec<(usize, &Upload)> = lithium_client::pictures::drafted(&self.draft).collect();
+        let at = index.and_then(|index| images.iter().position(|(held, _)| *held == index));
+        let at = at.unwrap_or(images.len().saturating_sub(1));
+        let pictures = images.iter().map(|(_, file)| (attach::upload_label(file), thumbnail(&self.pictures, file)));
+        let files = images.iter().map(|(_, file)| (*file).clone()).collect();
+        let enlarged = Enlarged { pictures: pictures.collect(), at, draft: Some((self.of, files)) };
+        cx.emit(Ask::PutUp(Opening::Large(enlarged)));
+    }
+
+    /// What the draft carries, as the terminal shows it: its images as thumbnails in a row, the latest that fit after
+    /// the count of those before them, each opening large where it is clicked; and under them its other files and its
+    /// contexts as chips. Each has a mark that takes it off.
     fn tray(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.draft.carries() {
             return None;
@@ -629,30 +690,58 @@ impl MessageBox {
         let remove = |id: (&'static str, usize), index: Option<usize>, cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .px(UNIT)
+                .w(REMOVE)
+                .flex()
+                .justify_center()
                 .text_color(colors.muted)
                 .cursor_pointer()
                 .child("×")
                 .on_click(cx.listener(move |this, _, _, cx| this.unattach(index, cx)))
         };
         let inset = gpui_component::Size::Medium.input_px();
-        let mut tray = div().pl(inset).flex().flex_wrap().items_center().gap(UNIT * 2.).text_size(SMALL);
-        for (index, file) in self.draft.files.iter().enumerate() {
-            let label = attach::upload_label(file);
-            let picture =
-                self.pictures.iter().find(|(name, size, _)| *name == file.name && *size == file.bytes.0.len());
-            let chip = div().flex().items_center().gap(UNIT).px(UNIT * 2.).border_1().border_color(colors.border);
-            let chip = match picture {
-                Some((_, _, image)) => {
-                    chip.child(img(image.clone()).size(px(48.))).child(remove(("unattach", index), Some(index), cx))
-                }
-                None => chip.child(div().text_color(colors.foreground).child(label)).child(remove(
-                    ("unattach", index),
-                    Some(index),
-                    cx,
-                )),
+        let thumbnailed: Vec<(usize, &Upload)> = self
+            .draft
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| lithium_client::pictures::thumbnailed(file))
+            .collect();
+        let side = LINE * f32::from(THUMBNAIL_ROWS);
+        let each = f64::from(side + REMOVE + UNIT * 2.);
+        let room = f64::from(self.tray_wide - inset + UNIT * 2.);
+        let shown = lithium_client::pictures::strip(thumbnailed.len(), room, each, |_| f64::from(COUNT + UNIT * 2.));
+        let earlier = thumbnailed.len() - shown;
+        let count = (earlier > 0).then(|| {
+            let count = div().w(COUNT).flex_none().text_color(colors.muted);
+            count.child(lithium_client::pictures::earlier(earlier))
+        });
+        let mut strip = div().flex().items_center().gap(UNIT * 2.).children(count);
+        for &(index, file) in &thumbnailed[earlier..] {
+            let standing = match thumbnail(&self.pictures, file) {
+                Some(image) => Standing::Shown(image, None),
+                None => Standing::Failed,
             };
-            tray = tray.child(chip);
+            let label = format!("[{}]", attach::upload_label(file));
+            let picture = crate::pictures::drawn(standing, Shape::Square(THUMBNAIL_ROWS), side, &label, false, cx);
+            let opens = div()
+                .id(("thumbnail", index))
+                .cursor_pointer()
+                .child(picture)
+                .on_click(cx.listener(move |this, _, _, cx| this.enlarge(Some(index), cx)));
+            strip = strip.child(div().flex().items_center().child(opens).child(remove(
+                ("unattach", index),
+                Some(index),
+                cx,
+            )));
+        }
+        let mut chips = div().flex().flex_wrap().items_center().gap(UNIT * 2.);
+        for (index, file) in self.draft.files.iter().enumerate() {
+            if lithium_client::pictures::thumbnailed(file) {
+                continue;
+            }
+            let chip = div().flex().items_center().gap(UNIT).px(UNIT * 2.).border_1().border_color(colors.border);
+            let label = div().text_color(colors.foreground).child(attach::upload_label(file));
+            chips = chips.child(chip.child(label).child(remove(("unattach", index), Some(index), cx)));
         }
         let files = self.draft.files.len();
         for (at, context) in self.draft.contexts.iter().enumerate() {
@@ -666,9 +755,25 @@ impl MessageBox {
                 .border_color(colors.border)
                 .child(div().text_color(colors.foreground).child(context.chip()));
             // Contexts go only from the last, as backspace takes them in the terminal.
-            tray = tray.child(if last { chip.child(remove(("unattach", files + at), None, cx)) } else { chip });
+            chips = chips.child(if last { chip.child(remove(("unattach", files + at), None, cx)) } else { chip });
         }
-        Some(tray)
+        let measured = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                _ = measured.update(cx, |this, cx| {
+                    if this.tray_wide != bounds.size.width {
+                        this.tray_wide = bounds.size.width;
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let chipped = files > thumbnailed.len() || !self.draft.contexts.is_empty();
+        let tray = div().relative().pl(inset).flex().flex_col().gap(UNIT * 2.).text_size(SMALL).child(measure);
+        Some(tray.when(!thumbnailed.is_empty(), |tray| tray.child(strip)).when(chipped, |tray| tray.child(chips)))
     }
 
     /// The model, its options and the mode, each running the command that chooses it, and the button.
@@ -749,10 +854,10 @@ fn chooser(
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(command))))
 }
 
-/// Whether the desktop app carries out the command typed as a slash line: the goal's dialog and the handoff's briefing
-/// are not in it yet.
-fn carried(command: Command) -> bool {
-    !matches!(command, Command::Goal | Command::Handoff)
+/// Whether the new thread on the machine starts in no project: its folder is the machine's scratch folder.
+fn alone(machine: Machine, cx: &App) -> bool {
+    let snapshot = Daemons::global(cx).snapshot();
+    snapshot.offer(machine).and_then(|offer| offer.scratch) == Some(snapshot.new_thread().choices.folder)
 }
 
 /// Where the page's next message runs: the thread's folder, or where the new thread would start.
@@ -760,29 +865,43 @@ fn folder_of(thread: Option<&lithium_client::data::Thread>, new: &lithium_client
     thread.map_or_else(|| new.working_folder().to_owned(), |thread| thread.folder.clone())
 }
 
-/// The images among `files`, each made once and kept from `before` while it stays attached.
-fn pictures(files: &[Upload], mut before: Vec<(String, usize, Arc<Image>)>) -> Vec<(String, usize, Arc<Image>)> {
-    files
+/// A draft's image as drawn, by the name and size of its file: none where its bytes are not an image that shows.
+struct Thumbnail {
+    name: String,
+    size: usize,
+    image: Option<Arc<Image>>,
+}
+
+/// The image the file shows as, where it shows as one.
+fn thumbnail(pictures: &[Thumbnail], file: &Upload) -> Option<Arc<Image>> {
+    let held = pictures.iter().find(|held| held.name == file.name && held.size == file.bytes.0.len());
+    held.and_then(|held| held.image.clone())
+}
+
+/// The images among `files`, each made once and kept from `before` while it stays attached; GPUI holds each decoded
+/// while it is, and lets it go once it is not.
+fn pictures(files: &[Upload], mut before: Vec<Thumbnail>, cx: &mut App) -> Vec<Thumbnail> {
+    let now = files
         .iter()
-        .filter_map(|file| {
-            let format = match file.media_type.as_str() {
-                "image/png" => ImageFormat::Png,
-                "image/jpeg" => ImageFormat::Jpeg,
-                "image/gif" => ImageFormat::Gif,
-                "image/webp" => ImageFormat::Webp,
-                "image/bmp" => ImageFormat::Bmp,
-                "image/svg+xml" => ImageFormat::Svg,
-                _ => return None,
-            };
+        .filter(|file| lithium_client::pictures::thumbnailed(file))
+        .map(|file| {
             let size = file.bytes.0.len();
-            let kept = before.iter().position(|(name, held, _)| *name == file.name && *held == size);
-            let image = match kept {
-                Some(at) => before.remove(at).2,
-                None => Arc::new(Image::from_bytes(format, file.bytes.0.clone())),
-            };
-            Some((file.name.clone(), size, image))
+            match before.iter().position(|held| held.name == file.name && held.size == size) {
+                Some(at) => before.remove(at),
+                None => {
+                    let image = crate::pictures::image(file.bytes.0.clone());
+                    if let Some(image) = &image {
+                        image.claim_asset(cx);
+                    }
+                    Thumbnail { name: file.name.clone(), size, image }
+                }
+            }
         })
-        .collect()
+        .collect();
+    for gone in before.into_iter().filter_map(|gone| gone.image) {
+        gone.release_asset(cx);
+    }
+    now
 }
 
 /// What the page's next message runs on, as the library holds it. The details column says it from here too, so that
@@ -809,9 +928,8 @@ impl View for MessageBox {
 
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
-            command if slash::name(command).is_some() => {
-                carried(command) && self.here(cx, |here| slash::reason(command, here)).is_none()
-            }
+            command if slash::name(command).is_some() => self.here(cx, |here| slash::reason(command, here)).is_none(),
+            Command::OpenImage => lithium_client::pictures::opens(&self.draft),
             command => self.stands(cx).available(command),
         }
     }
@@ -829,14 +947,13 @@ impl View for MessageBox {
                 }
                 self.replaced(cx);
             }
+            Command::OpenImage => self.enlarge(None, cx),
             Command::NewLocal => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
             Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
+            Command::Goal => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
-            Command::Compact => {
-                let (Some(at), Some(client)) = (at, Daemons::global(cx).client()) else { return };
-                client.send_command(at, "/compact".to_owned());
-            }
+            Command::Compact | Command::Handoff => _ = self.direct(command, cx),
             _ => {}
         }
     }
@@ -923,6 +1040,10 @@ impl View for MessageBox {
             }
             Heard::Shown | Heard::Link => true,
             Heard::Notice(Notice::Thread(at)) => page.thread() == Some(*at),
+            Heard::Word(Word::Goal(text)) if self.thread.is_none() => {
+                self.goal(text.clone(), cx);
+                false
+            }
             Heard::Notice(Notice::Changed(Part::Commands)) => {
                 self.offer_commands(cx);
                 cx.notify();
@@ -940,11 +1061,17 @@ impl View for MessageBox {
                 true
             }
             Heard::Notice(Notice::Reconnected(_) | Notice::NotStarted { .. } | Notice::NotChanged { .. }) => true,
+            // It keeps to the lane in force.
+            heard if preferences::moved(heard) => {
+                cx.notify();
+                false
+            }
             _ => false,
         };
         if follows {
             self.follow(window, cx);
         }
+        self.finish_handoffs(cx);
     }
 }
 
@@ -963,7 +1090,7 @@ impl Render for MessageBox {
         let stands = self.stands(cx);
         let block = div()
             .w_full()
-            .max_w(LANE)
+            .max_w(preferences::lane(cx))
             .flex()
             .flex_col()
             .gap(UNIT * 2.)
