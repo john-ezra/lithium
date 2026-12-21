@@ -5,8 +5,10 @@
 
 use super::Conversation;
 use super::cards;
+use super::choosing::Mark;
 use super::folding::Folding;
 use crate::look::{LINE, Look, SMALL, UNIT};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
@@ -40,6 +42,14 @@ pub(super) struct Drawing<'a> {
     pub folding: &'a Folding,
     /// Milliseconds since the Unix epoch.
     pub now: u64,
+    pub marked: Option<Mark>,
+}
+
+impl Drawing<'_> {
+    /// The marked line's background, which shows where the choosing is.
+    pub fn chosen(&self, mark: Mark, cx: &Context<Conversation>) -> Option<Hsla> {
+        (self.marked == Some(mark)).then(|| Look::global(cx).colors.highlight)
+    }
 }
 
 impl Rows {
@@ -102,7 +112,7 @@ impl Rows {
             blocks.push(body(item, said, drawing, cx));
         }
         if let Some((fold, opened)) = &place.fold {
-            blocks.push(fold_line(fold, *opened, cx));
+            blocks.push(fold_line(fold, *opened, drawing, cx));
         }
         for (tasks, opened) in &place.cards {
             blocks.push(cards::group(tasks, *opened, drawing, cx));
@@ -124,7 +134,7 @@ fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState
 
 /// Whether the item draws anything: a reply only once it says something, and a message, a thought or a list only once
 /// it holds something.
-fn shows(item: &Item, thread: &Thread) -> bool {
+pub(super) fn shows(item: &Item, thread: &Thread) -> bool {
     match item.kind {
         ItemKind::Todos => !item.todos.is_empty(),
         ItemKind::UserMessage if !thread.is_wake(item.id) && !item.requests_compaction() => {
@@ -157,7 +167,7 @@ fn body(
             div()
                 .border_l(px(2.))
                 .border_color(colors.accent)
-                .bg(colors.surface)
+                .bg(drawing.chosen(Mark::Message(item.id), cx).unwrap_or(colors.surface))
                 .px(UNIT * 3.)
                 .py(UNIT * 2.)
                 .line_height(LINE)
@@ -168,11 +178,12 @@ fn body(
         }
         ItemKind::AssistantText => div()
             .pl(UNIT * 3.)
+            .when_some(drawing.chosen(Mark::Message(item.id), cx), |said, chosen| said.bg(chosen))
             .children(said.map(TextView::new))
             .children(attachments(item, colors.muted))
             .into_any_element(),
         ItemKind::Thinking => {
-            let line = step_line(item.id, ("∴", colors.muted), &steps::opening(&item.text), colors.muted, cx);
+            let line = step_line(item.id, ("∴", colors.muted), &steps::opening(&item.text), colors.muted, drawing, cx);
             let opened = drawing.folding.opened(item.id);
             let whole = said
                 .filter(|_| opened)
@@ -238,9 +249,11 @@ fn step_line(
     mark: (&'static str, Hsla),
     text: &str,
     color: Hsla,
+    drawing: &Drawing,
     cx: &mut Context<Conversation>,
 ) -> AnyElement {
     mark_line(mark, text, color)
+        .when_some(drawing.chosen(Mark::Step(id), cx), |line, chosen| line.bg(chosen))
         .id(("step", id.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_step(id, cx)))
@@ -274,7 +287,7 @@ fn run_line(run: &Run, opened: bool, drawing: &Drawing, cx: &mut Context<Convers
     let head = run.head();
     div()
         .pl(UNIT * 3.)
-        .child(line)
+        .child(line.when_some(drawing.chosen(Mark::Run(head), cx), |line, chosen| line.bg(chosen)))
         .id(("run", head.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_run(head, cx)))
@@ -284,12 +297,13 @@ fn run_line(run: &Run, opened: bool, drawing: &Drawing, cx: &mut Context<Convers
 /// As many rows of a thought as a live run shows under its line.
 const THOUGHT_ROWS: usize = 2;
 
-fn fold_line(fold: &Fold, opened: bool, cx: &mut Context<Conversation>) -> AnyElement {
+fn fold_line(fold: &Fold, opened: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let colors = Look::global(cx).colors;
     let under = fold.under;
+    let line = mark_line((if opened { "▾" } else { "▸" }, colors.muted), &fold.label(), colors.muted);
     div()
         .pl(UNIT * 3.)
-        .child(mark_line((if opened { "▾" } else { "▸" }, colors.muted), &fold.label(), colors.muted))
+        .child(line.when_some(drawing.chosen(Mark::Fold(under), cx), |line, chosen| line.bg(chosen)))
         .id(("fold", under.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_fold(under, cx)))
@@ -312,7 +326,7 @@ fn call(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
     let mark = call_mark(item.state, cx);
     if !drawing.folding.opened(item.id) {
         let color = if item.state == ItemState::Open { colors.foreground } else { colors.muted };
-        return step_line(item.id, mark, &item.text, color, cx);
+        return step_line(item.id, mark, &item.text, color, drawing, cx);
     }
     let output_color = if item.state == ItemState::Failed { colors.error } else { colors.muted };
     let given = item.input.as_ref().map(|given| input::lines(given, &drawing.thread.folder, held));
@@ -331,6 +345,7 @@ fn call(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
         .line_height(LINE)
         .child(div().flex_none().text_color(mark.1).child(mark.0))
         .child(div().flex_1().min_w_0().child(item.text.clone()))
+        .when_some(drawing.chosen(Mark::Step(id), cx), |line, chosen| line.bg(chosen))
         .id(("step", id.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_step(id, cx)));
@@ -352,7 +367,7 @@ fn todo_list(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> 
     if let Some(current) = todos::current(list) {
         said = format!("{said} · {}", current.text);
     }
-    let line = step_line(item.id, ("≡", colors.muted), &said, colors.muted, cx);
+    let line = step_line(item.id, ("≡", colors.muted), &said, colors.muted, drawing, cx);
     let every = drawing.folding.opened(item.id).then(|| {
         div().pl(UNIT * 4.).line_height(LINE).children(list.iter().map(|todo| {
             let (mark, mark_color) = match todo.state {
@@ -412,7 +427,7 @@ fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyE
         ItemState::Complete => (Vec::new(), colors.muted),
     };
     let color_of_line = if item.state == ItemState::Complete { colors.muted } else { colors.foreground };
-    let line = step_line(item.id, call_mark(item.state, cx), &line, color_of_line, cx);
+    let line = step_line(item.id, call_mark(item.state, cx), &line, color_of_line, drawing, cx);
     let under = (!under.is_empty()).then(|| {
         let printed = div().pl(UNIT * 4.).font_family(mono).text_size(SMALL).line_height(LINE);
         printed.text_color(color).child(under.join("\n"))

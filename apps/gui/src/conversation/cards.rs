@@ -3,10 +3,12 @@
 //! Tasks delegated together show as one group, its line counting how they stand, that opens to their cards.
 
 use super::Conversation;
+use super::choosing::Mark;
 use super::rows::{Drawing, mark_line, one_line};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::look::{LINE, Look, UNIT};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
@@ -36,6 +38,7 @@ pub(super) fn group(tasks: &[u32], opened: bool, drawing: &Drawing, cx: &mut Con
         .pl(UNIT * 3.)
         .child(mark_line((if opened { "▾" } else { "▸" }, colors.muted), &heading, colors.muted))
         .child(div().pl(UNIT * 4.).line_height(LINE).text_color(color).child(words::group_standing(&held)))
+        .when_some(drawing.chosen(Mark::Group(lead), cx), |head, chosen| head.bg(chosen))
         .id(("cards", lead))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_group(lead, cx)));
@@ -66,6 +69,7 @@ fn card(task: &Task, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
         .child(div().child(one_line(&task.title)))
         .child(div().child(runs_on))
         .children((!detail.is_empty()).then(|| div().text_color(colors.muted).child(detail.join("\n"))))
+        .when_some(drawing.chosen(Mark::Card(task.id), cx), |card, chosen| card.bg(chosen))
         .id(("card", task.id));
     match child {
         Some(child) => {

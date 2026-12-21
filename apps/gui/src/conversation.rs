@@ -8,12 +8,15 @@
 //! only the rows it touched.
 
 mod cards;
+mod choosing;
 mod folding;
 mod rows;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, View};
+use crate::keys::{Command, Hint};
 use crate::look::{LANE, LINE, MARGIN};
+use choosing::Mark;
 use folding::Folding;
 use gpui::{
     App, Context, EventEmitter, FollowMode, Global, IntoElement, Keystroke, ListAlignment, ListOffset, ListState,
@@ -61,6 +64,10 @@ pub struct Conversation {
     list: ListState,
     /// While a task shown runs, a tick each second.
     ticking: Option<Task<()>>,
+    /// While choosing among what it shows, the line or message chosen.
+    marked: Option<Mark>,
+    /// The message last copied, while it is still the one marked.
+    copied: Option<Mark>,
 }
 
 impl EventEmitter<Ask> for Conversation {}
@@ -79,6 +86,8 @@ impl Conversation {
             folding: Folding::new(tool_calls(cx)),
             list,
             ticking: None,
+            marked: None,
+            copied: None,
         };
         conversation.draw_since(cx);
         conversation
@@ -160,22 +169,33 @@ impl Conversation {
         cx.notify();
     }
 
+    /// What is in sight stays where it is as something opens or closes, as the terminal holds the line: at its end,
+    /// the list would otherwise follow what grew to its new end, and take the line out of sight. Back at the end, it
+    /// follows again.
+    fn hold_place(&self) {
+        self.list.scroll_to(self.list.logical_scroll_top());
+    }
+
     pub(crate) fn toggle_fold(&mut self, under: ItemId, cx: &mut Context<Self>) {
+        self.hold_place();
         self.folding.toggle_fold(under);
         self.lay_out_again(cx);
     }
 
     pub(crate) fn toggle_run(&mut self, head: ItemId, cx: &mut Context<Self>) {
+        self.hold_place();
         self.folding.toggle_run(head);
         self.lay_out_again(cx);
     }
 
     pub(crate) fn toggle_group(&mut self, lead: u32, cx: &mut Context<Self>) {
+        self.hold_place();
         self.folding.toggle_group(lead);
         self.lay_out_again(cx);
     }
 
     pub(crate) fn toggle_step(&mut self, step: ItemId, cx: &mut Context<Self>) {
+        self.hold_place();
         self.folding.toggle_step(step);
         if let Some(thread) = self.thread.clone().filter(|_| self.folding.opened(step)) {
             self.rows.open_thought(&thread, step, cx);
@@ -229,12 +249,33 @@ pub fn now_ms() -> u64 {
 }
 
 impl View for Conversation {
-    fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let took = self.scroll_key(keystroke);
-        if took {
-            cx.notify();
+    fn available(&self, command: Command, cx: &App) -> bool {
+        match command {
+            Command::Steps => self.has_steps(cx),
+            Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
+            _ => false,
         }
-        took
+    }
+
+    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Steps => self.choose_steps(cx),
+            Command::PreviousTurn | Command::NextTurn => self.go_to_turn(command, cx),
+            _ => {}
+        }
+    }
+
+    /// While choosing, the choosing's own keys first; the keys that scroll scroll whether it chooses or not.
+    fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.scroll_key(keystroke) {
+            cx.notify();
+            return true;
+        }
+        self.steps_key(keystroke, cx).unwrap_or(false)
+    }
+
+    fn hints(&self, _cx: &App) -> Vec<Hint> {
+        self.steps_hints().unwrap_or_default()
     }
 
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
@@ -252,7 +293,13 @@ impl Render for Conversation {
         let now = now_ms();
         let row = cx.processor(move |conversation: &mut Self, at: usize, _window, cx| {
             let Some(thread) = conversation.thread.clone() else { return div() };
-            let drawing = Drawing { at: conversation.at, thread: &thread, folding: &conversation.folding, now };
+            let drawing = Drawing {
+                at: conversation.at,
+                thread: &thread,
+                folding: &conversation.folding,
+                now,
+                marked: conversation.marked,
+            };
             let drawn = conversation.rows.draw(at, &drawing, cx);
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(drawn))
         });
