@@ -174,10 +174,9 @@ impl Settings {
             Section::Configuration => not_yet("Skills & Instructions"),
             Section::Projects => not_yet("Projects, with each project's defaults, setup and environment,"),
             // Put up in Settings' place as the page opens.
-            Section::Keybindings | Section::Archive => Vec::new(),
+            Section::Keybindings | Section::Archive | Section::Environments => Vec::new(),
             Section::ScheduledTasks => not_yet("Scheduled tasks"),
             Section::SourceControl => not_yet("Linear"),
-            Section::Environments => not_yet("The machines page"),
         }
     }
 
@@ -404,6 +403,14 @@ impl View for Settings {
     }
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
+        if *opening == Opening::Plain(DialogKind::Settings) {
+            // Back from a view a section put up in Settings' place: the first page again, as it was left.
+            self.page = None;
+            let focus = self.search.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
         preferences::read_again(cx);
         notify::read_again(cx);
         (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);

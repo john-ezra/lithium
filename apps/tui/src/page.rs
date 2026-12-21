@@ -9,15 +9,14 @@ use crate::feature::{self, Ask, Context, Lent, Model, Tone};
 use crate::find;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{Lane, Room};
-use crate::issues;
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits;
-use crate::list::{StandingWord, ThreadStanding, branch_shown, running_badge, watch_holds_for};
+use crate::list::{ThreadStanding, branch_shown};
 use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::shown::{LeavePermit, PageContents, Shown};
-use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
+use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, toned};
 use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
 use lithium_client::conversation::words::outcome;
@@ -36,6 +35,7 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
 use lithium_client::message_box::{Primary, RunSettings, Stands};
 use lithium_client::new_thread::NewThread;
+use lithium_client::page_bar;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -257,41 +257,25 @@ pub struct PageFacts {
 }
 
 fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
-    let mut parts = Vec::new();
-    let terminal = thread.terminal_hints().next();
-    match ThreadStanding::of(thread) {
-        ThreadStanding::Running | ThreadStanding::TerminalOpen | ThreadStanding::TerminalBlocked => {}
-        ThreadStanding::In(ThreadState::Idle) if facts.child.is_some() || terminal.is_some() => {}
-        ThreadStanding::In(ThreadState::Waiting) => {
-            if thread.running_turn.is_some() || thread.awaits_a_command() || facts.child.is_none() {
-                let reason = thread.wait_reason().unwrap_or_else(|| "waiting".to_owned());
-                parts.push(one_line(app, &reason));
-            }
-        }
-        own => parts.push(own.drawn(&app.theme()).0.to_owned()),
+    let name = |machine| model.machine_name(machine);
+    one_line(app, &page_bar::activity(thread, facts.child.as_ref(), model.on(), name))
+}
+
+/// A terminal measures in columns.
+struct Columns<'a>(&'a App);
+
+impl page_bar::Measure for Columns<'_> {
+    fn width(&self, text: &str) -> usize {
+        columns(self.0, text)
     }
-    parts.extend(watch_holds_for(thread));
-    if let Some((machine, label)) = &facts.child {
-        let place = if *machine != model.on() {
-            format!(" on {}", one_line(app, &model.machine_name(*machine)))
-        } else {
-            String::new()
-        };
-        parts.push(format!("{}{place}", one_line(app, label)));
+
+    fn cut(&self, text: &str, room: usize) -> String {
+        cut_end(self.0, text, room)
     }
-    if let Some(hint) = terminal {
-        let mut label = if hint.unknown() && thread.terminals.len() == 1 {
-            "terminal open".to_owned()
-        } else {
-            crate::terminal::label(hint)
-        };
-        let others = thread.terminals.len().saturating_sub(usize::from(thread.terminals.contains(&hint.number)));
-        if others > 0 {
-            label.push_str(&format!(" · {others} more open"));
-        }
-        parts.push(label);
+
+    fn chars(&self, count: usize) -> usize {
+        count
     }
-    parts.join(" · ")
 }
 
 impl PageFacts {
@@ -410,8 +394,6 @@ struct Footing {
     cue: bool,
 }
 
-const REWINDING: &str = "rewinding conversation";
-
 const RUNS_ALONE: &str = "Runs on its own";
 
 /// What the page asks, the key to start another way, and a blank row.
@@ -419,10 +401,6 @@ const HERO_ROWS: u16 = 3;
 
 /// A blank row between the strip and the box, and the strip's own.
 const STRIP_ROWS: u16 = 2;
-
-const PROJECT_LEAST: usize = 12;
-
-const TITLE_LEAST: usize = 2;
 
 /// So the start of a long name, such as a cloud provider's model identifier, still fits the footer.
 const SETTING_MOST: usize = 24;
@@ -650,17 +628,16 @@ impl Page {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = if rewinding { REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
+                let state =
+                    if rewinding { page_bar::REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
                 let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                let badge = one_line(app, &issues::badge(&thread.issues));
-                let branch =
-                    [branch, badge].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                let branch = one_line(app, &page_bar::branch(branch, &thread.issues));
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 (title, project, branch, agent, state, scrolled, conversation.editing().is_some())
             }
             PageContents::New(new) => {
-                let state = if new.starting() { "starting" } else { "idle" }.to_owned();
+                let state = page_bar::new_thread_state(new.starting()).to_owned();
                 let agent = model.agent().unwrap_or_default();
                 let nothing = (false, false);
                 (String::new(), facts.project.clone(), String::new(), agent, state, nothing, false)
@@ -680,36 +657,31 @@ impl Page {
             PageContents::New(_) => None,
         };
         let catching_up = model.shown().is_some_and(|at| !model.follows(at));
-        let status_color = match (&*self.shown, facts.down.is_some() || catching_up) {
-            (_, true) => theme.warning,
-            (PageContents::Thread(conversation), false) if !rewinding => {
-                ThreadStanding::of(&conversation.borrow().thread()).drawn(&theme).1
+        let standing = match &*self.shown {
+            PageContents::Thread(conversation) if !rewinding => {
+                Some(ThreadStanding::of(&conversation.borrow().thread()))
             }
-            _ => theme.muted,
+            _ => None,
         };
-        let status = match model.down(model.on()) {
-            Some(down) => down.to_owned(),
-            None if catching_up => "refreshing".to_owned(),
-            None => {
-                let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
-                let state = Some(state).filter(|state| !state.is_empty());
-                [state, running].into_iter().flatten().collect::<Vec<_>>().join(" · ")
-            }
+        let machine = model.several_machines().then(|| one_line(app, &model.machine_name(on)));
+        let status = page_bar::Status {
+            down: model.down(on),
+            catching_up,
+            state: &state,
+            commands,
+            machine: machine.as_deref(),
         };
-        let status = match model.several_machines() {
-            true => format!("on {} · {status}", one_line(app, &model.machine_name(on))),
-            false => status,
-        };
+        let status_color = toned(&theme, status.tone(standing));
         let margins = usize::from(LEFT + RIGHT);
-        let room = width.saturating_sub(margins);
-        let status = cut_end(app, &status, room.saturating_sub((room / 4).min(20)));
+        let status = status.fitted(width.saturating_sub(margins), &Columns(app));
         let agent = model.offered(on).map_or_else(|| agent.clone(), |offered| offered.name_of(&agent).to_owned());
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
-        let title = if title.is_empty() { "new thread" } else { &title };
+        let title = if title.is_empty() { page_bar::NEW_THREAD } else { &title };
         let project = one_line(app, &project.unwrap_or_default());
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(margins + 2 + columns(app, &status));
-        let (title, rest) = bar(app, title, &project, &branch, &agent, room);
+        let parts = page_bar::Parts { title, project: &project, branch: &branch, agent: &agent };
+        let (title, rest) = parts.fit(room, &Columns(app));
         // An empty title would still take a column of the bar, which the status may need.
         self.title.visible(!title.is_empty() || !rest.is_empty());
         self.title.set_text(vec![title.fg(theme.foreground).bold(), rest.into()]);
@@ -1387,38 +1359,6 @@ fn ran(thread: &Thread) -> &'static str {
         ThreadState::Idle if stopped => outcome(TaskStatus::Cancelled),
         ThreadState::Idle => outcome(TaskStatus::Completed),
     }
-}
-
-fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: usize) -> (String, String) {
-    let rest = [project, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-    let after =
-        |title: &str, rest: String| if title.is_empty() || rest.is_empty() { rest } else { format!(" · {rest}") };
-    let rest = after(title, rest);
-    if columns(app, title) + columns(app, &rest) <= room {
-        return (title.to_owned(), rest);
-    }
-    let beside_branch = room.checked_sub(3 + columns(app, branch)).filter(|_| !branch.is_empty());
-    if let Some((title, project)) = beside_branch.and_then(|room| with_project(app, title, project, room)) {
-        return (title, format!(" · {project} · {branch}"));
-    }
-    if let Some((title, project)) = with_project(app, title, project, room) {
-        return (title, format!(" · {project}"));
-    }
-    let whole = columns(app, title) <= room;
-    (if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }, String::new())
-}
-
-fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(String, String)> {
-    if columns(app, title) + 3 + columns(app, project) <= room {
-        return Some((title.to_owned(), project.to_owned()));
-    }
-    let length = columns(app, project);
-    let kept = length.min(room / 2);
-    if kept < length.min(PROJECT_LEAST) || room < kept + 3 + TITLE_LEAST {
-        return None;
-    }
-    let project = cut_end(app, project, kept);
-    Some((cut_end(app, title, room.saturating_sub(3 + columns(app, &project))), project))
 }
 
 /// Forms are tried in one order at every width, so a narrower row never shows what a wider one did not.

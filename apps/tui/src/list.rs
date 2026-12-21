@@ -31,11 +31,11 @@ use lithium_client::listing::{self, Chosen, Shelving};
 pub(crate) use lithium_client::listing::{DraftId, Spot};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::page_bar;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
-pub(crate) use lithium_client::standing::running_badge;
-pub use lithium_client::standing::{ThreadStanding, watch_holds_for};
+pub use lithium_client::standing::ThreadStanding;
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use lithium_client::unsent::Draft;
 use opentui::input::KeyEvent;
@@ -353,10 +353,8 @@ impl List {
 
     pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
         let list = self.copy.read();
-        match parent.and_then(|parent| list.threads.get(&ThreadAt::new(on, parent))) {
-            Some(parent) if !parent.title.is_empty() => format!("{title} · for {}", parent.title),
-            _ => title.to_owned(),
-        }
+        let parent = parent.and_then(|parent| list.threads.get(&ThreadAt::new(on, parent)));
+        page_bar::titled(title, parent.map(|parent| parent.title.as_str()))
     }
 
     pub fn show(&mut self, here: &PageContext) {

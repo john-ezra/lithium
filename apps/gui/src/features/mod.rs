@@ -5,6 +5,7 @@ mod activity;
 mod branches;
 mod chooser;
 mod details;
+mod machines;
 mod message_box;
 mod page;
 mod palette;
@@ -33,4 +34,5 @@ pub fn register<S: Asked>(features: &mut Features, window: &mut Window, cx: &mut
     features.add::<private::Private, S>(window, cx);
     features.add::<threads::Rename, S>(window, cx);
     features.add::<welcome::Welcome, S>(window, cx);
+    features.add::<machines::Machines, S>(window, cx);
 }

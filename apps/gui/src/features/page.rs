@@ -2,21 +2,19 @@
 //! its conversation. With no thread there is a new one, which has said nothing yet.
 
 use crate::conversation::Conversation;
-use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
-use crate::look::{self, LANE, Look, MARGIN, UNIT};
+use crate::look::{self, LANE, MARGIN, UNIT};
 use crate::shown::Showing;
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
+    MouseButton, ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, Window, canvas, div, px,
 };
 use lithium_client::client::{Notice, Part};
-use lithium_client::daemons::Page as Shows;
 
 mod about;
+mod bar;
 
 pub struct Page {
     focus: FocusHandle,
@@ -24,6 +22,8 @@ pub struct Page {
     home: (Entity<Home>, Subscription),
     /// Of the page's thread, made as the page turns to it, with what it asks passed on as the page's own.
     conversation: Option<(Entity<Conversation>, Subscription)>,
+    /// How wide its bar is, as last laid out, for what the bar fits in.
+    wide: Pixels,
 }
 
 impl Page {
@@ -83,8 +83,10 @@ impl View for Page {
         }
     }
 
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
+    /// Its own, or what its conversation has up that takes the keys, as find's line.
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        let conversation = self.conversation.as_ref().and_then(|(conversation, _)| conversation.read(cx).focus(cx));
+        Some(conversation.unwrap_or_else(|| self.focus.clone()))
     }
 
     /// It draws what the page shows and what is said on it, and the machine it is on.
@@ -96,10 +98,18 @@ impl View for Page {
             conversation.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
         }
         self.home.0.update(cx, |home, cx| home.heard(heard, window, cx));
+        let shown = Showing::global(cx).page().thread();
         if let Heard::Link
         | Heard::Shown
         | Heard::Word(Word::Updates)
-        | Heard::Notice(Notice::Changed(Part::Machines | Part::List | Part::Offers | Part::NewThread)) = heard
+        | Heard::Notice(Notice::Changed(
+            Part::Machines | Part::List | Part::Offers | Part::NewThread | Part::Group,
+        )) = heard
+        {
+            cx.notify();
+        }
+        if let Heard::Notice(Notice::Thread(at) | Notice::Reopened(at)) = heard
+            && Some(*at) == shown
         {
             cx.notify();
         }
@@ -112,35 +122,30 @@ impl Feature for Page {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = cx.new(|_| Home::new());
         let asks = cx.subscribe(&home, |_, _, ask: &Ask, cx| cx.emit(ask.clone()));
-        let mut page = Self { focus: cx.focus_handle(), home: (home, asks), conversation: None };
+        let mut page = Self { focus: cx.focus_handle(), home: (home, asks), conversation: None, wide: px(0.) };
         page.follow(window, cx);
         page
     }
 }
 
 impl Render for Page {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (daemons, showing) = (Daemons::global(cx), Showing::global(cx));
-        let machine = showing.machine();
-        let down = daemons.down_word(machine);
-        let stands = match down {
-            Some((word, _)) => word.to_owned(),
-            None if daemons.client().is_none() => "linking".to_owned(),
-            None => {
-                let machine = showing.machine();
-                let machines = daemons.snapshot().machines();
-                machines.into_iter().find(|state| state.machine == machine).map(|state| state.name).unwrap_or_default()
-            }
-        };
-        let title = match showing.page() {
-            Shows::New(_) => "New thread".to_owned(),
-            Shows::Thread(at) => {
-                daemons.snapshot().thread(at).map_or_else(String::new, |of| of.thread().title().into_owned())
-            }
-        };
-        let bar = div().flex().flex_row().justify_between().child(look::heading(title)).child(
-            look::note(stands, cx).when(down.is_some(), |stands| stands.text_color(Look::global(cx).colors.warning)),
-        );
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let showing = Showing::global(cx);
+        let measured = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                _ = measured.update(cx, |page, cx| {
+                    if page.wide != bounds.size.width {
+                        page.wide = bounds.size.width;
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let bar = div().relative().w_full().child(measure).child(bar::bar(self.wide, window, cx));
         let about =
             about::about(cx).into_iter().map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
         let notes = about.chain(showing.notes().iter().map(|note| look::note(note.clone(), cx)));
@@ -155,8 +160,17 @@ impl Render for Page {
             .size_full()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, cx.listener(|page, _, window, cx| window.focus(&page.focus, cx)))
-            .child(head.child(div().w_full().max_w(LANE).flex().flex_col().gap(UNIT).child(bar).children(notes)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|page, _, window, cx| {
+                    if let Some(focus) = page.focus(cx) {
+                        window.focus(&focus, cx);
+                    }
+                }),
+            )
+            .child(
+                head.child(div().w_full().min_w_0().max_w(LANE).flex().flex_col().gap(UNIT).child(bar).children(notes)),
+            )
             .child(div().flex_1().min_h_0().child(conversation))
     }
 }

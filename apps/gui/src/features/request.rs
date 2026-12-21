@@ -7,6 +7,7 @@
 //! answers kept while the user looks elsewhere are the client library's, in [`lithium_client::review`]; this draws them
 //! and sends what they say. A private request has a dialog of its own, in [`super::private`].
 
+mod details;
 mod drawn;
 
 use crate::daemons::{Daemons, Link};
@@ -33,6 +34,8 @@ pub struct Request {
     feedback: Entity<InputState>,
     /// Where the user writes an answer of their own to a question.
     own: Entity<InputState>,
+    /// The approval's details, paged and read whole.
+    details: details::Details,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -82,6 +85,7 @@ impl Request {
                 review.leave(&written);
             }
             self.review = at.map(|at| (at, Review::new(at.machine, self.answers.clone())));
+            self.details.forget();
             self.set_line(String::new(), window, cx);
         }
         let reachable = self.reachable(cx);
@@ -95,6 +99,7 @@ impl Request {
             let (delegated, private) = review::delegated(children);
             review.set_delegated(delegated, private);
             if review.follow(&of.thread(), &written).renewed {
+                self.details.reset();
                 for line in [&self.feedback, &self.own] {
                     line.update(cx, |line, cx| line.set_value("", window, cx));
                 }
@@ -146,6 +151,16 @@ impl Request {
         match reviewed {
             Reviewed::Passed => return false,
             Reviewed::Taken => {}
+            Reviewed::Pages { on } => {
+                if let Some(of) = self.thread(cx)
+                    && let Some((_, review)) = &self.review
+                    && let Some((asking, _)) = review.current(&of.thread())
+                    && self.details.page(on, &asking.shown, machine, cx)
+                {
+                    cx.notify();
+                }
+                return true;
+            }
             Reviewed::Writes(words) => self.set_line(words, window, cx),
             Reviewed::Answers { thread, item, answer } => {
                 if let Some(client) = client {
@@ -230,7 +245,15 @@ impl View for Request {
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
         match (&self.review, self.thread(cx)) {
-            (Some((_, review)), Some(of)) if review.reviewing() => review.hints(&of.thread()),
+            (Some((_, review)), Some(of)) if review.reviewing() => {
+                let thread = of.thread();
+                let mut hints = review.hints(&thread);
+                if let Some((Open { answering: Answering::Approval(_), shown, .. }, _)) = review.current(&thread) {
+                    let (cut_short, longer) = self.details.paging(shown);
+                    hints.extend(review::paging_hints(cut_short, longer));
+                }
+                hints
+            }
             _ => Vec::new(),
         }
     }
@@ -252,6 +275,7 @@ impl View for Request {
             Heard::Shown | Heard::Link | Heard::Notice(Notice::Thread(_) | Notice::Changed(Part::Machines)) => {
                 self.follow(window, cx);
             }
+            Heard::Notice(notice) if self.details.heard(notice) => cx.notify(),
             _ => {}
         }
     }
@@ -267,14 +291,21 @@ impl Feature for Request {
         // Whatever takes the keys from the review, a click elsewhere or a dialog put up, leaves it.
         let left = cx.on_focus_out(&focus, window, |request: &mut Self, _, _, cx| request.left(cx));
         let answers = Answers::default();
-        let mut request = Self { focus, review: None, answers, feedback, own, _subscriptions: vec![left] };
+        let details = details::Details::default();
+        let mut request = Self { focus, review: None, answers, feedback, own, details, _subscriptions: vec![left] };
         request.follow(window, cx);
         request
     }
 }
 
 impl Render for Request {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Whether the details run past their room is known only once laid out, and the keys line names their paging.
+        cx.on_next_frame(window, |request, _, cx| {
+            if request.details.measured() {
+                cx.notify();
+            }
+        });
         drawn::request(self, cx)
     }
 }
