@@ -1,13 +1,16 @@
 //! What every Lithium client must know of the daemons it reaches, apart from drawing: the link to each machine's daemon
 //! and bringing it back after a drop, which answer is to which request, and the one copy of what the daemons hold that
-//! the client follows, with each event folded in once, and the drafts typed for each thread, kept in memory.
-//! An app holds views and input; it sends through [`daemons::Daemons`] and reads from it.
+//! the client follows, with each event folded in once, and the drafts typed for each thread, kept in memory. It also
+//! holds the commands every app runs, the keys that run them, and where a key goes among what is shown, in [`keys`].
+//! An app holds views and input. A native app reaches the library through [`client::Client`], which runs it on a
+//! thread of its own; the terminal interface assembles it by hand, sends through [`daemons::Daemons`] and reads from it.
 //!
-//! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, a waker that
-//! tells the app something was heard, and commands in.
+//! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, change notices,
+//! and commands in.
 
 mod catch_up;
 pub mod change;
+pub mod client;
 mod command_lists;
 pub mod commands;
 pub mod comments;
@@ -17,6 +20,7 @@ pub mod family;
 pub mod files;
 pub mod group;
 pub mod inbox;
+pub mod keys;
 pub mod link;
 pub mod local;
 pub mod machine;

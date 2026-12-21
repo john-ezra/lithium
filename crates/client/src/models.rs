@@ -1,6 +1,6 @@
 //! The models each machine's agents list. A selection holds a model's id alone, so every view takes the name from here.
 
-use crate::daemons::Offers;
+use crate::daemons::{DaemonOffer, Offers};
 use crate::machine::Machine;
 use crate::revision::Revision;
 use lithium_protocol::{Favorites, ModelList};
@@ -32,13 +32,18 @@ impl Catalog {
 
     pub fn favorite(&self, machine: Machine, agent: &str, id: &str) -> bool {
         let held = self.0.borrow();
-        held.favorites.contains(&held.offers.provider(machine, agent), id)
+        favorite_in(&held.favorites, held.offers.of(machine).as_ref(), agent, id)
+    }
+
+    /// As they stand.
+    pub(crate) fn favorites(&self) -> Favorites {
+        self.0.borrow().favorites.clone()
     }
 
     pub(crate) fn toggle(&self, machine: Machine, agent: &str, id: &str) -> Favorites {
         let held = self.0.borrow();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        held.favorites.toggle(held.offers.provider(machine, agent), id.to_owned(), now.as_millis() as u64)
+        held.favorites.toggle(provider(held.offers.of(machine).as_ref(), agent), id.to_owned(), now.as_millis() as u64)
     }
 
     pub(crate) fn merge_favorites(&self, favorites: &Favorites) -> bool {
@@ -87,8 +92,13 @@ impl Catalog {
     /// The id itself for a model the agent does not list, and until its models are listed.
     pub fn name(&self, machine: Machine, agent: &str, id: &str) -> String {
         let held = self.0.borrow();
-        let list = held.lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref);
-        list.and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
+        name_in(held.lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref), id)
+    }
+
+    /// Every list answered, by machine and agent, as it stands.
+    pub(crate) fn every(&self) -> BTreeMap<(Machine, String), ModelList> {
+        let held = self.0.borrow();
+        held.lists.iter().filter_map(|(at, list)| Some((at.clone(), list.clone()?))).collect()
     }
 
     pub fn revision(&self) -> Revision {
@@ -100,9 +110,29 @@ impl Catalog {
         self.0.borrow().listed_at.get(&(machine, agent.to_owned())).copied()
     }
 
+    /// Of every list, as it stands.
+    pub(crate) fn every_listed_at(&self) -> BTreeMap<(Machine, String), Revision> {
+        self.0.borrow().listed_at.clone()
+    }
+
     fn change<R>(&self, change: impl FnOnce(&mut Lists) -> R) -> R {
         let mut held = self.0.borrow_mut();
         held.revision.bump();
         change(&mut held.lists)
     }
+}
+
+/// As [`Catalog::name`], of the list the agent's models are in, if any.
+pub(crate) fn name_in(list: Option<&ModelList>, id: &str) -> String {
+    list.and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
+}
+
+/// As [`Catalog::favorite`], of what the agent's machine offers, if anything is known of it: a favorite is the
+/// provider's, whichever of its accounts lists it.
+pub(crate) fn favorite_in(favorites: &Favorites, offered: Option<&DaemonOffer>, agent: &str, id: &str) -> bool {
+    favorites.contains(&provider(offered, agent), id)
+}
+
+fn provider(offered: Option<&DaemonOffer>, agent: &str) -> String {
+    offered.map_or_else(|| agent.to_owned(), |offered| offered.provider_of(agent))
 }

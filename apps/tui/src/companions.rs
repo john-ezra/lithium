@@ -10,7 +10,6 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
 use crate::feature::{Ask, Context, Feature, Keyed, Model};
 use crate::frame::Room;
-use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, Offer};
 use crate::list::List;
@@ -21,6 +20,7 @@ use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
 use lithium_client::daemons::Daemons;
 use lithium_client::data::TerminalNumber;
+use lithium_client::keys::{self, Command, Hint, Keys, Reach};
 use lithium_client::machine::{Machine, ThreadAt};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
@@ -47,6 +47,11 @@ pub trait CompanionPane: Feature {
 
     /// An input or confirmation keeps even keys it leaves to its widget.
     fn holds_keys(&self) -> bool {
+        false
+    }
+
+    /// A terminal whose program may be running, which then has the keys that quit.
+    fn running(&self) -> bool {
         false
     }
 

@@ -2,15 +2,15 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature, Model};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Action, ItemId, Thread, ThreadId};
+use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;

@@ -6,11 +6,10 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOpen, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Model, apart_said};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::machines::{
     self, ADDRESS_FAULT, NOT_ASKED, answered, clock, is_pairing_link, lasting, pairing_link, read_pairing_link,
@@ -22,6 +21,7 @@ use lithium_client::data::{
     Availability, HubAction, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus,
     TailnetDevice, UnusedCode,
 };
+use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;

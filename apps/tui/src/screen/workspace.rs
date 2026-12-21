@@ -3,11 +3,10 @@
 
 use super::*;
 use crate::companions::{self, PaneDrawFacts};
-use crate::focus::takes_keys_in_panes;
-use crate::keys::Hint;
 use crate::launcher::Offer;
 use crate::panes::{Axis, Panes, StoredChild};
 use lithium_client::data::TerminalNumber;
+use lithium_client::keys::Hint;
 use std::collections::BTreeSet;
 
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
@@ -77,31 +76,6 @@ impl Layout {
 }
 
 impl Screen {
-    /// The pane is drawn again only where the key changed it, since a running terminal leaves its keys to its emulator.
-    pub(super) fn pane_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
-        let Some(pane) = self.companions.get(companion) else { return false };
-        let reaches = Reaches::of(pane);
-        let holds = pane.holds_keys();
-        let pressed = self.command_key(app, key, |command| reaches.pane(command));
-        match pressed {
-            KeyResolution::Runs(_) => return true,
-            // A move with nowhere to go is not the pane's key either, which in the terminal would be its shell's.
-            KeyResolution::Idle if self.moves(key) => return true,
-            _ => {}
-        }
-        let (keyed, _) = self.lend_panes(app, |companions, around| {
-            companions.lend(companion, around, |pane, around| pane.key(app, key, around))
-        });
-        let Some(keyed) = keyed else { return false };
-        if keyed.changed() {
-            self.marks.pane(app, companion);
-        }
-        if keyed.took() || holds {
-            return keyed.took();
-        }
-        matches!(self.command_key(app, key, |command| reaches.thread(command)), KeyResolution::Runs(_))
-    }
-
     pub(super) fn pane_at(&self, event: &MouseEvent) -> Option<Pane> {
         let listed_over = self.stack().column() == Some(Column::Threads) && self.columns.threads == 0;
         if self.stack().dialog().is_some() || listed_over {
@@ -968,7 +942,7 @@ impl Screen {
     }
 
     /// As [`Screen::with_panes`], to draw them, and so with nothing marked: what the panes were lent, then each pane lent.
-    fn lend_panes<R>(
+    pub(super) fn lend_panes<R>(
         &mut self,
         app: &App,
         lent: impl FnOnce(&mut Companions, &mut companions::PaneSurroundings) -> R,
@@ -995,7 +969,7 @@ impl Screen {
     /// list names each child's pane.
     fn drawing(&self, app: &App) -> PaneDrawFacts {
         // A pane names only keys that reach it, and only a command that can take a key in a pane can take one of those.
-        let takes = keys::COMMANDS.iter().filter(|entry| takes_keys_in_panes(entry));
+        let takes = keys::COMMANDS.iter().filter(|entry| keys::takes_keys_in_panes(entry));
         let works = takes.map(|entry| entry.command).filter(|command| self.works(app, *command));
         PaneDrawFacts {
             review: self.action_key(app, Command::Review).map(|key| Hint {

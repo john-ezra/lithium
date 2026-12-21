@@ -8,6 +8,7 @@ mod dialogs;
 mod navigation;
 mod palette;
 mod reopen;
+mod routing;
 mod staging;
 mod workspace;
 
@@ -20,13 +21,12 @@ use crate::companions::Companions;
 use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog;
-use crate::dialogs::{DialogKind, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, SaidIn, Standing};
+use crate::dialogs::Dialogs;
+use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, Standing};
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
-use crate::focus::{Ahead, Cover, Layer, PageLayer, Reaches, Stack, ThreadPane, keeps_the_list, runs_over_the_list};
-use crate::frame::{self, Area, Column, Columns, Room};
+use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
+use crate::frame::{self, Area, Columns, Room};
 use crate::interface::{Interface, LastProject};
-use crate::keys::{self, Command, CommandPlace, KeyResolution, Keys, Placed, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::Aside;
 use crate::links::{self, Target};
@@ -36,7 +36,7 @@ use crate::message_box::{MessageBox, SendMode};
 use crate::notify::Notifications;
 use crate::opener;
 use crate::page::{Around, Asking, Keyed, Note, Page, PageFacts, Part};
-use crate::panes::{Companion, Pane, PaneDirection};
+use crate::panes::{Companion, Pane};
 use crate::picture;
 use crate::pull_request::{self, PullRequestId};
 use crate::reopen::{Found, Left};
@@ -55,6 +55,10 @@ use lithium_client::data::{
 };
 use lithium_client::group::GroupKey;
 use lithium_client::inbox::Inbox;
+use lithium_client::keys::{
+    self, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection, Placed,
+    Reach, Reaches, Routed, ThreadPane,
+};
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
@@ -65,6 +69,7 @@ use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use routing::Hearing;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem;
@@ -716,14 +721,14 @@ impl Screen {
         true
     }
 
-    /// Offered down the stack of what has the keys, top first, each layer hearing it once after the table's commands
-    /// it lets through. Says whether it was taken, which the message box then does not see.
+    /// Offered down what has the keys, as the client library routes it. Says whether it was taken, which the message box
+    /// then does not see.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        // Review can return to a nonempty box before the terminal finishes repeating Enter.
-        if key.kind == KeyEventKind::Repeat && key.matches("enter") && !self.stack().in_terminal() {
+        let press = crate::keys::press(key);
+        if keys::held_enter(&press, &self.seen(app)) {
             return true;
         }
         self.touch(app);
@@ -751,70 +756,18 @@ impl Screen {
             self.control_key(app, key);
             return true;
         }
-        let stack = self.stack();
-        if stack.keys() == Layer::Column(Column::Threads) && !matches!(key.code, KeyCode::Other(_)) {
+        if self.stack().keys() == Layer::Column(Column::Threads) && !matches!(key.code, KeyCode::Other(_)) {
             self.navigation.keep_list();
         }
-        for (layer, ahead) in stack.walk() {
-            for ahead in ahead {
-                match self.command_key(app, key, |command| ahead.holds(keys::entry_of(command))) {
-                    KeyResolution::Runs(_) => return true,
-                    KeyResolution::Idle if ahead.stops_idle() => return true,
-                    _ => {}
-                }
+        let bindings = self.keys.clone();
+        let routed = keys::route(&bindings.borrow(), &press, &mut Hearing { screen: self, app, key });
+        match routed {
+            Routed::Run(command) => {
+                self.run(app, command);
+                true
             }
-            if let Some(taken) = self.offer(app, key, layer) {
-                return taken;
-            }
-        }
-        false
-    }
-
-    /// What the layer does with the key: whether it took it, or `None` where the key goes on to the layer beneath.
-    fn offer(&mut self, app: &App, key: &KeyEvent, layer: Layer) -> Option<bool> {
-        match layer {
-            Layer::Dialog(kind) => Some(self.dialog_key(app, kind, key)),
-            Layer::Column(Column::Threads) => Some(self.threads_key(app, key)),
-            Layer::Column(Column::Details) => {
-                if self.details_key(app, key) {
-                    return Some(true);
-                }
-                self.reveal(app);
-                None
-            }
-            Layer::Pane(companion) => Some(self.pane_key(app, companion, key)),
-            Layer::Page(layer) => self.page_key(app, layer, key),
-        }
-    }
-
-    fn threads_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        // A question the list asks takes every key itself.
-        let asks = self.list.asks_the_user();
-        // A key bound to one of the list's own commands after these is the list's.
-        let pressed =
-            self.pressed(key, |command| Some(self.works(app, command) && !(asks && self.leaves_the_list(command))));
-        // The list's own key that gives the page back is among its commands.
-        if let KeyResolution::Runs(command) = pressed
-            && (runs_over_the_list(keys::entry_of(command)) || self.leaves_the_list(command))
-        {
-            self.run_key(app, key, command);
-            return true;
-        }
-        let took = self.list_key(app, key);
-        if self.cover.acting() && self.stack().keys() == Layer::Column(Column::Threads) && !self.list.asks_the_user() {
-            self.reveal(app);
-        }
-        took
-    }
-
-    fn page_key(&mut self, app: &App, layer: PageLayer, key: &KeyEvent) -> Option<bool> {
-        let keyed = self.page_acts(app, |page, around| page.key(app, layer, key, around));
-        if keyed.changed() {
-            self.marks.page(app);
-        }
-        match keyed {
-            feature::Keyed::Took => Some(true),
-            _ => layer.holds_keys().then_some(false),
+            Routed::Taken => true,
+            Routed::Passed => false,
         }
     }
 
@@ -935,7 +888,8 @@ impl Screen {
         }
         if let Some(pointed) = listed {
             if let PointerAction::Press(key) = pointed {
-                self.list_key(app, &key);
+                let elsewhere = keys::for_the_list(&self.keys.borrow(), &crate::keys::press(&key), &self.seen(app));
+                self.list_key(app, &key, elsewhere);
             }
             return None;
         }
@@ -1022,34 +976,6 @@ impl Screen {
         }
     }
 
-    /// Says whether the key is the details' own.
-    fn details_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let Some(marked) = self.details.marked() else { return false };
-        // A modifier pressed alone, which some terminals tell of, comes before the key it is held for.
-        if matches!(key.code, KeyCode::Other(_)) {
-            return true;
-        }
-        let reaches = |command| keys::entry_of(command).reach.holds(Reach::DETAILS);
-        if self.command_key(app, key, reaches) != KeyResolution::Unbound {
-            return true;
-        }
-        match () {
-            () if key.matches("up") => self.details.step(true),
-            () if key.matches("down") => self.details.step(false),
-            () if key.matches("escape") => self.reveal(app),
-            () if key.matches("enter") => {
-                // The keys follow what opens, and the previous agents open in the column.
-                if marked != details::DetailsAction::PreviousAgents {
-                    self.reveal(app);
-                }
-                self.press(app, marked);
-            }
-            () => return false,
-        }
-        self.say_details(app);
-        true
-    }
-
     /// Does what a left click on a thread's row does, but opens what can be done to the thread rather than the thread.
     fn right_click(&mut self, app: &App, event: &MouseEvent, on: Option<Click>) {
         if !self.stack().covered()
@@ -1094,29 +1020,7 @@ impl Screen {
     }
 
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> KeyResolution {
-        let context = self.context();
-        self.keys.borrow().pressed(key, self.stack().place(), works, |name| context.holds(name))
-    }
-
-    /// Whether the key is bound to a move, wherever the move would go.
-    fn moves(&self, key: &KeyEvent) -> bool {
-        self.pressed(key, |command| (matches!(command, Command::Focus(_)) || command.cycles()).then_some(false))
-            == KeyResolution::Idle
-    }
-
-    fn command_key(&mut self, app: &App, key: &KeyEvent, commands: impl Fn(Command) -> bool) -> KeyResolution {
-        let pressed = self.pressed(key, |command| commands(command).then(|| self.works(app, command)));
-        if let KeyResolution::Runs(command) = pressed {
-            self.run_key(app, key, command);
-        }
-        pressed
-    }
-
-    fn run_key(&mut self, app: &App, key: &KeyEvent, command: Command) {
-        let once = matches!(command, Command::Quit | Command::Review | Command::CopyReference | Command::ToggleRead);
-        if !once || key.kind == KeyEventKind::Press {
-            self.run(app, command);
-        }
+        self.keys.borrow().pressed(&crate::keys::press(key), self.stack().place(), works, &self.context())
     }
 
     fn context(&self) -> keys::KeyContext {
@@ -1150,20 +1054,12 @@ impl Screen {
     }
 
     fn works(&self, app: &App, command: Command) -> bool {
-        let entry = keys::entry_of(command);
-        if command == Command::Review && !self.stack().keys().can_review() {
-            return false;
-        }
-        // The terminal's keys are its shell's, even those run before the pane with the keys hears them.
-        if command == Command::Quit
-            && let Some(Companion::Terminal(number)) = self.stack().companion()
-        {
-            return !self.companions.terminals().get(&number).is_some_and(TerminalPage::may_run);
-        }
-        if Ahead::Anywhere.holds(entry) && self.stack().in_terminal() && !entry.reach.holds(Reach::TERMINAL) {
-            return false;
-        }
-        match entry.owner {
+        keys::works(command, &self.seen(app))
+    }
+
+    /// Whether the feature that owns the command can run it now, as the keys stand.
+    fn available(&self, app: &App, command: Command) -> bool {
+        match keys::entry_of(command).owner {
             Owner::Shell => self.shell_works(app, command),
             _ if self.shows_list_first(command) => {
                 // As it will be once shown, with the keys and over the page.
@@ -1180,18 +1076,12 @@ impl Screen {
         }
     }
 
-    /// Whether a command of the page gives the page the keys back before it runs from the list.
-    fn leaves_the_list(&self, command: Command) -> bool {
-        let either = keys::entry_of(command).place == CommandPlace::PageOrList;
-        self.stack().keys() == Layer::Column(Column::Threads) && either && !keeps_the_list(keys::entry_of(command))
-    }
-
     /// A command of the thread takes focus with it, including when chosen from search.
     fn returns_to_thread(&self, command: Command) -> bool {
         self.stack()
             .keyed_companion()
             .and_then(|pane| self.companions.get(pane))
-            .is_some_and(|pane| Reaches::of(pane).thread(command))
+            .is_some_and(|pane| Reaches::of(pane_keys(pane)).thread(command))
     }
 
     /// The pane across that edge of the one that has the keys, and past the panes' own edge the column on that side:
@@ -1227,7 +1117,7 @@ impl Screen {
         // Found before the list goes, where [`Screen::works`] found it available.
         let instance = self.instance(owner, command, Seat::Keys);
         let had_keys = self.stack().companion();
-        if self.leaves_the_list(command) {
+        if self.stack().leaves_the_list(command) {
             self.reveal(app);
         }
         if self.returns_to_thread(command) {
@@ -1366,7 +1256,7 @@ impl Screen {
         // A pane answers only for the commands whose keys reach it, which the page otherwise answers for.
         let pane = || {
             let pane = self.stack().keyed_companion()?;
-            let reaches = self.companions.get(pane).is_some_and(|shown| Reaches::of(shown).pane(command));
+            let reaches = self.companions.get(pane).is_some_and(|shown| Reaches::of(pane_keys(shown)).pane(command));
             reaches.then(|| self.companions.opened(pane).map(Instance::Pane)).flatten()
         };
         match (owner, seat) {
@@ -2557,18 +2447,11 @@ impl Screen {
         }
     }
 
-    fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+    /// `elsewhere` is the command of another feature's that the key runs, which the list runs itself.
+    fn list_key(&mut self, app: &App, key: &KeyEvent, elsewhere: Option<Command>) -> bool {
         if self.list.passes(key) {
             return false;
         }
-        let theirs = |command| {
-            let owner = keys::entry_of(command).owner;
-            (owner != Owner::List).then(|| self.works(app, command))
-        };
-        let elsewhere = match self.pressed(key, theirs) {
-            KeyResolution::Runs(command) => Some(command),
-            KeyResolution::Idle | KeyResolution::Unbound => None,
-        };
         let chosen = self.list_acts(app, |list, cx| list.key(app, key, elsewhere, cx));
         self.list_chose(app, chosen);
         true

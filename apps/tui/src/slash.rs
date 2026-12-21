@@ -3,9 +3,9 @@
 //! [`NEVER_SENT`].
 
 use crate::feature::Model;
-use crate::keys::Command;
 use crate::menu::MenuContext;
 use lithium_client::data::{Action, CommandList, ThreadState};
+use lithium_client::keys::Command;
 
 pub struct Own {
     pub name: &'static str,

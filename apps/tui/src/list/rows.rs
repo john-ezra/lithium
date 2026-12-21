@@ -467,7 +467,7 @@ impl List {
     }
 
     pub fn family(&self) -> Family {
-        Family::of(&self.copy.read().threads, &self.machines)
+        Family::of(&self.copy.read().threads, &self.machines.read())
     }
 
     pub fn choose_project(&mut self, id: ProjectAt) {

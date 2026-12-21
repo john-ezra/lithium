@@ -90,15 +90,6 @@ impl Screen {
         }
     }
 
-    pub(super) fn dialog_key(&mut self, app: &App, kind: DialogKind, key: &KeyEvent) -> bool {
-        // The key that showed the dialog puts it away, as the dialog does that.
-        let shown_by = self.dialogs.borrow().get(kind).opened_by();
-        let back = shown_by.is_some_and(|shown_by| {
-            self.pressed(key, |command| (command == shown_by).then_some(true)) == KeyResolution::Runs(shown_by)
-        });
-        self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around))
-    }
-
     pub(super) fn providers(&mut self, app: &App, on: Machine, first: bool) {
         self.dialogs.borrow_mut().welcome.open(on, first, self.machines.hosts_projects(on));
         self.cover(app, DialogKind::Welcome);

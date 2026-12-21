@@ -1,6 +1,7 @@
 //! Each machine's scheduled tasks, as its daemon last told them, of the machines whose tasks were asked to be followed.
 
 use crate::machine::Machine;
+use crate::revision::Revision;
 use lithium_protocol::ScheduledTask;
 use std::collections::HashMap;
 
@@ -15,27 +16,42 @@ pub struct ScheduledTasks {
 
 /// Followed from the first asking until the machine is forgotten, its link dropping and coming back included.
 #[derive(Default)]
-pub(crate) struct Schedules(HashMap<Machine, Option<ScheduledTasks>>);
+pub(crate) struct Schedules {
+    of: HashMap<Machine, Option<ScheduledTasks>>,
+    revision: Revision,
+}
 
 impl Schedules {
     pub(crate) fn follows(&self, machine: Machine) -> bool {
-        self.0.contains_key(&machine)
+        self.of.contains_key(&machine)
     }
 
     pub(crate) fn follow(&mut self, machine: Machine) {
-        self.0.entry(machine).or_default();
+        self.of.entry(machine).or_default();
     }
 
     /// `None` until the machine's daemon has told them.
     pub(crate) fn of(&self, machine: Machine) -> Option<&ScheduledTasks> {
-        self.0.get(&machine)?.as_ref()
+        self.of.get(&machine)?.as_ref()
+    }
+
+    /// Of every machine whose daemon has told them.
+    pub(crate) fn every(&self) -> HashMap<Machine, ScheduledTasks> {
+        self.of.iter().filter_map(|(machine, tasks)| Some((*machine, tasks.clone()?))).collect()
     }
 
     pub(crate) fn told(&mut self, machine: Machine, tasks: &[ScheduledTask], time_zone: &str) {
-        self.0.insert(machine, Some(ScheduledTasks { tasks: tasks.to_vec(), time_zone: time_zone.to_owned() }));
+        let tasks = ScheduledTasks { tasks: tasks.to_vec(), time_zone: time_zone.to_owned() };
+        self.of.insert(machine, Some(tasks));
+        self.revision.bump();
     }
 
     pub(crate) fn forget(&mut self, machine: Machine) {
-        self.0.remove(&machine);
+        self.of.remove(&machine);
+        self.revision.bump();
+    }
+
+    pub(crate) fn revision(&self) -> Revision {
+        self.revision
     }
 }

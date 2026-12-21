@@ -331,13 +331,9 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         }
         None => runtime.block_on(Link::connect(&path))?,
     };
-    let (paired, kind) = runtime.block_on(group(&path))?;
-    let machines = Machines::new(paired);
-    machines.here_is(kind);
+    let machines = runtime.block_on(Machines::of_group(&path))?;
     let named = match &on {
-        Some(name) => machines
-            .named(name)
-            .ok_or_else(|| format!("{name} is not a member of this machine's group that it links to"))?,
+        Some(name) => machines.member(name)?,
         None => Machine::HERE,
     };
     let interface = state.as_deref().map_or_else(Interface::kept_nowhere, Interface::in_state);
@@ -444,12 +440,6 @@ fn page_left(
     Ok((Machine::HERE, home))
 }
 
-/// The machines this one links to, in the order the interface lists them, and this machine's kind.
-async fn group(path: &Path) -> io::Result<(Vec<lithium_client::machine::Linked>, MachineKind)> {
-    let mut link = Link::connect_for_machines(path).await?;
-    Ok((link.linked_machines().await?, link.own_kind().await?))
-}
-
 fn new_in(agent: Option<String>, folder: Option<String>) -> StartPage {
     match folder {
         Some(folder) => StartPage::New { agent, folder },
@@ -504,7 +494,7 @@ fn show(
         Some(state) => Notifications::in_state(state, terminal),
         None => Notifications::kept_nowhere(terminal),
     };
-    let keys = state.as_deref().map_or_else(keys::Keys::defaults, keys::Keys::in_state);
+    let keys = state.as_deref().map_or_else(lithium_client::keys::Keys::defaults, lithium_client::keys::Keys::in_state);
     let visibility = state
         .as_deref()
         .map_or_else(visibility::StoredVisibility::kept_nowhere, visibility::StoredVisibility::in_state);

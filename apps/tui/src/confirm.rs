@@ -5,9 +5,10 @@
 
 use crate::click::Click;
 use crate::fit::columns;
-use crate::keys::{Hint, key_named};
+use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine, Line};
 use crate::theme::{mixed, painted};
+use lithium_client::keys::Hint;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::prelude::{App, Style, Theme};
 use opentui::style::Span;

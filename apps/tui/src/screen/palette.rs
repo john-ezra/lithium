@@ -224,14 +224,14 @@ impl Screen {
         }
         if let Some(child @ Companion::Child(_)) = self.stack().companion()
             && entry.page_order.is_some()
-            && !self.companions.get(child).is_some_and(|pane| Reaches::of(pane).pane(command))
+            && !self.companions.get(child).is_some_and(|pane| Reaches::of(pane_keys(pane)).pane(command))
         {
             return Some("Focus the main conversation");
         }
         if command.sends() && !self.context().composer {
             return Some("Focus the message box");
         }
-        if command == Command::Review && !self.stack().keys().can_review() {
+        if command == Command::Review && !keys::can_review(&self.seen(app)) {
             return Some("Focus the message box or side chat");
         }
         if self.works(app, command) {
@@ -276,43 +276,7 @@ impl Screen {
     }
 
     pub(super) fn action_key(&self, app: &App, command: Command) -> Option<String> {
-        let stack = self.stack();
-        self.keys.borrow().effective(command, |key| {
-            for (layer, before) in stack.walk() {
-                for ahead in before {
-                    let pressed =
-                        self.pressed(key, |other| ahead.holds(keys::entry_of(other)).then(|| self.works(app, other)));
-                    match pressed {
-                        KeyResolution::Runs(found) => return found == command,
-                        KeyResolution::Idle if ahead.stops_idle() => return false,
-                        _ => {}
-                    }
-                }
-                match layer {
-                    Layer::Pane(id) => {
-                        let Some(pane) = self.companions.get(id) else { return false };
-                        let reaches = Reaches::of(pane);
-                        let local = self.pressed(key, |other| reaches.pane(other).then(|| self.works(app, other)));
-                        return match local {
-                            KeyResolution::Runs(found) => found == command,
-                            KeyResolution::Idle if self.moves(key) => false,
-                            _ if pane.holds_keys() => false,
-                            _ => {
-                                self.pressed(key, |other| reaches.thread(other).then(|| self.works(app, other)))
-                                    == KeyResolution::Runs(command)
-                            }
-                        };
-                    }
-                    Layer::Column(Column::Threads) => {
-                        return self.pressed(key, |other| Some(self.works(app, other))) == KeyResolution::Runs(command);
-                    }
-                    Layer::Dialog(_) => return false,
-                    Layer::Page(page) if page.holds_keys() => return false,
-                    _ => {}
-                }
-            }
-            false
-        })
+        keys::key_shown(&self.keys.borrow(), command, &self.seen(app))
     }
 
     fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<search::OfferedCommand> {
