@@ -21,6 +21,7 @@ mod preferences;
 mod shell;
 mod shown;
 mod tabs;
+mod terminal;
 mod viewer;
 
 use gpui::App;

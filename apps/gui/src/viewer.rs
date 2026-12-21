@@ -19,11 +19,11 @@ use gpui::{
     Render, Styled, Subscription, Window, div,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
+use lithium_client::conversation::links::{local, within};
 use lithium_client::daemons::NotSent;
 use lithium_client::keys::{PaneKeys, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::opener::local;
 use lithium_client::panes::FileId;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
@@ -291,7 +291,7 @@ impl View for Viewer {
         let path = self.id.path();
         let snapshot = Daemons::global(cx).snapshot();
         let folder = self.thread(cx).and_then(|thread| snapshot.thread(thread)).map(|of| of.thread().folder.clone());
-        let title = folder.as_deref().map_or(path.as_str(), |folder| viewer::within(folder, &path)).to_owned();
+        let title = folder.as_deref().map_or(path.as_str(), |folder| within(folder, &path)).to_owned();
         let on = self.id.by().and_then(|by| snapshot.machines().into_iter().find(|state| state.machine == by.machine));
         let on = on.map(|state| state.name);
         let down = Daemons::global(cx).down_word(Showing::global(cx).machine()).map(|(word, _)| word);

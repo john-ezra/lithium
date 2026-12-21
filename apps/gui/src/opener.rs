@@ -7,8 +7,9 @@ use crate::feature::{Ask, Word};
 use crate::shown::Showing;
 use futures::channel::oneshot;
 use gpui::{Context, EventEmitter};
+use lithium_client::conversation::links::local;
 use lithium_client::machine::Machine;
-use lithium_client::opener::{ELSEWHERE, editing, editor, failure, local};
+use lithium_client::opener::{ELSEWHERE, editing, editor, failure};
 use lithium_client::panes::FileId;
 use std::process::Stdio;
 

@@ -363,9 +363,3 @@ pub fn status(read: Read, standing: &Standing, on: Option<&str>, down: Option<&s
         None => status,
     }
 }
-
-/// How a path reads beside its thread: from the thread's folder where it is inside it, and else whole.
-pub fn within<'a>(folder: &str, named: &'a str) -> &'a str {
-    let inside = named.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/'));
-    inside.filter(|_| !folder.is_empty()).unwrap_or(named)
-}

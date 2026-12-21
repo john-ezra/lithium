@@ -8,7 +8,6 @@ mod platform;
 
 use platform::{DEFAULT_EDITOR, NOT_FOUND, OPENER};
 use std::io;
-use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
 /// Said where the user asks to edit a file on another machine. T3 Code reaches another machine's through an editor's
@@ -50,14 +49,4 @@ pub fn failure(editor: &str, ran: io::Result<ExitStatus>) -> Option<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => format!("{editor} was not found."),
         Err(error) => format!("The shell could not be started to run {editor}: {error}"),
     })
-}
-
-/// The file at a path a thread names, on this machine, whose home folder `~/` is.
-pub fn local(named: &str) -> PathBuf {
-    let home = || crate::local::home().unwrap_or_default();
-    match named.strip_prefix("~/") {
-        Some(rest) => home().join(rest),
-        None if named == "~" => home(),
-        None => PathBuf::from(named),
-    }
 }
