@@ -20,8 +20,9 @@ use crate::keys_line::KeysLine;
 use crate::not_loaded;
 use crate::window::Window;
 pub use display::{StandingWord, branch_shown, standing_word};
+use lithium_client::conversation::commands::{settle_change, settling};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Action, OrganizeAction, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary};
+use lithium_client::data::{Action, OrganizeAction, Thread, ThreadId, ThreadState, ThreadSummary};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys, entry_of};
@@ -770,16 +771,6 @@ fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
 fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-}
-
-/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon to allow.
-pub(crate) fn settling(place: &ThreadPlace) -> Action {
-    if place.settled.is_some() { Action::Unsettle } else { Action::Settle }
-}
-
-/// What settling or un-settling a thread so placed, as the one command does, asks of its daemon.
-pub(crate) fn settle_change(place: &ThreadPlace) -> OrganizeAction {
-    if place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
 }
 
 pub(crate) fn runs(state: ThreadState) -> bool {

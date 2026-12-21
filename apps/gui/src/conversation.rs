@@ -9,13 +9,14 @@
 
 mod cards;
 mod choosing;
+mod commands;
 mod finding;
 mod folding;
 mod rows;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View, Word};
-use crate::keys::{Command, Hint, PageLayer, ThreadPane};
+use crate::keys::{Command, Hint, PageLayer, ThreadPane, entry_of};
 use crate::look::{LANE, LINE, MARGIN};
 use crate::shown::Showing;
 use choosing::Mark;
@@ -27,7 +28,10 @@ use gpui::{
 };
 use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, Part};
-use lithium_client::conversation::Visibility;
+use lithium_client::conversation::{
+    Visibility,
+    commands::{settling, title, toggles_read},
+};
 use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::machine::ThreadAt;
@@ -279,10 +283,17 @@ impl View for Conversation {
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
             Command::Steps => self.has_steps(cx),
-            Command::Find => self.thread.is_some(),
+            Command::Find | Command::CopyReference => self.thread.is_some(),
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
+            Command::Stop => self.stopping(cx).is_some(),
+            Command::ToggleRead => self.thread.as_ref().is_some_and(|thread| toggles_read(thread, self.reachable(cx))),
+            Command::SettleCurrent => self.thread.as_ref().is_some_and(|thread| thread.allows(settling(&thread.place))),
             _ => false,
         }
+    }
+
+    fn title(&self, command: Command, _cx: &App) -> &'static str {
+        self.thread.as_ref().and_then(|thread| title(command, thread)).unwrap_or(entry_of(command).title)
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
@@ -290,6 +301,10 @@ impl View for Conversation {
             Command::Steps => self.choose_steps(cx),
             Command::Find => self.open_find(None, None, window, cx),
             Command::PreviousTurn | Command::NextTurn => self.go_to_turn(command, cx),
+            Command::Stop => self.stop(cx),
+            Command::CopyReference => self.copy_reference(cx),
+            Command::ToggleRead => self.toggle_read(cx),
+            Command::SettleCurrent => self.settle(cx),
             _ => {}
         }
     }
