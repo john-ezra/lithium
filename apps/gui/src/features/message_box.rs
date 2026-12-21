@@ -8,6 +8,8 @@
 //! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
 //! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
 
+mod placement;
+
 use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
@@ -19,7 +21,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, Image,
     ImageFormat, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, relative,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, img, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lithium_client::chooser;
@@ -68,6 +70,9 @@ pub struct MessageBox {
     pictures: Vec<(String, usize, Arc<Image>)>,
     _typing: Subscription,
     _moving: Subscription,
+    /// The folder of the new thread whose Git standing was last asked, which the row under the box says.
+    placed: Option<FolderAt>,
+    _heads: Task<()>,
 }
 
 impl EventEmitter<Ask> for MessageBox {}
@@ -195,6 +200,7 @@ impl MessageBox {
             });
         }
         self.follow_menu(false, cx);
+        placement::look(&mut self.placed, false, cx);
         cx.notify();
     }
 
@@ -901,6 +907,8 @@ impl Feature for MessageBox {
             pictures: Vec::new(),
             _typing: typing,
             _moving: moving,
+            placed: None,
+            _heads: placement::watch(cx),
         }
     }
 }
@@ -928,6 +936,9 @@ impl Render for MessageBox {
             .child(self.line(&stands, cx))
             .when(self.menu.is_open(), |block| block.child(self.menu_view(cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_dropped(paths, cx)));
-        div().w_full().flex().justify_center().px(MARGIN * 2.).pb(MARGIN / 2.).child(block)
+        let inset = gpui_component::Size::Medium.input_px();
+        let placed = placement::row(self.runs.as_ref(), inset, cx);
+        let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(MARGIN / 2.);
+        page.child(block).children(placed)
     }
 }

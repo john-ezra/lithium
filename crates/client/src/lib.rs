@@ -53,6 +53,7 @@ pub mod models;
 pub mod new_thread;
 pub mod palette;
 pub mod panes;
+pub mod placement;
 pub mod project_picker;
 pub mod response;
 pub mod review;
