@@ -37,6 +37,9 @@ pub(super) enum Awaiting {
     Delete(ThreadAt, String),
     /// With the project's name, as the list tells of it once it is gone.
     Remove(String),
+    RenameProject,
+    /// With the folder as typed, to ask for again if the daemon does not add it.
+    AddProject(Machine, String),
 }
 
 /// What the list asked to confirm, with its name as the list tells of it once it is gone.
@@ -80,9 +83,8 @@ impl Threads {
                 let chosen = Chosen { shelf: !listing::on_shelf(&rows).is_empty(), ..self.chosen(&read) };
                 self.keyed && listing::offers(command, &chosen)
             }
-            // Asking for a name or a folder is not built yet, and the page's draft is the message box's to discard.
-            Command::Rename | Command::AddProject | Command::ThreadActions => false,
-            Command::Delete if matches!(self.cursor, Some(Spot::Draft(_))) => false,
+            // The page's draft is the message box's to discard, and its actions menu would offer only that.
+            Command::Delete | Command::ThreadActions if matches!(self.cursor, Some(Spot::Draft(_))) => false,
             command => self.keyed && listing::offers(command, &self.chosen(&read)),
         }
     }
@@ -151,7 +153,7 @@ impl Threads {
         read.snapshot.group_of(project)
     }
 
-    pub(super) fn act(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn act(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let read = Read::of(cx);
         let Some(client) = Daemons::global(cx).client() else { return };
         match command {
@@ -178,6 +180,9 @@ impl Threads {
             Command::NewThread => self.new_thread(&read, cx),
             Command::ArchiveSettled => self.archive_settled(&read, cx),
             Command::Delete => self.ask_delete(&read, cx),
+            Command::Rename => self.ask_rename(&read, window, cx),
+            Command::AddProject => self.ask_to_add(&read, window, cx),
+            Command::ThreadActions => self.open_menu(window, cx),
             command => {
                 let Some(Spot::Thread(at)) = self.cursor else { return };
                 let Some(thread) = read.list.threads.get(&at) else { return };
@@ -320,7 +325,14 @@ impl Threads {
     }
 
     /// What came of something the list asked. Says whether it had asked it.
-    pub(super) fn answered(&mut self, ticket: Ticket, outcome: &Outcome, last: bool, cx: &mut Context<Self>) -> bool {
+    pub(super) fn answered(
+        &mut self,
+        ticket: Ticket,
+        outcome: &Outcome,
+        last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.awaiting.contains_key(&ticket) {
             return false;
         }
@@ -403,6 +415,30 @@ impl Threads {
             (Awaiting::Remove(_), outcome) => {
                 if let Some(reason) = refused(outcome) {
                     self.say(format!("Cannot remove it: {reason}"), true);
+                }
+            }
+            (Awaiting::RenameProject, outcome) => {
+                if let Some(reason) = refused(outcome) {
+                    self.say(format!("Cannot rename it: {reason}"), true);
+                }
+            }
+            (Awaiting::AddProject(machine, _), Outcome::Response(Response::Project(ProjectResponse::Made(id)))) => {
+                let project = ProjectAt::new(machine, *id);
+                let read = Read::of(cx);
+                let roster = read.snapshot.roster();
+                if !roster.hosts_projects(machine) {
+                    self.cursor = read.snapshot.group_of(project).map(Spot::Project);
+                    self.say(
+                        format!("Added a checkout on {} for delegated work.", one_line(&roster.name(machine))),
+                        false,
+                    );
+                } else if self.keyed {
+                    cx.emit(Ask::Enter(project));
+                }
+            }
+            (Awaiting::AddProject(machine, folder), outcome) => {
+                if let Some(reason) = refused(outcome) {
+                    self.not_added(machine, &folder, &reason, window, cx);
                 }
             }
             (Awaiting::Delete(at, named), outcome) => {

@@ -10,6 +10,7 @@
 //! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, change notices,
 //! and commands in.
 
+pub mod asking;
 mod catch_up;
 pub mod change;
 pub mod client;

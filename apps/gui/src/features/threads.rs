@@ -5,18 +5,21 @@
 //! in [`actions`].
 
 mod actions;
+mod prompts;
 mod rows;
 
 use crate::daemons::{Daemons, Link};
+use crate::feature::KeyState;
 use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::keys::{self, Command, Hint};
 use crate::look::{self, MARGIN, UNIT};
 use crate::shown::Showing;
 use actions::Awaiting;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div, px,
 };
+use gpui_component::input::InputState;
 use lithium_client::client::{Notice, Part, Snapshot, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
@@ -26,6 +29,7 @@ use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::thread_list::ThreadList;
 use lithium_client::unsent::DraftOf;
+use prompts::Asking;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -61,6 +65,9 @@ pub struct Threads {
     keyed: bool,
     /// What it asked to confirm deleting or removing.
     confirming: Option<actions::Removal>,
+    /// What it asks the user in place, and the field a name or a folder is typed into.
+    asking: Option<Asking>,
+    input: Entity<InputState>,
     _focus: [Subscription; 2],
 }
 
@@ -100,13 +107,18 @@ impl Read {
 }
 
 impl Threads {
-    /// The project the page's new thread is in, where the page shows one.
+    /// The project the page's new thread is in, where the page shows one, which the list shows though it has no
+    /// thread.
     fn drafting(&self, read: &Read, cx: &App) -> Option<ProjectAt> {
         let Page::New(machine) = Showing::global(cx).page() else { return None };
-        let new = read.snapshot.new_thread();
+        let project = read.list.project_in(machine, &read.snapshot.new_thread().choices.folder)?;
+        Some(ProjectAt::new(machine, project.id))
+    }
+
+    /// The page's new thread's own row, as the list started it or something is typed in it.
+    fn drafted(&self, read: &Read, cx: &App) -> Option<ProjectAt> {
         let typed = !read.snapshot.draft(DraftOf::New).is_empty();
-        let project = read.list.project_in(machine, &new.choices.folder)?;
-        (self.drafted || typed).then_some(ProjectAt::new(machine, project.id))
+        self.drafting(read, cx).filter(|_| self.drafted || typed)
     }
 
     fn listing(&self, read: &Read, cx: &App) -> Listing {
@@ -124,7 +136,7 @@ impl Threads {
 
     fn ordered<'a>(&self, read: &'a Read, listing: Listing, cx: &App) -> Vec<Row<'a>> {
         let drafting = self.drafting(read, cx);
-        let drafts: Vec<_> = drafting.map(|at| (at, DRAFT)).into_iter().collect();
+        let drafts: Vec<_> = self.drafted(read, cx).map(|at| (at, DRAFT)).into_iter().collect();
         let beside = Beside { drafts: &drafts, drafting, every_project: false };
         listing::ordered(&read.list, &read.family, read.groups(), listing, beside)
     }
@@ -263,6 +275,9 @@ impl View for Threads {
 
     /// The keys that move the row chosen and open it, and escape, which leaves the archive or gives the keys back.
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.asking.is_some() {
+            return self.prompt_key(keystroke, window, cx);
+        }
         if keystroke.modifiers.modified() {
             return false;
         }
@@ -302,6 +317,9 @@ impl View for Threads {
 
     /// Enter's own word first, then the list's commands that work on the row chosen, as the terminal names them.
     fn hints(&self, cx: &App) -> Vec<Hint> {
+        if let Some(asking) = self.asking_hints() {
+            return asking;
+        }
         let enter = self.enter_hint(cx);
         let bindings = keys::bindings(cx);
         let works = |command: Command| self.works(command, cx);
@@ -316,8 +334,13 @@ impl View for Threads {
         before.chain(commands).chain(after).collect()
     }
 
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
+    /// The field, while it asks for a name or a folder.
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(if self.typing() { self.input.focus_handle(cx) } else { self.focus.clone() })
+    }
+
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { asking: self.asking.is_some(), ..KeyState::default() }
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
@@ -330,7 +353,7 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Notice(Notice::Answered { ticket, outcome, last }) => {
-                if self.answered(*ticket, outcome, *last, cx) {
+                if self.answered(*ticket, outcome, *last, window, cx) {
                     cx.notify();
                 }
             }
@@ -395,6 +418,8 @@ impl Feature for Threads {
             spinner: None,
             keyed: false,
             confirming: None,
+            asking: None,
+            input: cx.new(|cx| InputState::new(window, cx)),
             _focus: [taken, given],
         }
     }
@@ -434,6 +459,7 @@ impl Render for Threads {
             .on_mouse_down(MouseButton::Left, cx.listener(|threads, _, window, cx| window.focus(&threads.focus, cx)))
             .child(measure)
             .child(self.bar(keyed, cx))
+            .children(self.question(cx))
             .child(body)
             .children(self.foot(keyed, cx))
     }

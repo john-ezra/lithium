@@ -39,7 +39,8 @@ impl Threads {
 
     /// The status line, where it says something.
     pub(super) fn foot(&self, _keyed: bool, cx: &App) -> Option<impl IntoElement> {
-        let said = self.said.as_ref()?;
+        // While it asks, the question says it.
+        let said = self.said.as_ref().filter(|_| !self.questioning())?;
         let colors = Look::global(cx).colors;
         Some(
             div()
@@ -69,7 +70,7 @@ impl Threads {
         let page = Showing::global(cx).page();
         let open = listing::row_shown(&read.list, &read.family, page.thread())
             .map(Spot::Thread)
-            .or_else(|| self.drafting(&read, cx).map(|_| Spot::Draft(DRAFT)));
+            .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(DRAFT)));
         let chosen = self.cursor.filter(|_| keyed);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         let mut turning = false;
@@ -99,10 +100,12 @@ impl Threads {
                 .border_color(if is_open { colors.accent } else { colors.surface.opacity(0.) })
                 .when(is_open, |line| line.bg(colors.raised))
                 .when(Some(spot) == chosen, |line| line.bg(colors.highlight))
+                .relative()
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |threads, _, window, cx| {
+                        threads.asking = None;
                         window.focus(&threads.focus, cx);
                         threads.keyed = true;
                         threads.cursor = Some(spot);
@@ -111,7 +114,8 @@ impl Threads {
                         cx.notify();
                     }),
                 )
-                .child(said);
+                .child(said)
+                .children(self.menu(spot, cx));
             drawn.push(line.into_any_element());
             spots.push(spot);
         }

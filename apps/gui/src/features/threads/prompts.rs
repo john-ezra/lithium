@@ -1,0 +1,381 @@
+//! What the list asks the user in place, as the terminal's does: a new name for a thread or a project; for a project
+//! added, its machine and then its folder, typed, as no folder browser is built yet and the app reads no disk; and
+//! the actions menu of the row chosen. While it asks, its field types every key but those that run over the list.
+//! What it may ask and what it takes are the client library's ([`lithium_client::asking`]).
+
+use super::actions::{Awaiting, one_line};
+use super::{Read, Threads};
+use crate::daemons::Daemons;
+use crate::feature::Ask;
+use crate::keys::{self, Command, CommandPlace, Hint, KeyContext, KeyResolution};
+use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT};
+use crate::shown::Showing;
+use gpui::{
+    AnyElement, App, Context, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement, Styled, Window,
+    anchored, deferred, div, prelude::*, px,
+};
+use gpui_component::input::Input;
+use lithium_client::asking::{self, ADD_FROM, THREAD_ACTIONS};
+use lithium_client::daemons::Page;
+use lithium_client::data::OrganizeAction;
+use lithium_client::listing::{self, Spot};
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use std::collections::HashSet;
+
+/// What the list asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asking {
+    /// A new title for the thread.
+    Thread(ThreadAt),
+    /// A new name for the project.
+    Project(ProjectAt),
+    /// The machine under the cursor, of those a project can be added on.
+    Machine(Machine),
+    /// The folder of a project added on the machine.
+    Folder(Machine),
+    /// The actions of the row, with the one under the menu's cursor.
+    Actions(Spot, Command),
+}
+
+impl Asking {
+    /// Whether its field takes what is typed.
+    fn types(self) -> bool {
+        matches!(self, Self::Thread(_) | Self::Project(_) | Self::Folder(_))
+    }
+}
+
+const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
+const CHOOSE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
+const ADD_KEYS: &[Hint] = &[Hint::own("enter", "add"), Hint::own("esc", "cancel")];
+
+impl Threads {
+    pub(super) fn ask_rename(&mut self, read: &Read, window: &mut Window, cx: &mut Context<Self>) {
+        match self.cursor {
+            Some(Spot::Thread(at)) => {
+                let Some(thread) = read.list.threads.get(&at) else { return };
+                let title = thread.title.clone();
+                self.ask(Asking::Thread(at), &title, window, cx);
+            }
+            Some(Spot::Project(key)) => {
+                let Some(group) = read.group(key) else { return };
+                let (at, project) = group.acts_on(Showing::global(cx).machine());
+                let title = project.title.clone();
+                self.ask(Asking::Project(at), &title, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// As the terminal's: a machine that controls others and has none paired pairs first; with one machine to add on,
+    /// its folder is asked at once.
+    pub(super) fn ask_to_add(&mut self, read: &Read, window: &mut Window, cx: &mut Context<Self>) {
+        let unpaired = read.snapshot.machines_listed().is_some_and(|group| group.members.is_empty());
+        if unpaired && read.snapshot.roster().is_controller(Machine::HERE) {
+            return cx.emit(Ask::Run(Command::Pair));
+        }
+        match self.add_on(read)[..] {
+            [only] => self.ask(Asking::Folder(only), ADD_FROM, window, cx),
+            [] => self.say("No machine is available to add a folder.".to_owned(), true),
+            [first, ..] => {
+                self.asking = Some(Asking::Machine(first));
+                window.focus(&self.focus, cx);
+            }
+        }
+    }
+
+    pub(super) fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.cursor else { return };
+        if let Some(first) = self.actions(cx).first() {
+            self.asking = Some(Asking::Actions(row, *first));
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// The menu's entries: of the actions, those that work on the row chosen.
+    fn actions(&self, cx: &App) -> Vec<Command> {
+        THREAD_ACTIONS.iter().copied().filter(|command| self.works(*command, cx)).collect()
+    }
+
+    fn add_on(&self, read: &Read) -> Vec<Machine> {
+        let down: HashSet<Machine> = read
+            .snapshot
+            .machines()
+            .into_iter()
+            .filter(|state| state.down.is_some())
+            .map(|state| state.machine)
+            .collect();
+        asking::add_on(&read.snapshot.roster(), |machine| down.contains(&machine))
+    }
+
+    fn ask(&mut self, asking: Asking, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking = Some(asking);
+        let value = value.to_owned();
+        self.input.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The question goes, and the list keeps the keys.
+    pub(super) fn hide_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// A key while it asks: enter answers, escape cancels, and a choice moves with the arrows. The rest a field types.
+    pub(super) fn prompt_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(asking) = self.asking else { return false };
+        let key = keystroke.key.as_str();
+        if keystroke.modifiers.modified() {
+            return false;
+        }
+        let by = match key {
+            "up" => -1,
+            "down" => 1,
+            _ => 0,
+        };
+        match (asking, key) {
+            (_, "escape") => {
+                self.said = None;
+                self.hide_question(window, cx);
+            }
+            (Asking::Machine(at), "enter") => self.ask(Asking::Folder(at), ADD_FROM, window, cx),
+            (Asking::Machine(at), _) if by != 0 => {
+                let machines = self.add_on(&Read::of(cx));
+                let place = machines.iter().position(|machine| *machine == at).unwrap_or(0);
+                let place = place.saturating_add_signed(by).min(machines.len().saturating_sub(1));
+                self.asking = machines.get(place).map(|machine| Asking::Machine(*machine));
+            }
+            (Asking::Actions(_, on), "enter") => self.chose(on, window, cx),
+            (Asking::Actions(row, on), _) if by != 0 => {
+                let offered = self.actions(cx);
+                let at = offered.iter().position(|command| *command == on).unwrap_or(0);
+                let at = at.saturating_add_signed(by).min(offered.len().saturating_sub(1));
+                self.asking = offered.get(at).map(|on| Asking::Actions(row, *on));
+            }
+            (Asking::Actions(..), _) => {
+                // An action's own key runs it from the menu, as the terminal's does.
+                let offered = self.actions(cx);
+                let Some(press) = keys::press(keystroke, false) else { return true };
+                let entry = |command| offered.contains(&command).then_some(true);
+                let pressed = keys::bindings(cx).pressed(&press, CommandPlace::List, entry, &KeyContext::default());
+                if let KeyResolution::Runs(command) = pressed {
+                    self.chose(command, window, cx);
+                }
+            }
+            (Asking::Machine(_), _) => {}
+            (_, "enter") => self.take_answer(asking, window, cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// The command chosen from the menu runs as its key would, the menu gone.
+    fn chose(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking = None;
+        self.said = None;
+        self.act(command, window, cx);
+    }
+
+    fn take_answer(&mut self, asking: Asking, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value().to_string();
+        self.said = None;
+        let refused = match asking {
+            Asking::Thread(_) => asking::name_refused(false, &value),
+            Asking::Project(_) => asking::name_refused(true, &value),
+            _ => None,
+        };
+        if let Some(why) = refused {
+            return self.say(why.to_owned(), true);
+        }
+        let Some(client) = Daemons::global(cx).client() else {
+            return self.say("Not sent, as the daemon could not be reached.".to_owned(), true);
+        };
+        let read = Read::of(cx);
+        match asking {
+            Asking::Thread(at) => {
+                self.hide_question(window, cx);
+                let title = value.trim().to_owned();
+                if read.list.threads.get(&at).is_some_and(|listed| listed.title != title) {
+                    self.organize_one(at, OrganizeAction::Rename(title), cx);
+                }
+            }
+            Asking::Project(at) => {
+                self.awaiting.insert(client.rename_project(at, value.trim().to_owned()), Awaiting::RenameProject);
+                self.hide_question(window, cx);
+            }
+            Asking::Folder(machine) => {
+                match asking::folder_from(&value, self.start_from(&read, machine, cx).as_deref()) {
+                    Ok(folder) => {
+                        let ticket = client.add_project(machine, folder.clone());
+                        self.awaiting.insert(ticket, Awaiting::AddProject(machine, folder));
+                        self.hide_question(window, cx);
+                    }
+                    Err(why) => self.say(why.to_owned(), true),
+                }
+            }
+            Asking::Machine(_) | Asking::Actions(..) => {}
+        }
+    }
+
+    /// The folder of the project the page has open on the machine, which a relative path starts from.
+    fn start_from(&self, read: &Read, machine: Machine, cx: &App) -> Option<String> {
+        let project = match Showing::global(cx).page() {
+            Page::Thread(at) if at.machine == machine => {
+                let thread = read.list.threads.get(&at)?;
+                read.list.projects.get(&ProjectAt::new(machine, thread.project))
+            }
+            Page::New(on) if on == machine => read.list.project_in(machine, &read.snapshot.new_thread().choices.folder),
+            _ => None,
+        };
+        project.map(|project| project.folder.clone())
+    }
+
+    /// Where the daemon does not add it, it is asked for again as typed while the list has the keys.
+    pub(super) fn not_added(
+        &mut self,
+        machine: Machine,
+        folder: &str,
+        reason: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reason = reason.to_owned();
+        if self.keyed {
+            self.ask(Asking::Folder(machine), folder, window, cx);
+        }
+        self.say(format!("Cannot add it: {reason}"), true);
+    }
+
+    pub(super) fn asking_hints(&self) -> Option<Vec<Hint>> {
+        let keys = match self.asking? {
+            Asking::Thread(_) | Asking::Project(_) => RENAME_KEYS,
+            Asking::Machine(_) | Asking::Actions(..) => CHOOSE_KEYS,
+            Asking::Folder(_) => ADD_KEYS,
+        };
+        Some(keys.to_vec())
+    }
+
+    /// Whether a question shows under the bar, which says what it refuses.
+    pub(super) fn questioning(&self) -> bool {
+        self.asking.is_some_and(|asking| !matches!(asking, Asking::Actions(..)))
+    }
+
+    pub(super) fn typing(&self) -> bool {
+        self.asking.is_some_and(Asking::types)
+    }
+
+    /// The question, under the bar: what it asks and where, the field or the machines to choose among, and what was
+    /// refused.
+    pub(super) fn question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let asking = self.asking.filter(|asking| !matches!(asking, Asking::Actions(..)))?;
+        let colors = Look::global(cx).colors;
+        let read = Read::of(cx);
+        let roster = read.snapshot.roster();
+        let (heading, aside) = match asking {
+            Asking::Thread(_) => ("Rename thread", None),
+            Asking::Project(at) => {
+                let name = |machine| one_line(&roster.name(machine));
+                let on = listing::project_named(&read.list, &*read.snapshot, at, name).map(|(_, on)| on);
+                ("Rename project", on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty()))
+            }
+            Asking::Machine(_) => ("Add project", None),
+            Asking::Folder(machine) => {
+                ("Add project", roster.paired_name(machine).map(|name| format!("on {}", one_line(&name))))
+            }
+            Asking::Actions(..) => return None,
+        };
+        let head = div()
+            .flex()
+            .gap(UNIT * 2.)
+            .child(look::heading(heading))
+            .children(aside.map(|aside| div().text_color(colors.muted).child(aside)));
+        let body = match asking {
+            Asking::Machine(on) => {
+                let machines = self.add_on(&read);
+                let rows = machines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, machine)| {
+                        let name = roster
+                            .paired_name(machine)
+                            .map_or_else(|| "This machine".to_owned(), |name| one_line(&name));
+                        div()
+                            .id(("machine", at))
+                            .px(UNIT * 2.)
+                            .line_height(LINE)
+                            .cursor_pointer()
+                            .when(machine == on, |row| row.bg(colors.highlight))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |threads, _, window, cx| {
+                                    threads.ask(Asking::Folder(machine), ADD_FROM, window, cx)
+                                }),
+                            )
+                            .child(name)
+                    })
+                    .collect::<Vec<_>>();
+                div().flex().flex_col().children(rows).into_any_element()
+            }
+            _ => div()
+                .bg(colors.raised)
+                .border_l(px(3.))
+                .border_color(colors.accent)
+                .px(UNIT * 2.)
+                .py(UNIT)
+                .child(Input::new(&self.input).appearance(false))
+                .into_any_element(),
+        };
+        let said = self.said.as_ref().map(|said| {
+            div().text_color(if said.refusing { colors.error } else { colors.muted }).child(said.text.clone())
+        });
+        Some(
+            div().px(MARGIN).flex().flex_col().gap(UNIT * 2.).child(head).child(body).children(said).into_any_element(),
+        )
+    }
+
+    /// The actions menu, held under the row it was opened on, over the rows below.
+    pub(super) fn menu(&self, spot: Spot, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Asking::Actions(row, on)) = self.asking else { return None };
+        if row != spot {
+            return None;
+        }
+        let colors = Look::global(cx).colors;
+        let bindings = keys::bindings(cx);
+        let entries = self.actions(cx).into_iter().enumerate().map(|(at, command)| {
+            let title = self.titled(command, cx);
+            let key = bindings.key_of(command, |command| self.works(command, cx)).unwrap_or_default();
+            div()
+                .id(("action", at))
+                .flex()
+                .justify_between()
+                .gap(UNIT * 4.)
+                .px(UNIT * 2.)
+                .line_height(LINE)
+                .cursor_pointer()
+                .when(command == on, |entry| entry.bg(colors.highlight))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |threads, _, window, cx| {
+                        threads.chose(command, window, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(title)
+                .child(div().text_color(colors.muted).child(key))
+        });
+        let menu = div()
+            .occlude()
+            .min_w(px(200.))
+            .py(UNIT)
+            .bg(colors.raised)
+            .border(HAIRLINE)
+            .border_color(colors.border)
+            .children(entries.collect::<Vec<_>>());
+        let held = div().absolute().top(LINE + UNIT).left(MARGIN).child(anchored().child(menu));
+        Some(deferred(held).with_priority(1).into_any_element())
+    }
+}

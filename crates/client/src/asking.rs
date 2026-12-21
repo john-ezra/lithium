@@ -1,0 +1,53 @@
+//! What the projects list asks the user, apart from drawing it: what a thread's actions menu lists, a new name for a
+//! thread or a project, and the machine and the folder of a project added.
+
+use crate::keys::Command;
+use crate::machine::{Machine, Roster};
+
+/// What the thread actions menu lists, in T3 Code's order; it offers those that work on the row it is opened on.
+pub const THREAD_ACTIONS: &[Command] = &[
+    Command::Pin,
+    Command::Settle,
+    Command::Rename,
+    Command::Retitle,
+    Command::Unread,
+    Command::TurnIntoProject,
+    Command::Archive,
+    Command::Unarchive,
+    Command::Delete,
+];
+
+/// Where a folder typed for a new project starts.
+pub const ADD_FROM: &str = "~/";
+
+pub const NEEDS_PROJECT: &str = "Relative paths require an open project.";
+
+/// Why a name typed is not taken, for a project's or a thread's.
+pub fn name_refused(project: bool, typed: &str) -> Option<&'static str> {
+    match (typed.trim().is_empty(), project) {
+        (false, _) => None,
+        (true, true) => Some("A project's name cannot be empty."),
+        (true, false) => Some("A thread's title cannot be empty."),
+    }
+}
+
+/// The machines a project can be added on, this machine first and then by name: those up that are not only
+/// controllers. `down` says which machines' links are down.
+pub fn add_on(roster: &Roster, down: impl Fn(Machine) -> bool) -> Vec<Machine> {
+    let mut up: Vec<Machine> =
+        roster.all().into_iter().filter(|machine| !down(*machine) && !roster.is_controller(*machine)).collect();
+    up.sort_by_cached_key(|machine| (*machine != Machine::HERE, roster.name(*machine).to_lowercase()));
+    up
+}
+
+/// The folder a typed path names. A path from `.` or `..` starts at `from`, the folder of the project open on the
+/// machine, and needs one; any other goes as typed, since only the daemon knows its home directory.
+pub fn folder_from(typed: &str, from: Option<&str>) -> Result<String, &'static str> {
+    let typed = typed.trim();
+    let relative = matches!(typed, "." | "..") || typed.starts_with("./") || typed.starts_with("../");
+    if !relative {
+        return Ok(typed.to_owned());
+    }
+    let from = from.ok_or(NEEDS_PROJECT)?;
+    Ok(format!("{}/{typed}", from.trim_end_matches('/')))
+}
