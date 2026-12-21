@@ -88,6 +88,7 @@ use lithium_client::agents::AgentGroup;
 use lithium_client::client::Notice;
 use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
+use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
@@ -363,6 +364,8 @@ pub enum Ask {
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
     New { machine: Machine, folder: String, text: Option<String> },
+    /// The page shows the new thread put aside, putting aside the one it showed.
+    OpenDraft(DraftId),
     /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
     ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.

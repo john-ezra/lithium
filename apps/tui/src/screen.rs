@@ -47,9 +47,7 @@ use crate::waker::Wake;
 use lithium_client::daemons::{
     self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
 };
-use lithium_client::data::{
-    BranchList, GitStanding, ItemId, Selection, SendId, Thread, ThreadState, ThreadSummary, Upload,
-};
+use lithium_client::data::{BranchList, GitStanding, ItemId, SendId, Thread, ThreadState, ThreadSummary, Upload};
 use lithium_client::gone;
 use lithium_client::group::GroupKey;
 use lithium_client::history::Visited;
@@ -2080,7 +2078,7 @@ impl Screen {
                 .project(thread.project)
                 .map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
             let (new, input) = crate::handoff::draft(&thread, project, text);
-            let draft = self.list.park(Parked { machine: id.machine, new: Arc::new(new), input: Arc::new(input) });
+            let draft = self.daemons.park(Parked { machine: id.machine, new: Arc::new(new), input: Arc::new(input) });
             if self.shown_id() == Some(id)
                 && !self.stack().covered()
                 && self.stack().pane() == Some(Pane::Thread)
@@ -2109,6 +2107,7 @@ impl Screen {
         for id in held {
             self.let_go(app, id, why.clone());
         }
+        self.list.see_aside(self.daemons.unsent().aside());
         self.list.forget(app, machine, self.shown_id());
         if self.on == machine {
             let (listing, machines) = (
@@ -2131,10 +2130,6 @@ impl Screen {
 
     fn shown_agent(&self) -> Option<String> {
         self.model().agent()
-    }
-
-    fn selection(&self) -> Option<Selection> {
-        self.model().selection()
     }
 
     fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
@@ -2359,7 +2354,6 @@ impl Screen {
             .any(|kind| self.dialogs.borrow().get(kind).has_input());
         if self.daemons.has_input()
             || self.staging.explicit_draft
-            || self.list.parked().next().is_some()
             || self.answering()
             || self.companions.has_input()
             || self.list.types()
@@ -2372,7 +2366,8 @@ impl Screen {
     }
 
     fn list_here<'a>(&self, folder: &'a str, project: Option<ProjectAt>) -> PageContext<'a> {
-        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft: self.has_draft() }
+        let aside = self.daemons.unsent().aside();
+        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft: self.has_draft(), aside }
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
@@ -2384,7 +2379,7 @@ impl Screen {
             }
             PageContents::New(_) => {
                 let new = self.daemons.unsent().new_thread();
-                (new.folder.clone(), new.named.clone().or_else(|| Some(new.carried.as_ref()?.agent.clone())), None)
+                (new.folder.clone(), new.asked_agent(), None)
             }
         }
     }

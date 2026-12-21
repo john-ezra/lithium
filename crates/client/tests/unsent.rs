@@ -6,11 +6,12 @@ mod mock;
 use lithium_client::link::{Disconnected, Heard, Outage};
 use lithium_client::machine::Machine;
 use lithium_client::new_thread::NewThread;
-use lithium_client::unsent::DraftOf;
+use lithium_client::unsent::{DraftOf, Opens};
 use lithium_protocol::{ClientMessage, Thread, ThreadId, ThreadUpdate};
 use mock::Client;
 
 const PROJECT: &str = "/work/project";
+const OTHER: &str = "/work/other";
 
 #[test]
 fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_once_the_link_is_back() {
@@ -40,4 +41,21 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     assert_eq!(start, again, "the start was sent again by another name");
     assert_eq!((message.thread, message.text.as_str()), (ThreadId(7), "Hello"));
     assert!(client.daemons.unsent().draft(DraftOf::New).is_empty(), "the first message is back in the box");
+}
+
+#[test]
+fn a_new_threads_draft_stays_in_its_project_while_a_new_thread_elsewhere_shows_and_comes_back_whole() {
+    let mut client = Client::new();
+    client.daemons.open_new_thread(NewThread::named(None, PROJECT.to_owned()));
+    client.daemons.type_into(DraftOf::New, "for the project".to_owned());
+    let parked = client.daemons.leave_new(Machine::HERE, false).expect("put aside under its project");
+    let aside = client.daemons.unsent().aside();
+    assert_eq!(aside.opens(None, Machine::HERE, OTHER), Opens::Fresh);
+    client.daemons.open_new_thread(NewThread::named(None, OTHER.to_owned()));
+    assert!(client.daemons.unsent().draft(DraftOf::New).is_empty(), "the draft went with the page");
+
+    client.daemons.leave_new(Machine::HERE, false);
+    assert_eq!(client.daemons.take_up_parked(parked), Some(Machine::HERE));
+    assert_eq!(client.daemons.unsent().draft(DraftOf::New).text, "for the project");
+    assert_eq!(client.daemons.unsent().new_thread().folder, PROJECT);
 }

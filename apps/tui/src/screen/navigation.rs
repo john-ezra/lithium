@@ -132,7 +132,7 @@ impl Screen {
 
     pub(super) fn open_draft(&mut self, app: &App, id: DraftId) {
         let Some(leave) = self.page.shown.leave() else { return };
-        let Some(Parked { machine, new, input }) = self.list.take_draft(id) else {
+        let Some(Parked { machine, new, input }) = self.daemons.take_parked(id) else {
             return self.reveal(app);
         };
         self.leave_for(app, leave, machine, Showing::New(Box::new(Arc::unwrap_or_clone(new))));
@@ -251,11 +251,8 @@ impl Screen {
         if let Some(left) = left {
             self.page.message_box.park_notes(left, notes);
         }
-        if let Some(new) = self.new_shown() {
-            let input = self.daemons.replace_new_draft(Arc::default());
-            if !new.folder.is_empty() && (!input.is_empty() || (self.staging.explicit_draft && new.handoff.is_none())) {
-                self.list.park(Parked { machine: self.on, new, input });
-            }
+        if self.new_shown().is_some() {
+            self.daemons.leave_new(self.on, self.staging.explicit_draft);
         }
         self.replace_shown(app, leave, machine, shown);
         let text = match showing {

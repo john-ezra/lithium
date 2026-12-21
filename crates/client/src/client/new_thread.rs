@@ -4,9 +4,10 @@
 use super::snapshot::{Read, moved};
 use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, Page, Shown};
+use crate::listing::DraftId;
 use crate::machine::{FolderAt, Machine};
 use crate::new_thread::NewThread;
-use crate::unsent::Draft;
+use crate::unsent::{Aside, Draft};
 use lithium_protocol::{RuntimeMode, Selection};
 use std::sync::Arc;
 
@@ -14,6 +15,14 @@ use std::sync::Arc;
 impl Client {
     pub fn open_new_thread(&self, new: NewThread) {
         self.change(move |daemons| daemons.open_new_thread(new));
+    }
+
+    pub fn leave_new(&self, machine: Machine, asked: bool) {
+        self.change(move |daemons| _ = daemons.leave_new(machine, asked));
+    }
+
+    pub fn take_up_parked(&self, id: DraftId) {
+        self.change(move |daemons| _ = daemons.take_up_parked(id));
     }
 
     pub fn move_new(&self, machine: Machine, folder: String) {
@@ -87,6 +96,8 @@ pub struct NewThreadState {
     pub offers_worktree: bool,
     /// The branch its worktree would start from.
     pub base: Option<String>,
+    /// The new threads put aside, on every machine, and the row of this one.
+    pub aside: Arc<Aside>,
 }
 
 /// Small, and compared by value.
@@ -109,6 +120,7 @@ impl Read for NewThreadState {
             starts_alone: daemons.starts_alone(machine),
             offers_worktree: daemons.offers_worktree(machine),
             base: daemons.new_base(machine),
+            aside: unsent.aside(),
         };
         moved(now, before)
     }

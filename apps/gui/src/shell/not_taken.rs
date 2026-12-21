@@ -75,7 +75,7 @@ impl Shell {
                 let project = project_folder(ProjectAt::new(at.machine, thread.project), cx);
                 client.open_new_thread(gone::in_place_of(thread, project.as_deref()));
             }
-            self.turn_to(Page::New(at.machine), None, window, cx);
+            self.turn_to(Page::New(at.machine), None, false, window, cx);
             self.showing(|showing| showing.note(gone::on_page(&why)), window, cx);
         } else if showing.panes().companions().contains(&PaneOf::Child(at)) {
             let title = last.map(|thread| one_line(&thread.title())).unwrap_or_default();
