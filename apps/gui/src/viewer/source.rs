@@ -130,15 +130,26 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
         let styles = colors.styles(&bytes, &*theme);
         styles.into_iter().map(|(range, style)| (at(range.start)..at(range.end), style)).collect()
     });
-    let found: Vec<(std::ops::Range<usize>, HighlightStyle)> = match &viewer.find {
+    let (found, active): (Vec<(std::ops::Range<usize>, HighlightStyle)>, _) = match &viewer.find {
         Some(find) => {
             let (ranges, active) = find.finding.in_line(file, number);
+            let stepped = active.and_then(|at| ranges.get(at).cloned());
             let styles = ranges.into_iter().enumerate();
-            styles.map(|(at, range)| (range, super::finding::marked(active == Some(at), cx))).collect()
+            (styles.map(|(at, range)| (range, super::finding::marked(active == Some(at), cx))).collect(), stepped)
         }
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
-    let highlights: Vec<_> = combine_highlights(syntax, found).filter(|(range, _)| !range.is_empty()).collect();
+    // GPUI merges overlapping styles in no set order, so the match stepped to takes its ink over the code's colors here.
+    let ink = super::finding::marked(true, cx).color;
+    let highlights: Vec<_> = combine_highlights(syntax, found)
+        .filter(|(range, _)| !range.is_empty())
+        .map(|(range, mut style)| {
+            if active.as_ref().is_some_and(|active| active.contains(&range.start)) {
+                style.color = ink;
+            }
+            (range, style)
+        })
+        .collect();
     let here = viewer.line.is_some_and(|line| line as usize == number + 1);
     let digits = file.count().to_string().len();
     let element = div()
