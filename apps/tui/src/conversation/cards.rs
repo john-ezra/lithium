@@ -134,30 +134,12 @@ impl Conversation {
         card.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
         card.gutter.visible(chosen);
         card.chevron.visible(self.child(id).is_some());
-        let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
-        let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
-        let on = match &task.selection {
-            Some(_) => self.cards.children.model(task).unwrap_or_else(|| "its default model".to_owned()),
-            None => "its own defaults".to_owned(),
-        };
-        let mut runs_on =
-            format!("{} · {}", one_line(app, crate::accounts::provider_name(&task.agent)), one_line(app, &on));
-        if let Some(machine) = self.cards.children.remote_name(task) {
-            runs_on = format!("{runs_on} · on {}", one_line(app, &machine));
-        }
-        let ran = task.ran_for(self.now_ms()).map(|ran| format!(" · {}", elapsed(ran))).unwrap_or_default();
-        card.standing.set_text(format!("{kind} · {state}{ran}"));
+        let line = |text: &str| one_line(app, text);
+        let model = task.selection.as_ref().and_then(|_| self.cards.children.model(task));
+        let runs_on = words::runs_on(task, model, self.cards.children.remote_name(task).as_deref(), line);
+        card.standing.set_text(words::card_standing(task, self.now_ms()));
         card.heading.set_text([one_line(app, &task.title), runs_on].join("\n"));
-        let result = task.ended.as_ref().map(|ended| match &ended.result {
-            Attachment::Inline { text, .. } => printable(&blocks::preview(text)),
-            Attachment::Stored { preview, .. } => {
-                preview.as_deref().map(|text| printable(&blocks::preview(text))).unwrap_or_default()
-            }
-            Attachment::File { .. } => String::new(),
-        });
-        let progress = task.progress.as_deref().map(|progress| one_line(app, progress));
-        let detail = result.or(progress);
-        let opening: Vec<&str> = detail.iter().flat_map(|detail| detail.lines()).take(RESULT_LINES).collect();
+        let opening: Vec<String> = words::card_detail(task, line).iter().map(|line| printable(line)).collect();
         card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
         if let Some(group) = self.cards.groups.iter().position(|group| group.tasks.contains(&id)) {
             self.draw_group(app, group);
@@ -202,15 +184,8 @@ impl Conversation {
         let active = tasks.iter().any(|task| task.ended.is_none());
         let failed =
             tasks.iter().any(|task| task.ended.as_ref().is_some_and(|ended| ended.status == TaskStatus::Failed));
-        let mut agents: Vec<&str> = Vec::new();
-        for task in &tasks {
-            let name = crate::accounts::provider_name(&task.agent);
-            if !agents.contains(&name) {
-                agents.push(name);
-            }
-        }
-        let what = format!("{} subagents · {}", tasks.len(), agents.join(", "));
-        let ran = ran_together(&tasks, self.now_ms()).map(elapsed).unwrap_or_default();
+        let what = words::group_heading(&tasks);
+        let ran = words::ran_together(&tasks, self.now_ms()).map(words::elapsed).unwrap_or_default();
         let mark = (if opened { "▾" } else { "▸" }).fg(theme.muted);
         group.lines.show(app, room, mark, &what, &ran, !opened && !active);
         let color = match (active, failed) {
@@ -218,7 +193,7 @@ impl Conversation {
             (false, true) => theme.error,
             (false, false) => theme.muted,
         };
-        let stands = cut_end(app, &standing(&tasks), room.saturating_sub(GLANCE_INDENT.into()));
+        let stands = cut_end(app, &words::group_standing(&tasks), room.saturating_sub(GLANCE_INDENT.into()));
         group.lines.under.set_text(stands.fg(color)).visible(true);
     }
 
@@ -291,45 +266,5 @@ impl CardGroup {
     /// Its first task, by which the group is known.
     fn lead(&self) -> u32 {
         self.tasks[0]
-    }
-}
-
-/// `now` is in milliseconds since the Unix epoch. None where the tasks' times are unknown.
-fn ran_together(tasks: &[&Task], now: u64) -> Option<u64> {
-    let start = tasks.iter().filter_map(|task| task.started).min()?;
-    let end = match tasks.iter().any(|task| task.ended.is_none()) {
-        true => now,
-        false => tasks
-            .iter()
-            .map(|task| task.ended.as_ref().and_then(|ended| ended.at))
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .max()?,
-    };
-    Some(end.saturating_sub(start))
-}
-
-fn standing(tasks: &[&Task]) -> String {
-    let mut counts = [("working", 0), ("done", 0), ("failed", 0), ("stopped", 0)];
-    for task in tasks {
-        let at = match task.ended.as_ref().map(|ended| ended.status) {
-            None => 0,
-            Some(TaskStatus::Completed) => 1,
-            Some(TaskStatus::Failed) => 2,
-            Some(TaskStatus::Cancelled | TaskStatus::Interrupted) => 3,
-        };
-        counts[at].1 += 1;
-    }
-    let counted = counts.iter().filter(|(_, count)| *count > 0);
-    counted.map(|(word, count)| format!("{count} {word}")).collect::<Vec<_>>().join(" · ")
-}
-
-const RESULT_LINES: usize = 3;
-
-pub(crate) fn outcome(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Completed => "finished",
-        TaskStatus::Failed => "failed",
-        TaskStatus::Cancelled | TaskStatus::Interrupted => "stopped",
     }
 }
