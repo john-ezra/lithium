@@ -1,6 +1,7 @@
 //! Files are read on the app's machine, as the daemon may run on another. A paste of nothing but the paths of files,
 //! as a terminal pastes a file dropped on it, attaches those files, and a paste too long for the box attaches as a file.
 
+use crate::conversation::words::size_in_words;
 use lithium_protocol::{Attachment, Bytes, Upload};
 use std::path::{Path, PathBuf};
 
@@ -219,19 +220,3 @@ fn media_type(path: &Path, bytes: &[u8]) -> &'static str {
 
 /// The most widely taken first.
 pub const CLIPBOARD_IMAGES: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
-
-/// Decimal units, as `812 B` or `48.2 kB`.
-pub fn size_in_words(bytes: u64) -> String {
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    let mut size = bytes as f64 / 1000.0;
-    for unit in ["kB", "MB", "GB"] {
-        // Rounded to one place, anything from 999.95 up would read as 1000.0.
-        if size < 999.95 {
-            return format!("{size:.1} {unit}");
-        }
-        size /= 1000.0;
-    }
-    format!("{size:.1} TB")
-}

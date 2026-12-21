@@ -1,30 +1,94 @@
 //! The thread's own page: its bar, which names the thread and how it stands, what is said on the page under it, and
 //! its conversation. With no thread there is a new one, which has said nothing yet.
 
+use crate::conversation::Conversation;
 use crate::daemons::{Daemons, Link};
-use crate::feature::{Ask, Feature, Heard, Place, View};
+use crate::feature::{Ask, Feature, Heard, KeyState, Place, View};
+use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
 use crate::look::{self, LANE, MARGIN, UNIT};
 use crate::shown::Showing;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    Styled, Window, div,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
 };
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page as Shows;
 
 pub struct Page {
     focus: FocusHandle,
+    /// Of the page's thread, made as the page turns to it, with what it asks passed on as the page's own.
+    conversation: Option<(Entity<Conversation>, Subscription)>,
+}
+
+impl Page {
+    /// A conversation for the thread the page shows now, where it shows another than before.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = Showing::global(cx).page().thread();
+        if self.conversation.as_ref().map(|(shown, _)| shown.read(cx).at()) == at {
+            return;
+        }
+        self.conversation = at.map(|at| {
+            let conversation = cx.new(|cx| Conversation::new(at, window, cx));
+            let asks = cx.subscribe(&conversation, |_, _, ask: &Ask, cx| cx.emit(ask.clone()));
+            (conversation, asks)
+        });
+    }
 }
 
 impl EventEmitter<Ask> for Page {}
 
 impl View for Page {
+    /// The commands of the page's conversation, which it answers for.
+    const OWNERS: &[Owner] = &[Owner::Conversation];
+
+    fn available(&self, command: Command, cx: &App) -> bool {
+        self.conversation.as_ref().is_some_and(|(conversation, _)| conversation.read(cx).available(command, cx))
+    }
+
+    fn title(&self, command: Command, cx: &App) -> &'static str {
+        match &self.conversation {
+            Some((conversation, _)) => conversation.read(cx).title(command, cx),
+            None => entry_of(command).title,
+        }
+    }
+
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((conversation, _)) = &self.conversation {
+            conversation.update(cx, |conversation, cx| conversation.run(command, window, cx));
+        }
+    }
+
+    fn key_at(&mut self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((conversation, _)) = &self.conversation else { return false };
+        conversation.update(cx, |conversation, cx| conversation.key_at(layer, keystroke, window, cx))
+    }
+
+    fn key_state(&self, cx: &App) -> KeyState {
+        self.conversation.as_ref().map(|(conversation, _)| conversation.read(cx).key_state(cx)).unwrap_or_default()
+    }
+
+    fn hints(&self, cx: &App) -> Vec<Hint> {
+        self.conversation.as_ref().map(|(conversation, _)| conversation.read(cx).hints(cx)).unwrap_or_default()
+    }
+
+    fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App) {
+        if let Some((conversation, _)) = &self.conversation {
+            conversation.read(cx).context(context, keyed, cx);
+        }
+    }
+
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
         Some(self.focus.clone())
     }
 
     /// It draws what the page shows and what is said on it, and the machine it is on.
-    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+    fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
+        if let Heard::Shown = heard {
+            self.follow(window, cx);
+        }
+        if let Some((conversation, _)) = &self.conversation {
+            conversation.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
+        }
         if let Heard::Link | Heard::Shown | Heard::Notice(Notice::Changed(Part::Machines)) = heard {
             cx.notify();
         }
@@ -34,8 +98,10 @@ impl View for Page {
 impl Feature for Page {
     const PLACE: Place = Place::Page;
 
-    fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self { focus: cx.focus_handle() }
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut page = Self { focus: cx.focus_handle(), conversation: None };
+        page.follow(window, cx);
+        page
     }
 }
 
@@ -59,15 +125,17 @@ impl Render for Page {
         };
         let bar = div().flex().flex_row().justify_between().child(look::heading(title)).child(look::note(stands, cx));
         let notes = showing.notes().iter().map(|note| look::note(note.clone(), cx));
+        let head = div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).pb(UNIT * 3.);
+        let conversation = self.conversation.as_ref().map(|(conversation, _)| {
+            gpui::AnyView::from(conversation.clone()).cached(StyleRefinement::default().size_full())
+        });
         div()
             .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
-            .items_center()
-            .px(MARGIN * 2.)
-            .pt(MARGIN)
             .on_mouse_down(MouseButton::Left, cx.listener(|page, _, window, cx| window.focus(&page.focus, cx)))
-            .child(div().w_full().max_w(LANE).flex().flex_col().gap(UNIT).child(bar).children(notes))
+            .child(head.child(div().w_full().max_w(LANE).flex().flex_col().gap(UNIT).child(bar).children(notes)))
+            .child(div().flex_1().min_h_0().children(conversation))
     }
 }

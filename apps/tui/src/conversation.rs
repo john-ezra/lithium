@@ -2,7 +2,6 @@
 //! that watched every event draws; only what the user opened is its own. It says what the user's keys ask of the daemon
 //! rather than act on it.
 
-use crate::agents::elapsed;
 use crate::blocks;
 use crate::click::{Clicks, RowClick};
 use crate::dialogs::DialogOpen;
@@ -12,25 +11,24 @@ use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable
 use crate::frame::Room;
 use crate::large;
 use crate::links::Target;
-use crate::list::{ThreadStanding, settle_change, settling, watch_holds_for};
+use crate::list::{ThreadStanding, settle_change, settling};
 use crate::panes::Companion;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
-use crate::steps;
 use crate::theme::{self, BAR, LEFT, RIGHT, Themed};
-use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, page};
 use lithium_client::change::ThreadChange;
 use lithium_client::comments;
+use lithium_client::conversation::words;
+use lithium_client::conversation::{Visibility, activity, steps};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
-    Action, Answer, Attachment, BackgroundCommand, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question,
-    Reply, Task, TaskStatus, Thread, ThreadId, ThreadState, WaitingMessage,
+    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    TaskStatus, Thread, ThreadId, WaitingMessage,
 };
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::message_box;
-pub(crate) use lithium_client::message_box::attach::size_in_words;
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
@@ -53,7 +51,6 @@ mod replies;
 mod review;
 
 use cards::Cards;
-pub(crate) use cards::outcome;
 use folding::{Folding, Placement};
 use items::Items;
 use replies::Replies;
@@ -540,11 +537,7 @@ impl Conversation {
     }
 
     fn starting<'a>(&self, thread: &'a Thread) -> Option<&'a WaitingMessage> {
-        if !self.reachable || thread.running_turn.is_some() {
-            return None;
-        }
-        let message = thread.next_waiting()?;
-        (thread.starting.is_some() || self.open_setup().is_none()).then_some(message)
+        activity::starting(thread, self.reachable)
     }
 
     fn draw_waiting(&mut self, app: &App) {
@@ -564,9 +557,10 @@ impl Conversation {
             row.view.visible(true);
             visible = true;
             let text = if compact {
-                "Context compaction".to_owned()
+                words::COMPACTION.to_owned()
             } else {
-                wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text))
+                words::wake(&thread, message.id, |text| one_line(app, text))
+                    .unwrap_or_else(|| comments::shown(&message.text))
             };
             let edited = editing == Some(row.id);
             let label = match (edited, message.held) {
@@ -593,57 +587,26 @@ impl Conversation {
         (self.now)().saturating_mul(1000)
     }
 
-    /// How the thread stands and in what words while no turn of its own runs and no message is about to open one, which
-    /// nothing in the conversation then shows: held by a pull request its agent watches, waiting for a command or a
-    /// task, or with a command left running. T3 Code says the same on a line at the end of its timeline.
-    fn between_turns(&self, thread: &Thread) -> Option<(ThreadStanding, String)> {
-        if !self.reachable || thread.running_turn.is_some() || thread.next_waiting().is_some() {
-            return None;
-        }
-        let state = thread.state();
-        match state {
-            ThreadState::Working => {
-                Some((ThreadStanding::In(state), format!("Waiting on {}", watch_holds_for(thread)?)))
-            }
-            ThreadState::Waiting => Some((ThreadStanding::In(state), thread.wait_reason()?)),
-            ThreadState::Idle => Some((ThreadStanding::Running, left_running(&thread.commands)?)),
-            _ => None,
-        }
-    }
-
     fn draw_activity(&mut self, app: &App) {
         let thread = self.thread.read();
-        let turn = thread.running_turn.filter(|_| self.reachable).and_then(|id| self.items.item(&thread, id));
-        let beside_mark = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
-        let mut preview = None;
-        let working = Some(ThreadStanding::In(ThreadState::Working));
-        let (stands, said) = if let Some(opener) = turn {
-            let state = thread.state();
-            let label = if opener.requests_compaction() {
-                let mut items = thread.items.iter().rev().take_while(|item| item.id != opener.id);
-                let reported = items
-                    .any(|item| matches!(item.kind, ItemKind::Compaction | ItemKind::Failure | ItemKind::Interruption));
-                (!reported).then_some("Compacting context")
-            } else if state == ThreadState::Working && self.folding.thinking(&thread) {
-                preview = self.folding.live_answer(&thread);
-                Some("Thinking")
-            } else {
-                None
-            };
-            (Some(ThreadStanding::In(state)), label.map(str::to_owned))
-        } else if let Some(starting) = self.starting(&thread) {
-            let label = if starting.requests_compaction() { "Compacting context" } else { "Thinking" };
-            (working, Some(label.to_owned()))
-        } else if self.reachable && self.submitting_compaction {
-            (working, Some("Requesting compaction".to_owned()))
-        } else if let Some((stands, said)) = self.between_turns(&thread) {
-            (Some(stands), Some(cut_end(app, &one_line(app, &said), beside_mark)))
-        } else {
-            (None, None)
+        let seen = activity::Seen {
+            reachable: self.reachable,
+            submitting_compaction: self.submitting_compaction,
+            visibility: self.in_force(),
+            left_out: self.folding.left_out(),
         };
+        let now = activity::now(&thread, &seen);
+        let beside_mark = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
+        let between = now.as_ref().is_some_and(|now| now.since.is_none());
+        let said = now.as_ref().and_then(|now| now.said.as_deref()).map(|said| match between {
+            true => cut_end(app, &one_line(app, said), beside_mark),
+            false => said.to_owned(),
+        });
         let muted = self.theme(app).muted;
-        self.activity.show(stands, turn.and_then(|item| item.started), said.as_deref(), muted, self.now_ms());
+        let (stands, since) = (now.as_ref().map(|now| now.stands), now.as_ref().and_then(|now| now.since));
+        self.activity.show(stands, since, said.as_deref(), muted, self.now_ms());
 
+        let preview = now.and_then(|now| now.preview);
         self.zen_preview.visible(preview.is_some());
         if let Some(preview) = preview {
             let rows = wrapped_within(app, &one_line(app, &preview), beside_mark, THOUGHT_ROWS);
@@ -1316,31 +1279,6 @@ enum FetchState {
 
 const UNREACHABLE: &str = "the daemon cannot be reached";
 
-fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
-    if let Some(wake) = thread.watch_wake(message) {
-        return Some(format!("Pull request watch: {}", one_line(app, &wake.summary)));
-    }
-    let tasks: Vec<&Task> = thread.woken_by(message).collect();
-    let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
-    let verb = match () {
-        () if statuses().any(|status| status == TaskStatus::Failed) => "failed",
-        () if statuses().any(|status| outcome(status) == "stopped") => "stopped",
-        () => "finished",
-    };
-    let (one, many) = match tasks.iter().all(|task| task.is_native()) {
-        true => ("Subagent", "subagents"),
-        false => ("Delegated task", "delegated tasks"),
-    };
-    match &tasks[..] {
-        [] => None,
-        [task] => Some(format!("{one} \"{}\" {verb}", one_line(app, &task.title))),
-        tasks => {
-            let titles: Vec<String> = tasks.iter().map(|task| one_line(app, &task.title)).collect();
-            Some(format!("{} {many} {verb}: {}", tasks.len(), titles.join(", ")))
-        }
-    }
-}
-
 const GLANCE_LINES: usize = 4;
 
 const GLANCE_INDENT: u16 = 2;
@@ -1426,21 +1364,12 @@ fn attachment_text(attachment: &Attachment) -> String {
     match attachment {
         Attachment::Inline { text, .. } => printable(text),
         Attachment::Stored { media_type, size, preview, .. } => {
-            let label = format!("{media_type} · {}", size_in_words(*size));
+            let label = format!("{media_type} · {}", words::size_in_words(*size));
             preview.as_ref().map_or_else(|| label.clone(), |preview| format!("{}\n… {label}", printable(preview)))
         }
         Attachment::File { name, media_type, size, pasted, .. } => {
             attach::label(&printable_line(name), media_type, *size, *pasted)
         }
-    }
-}
-
-/// One command by its opening line, as [`Thread::wait_reason`] names the one waited for, and more by their number.
-fn left_running(commands: &[BackgroundCommand]) -> Option<String> {
-    match commands {
-        [] => None,
-        [only] => Some(format!("Running {}", only.text.lines().next().unwrap_or_default())),
-        several => Some(format!("Running {} commands", several.len())),
     }
 }
 
@@ -1504,7 +1433,7 @@ impl Activity {
 
     fn tick(&self, now: u64) {
         if let Some(start) = self.started {
-            self.time.set_text(elapsed(now.saturating_sub(start)));
+            self.time.set_text(words::elapsed(now.saturating_sub(start)));
         }
     }
 }

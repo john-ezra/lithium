@@ -335,3 +335,15 @@ pub const CODE: &[(&[&str], CodeStyle)] = &[
     (&["markup.strikethrough"], CodeStyle { strikethrough: true, ..PLAIN }),
     (&["markup.link.url", "text.uri"], CodeStyle { underline: true, ..hued(Hue::Cyan) }),
 ];
+
+/// How code a highlight query names `name` is set, from its longest dotted prefix in [`CODE`]: `keyword.function` as
+/// `keyword`. `None` where no prefix is named, as `variable`, which takes the text's own color.
+pub fn code_style(name: &str) -> Option<CodeStyle> {
+    let mut prefix = name;
+    loop {
+        if let Some((_, style)) = CODE.iter().find(|(names, _)| names.contains(&prefix)) {
+            return Some(*style);
+        }
+        prefix = &prefix[..prefix.rfind('.')?];
+    }
+}
