@@ -687,7 +687,6 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "lithium"
 version = "0.0.0"
 dependencies = [
- "inotify",
  "jiff 1.0.3",
  "lithium-client",
  "lithium-local",
@@ -701,7 +700,6 @@ dependencies = [
  "serde_json",
  "shlex",
  "tokio",
- "toml",
  "tree-sitter-bash",
  "tree-sitter-c",
  "tree-sitter-cpp",
@@ -724,6 +722,7 @@ dependencies = [
 name = "lithium-client"
 version = "0.0.0"
 dependencies = [
+ "inotify",
  "lithium-local",
  "lithium-protocol",
  "lithium-testing",
@@ -731,6 +730,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

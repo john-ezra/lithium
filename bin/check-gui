@@ -1,0 +1,22 @@
+#!/bin/sh
+# Checks the desktop app in apps/gui, a Cargo workspace of its own: formatting, lints with warnings denied, the build
+# and the tests. It lints the app's own code only; the crates it shares with the rest are linted by bin/check, on the
+# Rust the rest is built with. It uses whichever cargo is first on PATH, which must be as new as the app's
+# rust-version, since GPUI follows the newest stable Rust.
+set -eu
+
+cd "$(dirname "$0")/../apps/gui"
+
+needed=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+found=$(cargo --version | sed -n 's/^cargo \([0-9][0-9.]*\).*/\1/p')
+older=$(printf '%s\n%s\n' "$needed" "$found" | sort -V | head -n 1)
+if [ "$older" != "$needed" ]; then
+    echo "bin/check-gui: the desktop app needs Rust $needed or newer, and the cargo first on PATH, $(command -v cargo), is $found." >&2
+    echo "Put a newer toolchain's bin first on PATH and run this again." >&2
+    exit 1
+fi
+
+cargo fmt --check
+cargo clippy --locked --all-targets -- --deny warnings
+cargo test --locked
+echo "bin/check-gui: passed with cargo $found"

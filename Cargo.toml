@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crates/daemon", "crates/client", "crates/reach", "crates/testing"]
+# The desktop app is a workspace of its own, built with a newer Rust: see apps/gui.
+exclude = ["apps/gui"]
 
 [workspace.package]
 # Release builds set this in the runner checkout using the latest tag and protocol version.

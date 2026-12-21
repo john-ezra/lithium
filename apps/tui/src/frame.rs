@@ -2,6 +2,7 @@
 
 use crate::page;
 use crate::panes::{Axis, Node, Pane, Panes};
+use lithium_client::columns;
 use lithium_client::keys::PaneDirection;
 use opentui::prelude::*;
 use std::cell::Cell;
@@ -52,23 +53,19 @@ pub struct Columns {
     pub details: u16,
 }
 
+/// By the rule every app shares, in the terminal's cells.
 pub fn share(width: u16, wants: WantedColumns) -> Columns {
-    let mut middle = width;
-    let threads = take(&mut middle, wants.threads, THREADS, PAGE_LEAST);
-    let covered = wants.listing && threads == 0;
-    let least = wants.panes.filter(|panes| middle >= *panes).map_or(PAGE_LEAST, |panes| panes.max(PAGE_LEAST));
-    let details = take(&mut middle, wants.details && !covered, DETAILS, least);
-    Columns { threads, middle, details }
-}
-
-fn take(middle: &mut u16, wanted: bool, columns: u16, least: u16) -> u16 {
-    match middle.checked_sub(columns) {
-        Some(left) if wanted && left >= least => {
-            *middle = left;
-            columns
-        }
-        _ => 0,
-    }
+    let wanted = columns::WantedColumns {
+        threads: wants.threads,
+        details: wants.details,
+        listing: wants.listing,
+        panes: wants.panes.map(u32::from),
+    };
+    let widths = columns::Widths { threads: THREADS.into(), details: DETAILS.into(), page: PAGE_LEAST.into() };
+    let shared = columns::share(u32::from(width), wanted, widths);
+    // Each is at most the width given, which is a u16.
+    let cells = |columns: u32| columns as u16;
+    Columns { threads: cells(shared.threads), middle: cells(shared.middle), details: cells(shared.details) }
 }
 
 /// From the middle's top left.
