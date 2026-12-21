@@ -182,7 +182,7 @@ fn open((on, request): (Option<String>, Request)) -> ExitCode {
         Err(error) => {
             report(&failure(&error));
             if let Some(file) = resumed.filter(|file| file.exists()) {
-                report(&fit::printable_line(&reopen::kept_in(&file)));
+                report(&fit::printable_line(&reopen::kept_in("lithium", &file)));
             }
             ExitCode::FAILURE
         }
@@ -347,7 +347,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(error) => error,
         };
-        return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in(&left)).into());
+        return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in("lithium", &left)).into());
     }
     Ok(())
 }
@@ -377,7 +377,7 @@ fn page_left(
         };
         match opened {
             Ok((machine, opened)) => return Ok((machine, StartPage::Thread(Box::new(opened)))),
-            Err(why) => left.notes.push(format!("The thread you were in did not open: {why}.")),
+            Err(why) => left.notes.push(reopen::not_opened(why)),
         }
     } else if let (Some(machine), Some(folder)) = (machine, left.untaken.new_folder()) {
         return Ok((machine, new_in(None, Some(folder.to_owned()).filter(|folder| !folder.is_empty()))));

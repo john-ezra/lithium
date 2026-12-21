@@ -116,12 +116,18 @@ impl Shell {
                 self.turn_to(Page::New(machine), None, window, cx);
             }
             Request::Open(thread) => self.open(ThreadAt::new(machine, thread), None, window, cx),
-            Request::Resume(_) => {}
+            Request::Resume(_) => self.resume(window, cx),
         }
     }
 
     /// The page shows the thread, or a new thread, with the thread's panes as it last had them.
-    fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn turn_to(
+        &mut self,
+        page: Page,
+        find: Option<(String, ItemId)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let turns = Showing::global(cx).page() != page;
         let panes = self.remembered(page, cx);
         cx.global_mut::<Showing>().turn_to(page, find, panes);

@@ -11,6 +11,9 @@ mod controls;
 mod dividers;
 mod keys_line;
 mod navigation;
+mod notified;
+mod quitting;
+mod reopening;
 mod routing;
 mod workspace;
 
@@ -26,7 +29,7 @@ use crate::keys::{
 use crate::look::{self, HAIRLINE, Look, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
-use confirming::Confirming;
+use confirming::{Asker, Confirming};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
@@ -47,6 +50,7 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     keys::start(places.state.as_deref(), cx);
     cx.set_global(Showing::default());
     daemons::start(on, cx);
+    crate::notify::start(places.state.as_deref(), cx);
     let state = places.state.clone();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
@@ -140,6 +144,8 @@ impl Shell {
             launch: Some(request),
             _subscriptions: subscriptions,
         };
+        Self::ask_before_closing(window, cx);
+        Self::open_chosen(window, cx);
         shell.give_keys(window, cx);
         shell
     }
@@ -159,6 +165,7 @@ impl Shell {
                 {
                     self.launched(request, window, cx);
                 }
+                self.reopen_if_newer(window, cx);
                 self.follow(cx);
                 self.tell_all(Heard::Link, window, cx);
             }
@@ -442,7 +449,7 @@ impl Shell {
 
     fn run_own(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::Quit => cx.quit(),
+            Command::Quit => _ = self.quit(window, cx),
             Command::ThreadsColumn => self.toggle(Column::Threads, window, cx),
             Command::Threads => self.show_threads(window, cx),
             Command::Back | Command::Forward => self.step(command, window, cx),

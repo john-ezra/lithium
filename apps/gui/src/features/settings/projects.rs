@@ -104,6 +104,12 @@ impl Projects {
         (self.setup, self.homing, self.asking, self.waiting) = (None, None, None, None);
     }
 
+    /// Whether the setup command or the environment holds what is not yet saved.
+    pub fn has_input(&self, cx: &App) -> bool {
+        self.setup.as_ref().is_some_and(|setup| setup.has_input(cx))
+            || self.environment.as_ref().is_some_and(EnvironmentPage::has_input)
+    }
+
     pub fn setup_mut(&mut self) -> Option<&mut Setup> {
         self.setup.as_mut()
     }

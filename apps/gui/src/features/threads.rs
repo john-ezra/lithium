@@ -325,6 +325,11 @@ impl View for Threads {
         KeyState { asking: self.asking.is_some(), ..KeyState::default() }
     }
 
+    /// A name or a folder asked for, as the terminal's list counts what it asks.
+    fn has_input(&self, _cx: &App) -> bool {
+        self.asking.is_some_and(|asking| asking.types())
+    }
+
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Link | Heard::Notice(Notice::Changed(Part::Machines | Part::Drafts | Part::NewThread)) => {

@@ -41,7 +41,7 @@ pub(super) enum Asking {
 
 impl Asking {
     /// Whether its field takes what is typed.
-    fn types(self) -> bool {
+    pub(super) fn types(self) -> bool {
         matches!(self, Self::Thread(_) | Self::Project(_) | Self::Folder(_))
     }
 }
