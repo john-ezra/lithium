@@ -20,7 +20,8 @@ use crate::keys::{
     self, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner, PageLayer,
     Routed, Shown, Stack, ThreadPane, entry_of,
 };
-use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
+use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
+use crate::preferences;
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use confirming::Confirming;
@@ -574,7 +575,7 @@ impl Shell {
         });
         let line = div()
             .w_full()
-            .max_w(LANE)
+            .max_w(preferences::lane(cx))
             .h(LINE)
             .flex()
             .gap(UNIT * 4.)

@@ -15,9 +15,10 @@ mod rows;
 pub(crate) use rows::held;
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Heard, KeyState, View, Word};
+use crate::feature::{Ask, Heard, KeyState, View};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane};
-use crate::look::{LANE, LINE, MARGIN};
+use crate::look::{LINE, MARGIN};
+use crate::preferences;
 use choosing::Mark;
 use folding::Folding;
 use gpui::{
@@ -25,7 +26,7 @@ use gpui::{
     ParentElement, Render, Styled, Task, Window, div, list, px,
 };
 use lithium_client::change::ThreadChange;
-use lithium_client::client::{Notice, Part};
+use lithium_client::client::Notice;
 use lithium_client::conversation::Visibility;
 use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
@@ -38,7 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Which of the agent's work the conversation shows: the "Tool calls in chat" preference in force.
 pub fn tool_calls(cx: &App) -> Visibility {
-    crate::preferences::in_force(cx).tool_calls.unwrap_or_default()
+    preferences::in_force(cx).tool_calls.unwrap_or_default()
 }
 
 pub struct Conversation {
@@ -56,6 +57,8 @@ pub struct Conversation {
     marked: Option<Mark>,
     /// The message last copied, while it is still the one marked.
     copied: Option<Mark>,
+    /// Whether it last drew its lines to a readable length, so that a change of the thread width measures every row.
+    kept_to_lane: bool,
 }
 
 impl EventEmitter<Ask> for Conversation {}
@@ -76,6 +79,7 @@ impl Conversation {
             ticking: None,
             marked: None,
             copied: None,
+            kept_to_lane: preferences::keeps_lane(cx),
         };
         conversation.draw_since(cx);
         conversation
@@ -147,10 +151,17 @@ impl Conversation {
         }
     }
 
-    /// Laid out again where the "Tool calls in chat" choice in force has changed.
-    fn follow_tool_calls(&mut self, cx: &mut Context<Self>) {
+    /// Laid out again where a preference in force it draws by has changed: the "Tool calls in chat" choice, or the
+    /// thread width, which changes the height of every row.
+    fn follow_preferences(&mut self, cx: &mut Context<Self>) {
         if self.folding.set_visibility(tool_calls(cx)) {
             self.lay_out_again(cx);
+        }
+        let kept = preferences::keeps_lane(cx);
+        if kept != self.kept_to_lane {
+            self.kept_to_lane = kept;
+            self.list.remeasure();
+            cx.notify();
         }
     }
 
@@ -288,9 +299,7 @@ impl View for Conversation {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Thread(at)) if *at == self.at => self.draw_since(cx),
-            Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) | Heard::Word(Word::Preferences) => {
-                self.follow_tool_calls(cx)
-            }
+            heard if preferences::moved(heard) => self.follow_preferences(cx),
             Heard::Link => cx.notify(),
             _ => {}
         }
@@ -300,6 +309,7 @@ impl View for Conversation {
 impl Render for Conversation {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
+        let lane = preferences::lane(cx);
         let row = cx.processor(move |conversation: &mut Self, at: usize, _window, cx| {
             let Some(thread) = conversation.thread.clone() else { return div() };
             let drawing = Drawing {
@@ -310,7 +320,7 @@ impl Render for Conversation {
                 marked: conversation.marked,
             };
             let drawn = conversation.rows.draw(at, &drawing, cx);
-            div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(drawn))
+            div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(lane).child(drawn))
         });
         div()
             .size_full()

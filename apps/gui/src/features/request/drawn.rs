@@ -6,7 +6,8 @@ use crate::conversation::held;
 use crate::dialog;
 use crate::feature::Ask;
 use crate::keys::{self, Command};
-use crate::look::{LANE, LINE, Look, MARGIN, UNIT, one_line};
+use crate::look::{LINE, Look, MARGIN, UNIT, one_line};
+use crate::preferences;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
@@ -45,7 +46,7 @@ fn block(cx: &Context<Request>) -> Div {
     let colors = Look::global(cx).colors;
     div()
         .w_full()
-        .max_w(LANE)
+        .max_w(preferences::lane(cx))
         .flex()
         .flex_col()
         .bg(colors.raised)

@@ -4,11 +4,14 @@
 //! the same machine keeps too; the client library says how the two meet.
 //!
 //! A view hears that they moved as [`crate::feature::Word::Preferences`], where a choice kept here changed them, or as
-//! the notice that the group changed, where the daemon listed the group again.
+//! the notice that the group changed, where the daemon listed the group again; [`moved`] says which it heard.
 
 use crate::daemons::Daemons;
+use crate::feature::{Heard, Word};
+use crate::look::LANE;
 use crate::shown::Showing;
-use gpui::{App, Global};
+use gpui::{App, Global, Length, relative};
+use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::data::{ToolCalls, Values};
 use lithium_client::home::LastProject;
@@ -42,6 +45,25 @@ pub fn in_force(cx: &App) -> Values {
     )
 }
 
+/// Whether what was heard may have moved the preferences in force: a choice kept here, or the group listed again.
+pub fn moved(heard: Heard) -> bool {
+    matches!(heard, Heard::Word(Word::Preferences) | Heard::Notice(Notice::Changed(Part::Machines | Part::Group)))
+}
+
+/// Whether the page keeps its conversation and what is under it to a readable line, as the client library says.
+pub fn keeps_lane(cx: &App) -> bool {
+    let new_thread = matches!(Showing::global(cx).page(), Page::New(_));
+    settings::keeps_lane(in_force(cx).readable_line_length.unwrap_or(true), new_thread)
+}
+
+/// How far a line of the page runs: [`LANE`] where it keeps to a readable line, and else across the whole pane.
+pub fn lane(cx: &App) -> Length {
+    match keeps_lane(cx) {
+        true => LANE.into(),
+        false => relative(1.).into(),
+    }
+}
+
 /// Whether this is the first launch of an app on this machine, which from now on it is not.
 pub fn initialize(cx: &App) -> bool {
     cx.global::<Preferences>().kept.initialize().unwrap_or_else(|error| {
@@ -58,6 +80,11 @@ pub fn read_again(cx: &mut App) {
 /// Whether this machine checks the group for updates as an interface opens.
 pub fn checks_updates_on_startup(cx: &App) -> bool {
     cx.global::<Preferences>().kept.checks_updates_on_startup()
+}
+
+/// The same, read again, as another app may have changed it since.
+pub fn refresh_startup_checks(cx: &mut App) -> bool {
+    cx.global_mut::<Preferences>().kept.refresh_startup_checks()
 }
 
 /// Whether the choice was written.

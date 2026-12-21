@@ -169,6 +169,8 @@ pub enum Word {
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
+    /// The check for updates as the app opened found one for so many machines, which the page tells of.
+    UpdatesFound(usize),
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
