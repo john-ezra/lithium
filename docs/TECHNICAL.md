@@ -72,15 +72,20 @@ Lithium leaves the old `accounts.json` in `userdata/accounts.v1.json` and carrie
   <version>/           each version, in a folder of its own
   current              a link to the version in use
 ~/.local/bin/
-  lithium, lithiumd    links through current
+  lithiumd             always installed, linked through current
+  lithium              with the terminal app, a link through current
   lithium-gui          with the desktop app, a link through current
 ```
 
 It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium`, `lithiumd` or `lithium-gui` that it did not put there.
 
-End the command with `| sh -s -- app` to add the desktop app, on Linux. Where the script has installed Lithium, it adds the app of the version in use and leaves that version where it is; elsewhere it installs the newest Lithium first. It downloads the app's archive, checks it against the SHA-256 beside it, checks the app runs here, lays it over the version's folder, links `lithium-gui`, and runs `lithium-gui launcher install` through that link, so the launcher's entry leads through `current` to the newest. Every version it later unpacks, by `lithium update` or by running it again, gets the app where the version in use has it, before `current` moves to it. A release without the app's archive is refused, and the version in use is kept.
+The default installs the terminal app and daemon. End the command with `| sh -s -- headless` to install just the daemon. To run it in the foreground, use `lithiumd`. To start at login and accept connections from your own Tailscale devices, use `lithiumd service install --kind both`. Choose it in **Connect to another machine** on your other computer. The full `lithium pair` command is part of the terminal app.
 
-The script leaves interactive setup to the first launch. For an unattended first install, end the command with `| sh -s -- --service` to enable and start the service, including Linux user lingering, or `| sh -s -- --no-service` for manual startup. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
+On Linux, `| sh -s -- app` installs the desktop app and daemon and adds Lithium to your app launcher. The launcher follows the `lithium-gui` link through `current`.
+
+Adding an interface to the installation keeps the current version, including a Dev build. The installer checks every archive against its own SHA-256 and runs each new program before switching versions. An upgrade carries forward the interfaces you have. If a required archive is missing or fails verification, the previous version stays selected.
+
+The script leaves interactive setup to the first launch. For an unattended first install, end the command with `| sh -s -- --service` to enable and start the service, including Linux user lingering, or `| sh -s -- --no-service` to leave login startup off, the default. Reinstalling, upgrading or finding an existing service leaves startup and its saved settings alone.
 
 | Variable | What it sets |
 | --- | --- |
@@ -867,7 +872,7 @@ To run Claude from a source checkout, use npm to install the locked Agent SDK on
 
 The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
 
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
+`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, `macos-arm64`, or, experimentally, `windows-x64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. On Linux and macOS it also makes `lithiumd-<version>-<platform>.tar.gz` and its checksum. This smaller archive keeps the same daemon, adapter, install script and notices. It omits the terminal app and its OpenTUI directory. Each archive holds one folder of the same name. The full archive contains the following files.
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `LICENSE.md`, Lithium's license, and `licenses/`, the notices for Rust dependencies, T3 Code text and LiteLLM prices.
@@ -1006,7 +1011,7 @@ Release runs from `main` so the release environment stays restricted to that bra
 
 [bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
 
-Three native runners with read-only repository access package the same commit in parallel. Each verifies its archive's SHA-256, runs both programs and saves the archive and checksum as a workflow artifact for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
+Three native runners with read-only repository access package the same commit in parallel. Each verifies the terminal and daemon archives, runs the programs they contain and saves them with their checksums as workflow artifacts for one day. Fresh runners verify the checksums and upload the files to a draft release. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in the draft until all required archives and checksums are ready. A failed build leaves the previous release available. Rerun the entire failed Stable workflow to retry the same commit with a fresh draft. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
@@ -1030,7 +1035,7 @@ To publish a Stable release manually, turn off `AUTOMATIC_RELEASES` before mergi
 1. Fetch tags with `git fetch origin --tags`. Run `bin/next-version "$(gh release view --json tagName --jq .tagName)" <commit> main` with the full commit SHA. If it prints no version, stop. That commit has already shipped.
 2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace`, then on Linux run it again in `apps/gui` with [the app's cargo](#the-desktop-app), whose lockfile records the crates it shares at the version too. Leave the version changes uncommitted.
 3. Run `bin/package` on each machine, and `bin/package-gui` on each Linux machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
-4. Collect the five archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there, run both programs from each of Lithium's archives on its platform, and run `bin/lithium-gui --version` from each of the app's, unpacked into an empty folder.
-5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all ten files. GitHub CLI uploads them before publishing.
+4. Collect the eight archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there, run the programs in each terminal and daemon archive on its platform, and run `bin/lithium-gui --version` from each of the app's, unpacked into an empty folder.
+5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all sixteen files. GitHub CLI uploads them before publishing.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.

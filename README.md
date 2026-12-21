@@ -55,13 +55,26 @@ You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each
 | Git repositories | `git` on each machine with a checkout |
 | GitHub pull requests and checks | Signed-in `gh` where the thread runs |
 
-The installer uses `sh`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`.
+On Linux or macOS, install the terminal app and its daemon with one command. The installer uses `sh`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 ```
 
-Add `~/.local/bin` to your `PATH` if needed.
+Run `lithium` to open it. Add `~/.local/bin` to your `PATH` if needed.
+
+<details>
+<summary>Install just the daemon on another machine</summary>
+
+For a machine you use through another computer, choose [headless installation](docs/TECHNICAL.md#the-install-script). Once the first release with a daemon archive is available, the command is
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- headless
+```
+
+On a machine signed in to your Tailscale account, run `lithiumd service install --kind both` to start now and at login and let your own devices connect. On Linux this also enables user lingering. Choose the machine from the app on your other computer. For a one-time pairing link, install the terminal app here too.
+
+</details>
 
 No release carries a Windows archive yet. Until one does, [build the archive](docs/TECHNICAL.md#building) on Windows and unpack it where you want Lithium. Once one does, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
 
@@ -71,7 +84,7 @@ irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 
 See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
 
-On Linux, the desktop app installs beside Lithium and updates with it. This adds it, and installs Lithium first where the script has not:
+On Linux, the desktop app needs only the daemon. The script keeps any terminal app already installed and updates both together.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- app
@@ -91,6 +104,8 @@ versions_host_exclude = ["john-ezra/lithium"]
 [tools]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
 ```
+
+For the daemon alone, add `matching_regex = "^lithiumd-"` inside the braces after `minimum_release_age = "0s"`, separated by a comma.
 
 For the desktop app on Linux, write Lithium's entry as this table in place of its line. It adds the app on Linux alone, so a Mac can read the same config.
 

@@ -3,10 +3,11 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 #
-# On a first install, pass --service or --no-service to answer the login question without a terminal.
+# With no arguments, install the terminal interface and daemon. With headless, install only the daemon.
+# On a first install, --service also starts it now and at login. --no-service keeps login startup off.
 # Given `upgrade`, as lithium update gives it, it moves an install it made to the newest release and leaves the
 # commands where they are.
-# Given `app`, on Linux, it adds the desktop app to the Lithium it installed, installing Lithium first where it has not,
+# Given `app`, on Linux, it installs the desktop app and daemon,
 # links lithium-gui beside the commands and lists the app in the desktop's launcher.
 #
 #   LITHIUM_VERSION           the version to install, in place of the newest release
@@ -43,35 +44,57 @@ stage() {
     trap 'exit 143' TERM
 }
 
-# Lays the desktop app of $version over the Lithium in the folder given. Its library goes in first and its program last,
-# each by a rename, so a folder that holds the program holds the whole app, and a library left without it by a run cut
-# short is replaced.
-lay_app() {
-    archive=$app-$version-$platform.tar.gz
-    printf 'Downloading the desktop app %s\n' "$version" >&2
-    fetch "$base/v$version/$archive.sha256" "$staging/$app.sha256"
+# Verify the complete download before extracting or running anything from it.
+unpack() {
+    archive=$1-$version-$platform.tar.gz
+    printf 'Downloading %s %s\n' "$1" "$version" >&2
+    fetch "$base/v$version/$archive.sha256" "$staging/sha256"
     fetch "$base/v$version/$archive" "$staging/$archive"
-    expected=$(cut -d' ' -f1 < "$staging/$app.sha256")
+    expected=$(cut -d' ' -f1 < "$staging/sha256")
     [ -n "$expected" ] && [ "$(checksum "$staging/$archive")" = "$expected" ] ||
         fail "$archive is not the file its release's checksum is of"
-    mkdir "$staging/$app"
-    tar -xzf "$staging/$archive" -C "$staging/$app"
-    "$staging/$app/bin/$app" --version >/dev/null 2>&1 || fail "the desktop app in $archive does not run here"
+    tar -xzf "$staging/$archive" -C "$2"
+}
+
+# On a same-version addition, install the library first and expose the command last.
+# A retry replaces only an incomplete library. The running daemon stays in place.
+add_interface() {
+    [ ! -e "$1/bin/$2" ] || return 0
+    if [ "$2" = "$app" ]; then
+        source=$staging/$app
+        mkdir "$source"
+        unpack "$app" "$source"
+        library=$app
+        "$source/bin/$app" --version >/dev/null 2>&1 || fail "the desktop app in $archive does not run here"
+    else
+        unpack lithium "$staging"
+        source=$staging/lithium-$version-$platform
+        library=opentui
+        "$source/bin/lithium" --help >/dev/null 2>&1 || fail "the terminal in $archive does not run here"
+    fi
     mkdir -p "$1/lib"
-    rm -rf "$1/lib/$app"
-    mv "$staging/$app/lib/$app" "$1/lib/$app"
-    mv "$staging/$app/bin/$app" "$1/bin/$app"
+    rm -rf "$1/lib/$library"
+    mv "$source/lib/$library" "$1/lib/$library"
+    mv "$source/bin/$2" "$1/bin/$2"
 }
 
 # Nothing runs until the whole script has arrived, so one cut short in the pipe from curl does nothing.
 main() {
-    mode=${1:-install}
-    [ "$#" -le 1 ] || fail "choose either --service or --no-service"
-    case "$mode" in
-        install | upgrade | app | --service | --no-service) ;;
-        *) fail "expected --service, --no-service, upgrade or app, got $mode" ;;
-    esac
+    mode=
+    login=
+    for option do
+        case "$option" in
+            install | upgrade | app | headless)
+                [ -z "$mode" ] || fail "choose just one installation mode"
+                mode=$option ;;
+            --service | --no-service)
+                [ -z "$login" ] || fail "choose either --service or --no-service"
+                login=$option ;;
+            *) fail "expected install, headless, app, upgrade, --service or --no-service, got $option" ;;
+        esac
+    done
 
+    mode=${mode:-install}
     repository=john-ezra/lithium
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
     home=${LITHIUM_HOME:-$HOME/.lithium}
@@ -93,9 +116,14 @@ main() {
         app-linux-*) ;;
         app-*) fail "the desktop app is built for Linux only, as yet" ;;
     esac
-    with_app=no
+    commands=lithiumd
+    package=lithiumd
+    if [ "$mode" = install ] || [ -e "$versions/current/bin/lithium" ]; then
+        commands="$commands lithium"
+        package=lithium
+    fi
     if [ "$mode" = app ] || [ -e "$versions/current/bin/$app" ]; then
-        with_app=yes
+        commands="$commands $app"
     fi
     command -v curl >/dev/null 2>&1 || fail "curl is required"
     command -v tar >/dev/null 2>&1 || fail "tar is required"
@@ -111,8 +139,6 @@ main() {
     if [ "$mode" = upgrade ]; then
         [ -L "$versions/current" ] || fail "$home holds no install this script made"
     else
-        commands="lithium lithiumd"
-        [ "$with_app" = no ] || commands="$commands $app"
         for command in $commands; do
             link=$bin_dir/$command
             if [ -L "$link" ]; then
@@ -125,8 +151,9 @@ main() {
     fi
 
     version=${LITHIUM_VERSION:-}
-    # The app is added to the version in use, which is left where it is.
-    if [ -z "$version" ] && [ "$mode" = app ] && [ -L "$versions/current" ]; then
+    # Add an interface at the installed version, including on Dev.
+    if [ -z "$version" ] && [ -L "$versions/current" ] && [ "$mode" != upgrade ] &&
+        { [ "$mode" = app ] || [ ! -e "$versions/current/bin/lithium" ]; }; then
         version=$(readlink "$versions/current")
         version=${version##*/}
     fi
@@ -145,37 +172,32 @@ main() {
         *[!0-9A-Za-z.-]*) fail "$version is not a version: set LITHIUM_VERSION, as 1.2.3" ;;
     esac
 
-    name=lithium-$version-$platform
-    staging=
-    if [ ! -d "$versions/$version" ]; then
-        stage
-        printf 'Downloading Lithium %s\n' "$version" >&2
-        fetch "$base/v$version/$name.tar.gz.sha256" "$staging/sha256"
-        fetch "$base/v$version/$name.tar.gz" "$staging/$name.tar.gz"
-        expected=$(cut -d' ' -f1 < "$staging/sha256")
-        [ -n "$expected" ] && [ "$(checksum "$staging/$name.tar.gz")" = "$expected" ] ||
-            fail "$name.tar.gz is not the file its release's checksum is of"
-        tar -xzf "$staging/$name.tar.gz" -C "$staging"
-        "$staging/$name/bin/lithium" --help >/dev/null 2>&1 || fail "the lithium in $name.tar.gz does not run here"
-        [ "$with_app" = no ] || lay_app "$staging/$name"
-        # Only now does the version's folder exist, so one that exists is whole.
-        mv "$staging/$name" "$versions/$version"
-    elif [ "$with_app" = yes ] && [ ! -e "$versions/$version/bin/$app" ]; then
-        stage
-        lay_app "$versions/$version"
+    destination=$versions/$version
+    stage
+    root=$destination
+    if [ ! -d "$destination" ]; then
+        unpack "$package" "$staging"
+        root=$staging/$package-$version-$platform
+        "$root/bin/lithiumd" --version >/dev/null 2>&1 || fail "the daemon in $archive does not run here"
+        if [ "$package" = lithium ]; then
+            "$root/bin/lithium" --help >/dev/null 2>&1 || fail "the terminal in $archive does not run here"
+        fi
     fi
-    if [ -n "$staging" ]; then
-        rm -rf "$staging"
-        trap - EXIT
-    fi
+    for command in $commands; do
+        [ "$command" = lithiumd ] || add_interface "$root" "$command"
+    done
+    # Publish a version only after every selected program is ready.
+    [ "$root" = "$destination" ] || mv "$root" "$destination"
+    rm -rf "$staging"
+    trap - EXIT
     fresh=yes
     [ ! -L "$versions/current" ] || fresh=no
-    ln -sfn "$version" "$versions/current"
+    if [ "$fresh" = yes ] || [ "$(readlink "$versions/current")" != "$version" ]; then
+        ln -sfn "$version" "$versions/current"
+    fi
 
     [ "$mode" != upgrade ] || return 0
     mkdir -p "$bin_dir"
-    commands="lithium lithiumd"
-    [ ! -e "$versions/current/bin/$app" ] || commands="$commands $app"
     for command in $commands; do
         [ -L "$bin_dir/$command" ] || ln -s "$versions/current/bin/$command" "$bin_dir/$command"
     done
@@ -184,7 +206,7 @@ main() {
         # Run through its link, which the launcher then starts it by, so that an upgrade moves what it starts.
         "$bin_dir/$app" launcher install >/dev/null ||
             fail "the app is installed as $bin_dir/$app. Check the error above, then retry with $app launcher install"
-        printf 'The desktop app is installed: open Lithium from your app launcher, or run %s.\n' "$app"
+        printf 'Open Lithium from your app launcher or run %s.\n' "$bin_dir/$app"
     fi
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
@@ -204,17 +226,18 @@ main() {
     esac
     if [ "$fresh" = no ] || [ -e "$service" ] || [ -L "$service" ]; then
         printf 'Startup at login is unchanged.\n'
-    elif [ "$mode" = --service ]; then
+    elif [ "$login" = --service ]; then
         "$bin_dir/lithiumd" service install ||
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
-        printf 'Run lithium to open the interface.\n'
-    elif [ "$mode" = --no-service ]; then
-        (umask 077 && mkdir -p "$home/userdata")
-        printf 'Start lithiumd manually, then run lithium in another terminal.\n'
-        printf 'To start automatically at login instead, run lithiumd service install.\n'
-    else
-        printf 'Run lithium to choose how it starts and set up your providers.\n'
     fi
+    case "$mode" in
+        install) printf 'Run %s to open Lithium.\n' "$bin_dir/lithium" ;;
+        headless)
+            if [ "$fresh" = yes ] && [ "$login" != --service ] && [ ! -e "$service" ]; then
+                printf 'Run %s in the foreground, or run %s service install to start now and at login.\n' \
+                    "$bin_dir/lithiumd" "$bin_dir/lithiumd"
+            fi ;;
+    esac
 }
 
 main "$@"
