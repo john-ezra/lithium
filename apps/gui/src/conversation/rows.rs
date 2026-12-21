@@ -6,9 +6,10 @@
 use super::Conversation;
 use super::cards;
 use super::choosing::Mark;
-use super::finding::{self, Find};
+use super::finding::Find;
 use super::folding::Folding;
 use super::gallery;
+use crate::find_line::marked;
 use crate::look::{self, LINE, Look, SMALL, UNIT, one_line};
 use crate::pictures::Pictures;
 use gpui::prelude::FluentBuilder;
@@ -318,7 +319,7 @@ fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut 
 /// A message's text, with what find found in it marked.
 fn found_in(text: String, id: ItemId, drawing: &Drawing, cx: &Context<Conversation>) -> StyledText {
     let found = drawing.find.in_message(id);
-    let marks = found.into_iter().map(|(range, stepped)| (range, finding::marked(stepped, cx)));
+    let marks = found.into_iter().map(|(range, stepped)| (range, marked(stepped, cx)));
     StyledText::new(text).with_highlights(marks.collect::<Vec<_>>())
 }
 

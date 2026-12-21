@@ -5,12 +5,9 @@
 
 use super::Conversation;
 use crate::feature::Ask;
-use crate::look::{HAIRLINE, LINE, Look, UNIT, hsla};
-use gpui::{
-    AppContext, Context, Div, Entity, Focusable, HighlightStyle, Keystroke, ParentElement, Pixels, Styled,
-    Subscription, Task, Window, div, px,
-};
-use gpui_component::input::{Input, InputEvent, InputState};
+use crate::find_line::{FindLine, marked};
+use crate::look::{HAIRLINE, Look, UNIT};
+use gpui::{Context, Div, Keystroke, ParentElement, Pixels, Styled, Task, Window, div, px};
 use gpui_component::text::RangeHighlight;
 use lithium_client::comments;
 use lithium_client::data::{Item, ItemId, ItemKind, ItemState};
@@ -21,16 +18,12 @@ use std::time::Duration;
 /// How wide its line is, as the terminal's is forty columns.
 const WIDE: Pixels = px(320.);
 
-/// How strongly a match not stepped to is marked, as the terminal mixes the warning color into the background.
-const FOUND: f32 = 0.3;
-
 /// How often it looks again while a reply it searched is still being read into Markdown.
 const PARSED: Duration = Duration::from_millis(50);
 
 pub(super) struct Find {
-    input: Entity<InputState>,
+    line: FindLine,
     typing: Typing,
-    _typed: Subscription,
     /// What was last looked for, as typed.
     query: String,
     /// The matches, in the order they read: in what the row shows of the item, a message's text or a reply's
@@ -52,16 +45,9 @@ struct Found {
 
 impl Find {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Conversation>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ASKS));
-        let typed = cx.subscribe(&input, |conversation: &mut Conversation, _, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                conversation.find_typed(cx);
-            }
-        });
         Self {
-            input,
+            line: FindLine::new(Some(ASKS), window, cx, Conversation::find_typed),
             typing: Typing::default(),
-            _typed: typed,
             query: String::new(),
             matches: Vec::new(),
             at: None,
@@ -86,16 +72,6 @@ impl Find {
     }
 }
 
-/// How a match is marked: more strongly where it is the one stepped to.
-pub(super) fn marked(active: bool, cx: &gpui::App) -> HighlightStyle {
-    let look = Look::global(cx);
-    let (background, color) = match active {
-        true => (look.colors.warning, Some(look.colors.background)),
-        false => (hsla(look.palette.background.mixed(look.palette.warning, FOUND)), None),
-    };
-    HighlightStyle { background_color: Some(background), color, ..HighlightStyle::default() }
-}
-
 impl Conversation {
     pub(super) fn finding(&self) -> bool {
         self.find.is_open()
@@ -103,7 +79,7 @@ impl Conversation {
 
     /// What has the keys while find is open: its line.
     pub(super) fn find_focus(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
-        self.finding().then(|| self.find.input.read(cx).focus_handle(cx))
+        self.finding().then(|| self.find.line.focus(cx))
     }
 
     /// Opens find with the keys, looking for `query` where one is given and else for what its line holds, from the
@@ -118,17 +94,17 @@ impl Conversation {
         if let Some(query) = query {
             // Set as what was looked for first, so that the change it makes is not looked for again.
             self.find.query = query.to_owned();
-            self.find.input.update(cx, |input, cx| input.set_value(query.to_owned(), window, cx));
+            self.find.line.set(query, window, cx);
         }
         self.find.typing.open();
-        window.focus(&self.find.input.read(cx).focus_handle(cx), cx);
+        window.focus(&self.find.line.focus(cx), cx);
         self.run_find(from, cx);
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find.typing.close();
         self.find.query.clear();
-        self.find.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.find.line.set("", window, cx);
         self.stop_find(cx);
         // The keys go back to what has them under find.
         cx.emit(Ask::Close);
@@ -163,7 +139,7 @@ impl Conversation {
 
     /// What its line holds changed: looked for once typing pauses, and only if nothing was typed since.
     fn find_typed(&mut self, cx: &mut Context<Self>) {
-        if self.find.input.read(cx).value().as_ref() == self.find.query {
+        if self.find.line.query(cx) == self.find.query {
             return;
         }
         let typed = self.find.typing.changed();
@@ -179,7 +155,7 @@ impl Conversation {
     }
 
     fn run_find(&mut self, from: Option<ItemId>, cx: &mut Context<Self>) {
-        self.find.query = self.find.input.read(cx).value().to_string();
+        self.find.query = self.find.line.query(cx);
         self.find.typing.ran();
         self.look_for(from, true, cx);
     }
@@ -313,7 +289,7 @@ impl Conversation {
     /// What is marked in the reply drawn again: find's matches in it, and the link chosen where it is in it.
     pub(super) fn mark_reply(&self, id: ItemId, cx: &mut Context<Self>) {
         let Some(said) = self.rows.said(id) else { return };
-        let (found, active) = (marked(false, cx), marked(true, cx));
+        let (found, active) = (marked(false, cx), crate::find_line::marked(true, cx));
         let matches = self.find.in_message(id).into_iter().map(|(range, stepped)| {
             let style = if stepped { active } else { found };
             let highlight = RangeHighlight::new(range, style.background_color.unwrap_or_default());
@@ -345,24 +321,8 @@ impl Conversation {
         if !self.finding() {
             return None;
         }
-        let colors = Look::global(cx).colors;
-        let count = find::count(self.find.found()).map(|(said, none)| {
-            div().flex_none().text_color(if none { colors.error } else { colors.muted }).child(said)
-        });
-        let line = div()
-            .w(WIDE)
-            .flex()
-            .items_center()
-            .gap(UNIT * 2.)
-            .px(UNIT * 3.)
-            .py(UNIT)
-            .line_height(LINE)
-            .bg(colors.surface)
-            .border(HAIRLINE)
-            .border_color(colors.border)
-            .child(div().flex_none().text_color(colors.muted).child("Find"))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.find.input).appearance(false)))
-            .children(count);
+        let line = self.find.line.line(find::count(self.find.found()), cx);
+        let line = line.w(WIDE).px(UNIT * 3.).border(HAIRLINE).border_color(Look::global(cx).colors.border);
         Some(div().w_full().flex().justify_end().py(UNIT * 2.).child(line))
     }
 }
