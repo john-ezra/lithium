@@ -9,7 +9,7 @@ use crate::child::ANSWER_WITHIN;
 use crate::usage::Count;
 use lithium_protocol::Tokens;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -40,7 +40,7 @@ impl Totals {
 
     pub(super) fn ask(&mut self, id: u64) -> Value {
         self.asked = Some((id, Instant::now() + ANSWER_WITHIN));
-        json!({"type": "usage", "id": id, "fields": [{"session": ["model_usage"]}]})
+        super::control(id, super::usage::request())
     }
 
     /// Wait only for work not yet covered by a result. Give an outstanding call time to answer first.
@@ -68,8 +68,8 @@ impl Totals {
     /// Every line must be heard, including work a background agent does between turns.
     pub(super) fn hear(&mut self, line: &str) -> Vec<Count> {
         if let Some((id, _)) = self.asked
-            && line.contains("\"call_")
-            && let Some(answered) = translate::answer(line, id)
+            && line.contains("\"control_response\"")
+            && let Some(answered) = translate::answer(line, &id.to_string())
         {
             self.asked = None;
             // An empty session is a valid starting point, but cannot undo work already counted.
@@ -192,6 +192,7 @@ impl Total {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn totals(opus: [u64; 4], cost: f64) -> Value {
         let [input, cache_write, cache_read, output] = opus;
@@ -213,7 +214,7 @@ mod tests {
         session.resume(7);
         let answer = json!({"session": {"model_usage": totals([100, 200, 3_000, 40], 1.0)}});
 
-        assert_eq!(session.hear(&json!({"type": "call_result", "id": 7, "result": answer}).to_string()), []);
+        assert_eq!(session.hear(&super::super::response("7", answer.clone()).to_string()), []);
         session.activity(Activity::Reply);
         let first = session.hear(&result(&totals([101, 202, 3_003, 44], 1.5)));
         assert_eq!(used(&first), [("claude-opus-5-5", 10, Some(500_000_000))]);
@@ -226,7 +227,7 @@ mod tests {
         // Said too late to tell this turn's from it.
         session.resume(8);
         session.activity(Activity::Reply);
-        assert_eq!(session.hear(&json!({"type": "call_result", "id": 8, "result": answer}).to_string()), []);
+        assert_eq!(session.hear(&super::super::response("8", answer).to_string()), []);
         assert_eq!(session.hear(&result(&totals([101, 202, 3_003, 44], 1.5))), []);
         assert_eq!(used(&session.hear(&result(&totals([102, 202, 3_003, 44], 1.75))))[0].1, 1);
     }
@@ -237,7 +238,7 @@ mod tests {
         session.ask(1);
         session.hear(&result(&totals([10, 0, 0, 5], 0.5)));
         let earlier = json!({"session": {"model_usage": totals([5, 0, 0, 1], 0.25)}});
-        assert_eq!(session.hear(&json!({"type": "call_result", "id": 1, "result": earlier}).to_string()), []);
+        assert_eq!(session.hear(&super::super::response("1", earlier).to_string()), []);
         let next = session.hear(&result(&totals([12, 0, 0, 6], 0.6)));
         assert_eq!(used(&next), [("claude-opus-5-5", 3, Some(100_000_000))]);
     }

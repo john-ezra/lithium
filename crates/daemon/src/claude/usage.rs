@@ -13,11 +13,9 @@ use std::num::NonZeroU32;
 
 const WEEK: u32 = 7 * 24 * 60;
 
-/// Only these fields of the SDK's answer pass the adapter, and nothing else of the plan or the account.
-pub(super) fn fields() -> Value {
-    let window = ["utilization", "resets_at"];
-    let scoped = ["display_name", "utilization", "resets_at"];
-    json!([{"rate_limits": [{"five_hour": window, "seven_day": window, "model_scoped": scoped}]}])
+/// Without this switch Claude Code scans unrelated recent transcripts.
+pub(super) fn request() -> Value {
+    json!({"subtype": "get_usage", "skip_behaviors": true})
 }
 
 pub(super) struct Usage {
@@ -48,13 +46,13 @@ impl Usage {
     pub(super) fn ask(&mut self, id: u64) -> Option<Value> {
         self.current()?;
         self.asked = Some(id);
-        Some(json!({"type": "usage", "id": id, "fields": fields()}))
+        Some(super::control(id, request()))
     }
 
     /// An answer that refuses, as one for an account that is not on a plan does, says nothing.
     pub(super) fn hear(&mut self, line: &str) {
         let Some(id) = self.asked else { return };
-        let Some(answered) = translate::answer(line, id) else { return };
+        let Some(answered) = translate::answer(line, &id.to_string()) else { return };
         self.asked = None;
         if let CallAnswer::With(answer) = answered {
             self.report(limits(answer));

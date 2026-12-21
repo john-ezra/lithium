@@ -85,7 +85,7 @@ impl SocketPath {
         let stand_ins = self.folder().join("providers");
         if !stand_ins.exists() {
             std::fs::create_dir(&stand_ins).unwrap();
-            for program in ["node", "codex", "agy"] {
+            for program in ["claude", "codex", "agy"] {
                 lithium_testing::program(&stand_ins, program, "#!/bin/sh\nexit 1\n");
             }
         }

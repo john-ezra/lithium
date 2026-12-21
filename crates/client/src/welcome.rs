@@ -291,7 +291,6 @@ fn install_guide(program: &str) -> &'static str {
     match program {
         "codex" => "developers.openai.com/codex/cli",
         "claude" => "code.claude.com/docs/en/setup",
-        "node" => "nodejs.org/en/download",
         "agy" => "antigravity.google/download",
         _ => "",
     }

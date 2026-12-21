@@ -1,5 +1,5 @@
 #!/bin/bash
-# Only for the disposable macOS runner. Keep the credentials out of Cargo and npm's environment.
+# Only for the disposable macOS runner. Keep the credentials out of the build environment.
 set -euo pipefail
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == macOS ]] || exit 1
 : "${DEVELOPER_ID_P12:?}" "${DEVELOPER_ID_PASSWORD:?}" "${NOTARY_APPLE_ID:?}" "${NOTARY_PASSWORD:?}"

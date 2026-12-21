@@ -4,17 +4,6 @@ use lithium_protocol::{Model, ModelList, ModelOption, OptionValue, Options};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// The only fields the adapter passes on, since what else the SDK lists may be the account's.
-pub const MODEL_FIELDS: [&str; 7] = [
-    "value",
-    "resolvedModel",
-    "displayName",
-    "description",
-    "supportsEffort",
-    "supportedEffortLevels",
-    "supportsFastMode",
-];
-
 const EFFORT: &str = "effort";
 const FAST_MODE: &str = "fastMode";
 const CONTEXT_WINDOW: &str = "contextWindow";

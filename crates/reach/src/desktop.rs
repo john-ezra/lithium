@@ -3,8 +3,8 @@
 //! and quits, while the observer watches it as it watches the terminal interface, and what it says on the buses is heard.
 
 use crate::conversation::{
-    DISABLED, DaemonRuns, Expected, MESSAGE, Run, RunRecorder, Scratch, SessionReport, ThreadFile, Turn, allowed, call,
-    command, failed, judged, places, said, start_daemon, turns_ended,
+    DaemonRuns, Expected, MESSAGE, Run, RunRecorder, Scratch, SessionReport, ThreadFile, Turn, allowed, call, command,
+    failed, judged, places, said, start_daemon, turns_ended,
 };
 use crate::screen::{NoScreen, Screen, Shown, wayland_summary, without_wayland};
 use lithium_protocol::{SendId, ThreadId, request};
@@ -67,16 +67,12 @@ fn run(scratch: &Scratch, screen: &Screen, daemon: &Path, app: &Path, shell: &Pa
     let desktop =
         Desktop { display: screen.display(), buses: [Bus::Session, Bus::System].map(|kind| screen.bus(kind)) };
     let places = Places { desktop: Some(desktop), ..places };
-    let daemon_runs = DaemonRuns::new(scratch, &places, shell)?;
-    for name in ["node", "claude"] {
-        daemon_runs.put(&daemon_runs.silent, name)?;
-    }
-    let allowed = allowed(&places, &daemon_runs, None)?;
+    let daemon_runs = DaemonRuns::new(scratch, &places, shell, None)?;
+    let allowed = allowed(&places, &daemon_runs)?;
     let log = scratch.0.join("daemon.log");
     let runs = RefCell::new(Vec::new());
     let conversation = converse(scratch, screen, &places, &daemon_runs, &log, &runs)
-        .and_then(|()| daemon_runs.require_idle(&runs.borrow(), &DISABLED))
-        .and_then(|()| daemon_runs.require_idle(&runs.borrow(), &["node", "claude"]));
+        .and_then(|()| daemon_runs.require_idle(&runs.borrow()));
     let mut runs = runs.into_inner();
     // The app is the only program on the buses.
     let [_, app] = places.programs.as_slice() else { unreachable!("the places name both programs") };

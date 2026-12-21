@@ -19,12 +19,12 @@ pub mod stand_in {
     pub const CALL_A_TOOL: &str = "Run a command.";
     pub const RAN: &str = "The command ran.";
     pub const REFUSED: &str = "The command was refused.";
-    /// Answered with [`WAITING`], then, only once the SDK's request to stop reaches the stand-in, [`STOPPED`].
+    /// Answered with [`WAITING`], then, only once the daemon's request to stop reaches the stand-in, [`STOPPED`].
     pub const WAIT: &str = "Wait to be interrupted.";
     pub const WAITING: &str = "Waiting to be interrupted.";
-    pub const STOPPED: &str = "Stopped, as the SDK asked.";
-    /// Answered by calling the daemon's `orchestrator_capabilities` through the tool server the SDK named, without
-    /// asking, then by replying [`CAN_DELEGATE_TO`] followed by the agents it named, joined by commas.
+    pub const STOPPED: &str = "Stopped, as the daemon asked.";
+    /// Answered by calling the daemon's `orchestrator_capabilities` without asking, then by replying
+    /// [`CAN_DELEGATE_TO`] followed by the agents it named, joined by commas.
     pub const ASK_WHAT_TO_DELEGATE_TO: &str = "Say what you can delegate to.";
     pub const CAN_DELEGATE_TO: &str = "This thread can delegate to: ";
     /// Answered by handing [`TASK`] to the test agent through the daemon's `delegate_task`, then by replying
@@ -35,7 +35,7 @@ pub mod stand_in {
     /// The reply to the message the daemon wakes the stand-in with, where that message carries the test agent's reply.
     pub const TOLD: &str = "The test agent's reply reached the stand-in.";
     /// The reply to any other message, in a session of its own.
-    pub const REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
+    pub const REPLY: &str = "Hello from the stand-in for claude.";
     pub const RESUMED: &str = "Hello again from the stand-in for claude, in the session it resumed.";
 }
 

@@ -88,8 +88,7 @@ calls! {
     SYS_clone => Start(Flags::Argument(0));
     SYS_clone3 => Start(Flags::Structure(0));
     // Makes a ring through which the kernel opens, reads, and writes files, and makes and connects sockets, out of the
-    // observer's sight. It fails as on a kernel without it, so that libuv, Node's event loop, does each of those by a
-    // call of its own; using a ring, which nothing then has, is refused.
+    // observer's sight. Setup fails as on a kernel without it, so programs fall back to calls the observer can see.
     SYS_io_uring_setup => Denied;
     SYS_io_uring_enter | SYS_io_uring_register | SYS_open_by_handle_at | SYS_name_to_handle_at
         => Refused(UNSEEN_OPENS);

@@ -61,7 +61,7 @@ pub use agents::Agents;
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;
 pub use child::Adapter;
-pub use claude::{Claude, ClaudeAgent, adapter as claude_adapter, takes_up as claude_takes_up};
+pub use claude::{Claude, ClaudeAgent};
 pub use codex::{Codex, CodexAgent};
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;

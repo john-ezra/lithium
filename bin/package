@@ -48,8 +48,6 @@ trap 'rm -rf "$work"' EXIT
 
 # The paths of the dependencies' sources, which a panic's message and a C assertion name, are given from Cargo's home,
 # which is in the user's own; the workspace's are already relative.
-# From the daemon's folder up to the archive's, then down to the adapter's.
-up=$(printf '%s\n' "$daemon" | sed 's|[^/][^/]*|..|g')
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 if [ "$platform" = windows-x64 ]; then
     # The build copies the library beside the programs from the repository's folder, and rustc names Windows paths.
@@ -63,12 +61,12 @@ else
     cflags="-ffile-prefix-map=$cargo_home=cargo"
     set --
 fi
-LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo" CFLAGS="$cflags" \
+RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo" CFLAGS="$cflags" \
     cargo build --profile dist --locked --bin lithiumd --bin lithium "$@" \
         --message-format=json-render-diagnostics > "$work/artifacts.jsonl"
 
 root="$work/$name"
-mkdir -p "$root/bin" "$root/$daemon" "$root/lib/opentui" "$root/lib/claude" "$root/licenses"
+mkdir -p "$root/bin" "$root/$daemon" "$root/lib/opentui" "$root/licenses"
 cp LICENSE.md "$root/"
 # The daemon embeds T3 Code's agent guidance and handoff text, and LiteLLM's prices.
 cp crates/daemon/src/guidance/LICENSE "$root/licenses/T3-Code"
@@ -109,12 +107,6 @@ fi
 native=.native/opentui
 cp "$native/$library" "$root/$library_dir/"
 cp "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" "$root/lib/opentui/"
-
-# Installed afresh from the lockfile, so that the repository's own installed SDK, whatever it is, never reaches an
-# install.
-adapter=adapters/claude
-cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$adapter/.npmrc" "$root/lib/claude/"
-(cd "$root/lib/claude" && npm ci >&2)
 
 # The copy lithium update runs, for an install this script made.
 if [ -n "$exe" ]; then cp install.ps1 "$root/"; else cp install.sh "$root/"; fi
