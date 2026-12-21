@@ -17,8 +17,8 @@ use crate::feature::{Features, Heard, Opening, Place, Registered};
 use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
-    self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner, PageLayer,
-    Routed, Shown, Stack, ThreadPane, entry_of,
+    self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
+    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of,
 };
 use crate::look::{self, HAIRLINE, LANE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
