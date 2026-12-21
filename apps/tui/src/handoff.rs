@@ -4,11 +4,7 @@ use lithium_client::data::{ItemKind, ItemState, SendId, Thread};
 use lithium_client::new_thread::{Handoff, NewThread};
 use lithium_client::unsent::Draft;
 
-pub const REQUEST: &str = "Write a concise briefing for a fresh agent continuing this work in the same folder. \
-Return only the editable first message for that agent. Do not use tools, change files or continue the work. \
-Include the goal, relevant issue, pull request and spec or intent locations, decisions and constraints, \
-what is done and verified, what failed or was ruled out, what remains, pitfalls and the next concrete step. \
-Flag anything the next agent must verify. Omit secrets and personal data.";
+pub use lithium_client::new_thread::HANDOFF_REQUEST as REQUEST;
 
 pub enum Briefing {
     Waiting,

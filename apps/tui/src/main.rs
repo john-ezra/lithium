@@ -181,7 +181,7 @@ fn open((on, request): (Option<String>, Request)) -> ExitCode {
         Err(error) => {
             report(&failure(&error));
             if let Some(file) = resumed.filter(|file| file.exists()) {
-                report(&fit::printable_line(&reopen::kept_in(&file)));
+                report(&fit::printable_line(&reopen::kept_in("lithium", &file)));
             }
             ExitCode::FAILURE
         }
@@ -392,7 +392,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(error) => error,
         };
-        return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in(&left)).into());
+        return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in("lithium", &left)).into());
     }
     Ok(())
 }

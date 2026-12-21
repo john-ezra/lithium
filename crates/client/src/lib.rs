@@ -51,6 +51,7 @@ pub mod new_thread;
 pub mod notify;
 pub mod palette;
 pub mod panes;
+pub mod reopen;
 pub mod response;
 pub mod review;
 pub mod revision;
