@@ -66,10 +66,6 @@ impl Configures for Configuring<'_> {
         self.cx.daemons().configuration_revision()
     }
 
-    fn cannot_edit(&mut self) -> Option<String> {
-        None
-    }
-
     fn edit(&mut self, file: PathBuf) {
         crate::opener::edit(self.app, file, 1);
     }

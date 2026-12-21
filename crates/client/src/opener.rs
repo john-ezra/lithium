@@ -1,10 +1,14 @@
 //! Programs outside Lithium that the user chose to run, as T3 Code runs them: the desktop's own opener for a web
-//! address, and the user's editor for a file on this machine. Each app runs the editor as it can, a terminal giving it
-//! the terminal until it ends, and says what these say of how it ended.
+//! address, and the user's editor for a file on this machine. A terminal lends the editor the user set, `VISUAL` or
+//! `EDITOR`, the terminal until it ends; a window has none to lend, and opens the file as [`edit_apart`] says. Each
+//! says what these say of how it ended.
 
 #[cfg_attr(unix, path = "opener/unix.rs")]
 #[cfg_attr(windows, path = "opener/windows.rs")]
 mod platform;
+mod windowed;
+
+pub use windowed::edit_apart;
 
 use platform::{DEFAULT_EDITOR, NOT_FOUND, OPENER};
 use std::io;
@@ -47,6 +51,6 @@ pub fn failure(editor: &str, ran: io::Result<ExitStatus>) -> Option<String> {
             None => format!("{editor} was stopped by a signal."),
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => format!("{editor} was not found."),
-        Err(error) => format!("The shell could not be started to run {editor}: {error}"),
+        Err(error) => format!("{editor} could not be started: {error}"),
     })
 }

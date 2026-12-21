@@ -47,8 +47,6 @@ pub trait Configures {
     fn group_told(&mut self) -> Revision;
     /// Of the agents' configuration on the machines linked to, which moves as any of their daemons says it changed.
     fn configuration_revision(&mut self) -> Revision;
-    /// Why the app cannot open a file in the user's editor, where it cannot.
-    fn cannot_edit(&mut self) -> Option<String>;
     /// Opens a file of this machine in the user's editor.
     fn edit(&mut self, file: PathBuf);
     /// The page goes, and a new thread's page opens in the folder on the machine with `text` in its box.
@@ -264,9 +262,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
                     _ => folder.instructions.as_ref().map(|name| root.join(name)),
                 };
                 if let Some(file) = file {
-                    if let Some(why) = cx.cannot_edit() {
-                        self.error = Some(why);
-                    } else if unmoved(&file) && file.is_file() {
+                    if unmoved(&file) && file.is_file() {
                         cx.edit(file);
                     } else {
                         self.error = Some("The file moved or changed. Refresh the library before editing.".into());
