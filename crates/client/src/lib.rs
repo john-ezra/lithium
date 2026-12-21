@@ -48,6 +48,7 @@ pub mod handoff;
 pub mod history;
 pub mod home;
 pub mod inbox;
+pub mod issues;
 pub mod keys;
 pub mod launch;
 pub mod limits;
