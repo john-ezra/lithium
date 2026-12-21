@@ -7,7 +7,7 @@ use crate::daemons::{Daemons, Page, Shown};
 use crate::listing::DraftId;
 use crate::machine::{FolderAt, Machine};
 use crate::new_thread::NewThread;
-use crate::unsent::{Aside, Draft, Parked};
+use crate::unsent::{Aside, Draft};
 use lithium_protocol::{RuntimeMode, Selection};
 use std::sync::Arc;
 
@@ -23,11 +23,6 @@ impl Client {
 
     pub fn take_up_parked(&self, id: DraftId) {
         self.change(move |daemons| _ = daemons.take_up_parked(id));
-    }
-
-    /// The new thread is put aside, with what its box holds, as one an app that an update replaced put aside.
-    pub fn park(&self, parked: Parked) {
-        self.change(move |daemons| _ = daemons.park(parked));
     }
 
     /// The new thread put aside goes, with what was typed in it.

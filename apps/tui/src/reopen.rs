@@ -3,7 +3,7 @@
 //! its terminal.
 
 use lithium_client::reopen::installed_since;
-pub use lithium_client::reopen::{Left, kept_in, not_opened, not_reopened, not_taken_over};
+pub use lithium_client::reopen::{Left, NotReplaced, Typed, kept_in, not_opened, take_place};
 use opentui::app::AppProxy;
 use std::path::PathBuf;
 

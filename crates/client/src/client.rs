@@ -36,6 +36,7 @@ mod usage;
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
 use crate::link::{Disconnected, Outage};
 use crate::machine::{Machine, ThreadAt};
+use crate::reopen::Typed;
 use crate::response::Response;
 use crate::unsent::Draft;
 use lithium_protocol::{ItemId, SendId, Thread, ThreadId};
@@ -210,13 +211,20 @@ impl Client {
     /// Links to the daemon at `socket`, and to the member of its group named `on` with it, lists the group, and starts
     /// the library's thread, which tells `observer` from then on. Returns once the first snapshot is published, or why
     /// it could not be. The page shows a new thread on the machine started on until [`Client::show`] says otherwise.
-    pub fn start(socket: String, on: Option<String>, observer: Box<dyn Observer>) -> Result<Self, StartFailed> {
+    /// What an app that an update replaced had `typed` is held from the first snapshot, so nothing the app does as it
+    /// opens, as placing its new thread, meets the library without it.
+    pub fn start(
+        socket: String,
+        on: Option<String>,
+        observer: Box<dyn Observer>,
+        typed: Typed,
+    ) -> Result<Self, StartFailed> {
         let (posts, taken) = mpsc::channel();
         let published = Arc::new(Mutex::default());
         let (started, starting) = mpsc::sync_channel(1);
         let owner = std::thread::Builder::new().name("lithium-client".to_owned()).spawn({
             let (posts, published) = (posts.clone(), published.clone());
-            move || match owner::start(PathBuf::from(socket), on, observer, posts, published) {
+            move || match owner::start(PathBuf::from(socket), on, observer, typed, posts, published) {
                 Ok(owner) => {
                     _ = started.send(Ok(()));
                     owner.run(&taken);

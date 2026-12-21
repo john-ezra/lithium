@@ -347,7 +347,7 @@ impl Screen {
                 }
             }
             Some(EditTakenUp::InBox) => {
-                self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
+                self.note(EDIT_IN_BOX.to_owned());
             }
             Some(EditTakenUp::Ended) | None => {}
         }

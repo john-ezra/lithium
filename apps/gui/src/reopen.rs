@@ -9,7 +9,7 @@
 use crate::Places;
 use gpui::{App, AppContext, Global, Task};
 use lithium_client::local::canonical;
-use lithium_client::reopen::{Left, installed_since, kept_in};
+use lithium_client::reopen::{Left, Typed, installed_since, take_place};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -25,8 +25,6 @@ struct Reopening {
     resumed: Option<Left>,
     /// Whether this launch takes the place of an app an update replaced.
     resumes: bool,
-    /// What the new app is to say, as which other machines Settings failed to update.
-    notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,7 +47,7 @@ pub fn start(places: &Places, resumed: Option<Left>, cx: &mut App) {
     let running = std::env::current_exe().and_then(canonical).map_err(|error| error.to_string());
     let resumes = resumed.is_some();
     let state = places.state.clone();
-    cx.set_global(Reopening { stage: Stage::No, running, state, resumed, resumes, notes: Vec::new() });
+    cx.set_global(Reopening { stage: Stage::No, running, state, resumed, resumes });
 }
 
 /// Whether this launch takes the place of an app an update replaced, which skips the check for updates at startup.
@@ -57,7 +55,13 @@ pub fn resumes(cx: &App) -> bool {
     cx.global::<Reopening>().resumes
 }
 
-/// What the app this one replaced left, once.
+/// What the app this one replaced had typed, for the client to hold as it starts.
+pub fn take_typed(cx: &mut App) -> Typed {
+    let resumed = cx.global_mut::<Reopening>().resumed.as_mut();
+    resumed.map(|left| std::mem::take(&mut left.typed)).unwrap_or_default()
+}
+
+/// What the app this one replaced left, once, past what it had typed.
 pub fn take_resumed(cx: &mut App) -> Option<Left> {
     cx.global_mut::<Reopening>().resumed.take()
 }
@@ -78,21 +82,15 @@ pub fn due(cx: &mut App) -> bool {
     due
 }
 
-/// Settings asks for the app to be replaced, as this machine is updated or by hand, the new app to say `notes`. Says
-/// whether that makes the app due to be replaced, as it was not: one that failed to be is tried again.
-pub fn asked(notes: Vec<String>, cx: &mut App) -> bool {
+/// Settings asks for the app to be replaced, as this machine is updated or by hand. Says whether that makes the app
+/// due to be replaced, as it was not: one that failed to be is tried again.
+pub fn asked(cx: &mut App) -> bool {
     let reopening = cx.global_mut::<Reopening>();
-    reopening.notes = notes;
     let due = matches!(reopening.stage, Stage::No | Stage::GaveUp);
     if due {
         reopening.stage = Stage::Due;
     }
     due
-}
-
-/// What the new app is to say, which Settings gave as it asked.
-pub fn notes(cx: &App) -> Vec<String> {
-    cx.global::<Reopening>().notes.clone()
 }
 
 pub fn is_due(cx: &App) -> bool {
@@ -126,15 +124,5 @@ pub fn failed(lost: bool, cx: &mut App) {
 /// could not, where it was to.
 pub fn replace_now() -> Option<String> {
     let (program, left) = REPLACE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()?;
-    let mut command = std::process::Command::new(&program);
-    command.arg("--resume").arg(&left);
-    #[cfg(unix)]
-    let failed = std::os::unix::process::CommandExt::exec(&mut command);
-    // Windows replaces no running program, so this one waits for the new one and ends as it does.
-    #[cfg(windows)]
-    let failed = match command.status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => error,
-    };
-    Some(format!("cannot run {}: {failed}. {}", program.display(), kept_in(PROGRAM, &left)))
+    Some(take_place(&program, &left, PROGRAM))
 }

@@ -329,8 +329,10 @@ impl Settings {
         match mark {
             Mark::Section(section) => {
                 self.enter(section, window, cx);
-                if section == Section::Updates {
-                    self.updates.entered(cx);
+                if section == Section::Updates
+                    && let Some(marked) = self.updates.entered(cx)
+                {
+                    self.cursor = Some(marked.into());
                 }
             }
             found @ Mark::Setting(section, _) => {
@@ -422,8 +424,8 @@ impl Settings {
 
     /// Where the updates page asked for the app to be replaced with the one installed here, the shell is asked to.
     fn reopen_if_asked(&mut self, cx: &mut Context<Self>) {
-        if let Some(notes) = self.updates.reopen_asked() {
-            cx.emit(Ask::Reopen(notes));
+        if self.updates.reopen_asked() {
+            cx.emit(Ask::Reopen);
         }
     }
 
@@ -503,6 +505,7 @@ impl View for Settings {
         notify::read_again(cx);
         (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);
         self.projects.put_away(cx);
+        self.configuration.put_away();
         self.refreshed.clear();
         self.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.at = None;
@@ -515,8 +518,10 @@ impl View for Settings {
             if let Some((_, act)) = left_from.filter(|(page, _)| page == section) {
                 self.cursor = Some(act);
             }
-            if *section == Section::Updates {
-                self.updates.look(cx);
+            if *section == Section::Updates
+                && let Some(marked) = self.updates.opened(cx)
+            {
+                self.cursor = Some(marked.into());
             }
         }
         if let Opening::Project(project) | Opening::ProjectDefaults(project) = opening {
@@ -689,6 +694,10 @@ impl View for Settings {
 
     fn lets_reopen(&self, _cx: &App) -> bool {
         self.page == Some(Section::Updates)
+    }
+
+    fn left_notes(&self, _cx: &App) -> Vec<String> {
+        self.updates.not_updated()
     }
 
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {

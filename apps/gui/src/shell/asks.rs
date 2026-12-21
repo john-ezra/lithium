@@ -9,23 +9,30 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Asked, Heard, Place, Word};
 use crate::features::ChooserPage;
 use crate::keys::{Column, Owner};
+use crate::look;
 use crate::shown::{PaneOf, Showing};
 use gpui::{App, Context, EntityId, Window};
-use lithium_client::client::{Notice, Ticket};
-use lithium_client::daemons::Page;
+use lithium_client::beside::UNREACHED;
+use lithium_client::client::{Notice, Outcome, Ticket};
+use lithium_client::daemons::{NotSent, Page};
 use lithium_client::data::ItemId;
 use lithium_client::launch::Request;
+use lithium_client::link::DROPPED;
 use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::panes::kept;
-use lithium_client::unsent::{DraftOf, Opens, has_draft};
+use lithium_client::response::Response;
+use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp, Opens, has_draft};
 
 /// A thread the page is to show once the library holds it, as it opens it.
 pub(super) struct Wanted {
     at: ThreadAt,
     ticket: Ticket,
     find: Option<(String, ItemId)>,
+    /// What the app an update replaced left to say, which the page says once it shows the thread, or else on a new
+    /// thread with why it did not open.
+    said: Vec<String>,
 }
 
 impl Asked for Shell {
@@ -75,7 +82,7 @@ impl Asked for Shell {
                 }
             }
             Ask::Say(word) => self.tell_all(Heard::Word(&word), window, cx),
-            Ask::Reopen(notes) => self.reopen(notes, window, cx),
+            Ask::Reopen => self.reopen(window, cx),
         }
     }
 }
@@ -145,6 +152,7 @@ impl Shell {
         cx.global_mut::<Showing>().turn_to(page, find, panes, asked);
         if turns {
             self.column = None;
+            self.take_up_edit(page, cx);
         }
         self.arranged(window, cx);
         cx.global_mut::<Showing>().found();
@@ -164,18 +172,36 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_finding(at, find, Vec::new(), window, cx);
+    }
+
+    /// As [`Shell::open`], the page then saying `said`: what the app an update replaced left to say.
+    pub(super) fn open_saying(&mut self, at: ThreadAt, said: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_finding(at, None, said, window, cx);
+    }
+
+    fn open_finding(
+        &mut self,
+        at: ThreadAt,
+        find: Option<(String, ItemId)>,
+        said: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(parent) = side_chat_parent(at, cx) {
             if Showing::global(cx).page() == Page::Thread(parent) {
-                return self.open_pane(PaneOf::Child(at), window, cx);
+                self.open_pane(PaneOf::Child(at), window, cx);
+                return self.showing(|showing| said.into_iter().for_each(|said| showing.note(said)), window, cx);
             }
             self.side_chat_wanted = Some(at);
-            return self.open(parent, None, window, cx);
+            return self.open_finding(parent, None, said, window, cx);
         }
         let daemons = Daemons::global(cx);
         if daemons.snapshot().thread(at).is_some() {
             self.let_wanted_go(cx);
             leave_new(cx);
-            return self.turn_to(Page::Thread(at), find, false, window, cx);
+            self.turn_to(Page::Thread(at), find, false, window, cx);
+            return self.showing(|showing| said.into_iter().for_each(|said| showing.note(said)), window, cx);
         }
         let Some(client) = daemons.client() else {
             return self.showing(|showing| showing.note("The daemon is not linked yet".to_owned()), window, cx);
@@ -184,7 +210,16 @@ impl Shell {
         if let Some(wanted) = self.wanted.take() {
             client.release(wanted.at);
         }
-        self.wanted = Some(Wanted { at, ticket: client.open(at), find });
+        self.wanted = Some(Wanted { at, ticket: client.open(at), find, said });
+    }
+
+    /// As the page turns to a thread whose box held an edit of a waiting message: where the message no longer waits,
+    /// the edit ends with its words in the box, which the page says, as the terminal interface's does.
+    fn take_up_edit(&mut self, page: Page, cx: &mut Context<Self>) {
+        let (Page::Thread(at), Some(client)) = (page, Daemons::global(cx).client()) else { return };
+        if client.take_up_edit(at) == Some(EditTakenUp::InBox) {
+            cx.global_mut::<Showing>().note(EDIT_IN_BOX.to_owned());
+        }
     }
 
     /// A thread wanted before is no longer, so the library holds it no longer for the page.
@@ -319,14 +354,21 @@ impl Shell {
     pub(super) fn page_hears(&mut self, notice: &Notice, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(wanted) = &self.wanted {
             if Daemons::global(cx).snapshot().thread(wanted.at).is_some() {
-                let Wanted { at, find, .. } = self.wanted.take().expect("wanted, as read above");
+                let Wanted { at, find, said, .. } = self.wanted.take().expect("wanted, as read above");
                 leave_new(cx);
                 self.turn_to(Page::Thread(at), find, false, window, cx);
-            } else if let Notice::Answered { ticket, last: true, .. } = notice
+                self.showing(|showing| said.into_iter().for_each(|said| showing.note(said)), window, cx);
+            } else if let Notice::Answered { ticket, outcome, last: true } = notice
                 && *ticket == wanted.ticket
             {
+                let (at, said) = (wanted.at, std::mem::take(&mut self.wanted.as_mut().expect("read above").said));
                 self.let_wanted_go(cx);
-                self.showing(|showing| showing.note("The thread could not be opened".to_owned()), window, cx);
+                if said.is_empty() {
+                    self.showing(|showing| showing.note("The thread could not be opened".to_owned()), window, cx);
+                } else {
+                    let why = not_opened_because(at, outcome, cx);
+                    self.not_resumed(said, &why, window, cx);
+                }
             }
         }
         match notice {
@@ -359,4 +401,17 @@ fn leave_new(cx: &App) {
 
 pub(super) fn project_folder(project: ProjectAt, cx: &App) -> Option<String> {
     Daemons::global(cx).snapshot().list().projects.get(&project).map(|project| project.folder.clone())
+}
+
+/// Why the daemon did not open the thread `at`: what it answered, or why its machine's link is down, which says more
+/// than that the link took the answer with it.
+fn not_opened_because(at: ThreadAt, outcome: &Outcome, cx: &App) -> String {
+    match outcome {
+        Outcome::Response(Response::Refused(reason)) => look::one_line(reason),
+        Outcome::Dropped | Outcome::NotSent(NotSent::Down) => {
+            Daemons::global(cx).down(at.machine).map_or(DROPPED.to_owned(), |down| down.reason)
+        }
+        Outcome::NotSent(not_sent) => not_sent.to_string(),
+        _ => UNREACHED.to_owned(),
+    }
 }

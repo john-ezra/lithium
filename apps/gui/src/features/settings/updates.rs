@@ -101,13 +101,17 @@ impl Updates {
     /// user backs out.
     pub fn lines(&self, cx: &App) -> Vec<Line> {
         let startup = (super::Act::Updates(Act::StartupChecks), preferences::checks_updates_on_startup(cx));
-        self.model.lines(&DesktopFit, true, false, startup)
+        self.model.lines(&DesktopFit, false, startup)
     }
 
-    /// Where the rules asked for the app to be replaced with the one installed here, once: what the new app is to
-    /// say, as which other machines were not updated.
-    pub fn reopen_asked(&mut self) -> Option<Vec<String>> {
-        std::mem::take(&mut self.reopen).then(|| self.model.not_updated())
+    /// Whether the rules asked for the app to be replaced with the one installed here, once.
+    pub fn reopen_asked(&mut self) -> bool {
+        std::mem::take(&mut self.reopen)
+    }
+
+    /// What the app that takes this one's place is to say: which other machines were not updated.
+    pub fn not_updated(&self) -> Vec<String> {
+        self.model.not_updated()
     }
 
     /// Installing asks first, as the terminal interface does, with the machines it would update ready as it asks.
@@ -130,11 +134,25 @@ impl Updates {
         }
     }
 
-    /// The page opens: the versions are read, where nothing is under way.
-    pub fn entered(&mut self, cx: &App) {
+    /// The page opens: what the check as the app opened found is reviewed, its install marked, as the terminal
+    /// interface's page does, and else the versions are read, where nothing is under way.
+    pub fn entered(&mut self, cx: &App) -> Option<Manage> {
+        let marked = self.model.review();
         if self.model.refresh_on_entry() {
             self.with(cx, |model, releasing| model.run(Manage::Refresh, releasing));
         }
+        marked
+    }
+
+    /// Opened by its own key: what the check as the app opened found is reviewed, and else every machine is checked
+    /// for a newer release. The install to mark, where there is one.
+    pub fn opened(&mut self, cx: &App) -> Option<Manage> {
+        let reviewing = self.model.unseen() > 0;
+        let marked = self.entered(cx);
+        if !reviewing {
+            self.with(cx, |model, releasing| model.look(releasing));
+        }
+        marked
     }
 
     /// As the app opened: every machine is checked for a newer release, where the user chose that it is.
@@ -151,11 +169,6 @@ impl Updates {
             self.told = found;
             found
         })
-    }
-
-    /// Opened by its own key: every machine is checked for a newer release.
-    pub fn look(&mut self, cx: &App) {
-        self.with(cx, |model, releasing| model.look(releasing));
     }
 
     pub fn act(&mut self, act: Act, cx: &mut App) -> Option<String> {

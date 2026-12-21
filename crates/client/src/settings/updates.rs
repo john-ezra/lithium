@@ -483,15 +483,9 @@ impl<T: Copy + Eq> Updates<T> {
         true
     }
 
-    /// The page's rows. `installs` says whether the app updates machines, which offers to install a newer release;
-    /// `startup` marks the row that switches checking the group on startup, which is `startup_checks`.
-    pub fn lines<A: From<Manage>>(
-        &self,
-        fit: &dyn Fit,
-        installs: bool,
-        confirming_all: bool,
-        startup: (A, bool),
-    ) -> Vec<Line<A>> {
+    /// The page's rows. `startup` marks the row that switches checking the group on startup, which is
+    /// `startup_checks`.
+    pub fn lines<A: From<Manage>>(&self, fit: &dyn Fit, confirming_all: bool, startup: (A, bool)) -> Vec<Line<A>> {
         let mut lines = Vec::new();
         let (startup, startup_checks) = startup;
         let choice = |action: Manage, name: &str, said: String| Line::Choice {
@@ -516,7 +510,7 @@ impl<T: Copy + Eq> Updates<T> {
             lines.push(choice(Manage::Check(None), "Check for updates", scope.into()));
         }
         let ready = self.rows.iter().filter(|r| r.ready() && (!confirming_all || r.selected)).count();
-        if installs && group && !installing && ready > 0 {
+        if group && !installing && ready > 0 {
             let state = if confirming_all { "selected" } else { "ready" };
             lines.push(choice(
                 Manage::Install(None),
@@ -572,15 +566,11 @@ impl<T: Copy + Eq> Updates<T> {
                     }
                     if !installing && row.pending.is_none() {
                         if let Some(update) = &status.update {
-                            if installs {
-                                lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&update.target)));
-                            } else {
-                                lines.push(Line::Said(format!("{} is ready to install", fit.one_line(&update.target))));
-                            }
+                            lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&update.target)));
                         } else if group {
                             lines.push(choice(Manage::Check(Some(i)), "Check", "Check this machine only".into()));
                         }
-                        if installs && row.machine.is_none() && status.running != crate::VERSION {
+                        if row.machine.is_none() && status.running != crate::VERSION {
                             lines.push(choice(Manage::Reopen, "Reopen Lithium", "Use the installed interface".into()));
                         }
                     }

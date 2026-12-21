@@ -418,9 +418,8 @@ pub enum Ask {
     /// Told to every view, as [`Heard::Word`].
     Say(Word),
     /// This machine is updated, or the user asked in Settings: the app replaces itself with the one installed, once
-    /// nothing the user has begun would be cut short, and the new app says these, as which other machines were not
-    /// updated.
-    Reopen(Vec<String>),
+    /// nothing the user has begun would be cut short.
+    Reopen,
 }
 
 /// What the shell asks of anything it shows. Every method has a default, so a view says only what it has.
@@ -501,6 +500,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         false
     }
 
+    /// What the app that takes this one's place after an update is to say, read as this one leaves: Settings' which
+    /// other machines were not updated, as the terminal interface's are.
+    fn left_notes(&self, _cx: &App) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, as the message box
     /// that would send it says. Search shows it where the command does not work. `None`, the default, leaves search
     /// to say why.
@@ -572,6 +577,7 @@ trait Held {
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn has_input(&self, cx: &App) -> bool;
     fn lets_reopen(&self, cx: &App) -> bool;
+    fn left_notes(&self, cx: &App) -> Vec<String>;
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str>;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn files_named(&self, cx: &App) -> Vec<String>;
@@ -627,6 +633,10 @@ impl<V: View> Held for Entity<V> {
 
     fn lets_reopen(&self, cx: &App) -> bool {
         self.read(cx).lets_reopen(cx)
+    }
+
+    fn left_notes(&self, cx: &App) -> Vec<String> {
+        self.read(cx).left_notes(cx)
     }
 
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
@@ -715,6 +725,10 @@ impl Registered {
 
     pub fn lets_reopen(&self, cx: &App) -> bool {
         self.held.lets_reopen(cx)
+    }
+
+    pub fn left_notes(&self, cx: &App) -> Vec<String> {
+        self.held.left_notes(cx)
     }
 
     pub fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {

@@ -1,18 +1,19 @@
 //! The shell's part in replacing the app after an update ([`crate::reopen`]): it hears that this machine's daemon
 //! runs a newer Lithium, or Settings asks, waits for what the user has begun, says what is left for the new app, and
-//! takes up what the app before this one left, as the terminal interface does.
+//! opens the page the app before this one was on, as the terminal interface does. What that app had typed, the client
+//! took up as it started.
 
 use super::Shell;
 use crate::daemons::Daemons;
 use crate::feature::{Heard, SaidIn, Word};
-use crate::keys::DialogKind;
+use crate::keys::{DialogKind, Owner};
 use crate::reopen::{self, PROGRAM};
 use crate::shown::Showing;
 use gpui::{Context, Window};
 use lithium_client::daemons::Page;
 use lithium_client::link::Outage;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::reopen::{Left, not_opened, not_reopened, not_taken_over};
+use lithium_client::reopen::{Left, NotReplaced, not_opened};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,9 +29,9 @@ impl Shell {
         }
     }
 
-    /// Asked by Settings, once this machine is updated or by hand: the new app is to say `notes`.
-    pub(super) fn reopen(&mut self, notes: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if reopen::asked(notes, cx) {
+    /// Asked by Settings, once this machine is updated or by hand.
+    pub(super) fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if reopen::asked(cx) {
             self.reopen_when_free(window, cx);
         }
     }
@@ -61,17 +62,15 @@ impl Shell {
 
     fn found(&mut self, found: Result<PathBuf, String>, window: &mut Window, cx: &mut Context<Self>) {
         let Err(why) = found.and_then(|program| reopen::replace(program, &self.left(cx), cx)) else { return };
-        let lost = Daemons::global(cx).down(Machine::HERE).is_some_and(|down| down.outage == Outage::Newer);
-        reopen::failed(lost, cx);
-        if lost {
-            Daemons::give_up(not_taken_over(PROGRAM, &why), cx);
+        let not = NotReplaced::new(PROGRAM, &why, Daemons::global(cx).down(Machine::HERE).as_ref());
+        reopen::failed(not.give_up.is_some(), cx);
+        if let Some(reason) = not.give_up.clone() {
+            Daemons::give_up(reason, cx);
         }
-        // Where its daemon is given up on, this machine's page says so already, in what it says of the daemon.
-        let said = not_reopened(&why);
         if self.dialog == Some(DialogKind::Settings) {
-            self.tell_all(Heard::Word(&Word::Say(SaidIn::Settings, said)), window, cx);
-        } else if !lost || Showing::global(cx).machine() != Machine::HERE {
-            self.showing(|showing| showing.note(said), window, cx);
+            self.tell_all(Heard::Word(&Word::Say(SaidIn::Settings, not.said)), window, cx);
+        } else if not.page_says(Showing::global(cx).machine()) {
+            self.showing(|showing| showing.note(not.said), window, cx);
         }
     }
 
@@ -79,36 +78,25 @@ impl Shell {
     fn left(&self, cx: &Context<Self>) -> Left {
         let daemons = Daemons::global(cx);
         let showing = Showing::global(cx);
-        let roster = daemons.snapshot().roster();
+        let settings = self.features.owning(Owner::Dialog(DialogKind::Settings));
         Left {
             version: lithium_client::VERSION.to_owned(),
-            machine: roster.paired_name(showing.machine()),
+            machine: daemons.snapshot().roster().paired_name(showing.machine()),
             thread: showing.page().thread().map(|at| at.id),
             explicit_draft: showing.asked(),
-            parked: Left::put_aside(&daemons.snapshot().new_thread().aside, &roster),
-            notes: reopen::notes(cx),
-            untaken: daemons.client().map(|client| client.untaken()).unwrap_or_default(),
+            notes: settings.map(|settings| settings.left_notes(cx)).unwrap_or_default(),
+            typed: daemons.client().map(|client| client.typed()).unwrap_or_default(),
             file: None,
         }
     }
 
-    /// Once the client has started, what the app before this one left is taken up: what it had typed and no daemon
-    /// took, and the page it was on, with its thread's panes as they were kept.
+    /// Once the client has started, holding what the app before this one had typed, the page that app was on opens:
+    /// its thread with its panes as they were kept, saying what that app left to say.
     pub(super) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Daemons::global(cx).client().is_none() {
-            return;
-        }
         let Some(mut left) = reopen::take_resumed(cx) else { return };
-        let untaken = left.take_untaken();
-        let starts = untaken.starts();
         let daemons = Daemons::global(cx);
-        let client = daemons.client().expect("started, as read above");
-        client.take_up(untaken);
-        let roster = daemons.snapshot().roster();
-        for parked in left.take_parked(&roster) {
-            client.park(parked);
-        }
-        let machine = roster.of_paired(left.machine.as_deref());
+        let machine = daemons.snapshot().roster().of_paired(left.machine.as_deref());
+        let starts = daemons.snapshot().new_thread().starting;
         let mut said: Vec<String> = left.updated().into_iter().chain(std::mem::take(&mut left.notes)).collect();
         if let Some(file) = left.file.take()
             && let Err(error) = std::fs::remove_file(&file)
@@ -116,12 +104,7 @@ impl Shell {
             said.push(format!("Cannot remove {}: {error}", file.display()));
         }
         match (machine, left.thread) {
-            (Some(machine), Some(thread)) => {
-                let at = ThreadAt::new(machine, thread);
-                let showing = cx.global_mut::<Showing>();
-                said.into_iter().for_each(|said| showing.tell(at, said));
-                self.open(at, None, window, cx);
-            }
+            (Some(machine), Some(thread)) => self.open_saying(ThreadAt::new(machine, thread), said, window, cx),
             (machine, thread) => {
                 if thread.is_some() {
                     said.push(not_opened("its machine is no longer in this group"));
@@ -134,5 +117,13 @@ impl Shell {
                 self.showing(|showing| said.into_iter().for_each(|said| showing.note(said)), window, cx);
             }
         }
+    }
+
+    /// The thread the app before this one was on did not open, for the reason given: as the terminal interface does,
+    /// the page opens on a new thread, saying why with what that app left to say.
+    pub(super) fn not_resumed(&mut self, said: Vec<String>, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(Page::New(Machine::HERE), None, false, window, cx);
+        let said = said.into_iter().chain([not_opened(why)]);
+        self.showing(|showing| said.for_each(|said| showing.note(said)), window, cx);
     }
 }
