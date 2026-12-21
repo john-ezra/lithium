@@ -336,7 +336,7 @@ impl Terminal {
 
     /// A step the programs do not take scrolls the history.
     fn wheeled(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let rows = f32::from(event.delta.pixel_delta(self.laid.cell.height).y / self.laid.cell.height.max(px(1.)));
+        let rows = event.delta.pixel_delta(self.laid.cell.height).y / self.laid.cell.height.max(px(1.));
         self.wheel += rows;
         let steps = self.wheel.trunc();
         self.wheel -= steps;

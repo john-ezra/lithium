@@ -276,7 +276,7 @@ impl Emulator {
             while !rest.is_char_boundary(end) {
                 end -= 1;
             }
-            bytes.extend(self.terminal.encode_paste(rest[..end].as_bytes()).unwrap_or_default());
+            bytes.extend(self.terminal.encode_paste(&rest.as_bytes()[..end]).unwrap_or_default());
             rest = &rest[end..];
         }
         bytes
