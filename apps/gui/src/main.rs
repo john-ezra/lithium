@@ -2,6 +2,7 @@
 //! ([`shell`]) holds the frame, who has the keys, and the features that fill it ([`features`]); the client library holds
 //! everything the app knows of the daemons apart from drawing.
 
+mod choices;
 mod conversation;
 mod daemons;
 mod dialog;

@@ -1,9 +1,9 @@
 //! A dialog can ask the screen to open or close another dialog. Give it back before acting on its requests.
 
 use super::*;
-use crate::chooser::ChooserSubject;
 use crate::dialogs::{DialogOutcome, DialogSurroundings};
 use crate::settings::{self, Act, SeparatePage};
+use lithium_client::chooser::Subject as ChooserSubject;
 use lithium_client::daemons::WriterOffer;
 use std::cell::Ref;
 
@@ -367,12 +367,9 @@ impl Screen {
         let on = defaults.map_or(self.on, |project| project.machine);
         self.cover(app, DialogKind::Chooser);
         let offered = self.offered(on);
-        let offered = offered.as_ref();
-        let remembered = offered.map(|offered| offered.remembered.clone()).unwrap_or_default();
-        let names = offered.map(DaemonOffer::names).unwrap_or_default();
         let agents = {
             let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.chooser.show(app, on, defaults, choosing, remembered, names);
+            dialogs.chooser.show(app, on, defaults, choosing, offered.as_ref());
             dialogs.chooser.agents().to_vec()
         };
         for agent in agents {

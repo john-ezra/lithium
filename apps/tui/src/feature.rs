@@ -283,14 +283,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn needs_provider(&self) -> bool {
-        if self.shown.is_some() || self.starting() || !self.reachable() || self.avoided().contains(&self.on) {
-            return false;
-        }
-        let Some(offer) = self.offered(self.on) else { return false };
-        // The built-in test agent has no provider. Leave an unknown explicit name to the daemon to explain.
-        offer.agent_names.is_empty()
-            && !offer.accounts.is_empty()
-            && self.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
+        lithium_client::chooser::needs_provider(self)
     }
 
     /// The agent the next message of the thread shown would run on, or the one the new thread would start on.
