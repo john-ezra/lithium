@@ -1,0 +1,274 @@
+//! A diff's files and the chosen file's change, as the changes pane and a pull request's pane show one, after the
+//! terminal interface's view of a diff that both its panes share: any note that they are not all shown, the files, a
+//! third of the room at most, a hairline, and the chosen file's change, which wraps a long line rather than cutting
+//! it; or what is said in their place. What shows and what its keys do are the client library's [`DiffState`], which
+//! the pane holds; this lays the change out, scrolls it, and measures the room it is given.
+
+mod rows;
+
+pub use rows::one_line;
+
+use crate::look::{HAIRLINE, LINE, Look, TEXT, UNIT};
+use gpui::{
+    AnyElement, App, Bounds, Context, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
+    MouseButton, ParentElement, Pixels, ScrollStrategy, Styled, UniformListScrollHandle, Window, canvas, div, font,
+    list, px, uniform_list,
+};
+use lithium_client::diff::{DiffState, Moved, SIDE_BY_SIDE_LEAST, Scrolled, Tone};
+use lithium_client::keys::Press;
+use rows::{Laid, OnPress};
+
+/// A view that shows a diff through a [`DiffView`] of its own, and hears a file or a line pressed.
+pub trait ShowsDiff: 'static + Sized {
+    /// Its view of the diff and the diff it shows, each held apart from the other.
+    fn diff_parts(&mut self) -> (&mut DiffView, &DiffState);
+    fn click_file(&mut self, file: usize, window: &mut Window, cx: &mut Context<Self>);
+    fn click_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>);
+}
+
+pub struct DiffView {
+    files: UniformListScrollHandle,
+    change: ListState,
+    laid: Option<Laid>,
+    /// The room it is given, and how wide a column of the monospace face is, as it last drew.
+    room: Bounds<Pixels>,
+    column: Pixels,
+    /// Whether the chosen file's change ran past its room as it last drew.
+    scrolls: bool,
+    /// The diff was read again, so it is laid out again even where it shows the same file the same way.
+    reread: bool,
+    /// The file last laid out and where it was scrolled to, kept while a read shows no file.
+    kept: Option<(String, ListOffset)>,
+}
+
+impl Default for DiffView {
+    fn default() -> Self {
+        Self {
+            files: UniformListScrollHandle::new(),
+            change: ListState::new(0, ListAlignment::Top, px(600.)),
+            laid: None,
+            room: Bounds::default(),
+            column: px(8.),
+            scrolls: false,
+            reread: false,
+            kept: None,
+        }
+    }
+}
+
+impl DiffView {
+    /// Whether two sides fit.
+    pub fn wide(&self) -> bool {
+        self.room.size.width >= self.column * f32::from(SIDE_BY_SIDE_LEAST)
+    }
+
+    /// Whether the chosen file's change runs past its room, which a keys line names.
+    pub fn scrolls(&self) -> bool {
+        self.scrolls
+    }
+
+    /// What it has laid out is laid out again as it next draws, as the diff was read again.
+    pub fn laid_again(&mut self) {
+        self.reread = true;
+    }
+
+    /// Back to the first file and its change's start, forgetting where a file was scrolled to, as other changes show.
+    pub fn afresh(&mut self) {
+        self.kept = None;
+        self.scroll(Scrolled::Afresh);
+    }
+
+    /// The chosen file's change laid out, again only where what it shows has changed. The same file read again stays
+    /// where it was scrolled to, as the terminal's does, even through a read that showed no file while it was waited on.
+    pub fn lay_out(&mut self, diff: &DiffState, cx: &App) {
+        let Some(file) = diff.chosen_file() else {
+            if let Some(before) = self.laid.take() {
+                self.kept = Some((before.path, self.change.logical_scroll_top()));
+            }
+            if self.change.item_count() > 0 {
+                self.change.reset(0);
+            }
+            return;
+        };
+        let (side_by_side, comments) = (diff.shows_side_by_side(self.wide()), diff.chosen_comments());
+        let fresh = self.laid.as_ref().is_some_and(|laid| laid.fresh(diff.chosen(), side_by_side, &comments, cx));
+        if fresh && !self.reread {
+            return;
+        }
+        self.reread = false;
+        let laid = Laid::of(file, diff.chosen(), side_by_side, comments, cx);
+        let before = self.laid.take().map(|before| (before.path, self.change.logical_scroll_top()));
+        let kept = before.or_else(|| self.kept.take());
+        self.change.reset(laid.rows.len());
+        if let Some((path, top)) = kept
+            && path == laid.path
+        {
+            self.change.scroll_to(top);
+        }
+        self.laid = Some(laid);
+    }
+
+    pub fn scroll(&mut self, scrolled: Scrolled) {
+        let page = self.change.viewport_bounds().size.height.max(LINE);
+        let last = self.change.item_count().saturating_sub(1);
+        let first = ListOffset { item_ix: 0, offset_in_item: px(0.) };
+        match scrolled {
+            Scrolled::Up => self.change.scroll_by(-LINE),
+            Scrolled::Down => self.change.scroll_by(LINE),
+            Scrolled::PageUp => self.change.scroll_by(-page),
+            Scrolled::PageDown => self.change.scroll_by(page),
+            Scrolled::Home | Scrolled::ToFirst => self.change.scroll_to(first),
+            Scrolled::End => self.change.scroll_to_reveal_item(last),
+            Scrolled::Afresh => {
+                self.change.scroll_to(first);
+                self.files.scroll_to_item(0, ScrollStrategy::Top);
+            }
+        }
+    }
+
+    /// How many lines a page of the change is.
+    pub fn page(&self) -> usize {
+        (self.change.viewport_bounds().size.height / LINE).floor().max(1.) as usize
+    }
+
+    /// The first line of the change in sight.
+    pub fn top(&self) -> Option<usize> {
+        let in_sight = |row: usize| self.change.item_is_below_viewport(row) != Some(true);
+        self.laid.as_ref().and_then(|laid| laid.line_in_sight(self.change.logical_scroll_top().item_ix, in_sight))
+    }
+
+    /// The line marked stays in sight as the mark moves.
+    pub fn reveal_mark(&mut self, diff: &DiffState, cx: &App) {
+        self.lay_out(diff, cx);
+        let row = diff.marked_at().and_then(|at| self.laid.as_ref()?.row_of(at));
+        if let Some(row) = row {
+            self.change.scroll_to_reveal_item(row);
+        }
+    }
+
+    pub fn reveal_file(&self, diff: &DiffState) {
+        self.files.scroll_to_item(diff.chosen(), ScrollStrategy::Nearest);
+    }
+
+    /// The diff's own keys, for a pane whose diff takes no comment: a file, the way it shows, and scrolling. Says
+    /// whether the key was taken.
+    pub fn key(&mut self, diff: &mut DiffState, press: &Press) -> bool {
+        let moved = diff.key(press, self.wide());
+        if let Moved::Scroll(scrolled) = moved {
+            self.scroll(scrolled);
+        }
+        self.reveal_file(diff);
+        moved != Moved::Not
+    }
+
+    /// What `V` shows of its diff, laid out first.
+    pub fn draw<V: ShowsDiff>(&mut self, diff: &DiffState, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+        self.lay_out(diff, cx);
+        let look = Look::global(cx);
+        let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
+        let column = window
+            .text_system()
+            .advance(window.text_system().resolve_font(&font(mono.clone())), TEXT, 'm')
+            .map_or(self.column, |size| size.width);
+        let this = cx.entity();
+        // Where it is laid out, which says whether two sides fit and how many files are listed, and whether the change
+        // runs past its room, which the keys line names. Both are known only as it paints, when the change's list has
+        // been laid out, and GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
+        let measure = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                this.update(cx, |shows, cx| {
+                    let (view, _) = shows.diff_parts();
+                    let scrolls = view.laid.is_some() && view.change.max_offset_for_scrollbar().y > px(0.);
+                    let measured = (bounds, column, scrolls);
+                    if (view.room, view.column, view.scrolls) != measured {
+                        (view.room, view.column, view.scrolls) = measured;
+                        cx.defer_in(window, |_, _, cx| cx.notify());
+                    }
+                })
+            },
+        )
+        .absolute()
+        .size_full();
+        let wide = self.wide();
+        let notes: Vec<String> = diff.partial().into_iter().chain(diff.narrow(wide)).collect();
+        let notes = (!notes.is_empty()).then(|| {
+            let notes = notes.into_iter().map(|said| div().child(said));
+            div()
+                .flex_none()
+                .px(UNIT * 2.)
+                .pb(UNIT)
+                .font_family(sans.clone())
+                .text_color(colors.warning)
+                .children(notes)
+        });
+        // What is said is read as prose, in the face the rest of the app is read in; paths and code are monospace.
+        let body = match diff.instead() {
+            Some((said, tone)) => {
+                let color = match tone {
+                    Tone::Quiet => colors.muted,
+                    Tone::Fault => colors.error,
+                };
+                div().px(UNIT * 2.).font_family(sans).text_color(color).child(said).into_any_element()
+            }
+            None => self.files_and_change(diff, cx).into_any_element(),
+        };
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(mono)
+            .text_size(TEXT)
+            .line_height(LINE)
+            .child(measure)
+            .children(notes)
+            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .into_any_element()
+    }
+
+    /// The files, a third of the room at most, a hairline, and the chosen file's change.
+    fn files_and_change<V: ShowsDiff>(&self, diff: &DiffState, cx: &mut Context<V>) -> impl IntoElement {
+        let colors = Look::global(cx).colors;
+        let files = diff.files_read();
+        let most = ((self.room.size.height / LINE / 3.).floor() as usize).max(1);
+        let listed = uniform_list(
+            "changed files",
+            files,
+            cx.processor(|shows: &mut V, shown: std::ops::Range<usize>, _window, cx| {
+                let (_, diff) = shows.diff_parts();
+                let chosen = diff.chosen();
+                shown
+                    .filter_map(|at| {
+                        let file = diff.files().get(at)?;
+                        let row = rows::file_row(file, at == chosen, cx).id(("file", at)).cursor_pointer();
+                        Some(row.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |shows, _, window, cx| shows.click_file(at, window, cx)),
+                        ))
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.files)
+        .h(LINE * files.min(most) as f32)
+        .flex_none();
+        let row = cx.processor(move |shows: &mut V, at: usize, _window, cx| {
+            let entity = cx.entity();
+            let (view, diff) = shows.diff_parts();
+            let Some(laid) = view.laid.as_ref() else { return div().into_any_element() };
+            let click = |line: usize| -> OnPress {
+                let entity = entity.clone();
+                Box::new(move |_, window, cx| entity.update(cx, |shows, cx| shows.click_line(line, window, cx)))
+            };
+            laid.draw(at, diff.marked().as_ref(), &click, cx)
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(listed)
+            .child(div().flex_none().h(HAIRLINE).bg(colors.border))
+            .child(list(self.change.clone(), move |at, window, cx| row(at, window, cx)).flex_1().min_h_0())
+    }
+}

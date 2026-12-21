@@ -4,7 +4,8 @@
 //! acts on it as T3 Code's panel offers, through the daemon's own steps for the agent's tools.
 //!
 //! [`PullRequestState`] is what the pane knows: what was read, what it asks and what it is doing, what each of its keys
-//! does, what it offers when, and when it reads again. What it says is in [`words`]. An app holds the state, sends what
+//! does, what it offers when, and when it reads again, and of its changes, what was read, which page comes next and
+//! when it is asked for. What it says is in [`words`]. An app holds the state, sends what
 //! it asks, keeps the tickets of what it sent, and draws it. What is written for a comment or a reply is in the app's
 //! own field while it is written, and kept here once it is put aside, so that it outlives the pane, as it outlives the
 //! terminal's.
@@ -12,9 +13,10 @@
 pub mod words;
 
 use crate::data::{
-    Action, Discussion, MergeMethod, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestDetail,
+    Action, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestDetail,
     PullRequestSnapshot, PullRequestStanding, PullRequestState as Stands, Remark, Thread, checks_standing,
 };
+use crate::diff::DiffState;
 use crate::keys::{Hint, Press};
 use crate::link::UNREACHED;
 use crate::palette::Tone;
@@ -221,8 +223,21 @@ pub struct PullRequestState {
     all: bool,
     /// Once its changes have first shown.
     reads_changes: bool,
+    /// Its changes, as its changes face shows them.
+    pub diff: DiffState,
+    /// The page after the files of its changes read, where they come a page at a time, and whether it was asked for.
+    more: Option<(u32, bool)>,
     /// The daemon's readings it last weighed against its own.
     weighed: Readings,
+}
+
+/// Which read of a pull request's changes an answer is to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangesRead {
+    /// Of the first page, which reads them anew.
+    First,
+    /// Of the page that follows those read.
+    More,
 }
 
 impl PullRequestState {
@@ -239,6 +254,8 @@ impl PullRequestState {
             marked: None,
             all: false,
             reads_changes: false,
+            diff: DiffState::default(),
+            more: None,
             weighed: Readings::default(),
         }
     }
@@ -352,9 +369,69 @@ impl PullRequestState {
         self.reads_changes
     }
 
-    /// Its changes are asked for, from their first page.
+    /// Its changes are asked for, from their first page, the file chosen kept by its path.
     pub fn reading_changes(&mut self) {
         self.reads_changes = true;
+        self.more = None;
+        self.diff.read(true);
+    }
+
+    /// The page to ask for now, as T3 Code reads the files that follow once those read are scrolled near their end.
+    pub fn wants_more(&self) -> Option<u32> {
+        match self.more {
+            Some((page, false)) if self.face == Face::Changes && self.diff.nears_last() => Some(page),
+            _ => None,
+        }
+    }
+
+    /// The page [`Self::wants_more`] named is asked for.
+    pub fn reading_more(&mut self) {
+        if let Some((_, asked)) = &mut self.more {
+            *asked = true;
+        }
+    }
+
+    /// Only the first answer to a read of the first page is taken, and after it only the answer to the page it left to
+    /// ask for. `said` holds the page after the files it gives. Says whether it was taken. `clean` makes a path or a
+    /// reason one line.
+    pub fn changes_answered(
+        &mut self,
+        read: ChangesRead,
+        said: Result<(&Diff, Option<u32>), &str>,
+        clean: impl Fn(&str) -> String,
+    ) -> bool {
+        let after = said.ok().and_then(|(_, more)| more).map(|page| (page, false));
+        let said = said.map(|(diff, _)| diff);
+        match read {
+            ChangesRead::First => {
+                if !self.diff.answered(said, clean) {
+                    return false;
+                }
+            }
+            ChangesRead::More if matches!(self.more, Some((_, true))) => self.diff.more(said, clean),
+            ChangesRead::More => return false,
+        }
+        self.more = after;
+        true
+    }
+
+    /// What was asked of its changes last got no answer, whether their first page or the files after those read. A page
+    /// that fails is not asked for again, as T3 Code asks again only when told to.
+    pub fn changes_unanswered(&mut self, why: &str, clean: impl Fn(&str) -> String) {
+        if self.more.is_some() {
+            self.more = None;
+            self.diff.more(Err(why), clean);
+        } else if self.reads_changes {
+            self.diff.unanswered(&clean(why));
+        }
+    }
+
+    /// What its bar says on the changes face, which shows them, rather than how the pull request stands.
+    pub fn changes_status(&self) -> Option<String> {
+        (self.face == Face::Changes).then(|| match (&self.more, &self.read) {
+            (Some(_), Some(read)) => format!("{} of {} files", self.diff.files_read(), read.changed_files),
+            _ => self.diff.status(),
+        })
     }
 
     /// Whether it is time to read it again by itself, at `now`.
@@ -753,6 +830,20 @@ impl PullRequestState {
                 hints.into_iter().flatten().collect()
             }
         }
+    }
+
+    /// The keys of the changes face, `wide` where two sides fit and `scrolls` where the change runs past its room.
+    pub fn changes_hints(&self, wide: bool, scrolls: bool) -> Vec<Hint> {
+        let own = self.diff.hints(wide, scrolls);
+        let hints = [
+            Some(Hint::own("esc", "close")),
+            Some(Hint::own("c", "summary")),
+            own.file,
+            own.way,
+            own.scroll,
+            Some(Hint::own("r", "read again")),
+        ];
+        hints.into_iter().flatten().collect()
     }
 
     /// The title of the box being written in: what it replies on, or that it comments.

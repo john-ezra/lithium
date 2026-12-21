@@ -18,13 +18,14 @@ use crate::theme::{self, Themed, toned};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Diff, PullRequestAct, PullRequestActOutcome, PullRequestDetail, PullRequestLink};
-use lithium_client::diff::DiffState;
 use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::panes::PullRequestId;
 use lithium_client::pull_request::words::{self, Run};
-use lithium_client::pull_request::{self as shared, Face, Prompt, PullRequestState, Readings, Request, Scrolled};
+use lithium_client::pull_request::{
+    self as shared, ChangesRead, Face, Prompt, PullRequestState, Readings, Request, Scrolled,
+};
 use lithium_client::response::Response;
 use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
 use opentui::input::KeyEvent;
@@ -49,7 +50,6 @@ pub struct PullRequestPane {
     scroll: ScrollBox,
     column: View,
     changes: DiffView,
-    diff: DiffState,
     /// What the user is asked to confirm, or writes, above the keys.
     ask: View,
     writing_box: View,
@@ -74,8 +74,8 @@ pub struct PullRequestPane {
     built: Option<BuildInputs>,
     /// The latest request for its changes.
     changes_asked: Option<Ticket>,
-    /// The page of its files after those read, with the request for it once it is asked for; none when all are read.
-    more: Option<(u32, Option<Ticket>)>,
+    /// The request for the page of its files after those read.
+    more_asked: Option<Ticket>,
     /// Whether it is among the panes, rather than kept closed, when it reads nothing.
     among: bool,
     /// What it last drew of the thread shown.
@@ -158,7 +158,6 @@ impl PullRequestPane {
             scroll,
             column,
             changes,
-            diff: DiffState::default(),
             ask,
             writing_box,
             writing,
@@ -175,7 +174,7 @@ impl PullRequestPane {
             asked: None,
             built: None,
             changes_asked: None,
-            more: None,
+            more_asked: None,
             among: false,
             drawn: Held::default(),
         }
@@ -203,55 +202,37 @@ impl PullRequestPane {
     /// The file chosen stays chosen by its path if the answer still has it. `None` for a read the daemon could not be
     /// sent.
     pub fn ask_changes(&mut self, ticket: Option<Ticket>) {
-        (self.changes_asked, self.more) = (ticket, None);
+        (self.changes_asked, self.more_asked) = (ticket, None);
         self.state.reading_changes();
-        self.changes.read(&mut self.diff, true);
-    }
-
-    /// The page to ask for now, as T3 Code reads the files that follow once those read are scrolled near their end.
-    pub fn wants_more(&self) -> Option<u32> {
-        match self.more {
-            Some((page, None)) if self.state.face() == Face::Changes && self.diff.nears_last() => Some(page),
-            _ => None,
-        }
+        self.changes.laid_again();
     }
 
     pub fn ask_more(&mut self, ticket: Ticket) {
-        if let Some((_, asked)) = &mut self.more {
-            *asked = Some(ticket);
-        }
+        self.more_asked = Some(ticket);
+        self.state.reading_more();
     }
 
     /// Only the latest request's first answer is taken, and after it only the answer to the page it left to ask for.
-    /// `said` holds the page after the files it gives. A page that fails is not asked for again, as T3 Code asks again
-    /// only when told to.
     pub fn changes_answered(&mut self, app: &App, ticket: Ticket, said: Result<(&Diff, Option<u32>), &str>) -> bool {
-        let after = said.ok().and_then(|(_, more)| more).map(|page| (page, None));
-        let said = said.map(|(diff, _)| diff);
-        if self.changes_asked == Some(ticket) && self.changes.answered(app, &mut self.diff, said) {
-            self.more = after;
-            return true;
+        let read = match ticket {
+            ticket if self.changes_asked == Some(ticket) => ChangesRead::First,
+            ticket if self.more_asked == Some(ticket) => ChangesRead::More,
+            _ => return false,
+        };
+        let taken = self.state.changes_answered(read, said, |text| one_line(app, text));
+        if taken {
+            self.more_asked = None;
+            if read == ChangesRead::First {
+                self.changes.laid_again();
+            }
         }
-        if !matches!(self.more, Some((_, Some(asked))) if asked == ticket) {
-            return false;
-        }
-        self.more = after;
-        DiffView::more(app, &mut self.diff, said);
-        true
+        taken
     }
 
     /// Those asked for last got no answer, whether the first of its changes or the files after those read.
     pub fn changes_unanswered(&mut self, app: &App, why: &str) {
-        if matches!(self.more, Some((_, Some(_)))) {
-            self.more_unanswered(app, why);
-        } else if self.state.reads_changes() {
-            DiffView::unanswered(app, &mut self.diff, why);
-        }
-    }
-
-    fn more_unanswered(&mut self, app: &App, why: &str) {
-        self.more = None;
-        DiffView::more(app, &mut self.diff, Err(why));
+        self.more_asked = None;
+        self.state.changes_unanswered(why, |text| one_line(app, text));
     }
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
@@ -279,7 +260,7 @@ impl PullRequestPane {
         let text = if self.state.writes() { self.writing.text() } else { String::new() };
         let pressed = self.state.key(&press(key), watch, &text);
         if !pressed.took && self.state.face() == Face::Changes && self.state.prompt().is_none() {
-            return (self.changes.key(app, &mut self.diff, key), None);
+            return (self.changes.key(app, &mut self.state.diff, key), None);
         }
         if let Some(scrolled) = pressed.scroll {
             self.scroll_to(scrolled);
@@ -381,7 +362,7 @@ impl PullRequestPane {
                 self.state.mark(self.discussions.pointed(row)?);
                 Some(PointerAction::Marked)
             }
-            Face::Changes => self.changes.point(&mut self.diff, row),
+            Face::Changes => self.changes.point(&mut self.state.diff, row),
         }
     }
 
@@ -400,14 +381,6 @@ impl PullRequestPane {
 
     fn scrolls(&self) -> bool {
         self.scroll.content_view().rect().height > self.scroll.rect().height
-    }
-
-    /// What its bar says on the changes face, which shows them, rather than how the pull request stands.
-    pub fn changes_status(&self) -> Option<String> {
-        (self.state.face() == Face::Changes).then(|| match (&self.more, self.state.read()) {
-            (Some(_), Some(read)) => format!("{} of {} files", self.diff.files_read(), read.changed_files),
-            _ => self.diff.status(),
-        })
     }
 
     pub fn draw(&mut self, app: &App, around: PullRequestSurroundings) {
@@ -448,25 +421,16 @@ impl PullRequestPane {
                 self.named.row(app, hints, usize::from(width))
             }
             (_, Some(_), _) => self.named.row(app, self.state.hints(watch, false), usize::from(width)),
-            (Face::Changes, None, _) => self.changes.keys_line(app, &self.diff, |wide, scrolls| {
-                let own = self.diff.hints(wide, scrolls);
-                let hints = [
-                    Some(Hint::own("esc", "close")),
-                    Some(Hint::own("c", "summary")),
-                    own.file,
-                    own.way,
-                    own.scroll,
-                    Some(Hint::own("r", "read again")),
-                    threads.clone(),
-                    next.clone(),
-                ];
-                hints.into_iter().flatten().collect()
+            (Face::Changes, None, _) => self.changes.keys_line(app, &self.state.diff, |wide, scrolls| {
+                let mut hints = self.state.changes_hints(wide, scrolls);
+                hints.extend([threads.clone(), next.clone()].into_iter().flatten());
+                hints
             }),
         };
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
         if face == Face::Changes {
-            self.changes.draw(app, &self.diff);
+            self.changes.draw(app, &self.state.diff);
         }
     }
 
@@ -787,7 +751,7 @@ impl CompanionPane for PullRequestPane {
         let title = words::bar_title(id.number(), title, &line);
         let standing = self.state.standing().or(linked.and_then(PullRequestLink::standing));
         drop(thread);
-        let status = words::bar_status(model.down(model.on()), self.changes_status(), standing);
+        let status = words::bar_status(model.down(model.on()), self.state.changes_status(), standing);
         let (now, watch) = (model.now(), self.watch(model));
         PullRequestPane::draw(
             self,
@@ -803,8 +767,7 @@ impl CompanionPane for PullRequestPane {
         if self.state.prompt().is_none() {
             self.confirm = None;
         }
-        let reads =
-            [self.asked.take(), self.changes_asked.take(), self.more.as_mut().and_then(|(_, asked)| asked.take())];
+        let reads = [self.asked.take(), self.changes_asked.take(), self.more_asked.take()];
         for asked in reads.into_iter().flatten() {
             around.stop_hearing(asked);
         }
@@ -881,7 +844,7 @@ impl PullRequestPane {
 
     /// Where its changes come a page at a time and the user has come near the last file read.
     fn read_more(&mut self, app: &App, cx: &mut dyn Context) {
-        if let Some(page) = self.wants_more() {
+        if let Some(page) = self.state.wants_more() {
             self.read_changes(app, Some(page), cx);
         }
     }
@@ -892,7 +855,7 @@ impl PullRequestPane {
         let up = model.up(thread.machine);
         // Asked from the first page, they are read anew, and what was asked of them before is no longer waited on.
         if page.is_none() {
-            let replaced = [self.changes_asked.take(), self.more.and_then(|(_, asked)| asked)];
+            let replaced = [self.changes_asked.take(), self.more_asked.take()];
             for asked in replaced.into_iter().flatten() {
                 cx.stop_hearing(asked);
             }
@@ -905,11 +868,11 @@ impl PullRequestPane {
         let why = if up { DROPPED } else { UNREACHED };
         match (page, ticket) {
             (Some(_), Some(ticket)) => self.ask_more(ticket),
-            (Some(_), None) => self.more_unanswered(app, why),
+            (Some(_), None) => self.changes_unanswered(app, why),
             (None, ticket) => {
                 self.ask_changes(ticket);
                 if ticket.is_none() {
-                    DiffView::unanswered(app, &mut self.diff, why);
+                    self.changes_unanswered(app, why);
                 }
             }
         }
@@ -983,7 +946,7 @@ impl PullRequestPane {
     /// The link dropped before the daemon answered. The pull request as last read stays, and is read again once the
     /// link is back.
     fn dropped(&mut self, app: &App, ticket: Ticket, cx: &mut dyn Context) {
-        let changes = [self.changes_asked, self.more.and_then(|(_, asked)| asked)];
+        let changes = [self.changes_asked, self.more_asked];
         if self.acting.take_if(|acting| *acting == ticket).is_some() {
             self.state.act_unanswered(DROPPED, &|text| one_line(app, text));
             self.refocus(app, &cx.model());

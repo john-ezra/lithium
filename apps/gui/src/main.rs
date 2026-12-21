@@ -7,6 +7,7 @@ mod choices;
 mod conversation;
 mod daemons;
 mod dialog;
+mod diff_view;
 mod feature;
 mod features;
 mod fonts;

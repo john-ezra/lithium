@@ -5,11 +5,14 @@
 //!
 //! Under the shell's bar it says what the pull request is and how it stands, then its summary, which scrolls: its head,
 //! its facts, its description, its checks and its comments, the prose drawn as the conversation draws a reply. Under
-//! the summary, how the last act went, a merge's choice of ways, and the box a comment or reply is written in.
+//! the summary, how the last act went, a merge's choice of ways, and the box a comment or reply is written in. On its
+//! other face it shows its changes as the changes pane shows a thread's, through the same [`DiffView`], a page of
+//! files at a time.
 
 mod summary;
 
 use crate::daemons::Daemons;
+use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, Confirmation, Heard, KeyState, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, MARGIN, SMALL, UNIT, note, one_line, tone};
@@ -23,14 +26,17 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextViewState;
 use lithium_client::client::{Notice, Outcome, Ticket};
 use lithium_client::data::{PullRequestAct, PullRequestDetail};
+use lithium_client::diff::{self as diff, DiffState};
 use lithium_client::keys::{PaneKeys, Reach};
-use lithium_client::link::DROPPED;
+use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::ThreadAt;
 use lithium_client::panes::PullRequestId;
 use lithium_client::pull_request::words::{self, NO_DESCRIPTION};
-use lithium_client::pull_request::{self as shared, Face, Prompt, PullRequestState, Readings, Request, Scrolled};
+use lithium_client::pull_request::{
+    self as shared, ChangesRead, Face, Prompt, PullRequestState, Readings, Request, Scrolled,
+};
 use lithium_client::response::Response;
-use lithium_client::response::pull_request::PullRequestResponse;
+use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +55,10 @@ pub struct PullRequest {
     asked: Option<Ticket>,
     /// The act sent and not yet answered.
     acting: Option<Ticket>,
+    /// The latest read of its changes from their first page, and of the page of files after those read.
+    changes_asked: Option<Ticket>,
+    more_asked: Option<Ticket>,
+    changes: DiffView,
     /// What going on with the confirmation it asked sends.
     confirming: Option<PullRequestAct>,
     prose: Prose,
@@ -117,6 +127,9 @@ impl PullRequest {
             writing,
             asked: None,
             acting: None,
+            changes_asked: None,
+            more_asked: None,
+            changes: DiffView::default(),
             confirming: None,
             prose: Prose::default(),
             scrolls: false,
@@ -153,6 +166,48 @@ impl PullRequest {
         cx.notify();
     }
 
+    /// Its changes from their first page, or `page`, the files after those read. Asked from the first page, they are
+    /// read anew, and what was asked of them before is no longer waited on.
+    fn read_changes(&mut self, page: Option<u32>, cx: &mut Context<Self>) {
+        let Some(thread) = shown(cx) else { return };
+        let daemons = Daemons::global(cx);
+        let up = daemons.reaches(thread.machine);
+        let at = self.state.id().at(thread);
+        let client = daemons.client().filter(|_| up);
+        let ticket = client.map(|client| client.read_pull_request_diff(at, page));
+        let why = if up { DROPPED } else { UNREACHED };
+        match page {
+            Some(_) => match ticket {
+                Some(ticket) => {
+                    self.more_asked = Some(ticket);
+                    self.state.reading_more();
+                }
+                None => self.changes_unanswered(why),
+            },
+            None => {
+                (self.changes_asked, self.more_asked) = (ticket, None);
+                self.state.reading_changes();
+                self.changes.laid_again();
+                if ticket.is_none() {
+                    self.changes_unanswered(why);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Where its changes come a page at a time and the user has come near the last file read.
+    fn read_more(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.state.wants_more() {
+            self.read_changes(Some(page), cx);
+        }
+    }
+
+    fn changes_unanswered(&mut self, why: &str) {
+        self.more_asked = None;
+        self.state.changes_unanswered(why, diff_view::one_line);
+    }
+
     fn act(&mut self, act: PullRequestAct, cx: &mut Context<Self>) {
         let Some(thread) = shown(cx) else { return };
         let daemons = Daemons::global(cx);
@@ -174,9 +229,28 @@ impl PullRequest {
             self.asked = None;
             match response {
                 Some(PullRequestResponse::Detail(read)) => {
-                    self.state.answered(read.as_deref().map_err(String::as_str), &line);
+                    if self.state.answered(read.as_deref().map_err(String::as_str), &line) {
+                        self.read_changes(None, cx);
+                    }
                 }
                 _ => self.state.unanswered(DROPPED, &line),
+            }
+        } else if let Some(read) = [(self.changes_asked, ChangesRead::First), (self.more_asked, ChangesRead::More)]
+            .into_iter()
+            .find_map(|(asked, read)| (asked == Some(ticket)).then_some(read))
+        {
+            match response {
+                Some(PullRequestResponse::Diff(said)) => {
+                    let said = said.as_ref().map(|DiffPage { diff, more }| (diff, *more)).map_err(String::as_str);
+                    if self.state.changes_answered(read, said, diff_view::one_line) {
+                        self.more_asked = None;
+                        if read == ChangesRead::First {
+                            self.changes.laid_again();
+                        }
+                        self.read_more(cx);
+                    }
+                }
+                _ => self.changes_unanswered(DROPPED),
             }
         } else if self.acting == Some(ticket) {
             self.acting = None;
@@ -198,8 +272,7 @@ impl PullRequest {
     fn asked_for(&mut self, asks: Request, window: &mut Window, cx: &mut Context<Self>) {
         match asks {
             Request::Read => self.read(cx),
-            // Its changes show in the pane once the desktop app draws a pull request's diff.
-            Request::Changes => {}
+            Request::Changes => self.read_changes(None, cx),
             Request::Close => cx.emit(Ask::Close),
             Request::Act(act) => self.act(act, cx),
             Request::Confirm => self.confirm(cx),
@@ -301,11 +374,37 @@ impl PullRequest {
     }
 }
 
+impl ShowsDiff for PullRequest {
+    fn diff_parts(&mut self) -> (&mut DiffView, &DiffState) {
+        (&mut self.changes, &self.state.diff)
+    }
+
+    /// A line of a pull request's changes takes no comment.
+    fn click_line(&mut self, _line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+    }
+
+    fn click_file(&mut self, file: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.state.diff.point_file(file);
+        self.changes.scroll(diff::Scrolled::ToFirst);
+        self.read_more(cx);
+        cx.notify();
+    }
+}
+
 impl View for PullRequest {
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(press) = keys::press(keystroke, false) else { return false };
         let text = self.writing.read(cx).value().to_string();
         let pressed = self.state.key(&press, self.watch(cx), &text);
+        // On its changes, the keys it does not take itself are the diff's.
+        if !pressed.took && self.state.face() == Face::Changes && self.state.prompt().is_none() {
+            let took = self.changes.key(&mut self.state.diff, &press);
+            self.read_more(cx);
+            cx.notify();
+            return took;
+        }
         if let Some(scrolled) = pressed.scroll {
             self.scroll_by(scrolled);
         }
@@ -332,9 +431,7 @@ impl View for PullRequest {
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let own = match self.state.face() {
             Face::Summary => self.state.hints(self.watch(cx), self.scrolls),
-            Face::Changes => {
-                vec![Hint::own("esc", "close"), Hint::own("c", "summary"), Hint::own("r", "read again")]
-            }
+            Face::Changes => self.state.changes_hints(self.changes.wide(), self.changes.scrolls()),
         };
         let bindings = keys::bindings(cx);
         let hint = |command: Command| bindings.hint(command, entry_of(command).hint, |_| true);
@@ -381,7 +478,7 @@ impl Render for PullRequest {
         let (colors, sans) = (look.colors, look.sans.clone());
         let body = match self.state.face() {
             Face::Summary => summary::draw(self, cx).into_any_element(),
-            Face::Changes => note("Not in the desktop app yet", cx).px(UNIT * 2.).into_any_element(),
+            Face::Changes => self.changes.draw(&self.state.diff, window, cx),
         };
         let said = self.state.said().map(|said| {
             div()
@@ -425,7 +522,7 @@ impl PullRequest {
         let title = words::bar_title(id.number(), title, &line);
         let standing = self.state.standing().or(linked.and_then(|link| link.standing()));
         let down = Daemons::global(cx).down_word(Showing::global(cx).machine()).map(|(word, _)| word);
-        let status = words::bar_status(down, None, standing);
+        let status = words::bar_status(down, self.state.changes_status(), standing);
         div()
             .h(LINE + UNIT * 2.)
             .flex_none()
