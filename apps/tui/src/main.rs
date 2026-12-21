@@ -61,7 +61,6 @@ mod search;
 mod settings;
 mod setup;
 mod shown;
-mod skills;
 mod slash;
 mod startup;
 mod terminal;

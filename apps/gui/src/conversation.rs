@@ -12,7 +12,7 @@ mod choosing;
 mod folding;
 mod rows;
 
-pub(crate) use rows::{held, one_line};
+pub(crate) use rows::held;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View, Word};

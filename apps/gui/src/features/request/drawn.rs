@@ -2,11 +2,11 @@
 //! in a block of the box's width with the warning's line down its left, as the terminal draws its panel.
 
 use super::Request;
-use crate::conversation::{held, one_line};
+use crate::conversation::held;
 use crate::dialog;
 use crate::feature::Ask;
 use crate::keys::{self, Command};
-use crate::look::{LANE, LINE, Look, MARGIN, UNIT};
+use crate::look::{LANE, LINE, Look, MARGIN, UNIT, one_line};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
