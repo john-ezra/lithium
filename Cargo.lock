@@ -698,7 +698,6 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
- "shlex",
  "tokio",
  "tree-sitter-bash",
  "tree-sitter-c",
@@ -731,8 +730,11 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "shlex",
  "tokio",
  "toml",
+ "tree-sitter",
+ "tree-sitter-bash",
 ]
 
 [[package]]

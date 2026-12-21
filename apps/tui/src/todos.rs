@@ -4,7 +4,7 @@ use lithium_client::data::{Todo, TodoState};
 use opentui::prelude::*;
 use opentui::style::Span;
 
-pub use lithium_client::conversation::todos::{HEADING, current, done, latest};
+pub use lithium_client::conversation::todos::{HEADING, current, done};
 
 /// How many are done of how many, lit as a success once all are.
 pub fn count(todos: &[Todo], theme: &Theme) -> Span<'static> {

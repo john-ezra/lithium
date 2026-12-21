@@ -156,7 +156,7 @@ pub struct Conversation {
     items: Items,
     folding: Folding,
     cards: Cards,
-    skills: OnceCell<crate::skills::Loaded>,
+    skills: OnceCell<lithium_client::conversation::skills::Loaded>,
     /// Of the copy, as the conversation last drew from it.
     drawn_at: Revision,
     /// Seconds since the Unix epoch.
@@ -286,8 +286,8 @@ impl Conversation {
     }
 
     /// Start from the whole conversation the first time the column asks, then follow individual calls.
-    pub fn skills(&self) -> &crate::skills::Loaded {
-        self.skills.get_or_init(|| crate::skills::Loaded::from_items(&self.thread.read().items))
+    pub fn skills(&self) -> &lithium_client::conversation::skills::Loaded {
+        self.skills.get_or_init(|| lithium_client::conversation::skills::Loaded::from_items(&self.thread.read().items))
     }
 
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {

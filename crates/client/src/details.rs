@@ -9,12 +9,13 @@
 
 use crate::addresses;
 use crate::amounts::dollars;
+use crate::conversation::skills::Loaded;
+use crate::conversation::todos;
 use crate::data::{Account, BackgroundCommand, ContextUsage, IssueLink, Limits, PullRequestLink, PullRequestStanding};
 use crate::data::{Thread, Todo};
 use crate::keys::Command;
 use crate::limits::{Fill, Gauge, LimitGauges, NOT_YET_KNOWN, fill, gauges};
 use crate::palette::Tone;
-use std::collections::BTreeMap;
 
 /// Named in place of the title of a thread yet to start.
 pub const NEW: &str = "New thread";
@@ -29,7 +30,8 @@ pub const MODEL_ROWS: usize = 2;
 /// the column has no key for.
 pub const LINKS_MOST: usize = 3;
 
-const COMMANDS_MOST: usize = 4;
+/// Of the commands the agent left running, and of the terminals.
+pub const COMMANDS_MOST: usize = 4;
 
 const MODELS_MOST: usize = 4;
 
@@ -52,7 +54,7 @@ pub struct Facts<'a> {
     /// Seconds since the Unix epoch.
     pub now: u64,
     /// The skills the thread's calls show the agent loaded, where the column is to show them.
-    pub skills: Option<&'a BTreeMap<String, Option<String>>>,
+    pub skills: Option<&'a Loaded>,
 }
 
 /// The model with the options chosen for it, and the mode.
@@ -92,7 +94,7 @@ impl Section<'_> {
     /// Over the section, where it has one.
     pub fn heading(&self) -> Option<&'static str> {
         Some(match self {
-            Section::Title(_) | Section::Agents | Section::Tasks(_) => return None,
+            Section::Title(_) | Section::Agents => return None,
             Section::Panes => "Panes",
             Section::Issues(_) => "Linear issues",
             Section::Commands(_) => "Commands",
@@ -103,6 +105,7 @@ impl Section<'_> {
             Section::Cost(_) => "Estimated API cost",
             Section::PullRequests(_) => "Pull requests",
             Section::Skills(_) => "Skills loaded",
+            Section::Tasks(_) => todos::HEADING,
         })
     }
 }
@@ -192,8 +195,8 @@ pub struct PullRequest {
     pub watched: bool,
     /// May be empty, until the pull request has been read.
     pub title: String,
-    /// Added and removed, as [`lines`] tells them, where it has changed any.
-    pub lines: Option<(String, String)>,
+    /// Added and removed, which [`lines`] says, where it has changed any.
+    pub lines: Option<(u64, u64)>,
     pub choice: Choice,
 }
 
@@ -216,10 +219,6 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
         Some(thread) => thread_limits(&thread.limits, facts.now),
         None => account_limits(&facts.accounts, facts.now),
     };
-    let tasks = thread.and_then(|thread| {
-        let last = thread.items.iter().rfind(|item| item.kind == crate::data::ItemKind::Todos)?;
-        Some(&last.todos[..]).filter(|todos| !todos.is_empty())
-    });
     [
         Some(Section::Title(title(thread))),
         Some(Section::Panes),
@@ -233,7 +232,7 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
         thread.and_then(pull_requests),
         thread.zip(facts.skills).and_then(|(thread, skills)| loaded(&thread.folder, skills)),
         Some(Section::Agents),
-        tasks.map(Section::Tasks),
+        thread.and_then(todos::latest).map(Section::Tasks),
     ]
     .into_iter()
     .flatten()
@@ -330,13 +329,14 @@ fn cost(thread: &Thread) -> Option<Section<'static>> {
 fn pull_requests(thread: &Thread) -> Option<Section<'static>> {
     let pull_request = |link: &PullRequestLink| {
         let snapshot = link.snapshot.as_ref();
-        let changed = snapshot.and_then(|snapshot| snapshot.lines).filter(|lines| lines.added != 0 || lines.removed != 0);
+        let changed =
+            snapshot.and_then(|snapshot| snapshot.lines).filter(|lines| lines.added != 0 || lines.removed != 0);
         PullRequest {
             name: format!("#{}", link.number),
             standing: link.standing(),
             watched: link.watching().is_some(),
             title: snapshot.map(|snapshot| snapshot.title.clone()).unwrap_or_default(),
-            lines: changed.map(|changed| lines(changed.added, changed.removed)),
+            lines: changed.map(|changed| (changed.added, changed.removed)),
             choice: Choice::PullRequest {
                 host: link.host.clone(),
                 repository: link.repository.clone(),
@@ -348,11 +348,11 @@ fn pull_requests(thread: &Thread) -> Option<Section<'static>> {
     (!entries.is_empty()).then_some(Section::PullRequests(Listed { entries, most: LINKS_MOST }))
 }
 
-fn loaded(folder: &str, skills: &BTreeMap<String, Option<String>>) -> Option<Section<'static>> {
+fn loaded(folder: &str, skills: &Loaded) -> Option<Section<'static>> {
     let skill = |(name, path): (&String, &Option<String>)| Skill {
         name: name.clone(),
         choice: path.as_ref().map(|path| Choice::Skill(addresses::file(folder, path))),
     };
-    let entries: Vec<Skill> = skills.iter().map(skill).collect();
+    let entries: Vec<Skill> = skills.files.iter().map(skill).collect();
     (!entries.is_empty()).then_some(Section::Skills(entries))
 }

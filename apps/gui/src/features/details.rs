@@ -17,7 +17,8 @@ use gpui::{
     AnyElement, App, Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, Keystroke, ParentElement,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
 };
-use lithium_client::client::{Notice, Part};
+use lithium_client::client::{Notice, OfThread, Part};
+use lithium_client::conversation::skills::Loaded;
 use lithium_client::daemons::Page;
 use lithium_client::data::Thread;
 use lithium_client::details::{
@@ -25,7 +26,9 @@ use lithium_client::details::{
     Section, Skill,
 };
 use lithium_client::limits::{Gauge, LimitGauges};
+use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
+use lithium_client::revision::Revision;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +43,8 @@ pub struct Details {
     marked: Option<Choice>,
     /// What each row drawn that does something does, with the row's place among the column's rows, in order.
     choices: Vec<(usize, Choice)>,
+    /// What the page's thread showed its agent loaded, as it stood at that revision.
+    skills: Option<(ThreadAt, Revision, Loaded)>,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
 }
@@ -52,19 +57,28 @@ impl Details {
             Some(_) => self.scroll.scroll_to_item(0),
             None => cx.emit(Ask::Close),
         }
-        cx.notify();
     }
 
     /// The mark stays at either end.
     fn step(&mut self, back: bool) {
-        let mut choices: Vec<&(usize, Choice)> = self.choices.iter().collect();
-        // A choice drawn on more than one row, as a pull request's, is one stop of the mark.
-        choices.dedup_by(|one, other| one.1 == other.1);
+        let choices = &self.choices;
         let Some(at) = choices.iter().position(|(_, choice)| Some(choice) == self.marked.as_ref()) else { return };
         let to = if back { at.saturating_sub(1) } else { (at + 1).min(choices.len() - 1) };
-        let (row, choice) = choices[to];
+        let (row, choice) = &choices[to];
         self.scroll.scroll_to_item(*row);
         self.marked = Some(choice.clone());
+    }
+
+    /// What the page's thread's calls show its agent loaded, read again only as the thread moves.
+    fn read_skills(&mut self, of: Option<(ThreadAt, &OfThread)>) {
+        let Some((at, of)) = of else {
+            self.skills = None;
+            return;
+        };
+        let revision = of.revision();
+        if !self.skills.as_ref().is_some_and(|(read, then, _)| *read == at && *then == revision) {
+            self.skills = Some((at, revision, Loaded::from_items(&of.thread().items)));
+        }
     }
 
     /// As a click on its row does.
@@ -83,11 +97,10 @@ impl Details {
     }
 
     /// What the library is told of the page.
-    fn said<'a>(thread: Option<&'a Thread>, cx: &App) -> Facts<'a> {
+    fn said<'a>(of: Option<&OfThread>, thread: Option<&'a Thread>, skills: Option<&'a Loaded>, cx: &App) -> Facts<'a> {
         let snapshot = Daemons::global(cx).snapshot();
         let page = Showing::global(cx).page();
-        let of = page.thread().and_then(|at| snapshot.thread(at));
-        let current = of.as_ref().is_some_and(|of| of.follows());
+        let current = of.is_some_and(|of| of.follows());
         let accounts = match page {
             Page::Thread(_) => Vec::new(),
             Page::New(machine) => snapshot
@@ -97,8 +110,14 @@ impl Details {
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
         };
-        Facts { thread, current, runs_on: None::<RunsOn>, accounts, now: now(), skills: None }
+        Facts { thread, current, runs_on: None::<RunsOn>, accounts, now: now(), skills }
     }
+}
+
+/// GPUI tells of focus moving as it draws, when a column it draws from its cache is not drawn again for asking, so the
+/// column asks once that frame is done.
+fn drawn_again(window: &mut Window, cx: &mut Context<Details>) {
+    cx.on_next_frame(window, |_, _, cx| cx.notify());
 }
 
 /// Seconds since the Unix epoch.
@@ -164,10 +183,13 @@ impl Feature for Details {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let subscriptions = vec![
-            cx.on_focus_in(&focus, window, |details, _, cx| details.mark(cx)),
-            cx.on_blur(&focus, window, |details, _, cx| {
+            cx.on_focus_in(&focus, window, |details, window, cx| {
+                details.mark(cx);
+                drawn_again(window, cx);
+            }),
+            cx.on_blur(&focus, window, |details, window, cx| {
                 details.marked = None;
-                cx.notify();
+                drawn_again(window, cx);
             }),
         ];
         let again = cx.spawn(async move |details, cx| {
@@ -183,6 +205,7 @@ impl Feature for Details {
             scroll: ScrollHandle::new(),
             marked: None,
             choices: Vec::new(),
+            skills: None,
             _subscriptions: subscriptions,
             _again: again,
         }
@@ -191,10 +214,12 @@ impl Feature for Details {
 
 impl Render for Details {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = Daemons::global(cx).snapshot();
-        let of = Showing::global(cx).page().thread().and_then(|at| snapshot.thread(at));
-        let thread: Option<Arc<Thread>> = of.map(|of| of.thread());
-        let said = Self::said(thread.as_deref(), cx);
+        let at = Showing::global(cx).page().thread();
+        let of = at.and_then(|at| Daemons::global(cx).snapshot().thread(at));
+        let thread: Option<Arc<Thread>> = of.as_ref().map(|of| of.thread());
+        self.read_skills(at.zip(of.as_deref()));
+        let skills = self.skills.as_ref().map(|(_, _, loaded)| loaded);
+        let said = Self::said(of.as_deref(), thread.as_deref(), skills, cx);
         let mut pen = Pen { rows: Vec::new(), choices: Vec::new(), marked: self.marked.as_ref(), cx };
         for section in details::sections(&said) {
             pen.section(section);
@@ -397,6 +422,7 @@ impl Pen<'_, '_> {
         let watched = watched.then(|| div().text_color(colors.muted).child(format!(" · {}", details::WATCHED)));
         let named = div().flex().child(name).children(watched);
         let lines = lines.map(|(added, removed)| {
+            let (added, removed) = details::lines(added, removed);
             let added = div().text_color(colors.success).child(added);
             div().flex().gap(UNIT).child(added).child(div().text_color(colors.error).child(removed))
         });

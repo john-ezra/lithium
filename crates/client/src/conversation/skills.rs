@@ -1,10 +1,10 @@
 //! What a thread's successful calls show the agent loaded. A skill mentioned in a message or offered by
 //! the provider may never have been opened.
 
-use lithium_client::data::{Attachment, Input, Item, ItemKind, ItemState};
-use opentui::syntax::tree_sitter::{Node, Parser};
+use crate::data::{Attachment, Input, Item, ItemKind, ItemState};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use tree_sitter::{Node, Parser};
 
 #[derive(Default)]
 pub struct Loaded {
@@ -237,9 +237,14 @@ fn unquoted(delimiters: &'static str) -> impl FnMut(char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{THREAD, inline};
-    use lithium_protocol::{ItemId, Thread, ThreadEvent};
+    use lithium_protocol::{ItemId, Thread, ThreadEvent, ThreadId};
     use std::collections::BTreeSet;
+
+    const THREAD: ThreadId = ThreadId(1);
+
+    fn inline(text: &str) -> Attachment {
+        Attachment::Inline { media_type: "text/plain".to_owned(), text: text.to_owned() }
+    }
 
     fn names(thread: &Thread) -> BTreeSet<String> {
         Loaded::from_items(&thread.items).files.into_keys().collect()

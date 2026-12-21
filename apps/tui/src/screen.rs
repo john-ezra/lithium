@@ -1832,20 +1832,27 @@ impl Screen {
         };
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
         let offered = self.offered(self.on);
-        let said = details::DetailsContent {
+        let runs_on = self.page.runs_on(app, &self.model());
+        let facts = lithium_client::details::Facts {
             thread: thread.as_deref(),
             current: self.model().reachable(),
-            runs_on: self.page.runs_on(app, &self.model()).map(|runs_on| (runs_on.model_and_options(), runs_on.mode)),
-            agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
+            runs_on: runs_on.map(|runs_on| lithium_client::details::RunsOn {
+                model: runs_on.model_and_options(),
+                mode: runs_on.mode,
+            }),
             accounts: self
                 .shown_agent()
                 .zip(offered.as_ref())
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
             now: (self.now)(),
+            skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
+        };
+        let said = details::DetailsContent {
+            facts,
+            agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
             turn: self.turn,
             previous_open: self.previous_open(),
-            skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
             panes: self.panes_said(),
         };
         self.details.draw(app, &said)

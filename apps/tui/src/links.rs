@@ -8,7 +8,7 @@ use lithium_client::data::{ItemId, PullRequestAddress};
 use opentui::style::Style;
 use opentui::widget::InlineSpan;
 use std::cell::RefCell;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Weak;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
