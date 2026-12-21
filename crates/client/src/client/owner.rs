@@ -2,14 +2,18 @@
 //! follows what the app shows, publishes what moved, and tells the app's observer, always in that order, so that a
 //! snapshot is never behind the notice that announced it.
 
-use super::snapshot::{MachineState, NewThreadState, OfThread, Snapshot};
-use super::{Notice, Observer, Outcome, Part, StartFailed, Ticket};
+use super::snapshot::{Read, Snapshot};
+use super::thread::{OfThread, Standing};
+use super::{Notice, Observer, Outcome, StartFailed, Ticket};
 use crate::daemons::{self, Daemons, ThreadCopy};
 use crate::inbox::{Inbox, Waker};
 use crate::link::{Link, Links};
 use crate::machine::{Machine, Machines, ThreadAt};
+use crate::response::Response;
+use crate::response::thread::ThreadResponse;
 use crate::revision::Revision;
-use crate::unsent::DraftOf;
+use crate::unsent::Draft;
+use lithium_protocol::SendId;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -27,9 +31,8 @@ pub(super) enum Post {
 pub(super) enum Went {
     /// Asked of a daemon, whose answers come under this ticket.
     Asked(daemons::Ticket),
-    /// Taken, with nothing to answer.
-    Taken,
-    NotSent(daemons::NotSent),
+    /// Done with, as nothing more is to come of it.
+    Done(Outcome),
 }
 
 /// What a [`Daemons`] command returns, as what it came to.
@@ -37,15 +40,38 @@ pub(super) trait Sent {
     fn went(self) -> Went;
 }
 
+fn not_sent(not_sent: daemons::NotSent) -> Went {
+    Went::Done(Outcome::NotSent(not_sent))
+}
+
 impl Sent for Result<daemons::Ticket, daemons::NotSent> {
     fn went(self) -> Went {
-        self.map_or_else(Went::NotSent, Went::Asked)
+        self.map_or_else(not_sent, Went::Asked)
     }
 }
 
 impl Sent for Result<(), daemons::NotSent> {
     fn went(self) -> Went {
-        self.map_or_else(Went::NotSent, |()| Went::Taken)
+        self.map_or_else(not_sent, |()| Went::Done(Outcome::Taken))
+    }
+}
+
+impl Sent for Result<SendId, daemons::NotSent> {
+    fn went(self) -> Went {
+        self.map_or_else(not_sent, |send_id| Went::Done(Outcome::Sent(send_id)))
+    }
+}
+
+/// Whether the daemon was told, which it is not while the link is down.
+impl Sent for bool {
+    fn went(self) -> Went {
+        self.then_some(()).ok_or(daemons::NotSent::Down).went()
+    }
+}
+
+impl Sent for Arc<Draft> {
+    fn went(self) -> Went {
+        Went::Done(Outcome::Draft(Arc::unwrap_or_clone(self)))
     }
 }
 
@@ -82,14 +108,15 @@ pub(super) struct Owner {
     published: Arc<Published>,
     /// What the app said it shows.
     pub(super) shown: daemons::Shown,
+    /// Each thread opened, forked or started for the app, followed until the app shows it or lets it go, as the app
+    /// can say it shows one only once it has heard it was opened, which may be long after the library is told.
+    opened: Vec<ThreadAt>,
     /// Of each ticket the app was given for a daemon's, every one, as the library may give the one asking twice.
     heard: HashMap<daemons::Ticket, Vec<Ticket>>,
     /// Told once what the commands just run did is published.
     outcomes: Vec<Notice>,
     /// Of each thread a copy was ever published of.
     copies: HashMap<ThreadAt, Kept>,
-    list: Revision,
-    models: Revision,
 }
 
 /// What was last published of a thread's copy.
@@ -148,11 +175,10 @@ pub(super) fn start(
         observer,
         published,
         shown,
+        opened: Vec::new(),
         heard: HashMap::new(),
         outcomes: Vec::new(),
         copies: HashMap::new(),
-        list: Revision::default(),
-        models: Revision::default(),
     };
     owner.daemons.show(owner.shown.clone());
     owner.publish(false);
@@ -160,14 +186,15 @@ pub(super) fn start(
 }
 
 impl Owner {
-    /// Runs until the app ends it, taking everything posted that waits before it publishes.
+    /// Runs until the app ends it, taking everything posted that waits before it publishes. What waits to be told is
+    /// taken whether or not the links woke it, as a command may leave something to tell, such as an edit the daemon
+    /// could not be asked for.
     pub(super) fn run(mut self, posts: &Receiver<Post>) {
         while let Ok(mut post) = posts.recv() {
-            let mut woken = false;
             loop {
                 match post {
                     Post::Run(run) => run(&mut self),
-                    Post::Wake => woken = true,
+                    Post::Wake => {}
                     Post::End => return,
                 }
                 match posts.try_recv() {
@@ -176,18 +203,24 @@ impl Owner {
                 }
             }
             self.settle();
-            if woken {
-                while let Some(notice) = self.daemons.notice(&self.shown) {
-                    self.heard(notice);
-                }
-                self.settle();
+            while let Some(notice) = self.daemons.notice(&self.shown) {
+                self.heard(notice);
             }
+            self.ended_quietly();
+            self.settle();
         }
     }
 
     /// The library follows what the app shows, what moved is published, and what the commands run came to is told.
     fn settle(&mut self) {
-        self.daemons.show(self.shown.clone());
+        let shown = &self.shown;
+        let names = |at: &ThreadAt| {
+            shown.page == daemons::Page::Thread(*at) || shown.panes.contains(at) || shown.answering.contains(at)
+        };
+        self.opened.retain(|at| !names(at));
+        let mut followed = self.shown.clone();
+        followed.answering.extend(&self.opened);
+        self.daemons.show(followed);
         self.publish(true);
         for outcome in std::mem::take(&mut self.outcomes) {
             self.observer.notice(outcome);
@@ -203,10 +236,15 @@ impl Owner {
             }
             // Its reply only folds into what the library holds, or tells of a refusal in a notice of its own.
             Went::Asked(_) => Outcome::Taken,
-            Went::Taken => Outcome::Taken,
-            Went::NotSent(not_sent) => Outcome::NotSent(not_sent),
+            Went::Done(outcome) => outcome,
         };
         self.outcomes.push(Notice::Answered { ticket, outcome, last: true });
+    }
+
+    /// The app is done with the thread, which is no longer followed for it.
+    pub(super) fn let_go(&mut self, at: ThreadAt) {
+        self.opened.retain(|opened| *opened != at);
+        self.daemons.let_go(at);
     }
 
     /// Nothing more comes under the ticket.
@@ -224,19 +262,27 @@ impl Owner {
     fn heard(&mut self, notice: daemons::Notice) {
         let told = match notice {
             daemons::Notice::Response { ticket, response } => {
+                if let Response::Thread(ThreadResponse::Opened(id)) = response
+                    && self.heard.contains_key(&ticket)
+                {
+                    self.opened.push(ThreadAt::new(ticket.machine(), id));
+                }
                 let last = !self.daemons.tells_more(ticket);
-                return self.answer(ticket, &Outcome::Response(response), last);
+                return self.answer(ticket, Outcome::Response(response), last);
             }
             daemons::Notice::Dropped { machine, disconnected, dropped } => {
                 for ticket in dropped.unanswered {
-                    self.answer(ticket, &Outcome::Dropped, true);
+                    self.answer(ticket, Outcome::Dropped, true);
                 }
                 let (given_back, start_given_back) = (dropped.given_back, dropped.start_given_back);
                 Notice::Dropped { machine, disconnected, given_back, start_given_back }
             }
             daemons::Notice::Reconnected(machine) => Notice::Reconnected(machine),
             daemons::Notice::Reopened(at) => Notice::Reopened(at),
-            daemons::Notice::Started(at) => Notice::Started(at),
+            daemons::Notice::Started(at) => {
+                self.opened.push(at);
+                Notice::Started(at)
+            }
             daemons::Notice::NotStarted => {
                 Notice::NotStarted { reason: self.daemons.start_refused().unwrap_or_default().to_owned() }
             }
@@ -262,15 +308,29 @@ impl Owner {
         self.tell(told);
     }
 
-    /// To each ticket the app was given for `asked`, once what it answers is published.
-    fn answer(&mut self, asked: daemons::Ticket, outcome: &Outcome, last: bool) {
+    /// Of the askings of a daemon still heard that the library has stopped telling of without a last word, as one whose
+    /// reply says nothing more, or whose stream ended with nothing to say: each is answered that it ended, so that
+    /// every ticket has its last answer. One that ended as its link dropped was answered so as the drop was told.
+    fn ended_quietly(&mut self) {
+        let told = |asked: &daemons::Ticket| asked.link().is_none() || self.daemons.tells_more(*asked);
+        let ended: Vec<daemons::Ticket> = self.heard.keys().filter(|asked| !told(asked)).copied().collect();
+        for asked in ended {
+            self.answer(asked, Outcome::Ended, true);
+        }
+    }
+
+    /// To each ticket the app was given for `asked`, once what it answers is published. What may be large, such as a
+    /// file's text, is copied only where more than one ticket hears it.
+    fn answer(&mut self, asked: daemons::Ticket, outcome: Outcome, last: bool) {
         let tickets = match last {
             true => self.heard.remove(&asked),
             false => self.heard.get(&asked).cloned(),
         };
-        for ticket in tickets.unwrap_or_default() {
+        let Some((&final_ticket, others)) = tickets.as_deref().and_then(<[Ticket]>::split_last) else { return };
+        for &ticket in others {
             self.tell(Notice::Answered { ticket, outcome: outcome.clone(), last });
         }
+        self.tell(Notice::Answered { ticket: final_ticket, outcome, last });
     }
 
     fn tell(&mut self, notice: Notice) {
@@ -283,44 +343,17 @@ impl Owner {
         let before = read(&self.published);
         let mut after = Snapshot::clone(&before);
         let mut moved = Vec::new();
-        let mut part = |part: Part, changed: bool| {
-            if changed {
-                moved.push(Notice::Changed(part));
-            }
-        };
-
-        let machines = self.machines();
-        part(Part::Machines, *before.machines != machines);
-        after.machines = Arc::new(machines);
-
-        let list = self.daemons.thread_list();
-        if list.revision() != self.list {
-            self.list = list.revision();
-            after.list = list.read();
-            part(Part::List, true);
-        }
-
-        let offers = self.daemons.offers().every();
-        part(Part::Offers, *before.offers != offers);
-        after.offers = Arc::new(offers);
-
-        let models = self.daemons.models();
-        if models.revision() != self.models {
-            self.models = models.revision();
-            after.models = Arc::new(models.every());
-            part(Part::Models, true);
-        }
-
-        let unsent = self.daemons.unsent();
-        let mut drafts: HashMap<DraftOf, _> =
-            unsent.threads().map(|at| (DraftOf::Thread(at), unsent.draft(DraftOf::Thread(at)))).collect();
-        drafts.insert(DraftOf::New, unsent.draft(DraftOf::New));
-        part(Part::Drafts, *before.drafts != drafts);
-        after.drafts = Arc::new(drafts);
-
-        let new_thread = self.new_thread();
-        part(Part::NewThread, *before.new_thread != new_thread);
-        after.new_thread = Arc::new(new_thread);
+        let mut parts = Parts { daemons: &self.daemons, shown: &self.shown, moved: &mut moved };
+        parts.read(&mut after.machines);
+        parts.read(&mut after.group);
+        parts.read(&mut after.list);
+        parts.read(&mut after.offers);
+        parts.read(&mut after.models);
+        parts.read(&mut after.commands);
+        parts.read(&mut after.drafts);
+        parts.read(&mut after.new_thread);
+        parts.read(&mut after.git);
+        parts.read(&mut after.schedules);
 
         let threads = self.threads(&before);
         moved.extend(threads.moved.into_iter().map(Notice::Thread));
@@ -337,25 +370,6 @@ impl Owner {
         }
     }
 
-    fn machines(&self) -> Vec<MachineState> {
-        let every = self.daemons.machines().every();
-        let state = |(machine, name, kind)| {
-            let (down, updating) = (self.daemons.down(machine), self.daemons.updating(machine));
-            MachineState { machine, name, kind, down, updating }
-        };
-        every.into_iter().map(state).collect()
-    }
-
-    fn new_thread(&self) -> NewThreadState {
-        let machine = match self.shown.page {
-            daemons::Page::New(machine) => machine,
-            daemons::Page::Thread(at) => at.machine,
-        };
-        let unsent = self.daemons.unsent();
-        let (agent, selection) = (self.daemons.new_agent(machine), self.daemons.new_selection(machine));
-        NewThreadState { machine, choices: unsent.new_thread(), starting: unsent.starting(), agent, selection }
-    }
-
     /// Each thread a copy is held of, and those that moved: changed, newly held, or let go.
     fn threads(&mut self, before: &Snapshot) -> Threads {
         let mut threads = Threads { held: HashMap::new(), moved: Vec::new() };
@@ -367,20 +381,14 @@ impl Owner {
                 kept.copy = Some(copy.clone());
             }
             kept.revision = kept.base.past(copy.revision());
-            let (agent, selection) = (self.daemons.agent(at), self.daemons.selection(at));
-            let (follows, unsettled, rewinding) =
-                (self.daemons.follows(at), self.daemons.unsettled(at), self.daemons.rewinding(at));
-            let unmoved = before.threads.get(&at).filter(|held| {
-                held.revision() == kept.revision
-                    && (&held.agent, &held.selection, held.follows, held.unsettled, held.rewinding)
-                        == (&agent, &selection, follows, unsettled, rewinding)
-            });
+            let standing = Standing::read(&self.daemons, at);
+            let unmoved =
+                before.threads.get(&at).filter(|held| held.revision() == kept.revision && held.stands(&standing));
             let of = match unmoved {
                 Some(held) => held.clone(),
                 None => {
                     threads.moved.push(at);
-                    let copy = copy.snapshot();
-                    Arc::new(OfThread { copy, base: kept.base, agent, selection, follows, unsettled, rewinding })
+                    Arc::new(OfThread::new(copy.snapshot(), kept.base, standing))
                 }
             };
             threads.held.insert(at, of);
@@ -397,4 +405,21 @@ impl Owner {
 struct Threads {
     held: HashMap<ThreadAt, Arc<OfThread>>,
     moved: Vec<ThreadAt>,
+}
+
+/// Reads each part of a snapshot in turn, noting each that moved.
+struct Parts<'a> {
+    daemons: &'a Daemons,
+    shown: &'a daemons::Shown,
+    moved: &'a mut Vec<Notice>,
+}
+
+impl Parts<'_> {
+    /// `part` is the last published, which it replaces where it moved.
+    fn read<P: Read>(&mut self, part: &mut Arc<P>) {
+        if let Some(now) = P::read(self.daemons, self.shown, part) {
+            *part = Arc::new(now);
+            self.moved.push(Notice::Changed(P::PART));
+        }
+    }
 }
