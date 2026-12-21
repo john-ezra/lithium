@@ -7,11 +7,13 @@ use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, MachinesListed, Reachability, Shown};
 use crate::data::{Configure, EnvironmentAction, HubAction, PreferenceAction, ProjectId, ReleaseAction};
 use crate::link::{Disconnected, Outage};
-use crate::machine::Machine;
+use crate::machine::{self, Machine, Roster, ThreadAt};
 use crate::revision::Revision;
 use crate::skills::Destination;
+use lithium_protocol::Task;
 use lithium_protocol::machines::{MachineKind, PairingCode, ReachableBy};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// The commands, each as [`Daemons`]' own says.
 impl Client {
@@ -122,12 +124,12 @@ impl Snapshot {
 
     /// Whether the group has machines besides this one.
     pub fn several_machines(&self) -> bool {
-        self.machines.len() > 1
+        self.group.roster.several()
     }
 
     /// The machines no new thread starts on unless the user picks one: those that cannot host a conversation.
     pub fn avoided(&self) -> Vec<Machine> {
-        self.machines.iter().filter(|state| !state.kind.is_both()).map(|state| state.machine).collect()
+        self.group.roster.avoided()
     }
 
     /// The group as this machine's daemon last listed it.
@@ -154,6 +156,27 @@ impl Snapshot {
     /// Where skills may be shared: this machine, then each member, with whether it can take them.
     pub fn skill_destinations(&self) -> Vec<Destination> {
         self.group.destinations.clone()
+    }
+
+    /// The group's machines by name and kind, which says which machine a name or a member's id is.
+    pub fn roster(&self) -> Arc<Roster> {
+        self.group.roster.clone()
+    }
+
+    /// The thread a task of a thread on `on` delegated to, where its machine is known.
+    pub fn child(&self, on: Machine, task: &Task) -> Option<ThreadAt> {
+        Some(ThreadAt::new(self.group.roster.child_machine(on, task)?, task.child))
+    }
+
+    /// The name of the machine a task's child runs on, where that is not its parent's.
+    pub fn child_machine_name(&self, on: Machine, task: &Task) -> Option<String> {
+        self.group.roster.child_machine_name(on, task)
+    }
+
+    /// The name of the model the task was asked to run on, where it was asked for one.
+    pub fn child_model(&self, on: Machine, task: &Task) -> Option<String> {
+        let machine = self.group.roster.child_machine(on, task);
+        machine::child_model(machine, task, |machine, agent, id| self.model_name(machine, agent, id))
     }
 }
 
@@ -198,8 +221,9 @@ impl Read for Vec<MachineState> {
 pub(super) struct Group {
     told: (Revision, Revision),
     configuration: Revision,
-    /// Of the machines, which the destinations name.
+    /// Of the machines, which the roster and the destinations name.
     machines: Revision,
+    roster: Arc<Roster>,
     listed: Option<MachinesListed>,
     reachability: Option<Reachability>,
     destinations: Vec<Destination>,
@@ -222,6 +246,7 @@ impl Read for Group {
             listed: daemons.machines_listed().cloned(),
             reachability: daemons.reachability().cloned(),
             destinations: daemons.skill_destinations(),
+            roster: Arc::new(daemons.machines().read().clone()),
         })
     }
 }

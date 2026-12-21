@@ -9,7 +9,7 @@ use crate::models::Catalog;
 use crate::revision::Revision;
 use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{MemberId, ProjectId, Task, ThreadId};
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -80,25 +80,31 @@ impl ChildLocator {
     }
 
     pub fn machine_of(&self, task: &Task) -> Option<Machine> {
-        match &task.machine {
-            None => Some(self.on),
-            Some(name) => self.machines.child_owner(name, task.member.as_ref()),
-        }
+        self.machines.read().child_machine(self.on, task)
     }
 
     pub fn remote_name(&self, task: &Task) -> Option<String> {
-        let name = task.machine.as_ref()?;
-        Some(self.machine_of(task).map_or_else(|| name.clone(), |machine| self.machines.name(machine)))
+        self.machines.read().child_machine_name(self.on, task)
     }
 
     /// The name of the model the task was asked to run on, where it was asked for one.
     pub fn model(&self, task: &Task) -> Option<String> {
-        let id = task.selection.as_ref()?.model.as_ref()?;
-        Some(match self.machine_of(task) {
-            Some(machine) => self.models.name(machine, &task.agent, id),
-            None => id.clone(),
-        })
+        child_model(self.machine_of(task), task, |machine, agent, id| self.models.name(machine, agent, id))
     }
+}
+
+/// Of a task whose child runs on `machine`, where it is known: the name of the model the task was asked to run on, as
+/// `named` names a machine's agent's model, or its id where the machine is not known.
+pub(crate) fn child_model(
+    machine: Option<Machine>,
+    task: &Task,
+    named: impl Fn(Machine, &str, &str) -> String,
+) -> Option<String> {
+    let id = task.selection.as_ref()?.model.as_ref()?;
+    Some(match machine {
+        Some(machine) => named(machine, &task.agent, id),
+        None => id.clone(),
+    })
 }
 
 /// An enabled member, including one known only through the catalogue.
@@ -127,14 +133,21 @@ pub struct Machines(Rc<RefCell<Registry>>);
 
 #[derive(Debug)]
 struct Registry {
-    member_names: BTreeMap<MemberId, Option<String>>,
-    /// This machine first, which is both until its daemon has said its kind.
-    named: Vec<Named>,
+    roster: Roster,
     next: u32,
     revision: Revision,
 }
 
-#[derive(Debug)]
+/// The group's machines as the registry stood: each with its name and kind, this machine first, and the names of the
+/// members the group's daemons route by. Owned, and read on any thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Roster {
+    member_names: BTreeMap<MemberId, Option<String>>,
+    /// This machine first, which is both until its daemon has said its kind.
+    named: Vec<Named>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Named {
     machine: Machine,
     name: String,
@@ -150,12 +163,8 @@ pub(crate) struct MachinesChange {
 impl Machines {
     pub fn new(linked: Vec<Linked>) -> Self {
         let here = Named { machine: Machine::HERE, name: THIS_MACHINE.to_owned(), kind: MachineKind::Both };
-        let machines = Self(Rc::new(RefCell::new(Registry {
-            member_names: BTreeMap::new(),
-            named: vec![here],
-            next: 1,
-            revision: Revision::default(),
-        })));
+        let roster = Roster { member_names: BTreeMap::new(), named: vec![here] };
+        let machines = Self(Rc::new(RefCell::new(Registry { roster, next: 1, revision: Revision::default() })));
         machines.pair_with(linked);
         machines
     }
@@ -173,13 +182,18 @@ impl Machines {
         Ok(machines)
     }
 
+    /// The roster as it stands, until whatever changes it next; read and let go rather than kept.
+    pub fn read(&self) -> Ref<'_, Roster> {
+        Ref::map(self.0.borrow(), |registry| &registry.roster)
+    }
+
     /// A machine that went stays named until it is forgotten, so that whoever cleans up after it can still say which
     /// machine it was.
     pub(crate) fn pair_with(&self, mut linked: Vec<Linked>) -> MachinesChange {
-        let mut registry = self.0.borrow_mut();
+        let registry = &mut *self.0.borrow_mut();
         registry.revision.bump();
         let mut went = Vec::new();
-        for held in registry.named.iter_mut().skip(1) {
+        for held in registry.roster.named.iter_mut().skip(1) {
             match linked.iter().position(|linked| linked.name == held.name) {
                 Some(at) => held.kind = linked.remove(at).kind,
                 None => went.push((held.machine, held.name.clone())),
@@ -190,7 +204,7 @@ impl Machines {
             let machine = Machine(registry.next);
             registry.next += 1;
             came.push((machine, name.clone()));
-            registry.named.push(Named { machine, name, kind });
+            registry.roster.named.push(Named { machine, name, kind });
         }
         MachinesChange { came, went }
     }
@@ -198,14 +212,14 @@ impl Machines {
     /// This machine's kind, as its daemon said it.
     pub fn here_is(&self, kind: MachineKind) {
         let mut registry = self.0.borrow_mut();
-        registry.named[0].kind = kind;
+        registry.roster.named[0].kind = kind;
         registry.revision.bump();
     }
 
     /// Of a machine that went, once nothing more is to be done for it.
     pub(crate) fn forget(&self, machine: Machine) {
         let mut registry = self.0.borrow_mut();
-        registry.named.retain(|held| held.machine == Machine::HERE || held.machine != machine);
+        registry.roster.named.retain(|held| held.machine == Machine::HERE || held.machine != machine);
         registry.revision.bump();
     }
 
@@ -213,35 +227,106 @@ impl Machines {
         self.0.borrow().revision
     }
 
-    /// As the registry stood when asked, whatever changes it meanwhile.
-    pub fn all(&self) -> Vec<Machine> {
-        self.0.borrow().named.iter().map(|held| held.machine).collect()
-    }
-
-    /// Each machine with its name and kind, this machine first, as the registry stood when asked.
-    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineKind)> {
-        self.0.borrow().named.iter().map(|held| (held.machine, held.name.clone(), held.kind)).collect()
-    }
-
-    pub fn has(&self, machine: Machine) -> bool {
-        self.0.borrow().named.iter().any(|held| held.machine == machine)
-    }
-
     pub(crate) fn member_names(&self, names: &BTreeMap<MemberId, Option<String>>) {
         let mut registry = self.0.borrow_mut();
-        if &registry.member_names != names {
-            registry.member_names.clone_from(names);
+        if &registry.roster.member_names != names {
+            registry.roster.member_names.clone_from(names);
             registry.revision.bump();
         }
     }
 
-    pub(crate) fn child_owner(&self, name: &str, member: Option<&MemberId>) -> Option<Machine> {
+    /// As the registry stood when asked, whatever changes it meanwhile.
+    pub fn all(&self) -> Vec<Machine> {
+        self.read().all()
+    }
+
+    /// Each machine with its name and kind, this machine first, as the registry stood when asked.
+    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineKind)> {
+        self.read().every()
+    }
+
+    pub fn has(&self, machine: Machine) -> bool {
+        self.read().has(machine)
+    }
+
+    pub fn member(&self, name: &str) -> Result<Machine, String> {
+        self.read().member(name)
+    }
+
+    pub fn named(&self, name: &str) -> Option<Machine> {
+        self.read().named(name)
+    }
+
+    pub fn name(&self, machine: Machine) -> String {
+        self.read().name(machine)
+    }
+
+    pub fn paired_name(&self, machine: Machine) -> Option<String> {
+        self.read().paired_name(machine)
+    }
+
+    pub fn of_paired(&self, name: Option<&str>) -> Option<Machine> {
+        self.read().of_paired(name)
+    }
+
+    pub fn several(&self) -> bool {
+        self.read().several()
+    }
+
+    pub fn avoided(&self) -> Vec<Machine> {
+        self.read().avoided()
+    }
+
+    pub fn is_worker(&self, machine: Machine) -> bool {
+        self.read().is_worker(machine)
+    }
+
+    pub fn hosts_projects(&self, machine: Machine) -> bool {
+        self.read().hosts_projects(machine)
+    }
+
+    pub fn is_controller(&self, machine: Machine) -> bool {
+        self.read().is_controller(machine)
+    }
+}
+
+impl Roster {
+    pub fn all(&self) -> Vec<Machine> {
+        self.named.iter().map(|held| held.machine).collect()
+    }
+
+    /// Each machine with its name and kind, this machine first.
+    pub(crate) fn every(&self) -> Vec<(Machine, String, MachineKind)> {
+        self.named.iter().map(|held| (held.machine, held.name.clone(), held.kind)).collect()
+    }
+
+    pub fn has(&self, machine: Machine) -> bool {
+        self.named.iter().any(|held| held.machine == machine)
+    }
+
+    /// The machine a parent names its child's by: by its member's id where it has one, which the group routes by.
+    pub fn child_owner(&self, name: &str, member: Option<&MemberId>) -> Option<Machine> {
         match member {
-            Some(id) => self.of_paired(self.0.borrow().member_names.get(id)?.as_deref()),
+            Some(id) => self.of_paired(self.member_names.get(id)?.as_deref()),
             // A cached parent names a child on this machine with the empty name.
             None if name.is_empty() => Some(Machine::HERE),
             None => self.named(name),
         }
+    }
+
+    /// The machine a task's child runs on, of a parent on `on`.
+    pub fn child_machine(&self, on: Machine, task: &Task) -> Option<Machine> {
+        match &task.machine {
+            None => Some(on),
+            Some(name) => self.child_owner(name, task.member.as_ref()),
+        }
+    }
+
+    /// The name of the machine a task's child runs on, where that is not the parent's, as the parent names it where
+    /// it is not a member this machine links to.
+    pub fn child_machine_name(&self, on: Machine, task: &Task) -> Option<String> {
+        let name = task.machine.as_ref()?;
+        Some(self.child_machine(on, task).map_or_else(|| name.clone(), |machine| self.name(machine)))
     }
 
     /// The member of the group this machine links to by `name`, which a user named it by, or why there is none.
@@ -250,33 +335,30 @@ impl Machines {
     }
 
     pub fn named(&self, name: &str) -> Option<Machine> {
-        self.0.borrow().named.iter().skip(1).find(|held| held.name == name).map(|held| held.machine)
+        self.named.iter().skip(1).find(|held| held.name == name).map(|held| held.machine)
     }
 
     /// Empty for a machine the group no longer has.
     pub fn name(&self, machine: Machine) -> String {
-        let registry = self.0.borrow();
-        registry.named.iter().find(|held| held.machine == machine).map_or_else(String::new, |held| held.name.clone())
+        self.named.iter().find(|held| held.machine == machine).map_or_else(String::new, |held| held.name.clone())
     }
 
     pub fn paired_name(&self, machine: Machine) -> Option<String> {
         (machine != Machine::HERE).then(|| self.name(machine))
     }
 
-    /// The machine [`Machines::paired_name`] names so.
+    /// The machine [`Roster::paired_name`] names so.
     pub fn of_paired(&self, name: Option<&str>) -> Option<Machine> {
         name.map_or(Some(Machine::HERE), |name| self.named(name))
     }
 
     pub fn several(&self) -> bool {
-        self.0.borrow().named.len() > 1
+        self.named.len() > 1
     }
 
     /// Machines that cannot host a new conversation.
     pub fn avoided(&self) -> Vec<Machine> {
-        let registry = self.0.borrow();
-        let avoided = registry.named.iter().filter(|held| !held.kind.is_both());
-        avoided.map(|held| held.machine).collect()
+        self.named.iter().filter(|held| !held.kind.is_both()).map(|held| held.machine).collect()
     }
 
     /// Whether it is a worker, which is not offered where the machines a thread could run on are listed, nor named as
@@ -294,6 +376,6 @@ impl Machines {
     }
 
     fn is_of(&self, machine: Machine, kind: MachineKind) -> bool {
-        self.0.borrow().named.iter().any(|held| held.machine == machine && held.kind == kind)
+        self.named.iter().any(|held| held.machine == machine && held.kind == kind)
     }
 }
