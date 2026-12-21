@@ -42,13 +42,17 @@ pub struct Laid {
     pub selecting: Selecting,
 }
 
+/// The text of a file's change, which its lines are selected in.
+fn hunks(file: &FileDiff) -> &str {
+    match &file.contents {
+        Contents::Hunks(hunks) => hunks,
+        _ => "",
+    }
+}
+
 /// The selection of the text of a file's change, which copies its lines' own.
 pub fn selecting<V: 'static>(file: &FileDiff, cx: &mut Context<V>) -> Selecting {
-    let hunks = match &file.contents {
-        Contents::Hunks(hunks) => hunks.as_str(),
-        _ => "",
-    };
-    Selecting::new(hunks.into(), |hunks, chosen| diff::selected(hunks, chosen.side, &chosen.bytes), cx)
+    Selecting::new(hunks(file).into(), |hunks, chosen| diff::selected(hunks, chosen.side, &chosen.bytes), cx)
 }
 
 #[derive(Default)]
@@ -93,6 +97,13 @@ impl Laid {
     pub fn fresh(&self, file: usize, side_by_side: bool, comments: &[Comment], cx: &App) -> bool {
         (self.file, self.side_by_side, self.comments.as_slice()) == (file, side_by_side, comments)
             && Arc::ptr_eq(&self.code, &cx.theme().highlight_theme)
+    }
+
+    /// Whether what is selected in it is still what `file` shows: the same file shown the same way, its hunks byte for
+    /// byte as they were.
+    pub fn selects_in(&self, file: &FileDiff, side_by_side: bool) -> bool {
+        (self.path.as_str(), self.side_by_side) == (file.path.as_str(), side_by_side)
+            && self.selecting.is_of(hunks(file))
     }
 
     /// The first line among the rows from `top` on that are in sight, as the terminal looks among those on screen.

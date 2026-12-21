@@ -28,7 +28,8 @@ pub struct Chosen {
     pub bytes: Range<usize>,
 }
 
-/// The selection of one text as read: a text read again is selected afresh, since its bytes may have moved.
+/// The selection of one text. Its ends are bytes of that text, so it holds for the same text read again and for no
+/// other.
 pub struct Selecting {
     text: Arc<str>,
     copied: fn(&str, &Chosen) -> String,
@@ -74,6 +75,11 @@ impl Selecting {
             cx,
         );
         Self { text, copied, handle, drawn, _changes: changes }
+    }
+
+    /// Whether it is of `text`, byte for byte.
+    pub fn is_of(&self, text: &str) -> bool {
+        *self.text == *text
     }
 
     /// Where both ends are in it and something lies between them.

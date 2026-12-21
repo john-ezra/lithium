@@ -32,6 +32,7 @@ pub trait ShowsDiff: 'static + Sized {
 pub struct DiffView {
     files: UniformListScrollHandle,
     change: ListState,
+    /// The chosen file's change as last laid out, kept while the diff is read again.
     laid: Option<Laid>,
     /// The room it is given, and how wide a column of the monospace face is, as it last drew.
     room: Bounds<Pixels>,
@@ -40,7 +41,7 @@ pub struct DiffView {
     scrolls: bool,
     /// The diff was read again, so it is laid out again even where it shows the same file the same way.
     reread: bool,
-    /// The file last laid out and where it was scrolled to, kept while a read shows no file.
+    /// The file last laid out and where it was scrolled to, kept while no file shows.
     kept: Option<(String, ListOffset)>,
 }
 
@@ -75,8 +76,10 @@ impl DiffView {
         self.reread = true;
     }
 
-    /// Back to the first file and its change's start, forgetting where a file was scrolled to, as other changes show.
+    /// Back to the first file and its change's start, forgetting where a file was scrolled to and what was selected, as
+    /// other changes show.
     pub fn afresh(&mut self) {
+        self.laid = None;
         self.kept = None;
         self.scroll(Scrolled::Afresh);
     }
@@ -88,9 +91,12 @@ impl DiffView {
 
     /// The chosen file's change laid out, again only where what it shows has changed. The same file read again stays
     /// where it was scrolled to, as the terminal's does, even through a read that showed no file while it was waited
-    /// on. What was selected goes when the diff is read again, or another file or the other way of showing it takes
-    /// its place, since its lines may have moved.
+    /// on. What was selected stays exactly while the same file shows the same way with its hunks byte for byte as they
+    /// were, however often it is read, and goes otherwise, so that nothing stale is copied.
     pub fn lay_out<V: ShowsDiff>(&mut self, diff: &DiffState, cx: &mut Context<V>) {
+        if diff.reading() {
+            return;
+        }
         let Some(file) = diff.chosen_file() else {
             if let Some(before) = self.laid.take() {
                 self.kept = Some((before.path, self.change.logical_scroll_top()));
@@ -105,10 +111,10 @@ impl DiffView {
         if fresh && !self.reread {
             return;
         }
-        let reread = std::mem::take(&mut self.reread);
+        self.reread = false;
         let (before, selecting) = match self.laid.take() {
             Some(before) => {
-                let same = !reread && (before.file, before.side_by_side) == (diff.chosen(), side_by_side);
+                let same = before.selects_in(file, side_by_side);
                 (Some((before.path, self.change.logical_scroll_top())), same.then_some(before.selecting))
             }
             None => (None, None),
@@ -226,7 +232,13 @@ impl DiffView {
                     Tone::Quiet => colors.muted,
                     Tone::Fault => colors.error,
                 };
-                div().px(UNIT * 2.).pt(UNIT).font_family(sans).text_color(color).child(said).into_any_element()
+                let said = div().px(UNIT * 2.).pt(UNIT).font_family(sans).text_color(color).child(said);
+                // While the diff is read again its selection stays in the window, which forgets one that a frame leaves
+                // out.
+                match &self.laid {
+                    Some(laid) => laid.selecting.over(said, &self.change),
+                    None => said.into_any_element(),
+                }
             }
             None => self.files_and_change(diff, cx).into_any_element(),
         };

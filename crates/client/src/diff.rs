@@ -137,6 +137,11 @@ impl DiffState {
         self.unread = None;
     }
 
+    /// Whether it is being read, so that what it showed last may yet show again.
+    pub fn reading(&self) -> bool {
+        matches!(self.state, State::Reading)
+    }
+
     /// Which file was chosen. The app takes the change and the list back to their starts.
     pub fn forget(&mut self) {
         (self.chosen, self.keep, self.marking) = (0, None, None);
