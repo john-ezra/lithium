@@ -1,6 +1,7 @@
 //! What the page says of its daemon under its bar, before what was said on it, in the client library's words: why
 //! the daemon cannot be used, as when it is not running or its Lithium speaks another protocol, or that the app is
-//! catching up with it; that a provider is to be chosen; and which threads a daemon keeps and does not list.
+//! catching up with it; that a provider is to be chosen; which threads a daemon keeps and does not list; and the
+//! updates the check as the app opened found.
 
 use super::super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
@@ -13,9 +14,10 @@ use lithium_client::down::{self, CATCHING_UP, Down};
 use lithium_client::local::home;
 use lithium_client::machine::Machine;
 use lithium_client::palette::Tone;
+use lithium_client::settings;
 
-/// Each thing said, with how it is meant.
-pub fn about(cx: &App) -> Vec<(String, Tone)> {
+/// Each thing said, with how it is meant, `updates_found` the machines the check as the app opened found an update for.
+pub fn about(updates_found: usize, cx: &App) -> Vec<(String, Tone)> {
     let (daemons, showing) = (Daemons::global(cx), Showing::global(cx));
     let snapshot = daemons.snapshot();
     let machine = showing.machine();
@@ -60,5 +62,9 @@ pub fn about(cx: &App) -> Vec<(String, Tone)> {
         let named = snapshot.roster().paired_name(*machine);
         down::not_loaded(&list.not_loaded[machine], home.as_deref(), named.as_deref())
     });
-    link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).collect()
+    let updates = (updates_found > 0).then(|| {
+        let key = key(Command::Updates).unwrap_or_else(|| "Settings > Updates".to_owned());
+        (settings::found(updates_found, &key).0, Tone::Accent)
+    });
+    link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).chain(updates).collect()
 }

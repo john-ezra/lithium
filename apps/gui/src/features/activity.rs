@@ -7,7 +7,8 @@
 use crate::conversation::{now_ms, tool_calls};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, Place, View, Word};
-use crate::look::{LANE, LINE, Look, MARGIN, UNIT};
+use crate::look::{LINE, Look, MARGIN, UNIT};
+use crate::preferences;
 use crate::shown::Showing;
 use gpui::{Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
 use lithium_client::client::{Notice, Part};
@@ -97,7 +98,7 @@ impl Feature for Activity {
 impl Render for Activity {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = Look::global(cx).colors.muted;
-        let lane = div().w_full().max_w(LANE).flex().flex_col().line_height(LINE).text_color(muted);
+        let lane = div().w_full().max_w(preferences::lane(cx)).flex().flex_col().line_height(LINE).text_color(muted);
         let preview = self.now.as_ref().and_then(|now| now.preview.clone());
         let preview = preview.map(|preview| {
             let opening = preview.split_whitespace().collect::<Vec<_>>().join(" ");
