@@ -61,6 +61,8 @@ pub struct Threads {
     keyed: bool,
     /// What it asked to confirm deleting or removing.
     confirming: Option<actions::Removal>,
+    /// Whether it put a question to the user that has the keys, which it takes back keeping the row it asked of.
+    questioned: bool,
     /// What it asks the user in place, and the field a name or a folder is typed into.
     asking: Option<Asking>,
     input: Entity<InputState>,
@@ -341,7 +343,10 @@ impl View for Threads {
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
-            Heard::Link | Heard::Notice(Notice::Changed(Part::Machines | Part::Drafts | Part::NewThread)) => {
+            Heard::Link | Heard::Notice(Notice::Changed(Part::Machines)) => cx.notify(),
+            // A new thread put aside, taken up or discarded moves the rows, and the row chosen with them.
+            Heard::Notice(Notice::Changed(Part::Drafts | Part::NewThread)) => {
+                self.rows_moved(cx);
                 cx.notify();
             }
             Heard::Notice(Notice::Changed(Part::List)) => {
@@ -389,8 +394,10 @@ impl Feature for Threads {
         // GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.
         let taken = cx.on_focus_in(&focus, window, |threads, window, cx| {
             threads.keyed = true;
-            // A menu opened as the list took the keys stays on the row it is for.
-            if threads.asking.is_none() {
+            // A menu opened as the list took the keys stays on the row it is for, as the row a question was put of does
+            // once it is answered.
+            let questioned = std::mem::take(&mut threads.questioned);
+            if threads.asking.is_none() && !questioned {
                 threads.choose_on_showing(cx);
             }
             threads.follow_cursor();
@@ -424,6 +431,7 @@ impl Feature for Threads {
             spinner: None,
             keyed: false,
             confirming: None,
+            questioned: false,
             asking: None,
             browser: None,
             input,

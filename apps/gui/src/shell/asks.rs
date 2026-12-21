@@ -51,6 +51,7 @@ impl Asked for Shell {
             Ask::NewHere => self.new_here(window, cx),
             Ask::New { machine, folder, text } => self.new_in(machine, folder, text, window, cx),
             Ask::OpenDraft(id) => self.open_draft(id, window, cx),
+            Ask::DiscardDraft => self.discard_draft(window, cx),
             Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, true, window, cx),
             Ask::Enter(project) => self.enter(project, window, cx),
             Ask::MoveNew { machine, folder } => {
@@ -224,6 +225,29 @@ impl Shell {
             }
         }
         self.turn_to(Page::New(machine), None, true, window, cx);
+    }
+
+    /// What the page's new thread holds goes, and so does its row, as it is no longer one the user asked for; a
+    /// handoff's becomes a plain new thread in its project, as the terminal discards one.
+    fn discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(Showing::global(cx).page(), Page::New(_)) {
+            return;
+        }
+        if let Some(client) = Daemons::global(cx).client() {
+            client.clear_draft(DraftOf::New);
+            let new = Daemons::global(cx).snapshot().new_thread().choices;
+            if new.handoff.is_some() {
+                client.open_new_thread(NewThread::named(None, new.folder));
+            }
+        }
+        self.showing(
+            |showing| {
+                showing.unask();
+                showing.clear_notes();
+            },
+            window,
+            cx,
+        );
     }
 
     /// The page shows the new thread put aside, once it has put aside its own.

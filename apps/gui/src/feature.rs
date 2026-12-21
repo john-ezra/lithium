@@ -252,7 +252,7 @@ pub enum SaidIn {
 /// choice is offered only where it does something, as the terminal's list does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirmation {
-    pub question: String,
+    pub question: Question,
     /// What going on costs, under the question.
     pub says: String,
     /// The word of each button, left to right: first the safe one, as "Keep", then each way on, as "Delete".
@@ -264,7 +264,7 @@ pub struct Confirmation {
 
 impl Confirmation {
     pub fn new(
-        question: impl Into<String>,
+        question: impl Into<Question>,
         says: impl Into<String>,
         choices: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
@@ -274,6 +274,33 @@ impl Confirmation {
 
     pub fn warning(self, warns: Option<String>) -> Self {
         Self { warns, ..self }
+    }
+}
+
+/// A confirmation's question: its words, with what it names among them held to the line and cut where it runs long, as
+/// the terminal's questions cut a name typed at length.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Question {
+    pub before: String,
+    pub named: String,
+    pub after: String,
+}
+
+impl Question {
+    pub fn naming(before: impl Into<String>, named: impl Into<String>, after: impl Into<String>) -> Self {
+        Self { before: before.into(), named: named.into(), after: after.into() }
+    }
+}
+
+impl From<String> for Question {
+    fn from(before: String) -> Self {
+        Self { before, ..Self::default() }
+    }
+}
+
+impl From<&str> for Question {
+    fn from(before: &str) -> Self {
+        before.to_owned().into()
     }
 }
 
@@ -366,6 +393,8 @@ pub enum Ask {
     New { machine: Machine, folder: String, text: Option<String> },
     /// The page shows the new thread put aside, putting aside the one it showed.
     OpenDraft(DraftId),
+    /// What the page's new thread holds goes, and so does its row, as it is no longer one the user asked for.
+    DiscardDraft,
     /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
     ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.

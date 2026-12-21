@@ -123,6 +123,11 @@ impl Showing {
         self.notes.push(note);
     }
 
+    /// The page's new thread is no longer one the user asked for, so its row shows only once something is typed in it.
+    pub(crate) fn unask(&mut self) {
+        self.asked = false;
+    }
+
     pub(crate) fn clear_notes(&mut self) {
         self.notes.clear();
     }
