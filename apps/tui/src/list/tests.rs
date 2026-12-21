@@ -1,10 +1,9 @@
 use super::*;
 use crate::testing::rows;
 use crate::testing::*;
-use lithium_client::data::ThreadState;
 use lithium_protocol::request;
 use lithium_protocol::{
-    ClientMessage, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, ThreadSummary, UncommittedCounts,
+    ClientMessage, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, UncommittedCounts,
     WorkspaceUpdate,
 };
 use opentui::input::KeyEventKind;

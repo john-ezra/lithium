@@ -31,7 +31,6 @@ use lithium_client::listing::{self, Chosen, Shelving};
 pub(crate) use lithium_client::listing::{DraftId, Spot};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
-use lithium_client::page_bar;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
@@ -353,9 +352,7 @@ impl List {
     }
 
     pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        let list = self.copy.read();
-        let parent = parent.and_then(|parent| list.threads.get(&ThreadAt::new(on, parent)));
-        page_bar::titled(title, parent.map(|parent| parent.title.as_str()))
+        self.copy.read().titled(on, title, parent)
     }
 
     pub fn show(&mut self, here: &PageContext) {
@@ -677,7 +674,9 @@ fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
     listing::organized_words(change)
 }
 
-pub(crate) use lithium_client::listing::{runs, settle_change, settling};
+pub(crate) use lithium_client::listing::{settle_change, settling};
+
+pub(crate) use lithium_client::agents::runs;
 
 impl List {
     /// Whether the daemon was asked, which then answers to [`Feature::heard`].

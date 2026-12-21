@@ -562,15 +562,13 @@ pub fn deleted_with(list: &ThreadList, id: ThreadAt) -> usize {
     found.len() - 1
 }
 
-/// Whether a thread in this state has a turn under way.
-pub fn runs(state: ThreadState) -> bool {
-    matches!(state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
-}
-
 /// A task delegated to another machine has its thread there, which no deletion here reaches.
 pub fn running_elsewhere(list: &ThreadList, family: &Family, id: ThreadAt) -> usize {
     let running = |child: &&ThreadAt| {
-        child.machine != id.machine && list.threads.get(child).is_some_and(|child| runs(child.state))
+        child.machine != id.machine
+            && list.threads.get(child).is_some_and(|child| {
+                matches!(child.state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
+            })
     };
     family.children(id).iter().filter(running).count()
 }
