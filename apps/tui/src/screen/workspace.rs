@@ -535,17 +535,11 @@ impl Screen {
 
     /// The thread `id` is a side chat beside, as its summary or its copy here says.
     pub(super) fn side_chat_parent(&self, id: ThreadAt) -> Option<ThreadAt> {
-        let list = self.list.read();
-        let listed = list.threads.get(&id).filter(|summary| summary.side_chat).and_then(|summary| summary.parent);
-        let held = || self.daemons.thread(id).and_then(|thread| thread.side_chat_of());
-        listed.or_else(held).map(|parent| ThreadAt::new(id.machine, parent))
+        kept::side_chat_parent(id, &self.list.read(), self.daemons.thread(id).as_deref())
     }
 
-    /// Yes while neither the list nor a copy of the thread has come, as they have not as the interface starts, so that
-    /// a pane remembered then is not lost before it can be told.
     fn may_be_side_chat_of(&self, id: ThreadAt, parent: ThreadAt) -> bool {
-        let known = self.list.read().threads.contains_key(&id) || self.daemons.thread(id).is_some();
-        !known || self.side_chat_parent(id) == Some(parent)
+        kept::may_be_side_chat_of(id, parent, &self.list.read(), self.daemons.thread(id).as_deref())
     }
 
     pub(super) fn is_side_chat_pane(&self, id: ThreadAt) -> bool {
@@ -592,10 +586,7 @@ impl Screen {
             return Panes::default();
         };
         let (children, here) = (self.children(), ThreadAt::new(self.on, thread.id));
-        let listed = |id: ThreadAt| {
-            let list = self.list.read();
-            !list.listed.contains(&id.machine) || list.threads.contains_key(&id)
-        };
+        let listed = |id| kept::listed(id, &self.list.read());
         let side_chat = |id| self.may_be_side_chat_of(id, here);
         kept::remembered(&kept, &thread, here, self.reachable(), |task| children.of(task), listed, side_chat)
     }

@@ -12,6 +12,7 @@ mod frame;
 mod keys;
 mod listing;
 mod look;
+mod panes;
 mod shell;
 mod shown;
 mod tabs;

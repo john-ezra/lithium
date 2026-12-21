@@ -8,6 +8,7 @@ use super::{Companion, Panes, StoredChild};
 use crate::data::{SendId, Task, Thread, ThreadId};
 use crate::local::edit_interface;
 use crate::machine::ThreadAt;
+use crate::thread_list::ThreadList;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -113,4 +114,23 @@ pub fn remembered(
             (listed(id) && beside).then_some(id)
         }),
     })
+}
+
+/// The thread `id` is a side chat beside, as its summary in the list or the copy `held` of it says.
+pub fn side_chat_parent(id: ThreadAt, list: &ThreadList, held: Option<&Thread>) -> Option<ThreadAt> {
+    let listed = list.threads.get(&id).filter(|summary| summary.side_chat).and_then(|summary| summary.parent);
+    let held = || held.and_then(Thread::side_chat_of);
+    listed.or_else(held).map(|parent| ThreadAt::new(id.machine, parent))
+}
+
+/// Whether `id` may be a side chat of `parent`: yes while neither the list nor a copy of the thread has come, as they
+/// have not as the app starts, so that a pane remembered then is not lost before it can be told.
+pub fn may_be_side_chat_of(id: ThreadAt, parent: ThreadAt, list: &ThreadList, held: Option<&Thread>) -> bool {
+    let known = list.threads.contains_key(&id) || held.is_some();
+    !known || side_chat_parent(id, list, held) == Some(parent)
+}
+
+/// Whether the list has the thread, or its machine has not listed its threads yet, so that it may.
+pub fn listed(id: ThreadAt, list: &ThreadList) -> bool {
+    !list.listed.contains(&id.machine) || list.threads.contains_key(&id)
 }

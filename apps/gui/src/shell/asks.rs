@@ -64,8 +64,8 @@ impl Asked for Shell {
             Ask::ClearNotes => self.showing(|showing| showing.clear_notes(), window, cx),
             Ask::Tell(at, said) => self.showing(|showing| showing.tell(at, said), window, cx),
             Ask::OpenPane(pane) => {
-                if cx.global_mut::<Showing>().open_pane(pane) {
-                    self.shown_moved(window, cx);
+                if Showing::global(cx).page().thread().is_some() {
+                    self.open_pane(pane, window, cx);
                 }
             }
             Ask::Say(word) => self.tell_all(Heard::Word(&word), window, cx),
@@ -82,6 +82,9 @@ impl Shell {
 
     fn close(&mut self, by: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.features.get(by).and_then(|feature| feature.place);
+        if let Some(pane) = self.workspace.pane_of(by) {
+            return self.close_pane(pane, window, cx);
+        }
         if self.shows_dialog(by) {
             self.dialog = None;
         } else if let Some(Place::Threads | Place::Details) = place {
@@ -97,14 +100,21 @@ impl Shell {
     }
 
     /// The library follows what the window shows, and every view hears that it moved.
-    fn shown_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn shown_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow(cx);
         self.tell_all(Heard::Shown, window, cx);
         cx.notify();
     }
 
+    /// The page shows the thread, or a new thread, with the thread's panes as it last had them.
     fn turn_to(&mut self, page: Page, find: Option<(String, ItemId)>, window: &mut Window, cx: &mut Context<Self>) {
-        self.showing(|showing| showing.turn_to(page, find), window, cx);
+        let turns = Showing::global(cx).page() != page;
+        let panes = self.remembered(page, cx);
+        cx.global_mut::<Showing>().turn_to(page, find, panes);
+        if turns {
+            self.column = None;
+        }
+        self.arranged(window, cx);
     }
 
     /// The page shows the thread at once where the library holds it, and else once it does.
