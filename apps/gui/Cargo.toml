@@ -44,6 +44,9 @@ gpui-component = { version = "=1.1.0", features = [
     "tree-sitter-yaml",
     "tree-sitter-zig",
 ] }
+# The kit's window text selection, which its text and diff views select through, for a view of rows that draws only
+# those in sight: Source in the file viewer. Already in the build through the kit; nothing in it opens a connection.
+gpui-base = "=1.1.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 lithium-client = { path = "../../crates/client" }
 # Finds the Lithium an update installed, which the app replaces itself with, as the terminal interface does.

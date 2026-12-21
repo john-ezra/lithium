@@ -3201,6 +3201,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "gpui",
+ "gpui-base",
  "gpui-component",
  "gpui_platform",
  "lithium-client",
