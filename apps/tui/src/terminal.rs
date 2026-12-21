@@ -549,6 +549,10 @@ impl CompanionPane for TerminalPage {
         Reach::TERMINAL
     }
 
+    fn running(&self) -> bool {
+        self.may_run()
+    }
+
     fn focus(&self, _app: &App) {
         TerminalPage::focus(self);
     }
