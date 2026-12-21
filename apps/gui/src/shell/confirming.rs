@@ -53,7 +53,7 @@ impl Shell {
     fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         if choice > 0
-            && let Some(asker) = self.features.get(by)
+            && let Some(asker) = self.held(by)
         {
             asker.heard(Heard::Confirmed(choice), window, cx);
         }
