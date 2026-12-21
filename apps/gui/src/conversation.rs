@@ -19,10 +19,11 @@ mod rows;
 pub(crate) use rows::held;
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Heard, KeyState, View, Word};
+use crate::feature::{Ask, Heard, KeyState, View};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane, entry_of};
-use crate::look::{LANE, LINE, MARGIN, UNIT, one_line};
+use crate::look::{LINE, MARGIN, UNIT, one_line};
 use crate::pictures::Pictures;
+use crate::preferences;
 use crate::shown::Showing;
 use choosing::Mark;
 use finding::Find;
@@ -49,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Which of the agent's work the conversation shows: the "Tool calls in chat" preference in force.
 pub fn tool_calls(cx: &App) -> Visibility {
-    crate::preferences::in_force(cx).tool_calls.unwrap_or_default()
+    preferences::in_force(cx).tool_calls.unwrap_or_default()
 }
 
 pub struct Conversation {
@@ -67,6 +68,8 @@ pub struct Conversation {
     marked: Option<Mark>,
     /// The message last copied, while it is still the one marked.
     copied: Option<Mark>,
+    /// Whether it last drew its lines to a readable length, so that a change of the thread width measures every row.
+    kept_to_lane: bool,
     /// Those of what it shows that show as pictures, whose bytes the thread's daemon gives.
     pictures: Pictures,
     find: Find,
@@ -95,6 +98,7 @@ impl Conversation {
             ticking: None,
             marked: None,
             copied: None,
+            kept_to_lane: preferences::keeps_lane(cx),
             pictures: Pictures::default(),
             find: Find::new(window, cx),
             links: None,
@@ -196,10 +200,17 @@ impl Conversation {
         }
     }
 
-    /// Laid out again where the "Tool calls in chat" choice in force has changed.
-    fn follow_tool_calls(&mut self, cx: &mut Context<Self>) {
+    /// Laid out again where a preference in force it draws by has changed: the "Tool calls in chat" choice, or the
+    /// thread width, which changes the height of every row.
+    fn follow_preferences(&mut self, cx: &mut Context<Self>) {
         if self.folding.set_visibility(tool_calls(cx)) {
             self.lay_out_again(cx);
+        }
+        let kept = preferences::keeps_lane(cx);
+        if kept != self.kept_to_lane {
+            self.kept_to_lane = kept;
+            self.list.remeasure();
+            cx.notify();
         }
     }
 
@@ -389,9 +400,7 @@ impl View for Conversation {
                 self.remeasure_foot();
                 cx.notify();
             }
-            Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) | Heard::Word(Word::Preferences) => {
-                self.follow_tool_calls(cx)
-            }
+            heard if preferences::moved(heard) => self.follow_preferences(cx),
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
                 if self.pictures.answered(*ticket, outcome, cx) {
                     cx.notify();
@@ -411,8 +420,9 @@ impl Render for Conversation {
         let now = now_ms();
         self.pictures.frame(window, cx);
         // Within the lane, past a message's bar and its padding.
-        let lane = (self.list.viewport_bounds().size.width - MARGIN * 4.).min(LANE);
-        let room = (lane - UNIT * 8.).max(LINE);
+        let width = self.list.viewport_bounds().size.width - MARGIN * 4.;
+        let room = (preferences::lane_within(width, cx) - UNIT * 8.).max(LINE);
+        let lane = preferences::lane(cx);
         let row = cx.processor(move |conversation: &mut Self, at: usize, window, cx| {
             let Some(thread) = conversation.thread.clone() else { return div() };
             let drawing = Drawing {
@@ -433,10 +443,10 @@ impl Render for Conversation {
             if conversation.pictures.wants() {
                 cx.defer_in(window, |conversation, _, cx| conversation.pictures.ask(conversation.at, cx));
             }
-            div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(drawn))
+            div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(lane).child(drawn))
         });
         let find = self.find_line(cx).map(|line| {
-            div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(LANE).child(line))
+            div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(lane).child(line))
         });
         div().size_full().flex().flex_col().children(find).child(
             div().flex_1().min_h_0().child(
