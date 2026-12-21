@@ -6,7 +6,7 @@
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
-use crate::keys::{self, DialogKind, Hint, Owner};
+use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
 use crate::look::{Look, MARGIN, TEXT, UNIT};
 use crate::shown::Showing;
@@ -25,6 +25,7 @@ use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use lithium_client::search::{self, Choice, ChoiceKey, Chosen, KeyEntry, Listing, UNASSIGNED};
+use lithium_client::settings::Section;
 
 pub struct Palette {
     palette: search::Palette,
@@ -88,8 +89,10 @@ impl Palette {
             Chosen::Open(thread) => Ask::Found { thread, find: None },
             Chosen::Find { thread, item, find } => Ask::Found { thread, find: Some((find, item)) },
             Chosen::Project { at, .. } => Ask::Enter(at),
-            // The app has no Settings yet, so search is given no pages of it.
-            Chosen::Settings(_) => return,
+            Chosen::Settings(at) => {
+                let Some(section) = Section::searched_at(at) else { return };
+                Ask::PutUp(Opening::Settings(section))
+            }
         };
         cx.emit(Ask::Close);
         cx.emit(ask);
@@ -132,7 +135,10 @@ impl Palette {
                 let row = dialog::row(id, chosen, offered.title, routes, cx);
                 row.children(offered.unavailable.map(|why| dialog::under(why, cx)))
             }
-            Choice::Settings(_) => return div().into_any_element(),
+            Choice::Settings(at) => {
+                let name = Section::searched_at(*at).map_or("", Section::name);
+                dialog::row(id, chosen, format!("Settings · {name}"), None, cx)
+            }
             Choice::Project(project) => {
                 let folder = folder_as_shown(&project.folder, self.home.as_deref());
                 let beside = [folder.as_str(), &project.on].into_iter().filter(|part| !part.is_empty());
@@ -275,7 +281,13 @@ impl View for Palette {
         let Opening::Palette(kind, offered, here) = opening else { return };
         self.palette = match kind {
             DialogKind::Keys => search::Palette::keys(here.clone(), &keys::bindings(cx)),
-            _ => search::Palette::search(offered.clone(), Vec::new(), Showing::global(cx).page().thread()),
+            _ => {
+                // Settings' pages are listed where Settings can open, as the terminal lists them.
+                let settings =
+                    offered.iter().any(|offered| offered.command == Command::Settings && offered.unavailable.is_none());
+                let pages = if settings { Section::searched() } else { Vec::new() };
+                search::Palette::search(offered.clone(), pages, Showing::global(cx).page().thread())
+            }
         };
         self.asked = None;
         let asks = self.palette.asks();
