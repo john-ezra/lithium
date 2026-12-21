@@ -10,7 +10,7 @@ use crate::limits::duration;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{Action, OrganizeAction, ThreadPlace, ThreadState};
-use lithium_protocol::{Project, SendId, ThreadSummary};
+use lithium_protocol::{Project, RemovableWorktree, SendId, ThreadSummary, UncommittedCounts};
 use std::collections::HashMap;
 
 /// What the archive says with nothing in it: a line, and a muted line under it.
@@ -589,6 +589,57 @@ pub fn deletion_says(list: &ThreadList, family: &Family, id: ThreadAt) -> Vec<St
         }
     };
     [Some(DELETES.to_owned()), with, running].into_iter().flatten().collect()
+}
+
+/// The choices a thread's deletion is confirmed with, the safe one first: with its worktree as a third, where the
+/// thread's machine said deleting it could remove one.
+pub fn deletion_choices(worktree: bool) -> &'static [&'static str] {
+    match worktree {
+        true => &["Keep", "Delete thread", "Delete with worktree"],
+        false => &["Keep", "Delete"],
+    }
+}
+
+/// What the deletion's question says of the worktree it may remove: what removing it does, and, apart, as a warning,
+/// what it loses.
+pub fn worktree_offer(removable: &RemovableWorktree) -> (String, Option<String>) {
+    let name = removable.folder.rsplit('/').next().unwrap_or(&removable.folder);
+    let offer = format!(
+        "It is the only thread in its worktree, {name}, which “Delete with worktree” removes too. Its branch stays either way."
+    );
+    (offer, losing(removable.uncommitted))
+}
+
+fn losing(uncommitted: Option<UncommittedCounts>) -> Option<String> {
+    let Some(UncommittedCounts { changed, untracked }) = uncommitted else {
+        return Some("Git could not say what removing it would lose.".to_owned());
+    };
+    let counted = |count: u64, one: &str, many: &str| match count {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        count => Some(format!("{count} {many}")),
+    };
+    let lost: Vec<String> = [
+        counted(changed, "uncommitted change", "uncommitted changes"),
+        counted(untracked, "untracked file", "untracked files"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!lost.is_empty()).then(|| format!("Removing it loses {}.", lost.join(" and ")))
+}
+
+/// What the list says of a thread deleted, by its name as [`named`] gives it: with its worktree where that was asked
+/// and done, and else, where it was asked, why the worktree stays: `not_removed`, as the app shows the daemon's reason.
+pub fn deleted_said(named: &str, remove_worktree: bool, not_removed: Option<&str>) -> String {
+    let what = match remove_worktree && not_removed.is_none() {
+        true => format!("{named} and its worktree"),
+        false => named.to_owned(),
+    };
+    match not_removed {
+        None => format!("Deleted {what}."),
+        Some(why) => format!("Deleted {what}. Its worktree was not removed: {why}."),
+    }
 }
 
 /// Of a removal the link dropped before its answer came.

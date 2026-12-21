@@ -7,14 +7,14 @@
 
 use super::Shell;
 use crate::daemons::Daemons;
-use crate::feature::{Place, Registered};
+use crate::feature::{BarPart, Place, Registered};
 use crate::keys::{Column, Command, PaneDirection};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
     AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    StyleRefinement, Styled, Subscription, Window, div, prelude::*, px,
+    StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
@@ -101,13 +101,15 @@ impl Shell {
     }
 
     /// The page's panes as `change` rearranges them in the room they have; then each pane has its view, the keys go
-    /// where the arrangement gives them, the thread's arrangement is kept, and every view hears what shows.
+    /// where the arrangement gives them, the thread's arrangement is kept, and every view hears what shows. As in the
+    /// terminal, the column with the keys gives them back to the panes.
     fn arrange<R>(
         &mut self,
         change: impl FnOnce(&mut Panes, Space) -> R,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> R {
+        self.column = None;
         let space = self.space(window, cx);
         let made = cx.global_mut::<Showing>().arrange(|panes| change(panes, space));
         self.arranged(window, cx);
@@ -144,8 +146,9 @@ impl Shell {
         }
     }
 
-    /// The pane has the keys, GPUI's focus having moved into it, as a click does.
-    pub(super) fn pane_focused(&mut self, pane: Pane, cx: &mut Context<Self>) {
+    /// The panes give this one the keys, and nothing over them moves: as GPUI's focus moves into it, as a click does,
+    /// or as a command of the thread's takes the keys back to the thread's pane.
+    pub(super) fn give_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         if cx.global_mut::<Showing>().arrange(|panes| panes.give(pane)) {
             self.keep_panes(cx);
             cx.notify();
@@ -190,12 +193,11 @@ impl Shell {
         let listed = |id| kept::listed(id, &list);
         let held = |id| snapshot.thread(id).map(|of| of.thread());
         let side_chat = |id| kept::may_be_side_chat_of(id, at, &list, held(id).as_deref());
-        kept::remembered(&kept, &thread, at, reachable(cx), child_of, listed, side_chat)
+        kept::remembered(&kept, &thread, at, Daemons::global(cx).reaches(at.machine), child_of, listed, side_chat)
     }
 
     /// As the view asked, or as its command opens it. A pane showing it already takes the keys.
     pub(super) fn open_pane(&mut self, pane: PaneOf, window: &mut Window, cx: &mut Context<Self>) {
-        self.column = None;
         self.arrange(|panes, space| panes.open(pane, space), window, cx);
     }
 
@@ -214,7 +216,7 @@ impl Shell {
             changes: showing.changes(cx),
             pull_request: current_pull_request(cx).is_some(),
             fits: layout::fits(showing.panes().tree(), self.space(window, cx)),
-            reachable: reachable(cx),
+            reachable: Daemons::global(cx).reaches(showing.machine()),
         };
         lithium_client::panes::works(command, &standing)
     }
@@ -229,6 +231,7 @@ impl Shell {
                 | Command::ClosePane
                 | Command::Changes
                 | Command::Terminal
+                | Command::TerminalNew
                 | Command::PullRequest
         )
     }
@@ -238,7 +241,6 @@ impl Shell {
         match command {
             Command::NextPane | Command::PreviousPane => {
                 let back = command == Command::PreviousPane;
-                self.column = None;
                 self.arrange(|panes, _| panes.step(back), window, cx);
             }
             Command::ZoomPane => self.arrange(|panes, _| panes.zoom(), window, cx),
@@ -249,6 +251,7 @@ impl Shell {
             }
             Command::Changes => self.toggle_pane(PaneOf::Changes, window, cx),
             Command::Terminal => self.toggle_terminals(window, cx),
+            Command::TerminalNew => self.open_pane(PaneOf::Terminal(new_terminal(cx)), window, cx),
             // The one that had the keys, which may not be the thread's latest.
             Command::PullRequest => match keyed {
                 Some(pane @ PaneOf::PullRequest(_)) => self.close_pane(pane, window, cx),
@@ -282,7 +285,6 @@ impl Shell {
         let snapshot = Daemons::global(cx).snapshot();
         let running = snapshot.thread(at).map(|of| of.thread().terminals.clone()).unwrap_or_default();
         let numbers = if running.is_empty() { vec![TerminalNumber(1)] } else { running };
-        self.column = None;
         let shown = numbers.into_iter().map(PaneOf::Terminal);
         self.arrange(|panes, space| shown.for_each(|pane| _ = panes.open(pane, space)), window, cx);
     }
@@ -356,7 +358,8 @@ impl Shell {
                     }
                     Pane::Companion(companion) => {
                         let view = self.workspace.view(*companion).map(|held| held.view.clone());
-                        at.child(self.bar(*companion, keyed == Some(*companion), cx))
+                        let width = px(f32::from(area.width));
+                        at.child(self.bar(*companion, keyed == Some(*companion), width, window, cx))
                             .child(div().flex_1().min_h_0().children(view))
                             .into_any_element()
                     }
@@ -366,20 +369,70 @@ impl Shell {
         div().relative().flex_1().min_h_0().w_full().when(!laid.alone, |room| room.bg(colors.border)).children(placed)
     }
 
-    /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them. A
-    /// click on it gives the pane the keys.
-    fn bar(&self, pane: PaneOf, lit: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        let (fill, words) = if lit { (colors.highlight, colors.foreground) } else { (colors.surface, colors.muted) };
+    /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them,
+    /// and what its view says there beyond its name. A click on it gives the pane the keys, and on a key does what the
+    /// key does.
+    fn bar(&self, pane: PaneOf, lit: bool, width: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = Look::global(cx);
+        let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
+        let said = self.workspace.view(pane).and_then(|held| held.bar(cx)).unwrap_or_default();
+        let (fill, ink) = match (said.asking, lit) {
+            (true, _) => (colors.warning, colors.background),
+            (false, true) => (colors.highlight, colors.foreground),
+            (false, false) => (colors.surface, colors.muted),
+        };
+        let title = said.title.clone().unwrap_or_else(|| Pane::Companion(pane).name());
+        let measure = |text: String, size: Pixels| {
+            let run = TextRun { len: text.len(), font: font(sans.clone()), color: ink, ..TextRun::default() };
+            window.text_system().shape_line(text.into(), size, &[run], None).width
+        };
+        let spoken = |part: &BarPart, short: bool| {
+            let words = if short { &part.short } else { &part.words };
+            part.key.as_ref().map_or_else(|| words.clone(), |(key, _)| format!("{key} {words}"))
+        };
+        let full = said.parts.iter().map(|part| spoken(part, false)).collect::<Vec<_>>().join(" · ");
+        let short = measure(full, SMALL) + measure(title.clone(), TEXT) + UNIT * 8. > width;
+        let parts = said.parts.iter().enumerate().map(|(at, part)| {
+            let words = if short { part.short.clone() } else { part.words.clone() };
+            let shown = div().id(("bar", at)).flex().gap(UNIT).when(at > 0, |shown| shown.child("·"));
+            match &part.key {
+                Some((key, command)) => {
+                    let command = *command;
+                    shown
+                        .child(div().font_family(mono.clone()).text_color(ink).child(key.clone()))
+                        .child(words)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            if shell.works(command, window, cx) {
+                                shell.run(command, window, cx);
+                            }
+                        }))
+                }
+                None => shown.child(words),
+            }
+        });
+        // The title and its detail read as one, "terminal · …/folder", the detail cut at its start where room runs out.
+        let named = div().min_w_0().flex().gap(UNIT).child(div().flex_none().child(title)).when_some(
+            said.detail,
+            |named, detail| {
+                named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
+            },
+        );
+        // Keys are lit among quiet words, as the keys line lights them, but on the warning's fill, where only one color
+        // reads.
+        let quiet = if said.asking { ink } else { colors.muted };
         div()
             .h(LINE + UNIT * 2.)
             .flex_none()
             .flex()
             .items_center()
+            .gap(UNIT * 2.)
             .px(UNIT * 2.)
             .bg(fill)
-            .text_color(words)
-            .child(div().truncate().child(Pane::Companion(pane).name()))
+            .text_color(ink)
+            .child(named)
+            .child(div().flex_1())
+            .child(div().flex_none().flex().gap(UNIT).text_size(SMALL).text_color(quiet).children(parts))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),
@@ -387,9 +440,16 @@ impl Shell {
     }
 }
 
-/// Whether the page's thread's daemon can be reached.
-fn reachable(cx: &App) -> bool {
-    Daemons::global(cx).reaches(Showing::global(cx).machine())
+/// The terminal a new one opens as, of the page's thread: one neither running nor shown.
+fn new_terminal(cx: &App) -> TerminalNumber {
+    let showing = Showing::global(cx);
+    let at = showing.page().thread();
+    let running = at.and_then(|at| Daemons::global(cx).snapshot().thread(at)).map(|of| of.thread().terminals.clone());
+    let open = showing.panes().companions().into_iter().filter_map(|pane| match pane {
+        PaneOf::Terminal(number) => Some(number),
+        _ => None,
+    });
+    lithium_client::panes::new_terminal(running.unwrap_or_default().into_iter().chain(open))
 }
 
 /// The pull request of the page's thread a pane would show, as T3 Code's panel opens it.

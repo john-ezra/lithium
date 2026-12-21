@@ -78,7 +78,6 @@ impl Showing {
         &self.notes
     }
 
-    #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
     pub fn find(&self) -> Option<&(String, ItemId)> {
         self.find.as_ref()
     }
@@ -100,6 +99,11 @@ impl Showing {
         }
         self.page = page;
         self.find = find;
+    }
+
+    /// Find was shown the words it names, which it shows once, as the page turns to them.
+    pub(crate) fn found(&mut self) {
+        self.find = None;
     }
 
     pub(crate) fn note(&mut self, note: String) {
