@@ -3,11 +3,10 @@ use crate::accounts::LaunchSetup;
 use crate::claude::{CLIENT_APP, launch};
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::{Bytes, private_file};
+use lithium_protocol::Bytes;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -49,7 +48,7 @@ async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<V
     let images = image_blocks(&writing).await;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
     // A preset can contain credentials. Only Lithium's own flags can go on the command line.
-    let settings = if custom { settings_file(&scratch.0, &settings)? } else { settings };
+    let settings = if custom { launch::settings_file(&scratch.0, &settings)? } else { settings };
     let mut ran = attempt(git, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
@@ -74,15 +73,6 @@ async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<V
         Some(written) if written.is_object() => Ok(written.clone()),
         _ => Err("Claude returned invalid structured output.".to_owned()),
     }
-}
-
-fn settings_file(scratch: &Path, settings: &str) -> Result<String, String> {
-    let cannot = |error: std::io::Error| format!("the daemon cannot write Claude's private settings file: {error}");
-    let path = std::path::absolute(scratch.join("settings.json")).map_err(cannot)?;
-    let path = path.to_str().ok_or("The temporary path for Claude's settings is not UTF-8.")?;
-    let mut file = private_file().write(true).create_new(true).open(path).map_err(cannot)?;
-    file.write_all(settings.as_bytes()).map_err(cannot)?;
-    Ok(path.to_owned())
 }
 
 async fn attempt(

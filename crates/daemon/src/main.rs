@@ -233,7 +233,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     let (claude_git, codex_git) = (git.clone(), git.clone());
     let claude = Provider {
         name: "Claude".to_owned(),
-        programs: &["claude", "node"],
+        programs: &["claude"],
         hears_limits: true,
         takes_arguments: true,
         standard_speed: Some(Claude::standard_speed()),
