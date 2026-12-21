@@ -51,7 +51,6 @@ mod private_prompt;
 mod program_status;
 mod projects;
 mod pull_request;
-mod question;
 #[cfg(test)]
 mod reconnecting;
 mod reopen;

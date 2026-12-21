@@ -15,6 +15,8 @@ mod folding;
 mod linking;
 mod rows;
 
+pub(crate) use rows::held;
+
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View, Word};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane, entry_of};

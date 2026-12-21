@@ -79,3 +79,17 @@ pub fn press(keystroke: &Keystroke, repeat: bool) -> Option<Press> {
     // of another script needs no character of its own here.
     Some(Press { code, modifiers, base_layout: None, repeat })
 }
+
+/// As [`press`], but a key that types a character is the character it types, with whatever Shift or the layout makes of
+/// it, as a field of the app's own drawing takes it: Shift and 1 is `!`.
+pub fn typed(keystroke: &Keystroke, repeat: bool) -> Option<Press> {
+    let held = &keystroke.modifiers;
+    let typed = keystroke.key_char.as_deref().filter(|_| !(held.control || held.alt || held.platform));
+    let mut characters = typed.unwrap_or_default().chars();
+    match (characters.next(), characters.next()) {
+        (Some(character), None) if !character.is_control() => {
+            Some(Press { code: KeyCode::Char(character), modifiers: Modifiers::NONE, base_layout: None, repeat })
+        }
+        _ => press(keystroke, repeat),
+    }
+}

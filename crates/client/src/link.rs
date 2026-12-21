@@ -364,6 +364,14 @@ impl Link {
         Ok(Self::reach(path, Some(on), LocalUser::current(), HELLO_WITHIN).await?)
     }
 
+    /// As [`Link::connect`], or [`Link::connect_on`] where `on` names a member, saying why it could not as a drop is
+    /// told: whether trying again can bring it.
+    pub async fn reach_told(path: &Path, on: Option<&str>) -> Result<Self, Disconnected> {
+        Self::reach(path, on, LocalUser::current(), HELLO_WITHIN)
+            .await
+            .map_err(|failed| Disconnected { reason: failed.error.to_string(), outage: failed.outage })
+    }
+
     pub async fn connect_for_machines(path: &Path) -> io::Result<Self> {
         Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN).await?)
     }

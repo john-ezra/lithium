@@ -351,7 +351,7 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Word(Word::Organize(at, change)) => self.organize_one(*at, change.clone(), cx),
-            Heard::Confirmed => self.confirmed(cx),
+            Heard::Confirmed(_) => self.confirmed(cx),
             _ => {}
         }
     }
@@ -404,10 +404,12 @@ impl Render for Threads {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyed = self.keyed;
         let daemons = Daemons::global(cx);
+        // The library keeps its copy through a drop, as the terminal interface lists it; before the daemon first
+        // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
-            Link::Starting => look::note("Linking to the daemon", cx).into_any_element(),
-            Link::Down(reason) => look::note(reason, cx).into_any_element(),
-            Link::Linked => self.rows(keyed, cx).into_any_element(),
+            _ if daemons.client().is_some() => self.rows(keyed, cx).into_any_element(),
+            Link::Starting => look::note("Linking to the daemon", cx).px(MARGIN).into_any_element(),
+            Link::Down(_) | Link::Linked => div().into_any_element(),
         };
         let measured = cx.entity().downgrade();
         let measure = canvas(

@@ -1,6 +1,7 @@
 //! Choosing where a new thread starts, keeping the draft there and waiting for its checkout.
 
 use super::*;
+use lithium_client::welcome::FirstLaunch;
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
 
@@ -203,16 +204,15 @@ impl Screen {
         }
         if self.staging.welcome && self.daemons.thread_list().read().listed.contains(&Machine::HERE) {
             self.staging.welcome = false;
-            let list = self.daemons.thread_list().read();
-            if !self.stack().covered()
-                && !self.daemons.any_project()
-                && list.threads.is_empty()
-                && !self.machines.is_controller(Machine::HERE)
-                && self
-                    .daemons
-                    .offered(Machine::HERE)
-                    .is_some_and(|offer| !offer.accounts.is_empty() && !offer.accounts.iter().any(|a| a.enabled))
-            {
+            let offered = self.daemons.offered(Machine::HERE);
+            let first = FirstLaunch {
+                covered: self.stack().covered(),
+                any_project: self.daemons.any_project(),
+                any_thread: !self.daemons.thread_list().read().threads.is_empty(),
+                controller: self.machines.is_controller(Machine::HERE),
+                accounts: offered.as_ref().map(|offer| &offer.accounts[..]),
+            };
+            if first.offers() {
                 self.providers(app, Machine::HERE, true);
             }
         }
@@ -283,10 +283,8 @@ impl Screen {
         // A page in a folder leaves it for no thread without a project, unless no thread starts on its machine unasked.
         let placed = !folder.is_empty() && !self.avoids(self.on);
         // Wait only for live workspaces already requested. The catalogue supplies the other projects.
-        let home = match self.unlisted() {
-            true => self.last_used(None),
-            false => self.home(None).or_else(|| alone().filter(|_| !placed)),
-        };
+        let last = self.interface.last_project();
+        let home = self.list.found(last, &self.daemons.avoided(), self.unlisted(), alone(), placed);
         let Some((machine, folder)) = home.filter(|(machine, home)| (*machine, home) != (self.on, folder)) else {
             return;
         };
@@ -300,20 +298,7 @@ impl Screen {
     /// The project the user last sent a message in, or else the one most recently at work, of those on a machine a
     /// new thread goes to unasked.
     fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
-        let recent = || self.list.home(besides, &self.daemons.avoided());
-        self.last_used(besides).or_else(recent)
-    }
-
-    fn last_used(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
-        let last = self.interface.last_project()?;
-        let machine = match &last.machine {
-            Some(name) => self.machines.named(name)?,
-            None => Machine::HERE,
-        };
-        let (machine, folder) = self.list.preferred(machine, &last.folder)?;
-        let project = self.list.read().project_in(machine, &folder)?.id;
-        let taken = Some(ProjectAt::new(machine, project)) != besides && !self.avoids(machine);
-        taken.then_some((machine, folder))
+        self.list.home(self.interface.last_project(), besides, &self.daemons.avoided())
     }
 
     fn avoids(&self, machine: Machine) -> bool {

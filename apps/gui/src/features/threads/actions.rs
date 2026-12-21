@@ -73,11 +73,13 @@ impl Threads {
     }
 
     /// Of the list's commands, and of the shell's that step among its rows, whether one runs now. The list's own act on
-    /// the row chosen, so only while it has the keys, but for starting a thread without a project.
+    /// the row chosen, so only while it has the keys, but for starting a thread without a project and adding one.
     pub(super) fn works(&self, command: Command, cx: &App) -> bool {
         let read = Listed::of(cx);
         match command {
             Command::NewWithoutProject => self.starts_alone(&read).is_some(),
+            // Offered from the page too, as the first launch's "Open a project" is: it acts on no row.
+            Command::AddProject => listing::offers(command, &self.chosen(&read)),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
             command if command.cycles() => self.destination(&read, command, cx).is_some(),
             Command::ArchiveSettled => {
@@ -287,7 +289,7 @@ impl Threads {
         };
         let says = listing::deletion_says(read.list(), read.family(), at).join("\n\n");
         self.confirming = Some(Removal::Thread(at, listing::named(&title)));
-        cx.emit(Ask::Confirm(Confirmation { question, says, go_on: "Delete".to_owned() }));
+        cx.emit(Ask::Confirm(Confirmation::new(question, says, ["Keep", "Delete"])));
     }
 
     /// Of the project the page's machine acts on in the group chosen.
@@ -306,7 +308,7 @@ impl Threads {
         let path = format!("Path: {}", one_line(&project.folder));
         let says = [path.as_str()].into_iter().chain(asked.says).collect::<Vec<_>>().join("\n\n");
         self.confirming = Some(Removal::Project(at, listing::removed_named(read.list(), at, &title, &on)));
-        cx.emit(Ask::Confirm(Confirmation { question, says, go_on: "Remove".to_owned() }));
+        cx.emit(Ask::Confirm(Confirmation::new(question, says, ["Keep", "Remove"])));
     }
 
     /// The user went on with the deletion or removal asked.

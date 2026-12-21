@@ -322,6 +322,8 @@ impl Shell {
         let keyed = self.stack(cx).companion();
         let colors = Look::global(cx).colors;
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
+        // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
+        let reviewing = self.stack(cx).thread.reviewing;
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -347,7 +349,8 @@ impl Shell {
                             true => at.into_any_element(),
                             false => at
                                 .children(self.at(Place::Activity))
-                                .children(self.at(Place::MessageBox))
+                                .children(self.at(Place::Request))
+                                .children(self.at(Place::MessageBox).filter(|_| !reviewing))
                                 .into_any_element(),
                         }
                     }
