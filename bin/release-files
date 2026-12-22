@@ -98,6 +98,13 @@ function assemble() {
     }
   }
   writeFileSync(join(out, "components"), manifest(rows));
+  if (channel === "dev") {
+    console.log("Install this Dev build on Linux or Apple silicon. Run the command in a terminal to choose your apps.\n");
+    console.log("```sh");
+    console.log(`curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/${tag}/install.sh | LITHIUM_RELEASE_TAG=${tag} sh`);
+    console.log("```\n");
+    console.log(`Using the older installer or mise? [Read the one-time migration steps](https://github.com/john-ezra/lithium/blob/${tag}/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise) before updating.\n`);
+  }
   console.log("| Package | Version | In this collection |\n| --- | --- | --- |");
   const labels = { lithiumd: "Daemon", lithium: "Terminal interface", "lithium-gui": "Linux desktop app (experimental)" };
   for (const item of packages) {

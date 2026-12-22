@@ -111,7 +111,7 @@ The installer leaves shell files and existing unrelated commands alone. If your 
 | --- | --- |
 | `LITHIUM_HOME` | Lithium's home, normally `~/.lithium`. |
 | `LITHIUM_INSTALL_BIN_DIR` | The directory for command links, normally `~/.local/bin`. |
-| `LITHIUM_RELEASE_TAG` | An exact dated release on the selected channel, for example `stable-2026-12-21.1`. |
+| `LITHIUM_RELEASE_TAG` | An exact dated release such as `stable-2026-12-21.1`. The tag selects the channel. Any channel flag must match it. |
 | `LITHIUM_RELEASE_BASE_URL` | A different download directory containing `<tag>/components` and the archives. Set `LITHIUM_RELEASE_TAG` as well for a local install. |
 
 ### Windows
@@ -152,15 +152,15 @@ Known gaps:
 
 ### Moving from the combined package or mise
 
-Wait until the first dated release for your channel. Your old updater expects a daemon inside the terminal archive. Run the new installer once instead. No migration is needed for conversations, worktrees, linked machines or preferences. Keep the same user account and `LITHIUM_HOME` throughout.
+Use the install command in the [dated release](https://github.com/john-ezra/lithium/releases) for your channel. Until the first dated Stable release, the command in the README still installs the combined Stable package. Your old updater expects a daemon inside the terminal archive. Run the new installer once instead. No migration is needed for conversations, worktrees, linked machines or preferences. Keep the same user account and `LITHIUM_HOME` throughout.
 
 When you add an interface, the interactive installer recognizes the old script’s installation or a `lithiumd` on your `PATH` inside mise’s Lithium package directory. It asks before moving to separate packages. Press Enter to decline. If you accept, it installs the selected components together and leaves the running server and any mise configuration alone. Follow step 1 before accepting, then finish with steps 4 and 5. To migrate without adding an interface or when the installer cannot see your mise commands, follow all the applicable steps below.
 
 1. Finish active turns and terminal work. Close the interfaces. Record which commands you use, the channel and whether startup at login is enabled. If a service exists, keep its settings and launcher path for recovery.
-2. For an install made by the old script, run the [install command](../README.md#installing) ending in `| sh -s -- --migrate`. It keeps the interfaces already installed and the old service settings. Use the same command directory as before.
-3. For mise, leave the old install in place. Use `--migrate` with the interfaces you want to keep, for example `--migrate --tui` or `--migrate --headless`. Add `--dev` for a Dev installation. Choose a command directory outside mise. Verify each new command by its full path with `--version`.
+2. For an install made by the old script, change the final `sh` in the dated release command to `sh -s -- --migrate`. It keeps the interfaces already installed and the old service settings. Use the same command directory as before.
+3. For mise, leave the old install in place. To migrate a Dev installation with both interfaces on Linux, change the final `sh` in the dated Dev command to `sh -s -- --migrate --dev --tui --desktop`. Otherwise use `--migrate` with the interfaces you want to keep, for example `--migrate --tui` or `--migrate --headless`. Add `--dev` for a Dev installation. Choose a command directory outside mise. Verify each new command by its full path with `--version`.
 4. If a login service followed the old installer's `current` link, restart it once with `lithiumd service restart` when ready. If it points into mise, repoint it to the new launcher with `~/.local/bin/lithiumd service install` using the [same service environment](#running-as-a-service). This starts the service. If you had disabled startup, turn it off again in Settings. If you had no service, quit the old daemon when idle and open the new interface.
-5. Check that the new interface opens your threads, that your other machines still connect and that startup matches your previous choice. For mise, retire just the Lithium entry from the active configuration once verified. Open a new shell and use `command -v lithiumd` to confirm the new path. Keep the previous install until you have verified the switch.
+5. Check that the new interface opens your threads, that your other machines still connect and that startup matches your previous choice. Check the channel with `~/.local/bin/lithiumd --update-channel`. An existing preference takes precedence. If needed, choose Dev in **Settings > Updates**. For mise, retire just the Lithium entry from the active configuration once verified. Open a new shell and use `command -v lithiumd` to confirm the new path. Keep the previous install until you have verified the switch.
 
 ### Upgrading
 
@@ -1031,7 +1031,7 @@ Keep `main` as the default branch. Start ordinary work from `dev` and target `de
 - **Stable.** Promote tested work with a pull request from `dev` into `main`. Check that its head is the commit you tested. Use a merge commit between these permanent branches so the next release includes only new work. After Check passes on the push to `main`, Release publishes the stable build as Latest. Its notes start at the previous stable tag, even if there have been several prereleases.
 - **Emergency fixes.** Branch from `main` under `fix/hotfix-*` and open a pull request into `main`. Merge `main` back into `dev` through a pull request with a merge commit before publishing another Dev build.
 
-Release runs from `main` so the release environment stays restricted to that branch. Changes to the schedule take effect when they reach `main`. The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
+Release runs from `main` so the release environment stays restricted to that branch. While `main` still uses the combined package, GitHub Actions can publish dated Dev builds. Stable waits for a checked promotion with the component release lines in `Cargo.toml`. The Dev release notes link to the installer and migration instructions at that release’s tag. Changes to the schedule take effect when they reach `main`. The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
 
 Each channel publishes a complete collection. Its tag includes the channel, Pacific date and workflow run number, as in `dev-2026-12-21.105` or `stable-2026-12-21.106`. The date is for finding a download. Each program has its own semantic version. Source checkouts build as `0.0.0`.
 

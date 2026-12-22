@@ -75,7 +75,13 @@ jobs:
         run: |
           checks="repos/$GH_REPO/actions/workflows/check.yml/runs?branch=dev&event=push"
           case "$GITHUB_EVENT_NAME" in
-            workflow_run) commit=$CHECKED_SHA ;;
+            workflow_run)
+              commit=$CHECKED_SHA
+              # The workflow reaches main ahead of the first Stable component build.
+              if ! git show "$commit:Cargo.toml" | grep -Fx '[workspace.metadata.release-lines]' >/dev/null; then
+                echo "Stable still uses the combined installer. No component release for this commit."
+                exit 0
+              fi ;;
             workflow_dispatch)
               commit=$(git rev-parse refs/remotes/origin/dev)
               result=$(gh api "$checks&head_sha=$commit" --jq '.workflow_runs[0].conclusion // "pending"')
@@ -114,7 +120,11 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           export RUSTUP_TOOLCHAIN=1.100.1
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            plan=$(bin/next-version check HEAD)
+            candidate=HEAD
+            if [[ "$GITHUB_BASE_REF" == main ]] && ! grep -Fxq '[workspace.metadata.release-lines]' Cargo.toml; then
+              candidate=origin/dev
+            fi
+            plan=$(bin/next-version check "$candidate")
           else
             channel=dev
             if [[ "$BRANCH" == main ]]; then channel=stable; fi
