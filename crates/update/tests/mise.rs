@@ -42,7 +42,8 @@ struct Mise {
 }
 
 impl Mise {
-    /// With releases of two dates, the later of which changes the terminal interface alone. `None` where no release
+    /// With two releases of one day, the later of which changes the terminal interface alone. Only as numbers does
+    /// the second's date come after the first's, as mise orders them and as an update must. `None` where no release
     /// is built for this system, which the install script plans nothing for.
     fn new(name: &str) -> Option<Self> {
         let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -54,7 +55,7 @@ impl Mise {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = TestFolder::new(name, 0);
         let release = folder.path().join("release");
-        for (revision, date, interface) in [(1, "2026-12-21.1", "0.31.1"), (2, "2026-12-22.1", "0.31.2")] {
+        for (revision, date, interface) in [(1, "2026-12-22.9", "0.31.1"), (2, "2026-12-22.10", "0.31.2")] {
             let row = |name, version| format!("{name} {version} 1 1 {platform} {} {revision}\n", "0".repeat(64));
             let rows = format!("stable stable-{date}\n{}{}", row("lithiumd", "0.30.1"), row("lithium", interface));
             std::fs::create_dir_all(release.join(format!("stable-{date}"))).unwrap();
@@ -62,7 +63,7 @@ impl Mise {
         }
         // The daemon's package brings the install script, here told where the releases are.
         let script = format!(
-            "LITHIUM_RELEASE_BASE_URL=file://{} LITHIUM_RELEASE_TAG=stable-2026-12-22.1 exec sh {}/../../install.sh \"$@\"\n",
+            "LITHIUM_RELEASE_BASE_URL=file://{} LITHIUM_RELEASE_TAG=stable-2026-12-22.10 exec sh {}/../../install.sh \"$@\"\n",
             release.display(),
             env!("CARGO_MANIFEST_DIR")
         );
@@ -84,8 +85,8 @@ impl Mise {
 #[test]
 fn an_update_installs_only_the_packages_a_release_changes() {
     let Some(mise) = Mise::new("mise-update") else { return };
-    mise.install("lithiumd@2026-12-21.1");
-    mise.install("lithium@2026-12-21.1");
+    mise.install("lithiumd@2026-12-22.9");
+    mise.install("lithium@2026-12-22.9");
     let installer = mise.installer();
     let before = installer.components().unwrap().expect("mise's packages are separate");
 
@@ -96,14 +97,14 @@ fn an_update_installs_only_the_packages_a_release_changes() {
 
     assert_eq!(installer.components().unwrap().unwrap().versions, proposed.versions);
     let daemons = mise.folder.path().join("installs/lithiumd");
-    assert!(!daemons.join("2026-12-22.1").exists(), "the daemon was installed again though it did not change");
+    assert!(!daemons.join("2026-12-22.10").exists(), "the daemon was installed again though it did not change");
 }
 
 #[test]
 fn cleanup_removes_nothing_where_mise_would_remove_a_version_in_use() {
     let Some(mise) = Mise::new("mise-cleanup") else { return };
-    mise.install("lithiumd@2026-12-21.1");
-    mise.install("lithiumd@2026-12-22.1");
+    mise.install("lithiumd@2026-12-22.9");
+    mise.install("lithiumd@2026-12-22.10");
     let installer = mise.installer();
     let (prunable, pruned) = (mise.folder.path().join("prunable"), mise.folder.path().join("pruned"));
     let listed = |dates: &[&str]| {
@@ -115,11 +116,11 @@ fn cleanup_removes_nothing_where_mise_would_remove_a_version_in_use() {
     };
 
     // As where mise's configuration no longer declares the tool.
-    std::fs::write(&prunable, listed(&["2026-12-21.1", "2026-12-22.1"])).unwrap();
+    std::fs::write(&prunable, listed(&["2026-12-22.9", "2026-12-22.10"])).unwrap();
     assert!(installer.remove_unused(false).is_empty());
     assert!(!pruned.exists(), "mise was asked to remove versions though one is in use");
 
-    std::fs::write(&prunable, listed(&["2026-12-21.1"])).unwrap();
+    std::fs::write(&prunable, listed(&["2026-12-22.9"])).unwrap();
     assert!(installer.remove_unused(false).is_empty());
     let asked = std::fs::read_to_string(&pruned).expect("mise was not asked to remove the earlier version");
     assert_eq!(asked, "prune --yes --tools lithiumd\n", "mise was asked for more than Lithium's own tools");
@@ -145,7 +146,7 @@ fn a_move_takes_no_program_back_to_an_older_version() {
         .env("LITHIUM_HOME", folder.join("lithium"))
         .env("MISE_DATA_DIR", folder)
         .env("LITHIUM_RELEASE_BASE_URL", format!("file://{}", folder.join("release").display()))
-        .env("LITHIUM_RELEASE_TAG", "stable-2026-12-22.1")
+        .env("LITHIUM_RELEASE_TAG", "stable-2026-12-22.10")
         .stdin(Stdio::null())
         .output()
         .unwrap();

@@ -2,6 +2,8 @@
 # curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 # With a terminal, ask which applications to install. For unattended use, choose
 # --headless, --tui, --desktop or both interfaces, --stable or --dev, and --service or --no-service.
+# --path adds the folder of commands to PATH in the login shell's startup file, which an unattended run otherwise
+# leaves alone.
 # --mise has mise hold the programs, where the installer's own folders otherwise do, and --no-mise those folders.
 # Asked of an installation the other holds, either moves it there.
 # Everything runs inside main so a truncated download cannot begin an installation.
@@ -43,7 +45,7 @@ find_installation() {
     case "$holder" in
         mise)
             existing=$installs/lithiumd/latest/bin
-            kept=$was ;;
+            kept=$(mise_declared) || kept=$was ;;
         script)
             if [ -f "$current/components" ]; then
                 kept=$("$current/bin/lithiumd" --update-channel 2>/dev/null) || kept=$(head -n 1 "$current/components" | cut -d' ' -f1)
@@ -232,10 +234,21 @@ package_menu() {
         fi
         line
     fi
-    if [ "$count" = 0 ] && ! changing_channel; then
+    # Last, so that choosing mise takes away no row above the one in focus.
+    if path_offered; then
+        checkbox path "$path" "Add $shown to your PATH (recommended)"
+        if [ "$path" = yes ]; then
+            line "      Adds one line to $rc, so that a new terminal finds the commands."
+        else
+            line "      The installer ends with the command that adds it."
+        fi
+        line
+    fi
+    if [ "$count" = 0 ]; then
         line "All available components are already installed."
         close_menu
         printf '%s' "$screen"
+        "${owner}_path"
         exit 0
     fi
     if [ -n "$notice" ]; then line "$notice"; fi
@@ -261,6 +274,11 @@ review() {
         no) line "Automatic startup will be off." ;;
         *) line "Startup at login stays unchanged." ;;
     esac
+    if adding_path; then
+        line "One line in $rc will add $shown to your PATH."
+    elif path_offered; then
+        line "$shown stays off your PATH. The installer ends with the command that adds it."
+    fi
     if moving; then
         line "The programs move from $(named "$holder") to $(named "$owner")."
         while IFS= read -r ended; do line "$ended"; done < "$stage/ends"
@@ -269,7 +287,6 @@ review() {
     elif [ "$choice" = yes ]; then
         line "The installer keeps the programs in $home."
     fi
-    if changing_channel; then line "Every program moves from $was to $channel."; fi
     line
     line "Enter Install   Esc Back   Q Cancel"
 }
@@ -278,8 +295,6 @@ interactive_install() {
     open_menu
     pasting=no notice= focus=1 release=
     fixed_channel=$channel
-    # Settings cannot choose the channel of what mise holds, as mise's configuration says it, so it is chosen here.
-    if [ -n "$was" ]; then fixed_channel=; fi
     if [ -n "$fixed_channel" ]; then
         page=load exit_keys="Esc Cancel"
     else
@@ -287,6 +302,7 @@ interactive_install() {
         if [ "$channel" = dev ]; then focus=2; fi
     fi
     if [ "$fresh" = yes ]; then startup=yes; fi
+    if [ "$reach" = open ]; then path=yes; fi
     while :; do
         screen= count=0 field=
         line
@@ -336,6 +352,7 @@ interactive_install() {
                     tui) tui=$(toggle "$tui") ;;
                     desktop) desktop=$(toggle "$desktop") ;;
                     startup) startup=$(toggle "$startup") ;;
+                    path) path=$(toggle "$path") ;;
                     mise) if [ "$owner" = mise ]; then owner=script; else owner=mise; fi ;;
                     stable|dev) channel=$field ;;
                 esac ;;
@@ -352,9 +369,9 @@ interactive_install() {
                     channel) channel_focus=$focus page=load focus=1 ;;
                     packages)
                         if moving && [ "$channel" != "$kept" ]; then
-                            notice="A move keeps the programs on $kept. Go back and choose it."
-                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] &&
-                            ! moving && ! changing_channel; then
+                            notice="A move keeps the channel, and this machine follows $kept. Choose $channel in Settings > Updates first."
+                        # A run that is only about PATH goes on either way, to add the line or to hand over its command.
+                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] && ! moving && ! path_offered; then
                             notice="Select an interface with Space to add it."
                         else
                             if moving; then
@@ -538,8 +555,14 @@ desktop_availability() {
 # The first four columns come from the actual binaries. The last is how much of dev
 # the build includes. A Stable hotfix need not include a user's latest Dev work.
 # In a move, $had holds what the other owner does, and no program is taken back to an older version than that.
+# What mise holds changes only for a release dated after the one it came from: the channels share mise's dates, and
+# its link leads to the highest one installed. So a package asked onto the other channel stays until that channel
+# has such a release, as one waits for a build that includes its work.
 select_packages() {
-    awk -v platform="$platform" -v commands="$commands" -v action="$rule" -v had="$had" '
+    dated=
+    if [ "$owner" = mise ]; then dated=$held; fi
+    awk -v platform="$platform" -v commands="$commands" -v action="$action" -v had="$had" \
+        -v dated="$dated" -v release="${release#*-}" '
         function refuse(why) {
             print "lithium install: " why > "/dev/stderr"
             failed=1
@@ -552,10 +575,22 @@ select_packages() {
             if (x[4] != y[4]) return !x[4]
             return x[5]+0 > y[5]+0
         }
+        function later(a,b,    i,x,y) {
+            split(a,x,/[.-]/)
+            split(b,y,/[.-]/)
+            for (i=1; i<=4; i++) if (x[i]+0 != y[i]+0) return x[i]+0 > y[i]+0
+            return 0
+        }
         BEGIN {
             while ((getline theirs < had) > 0) {
                 split(theirs, held)
                 if (held[5]==platform) moved[held[1]]=theirs
+            }
+            n=split(dated,each," ")
+            for (i=1; i<=n; i++) {
+                split(each[i],part,/[=@]/)
+                sub(/^[a-z]+-/,"",part[3])
+                from[part[1]]=part[3]
             }
         }
         FNR==1 {
@@ -581,7 +616,8 @@ select_packages() {
                 if (!(name in offered)) refuse("no download for " name " on " platform)
                 split(offered[name],nextrow)
                 split(installed[name],old)
-                keep=old[2] && (action=="install" || !newer(nextrow[2],old[2]) || nextrow[7]+0 < old[7]+0)
+                keep=old[2] && (action=="install" || !newer(nextrow[2],old[2]) || nextrow[7]+0 < old[7]+0 ||
+                    ((name in from) && !later(release,from[name])))
                 if (old[2]==nextrow[2] && old[6]!=nextrow[6]) refuse(name " changed without a new version")
                 row[i]=keep ? installed[name] : offered[name]
                 split(row[i],pkg)
@@ -712,10 +748,89 @@ script_command() {
     printf '%s\n' "$bin_dir/$1"
 }
 
+# Whether $1 can be pasted into a shell as it stands, with nothing in it to quote.
+plain() {
+    case "$1" in ''|*[!A-Za-z0-9_./-]*) return 1 ;; esac
+}
+
+# The folder a shell reads its startup file from: $1 where the person set one, else $2. One that would need quoting
+# gives none, as the usual folder is not read then.
+startup_folder() {
+    if [ -z "$1" ]; then printf '%s' "$2"; elif plain "$1"; then printf '%s' "$1"; fi
+}
+
+# No program can change the PATH of the shell that started it, so where the folder of commands is missing from PATH
+# it is added in the startup file of the shell the person logs in with: by the installer where they agree to it, and
+# otherwise by one command they are handed. This finds how things stand, in reach:
+#   on     the folder is on PATH
+#   open   one line in a startup file would add it: adds is the line, rc the file as a person types it and rc_file
+#          the file itself
+#   added  that line is in the file, and a new terminal has the folder
+#   none   there is no such line: an unknown shell, a folder or file that would need quoting, or bash on macOS, which
+#          reads only the first of several startup files
+# and once the installer has tried to add the line, new where it did and shut where the file could not be written.
+# The line puts the folder last, where it comes ahead of no other command.
+find_path() {
+    reach=on
+    case ":$PATH:" in *":$bin_dir:"*) return 0 ;; esac
+    reach=none
+    # Under the home, the folder is named by $HOME, and only what follows it has to be plain.
+    case "$bin_dir" in
+        "$HOME"/*) rest=${bin_dir#"$HOME"}; entry=\$HOME$rest; shown="~$rest" ;;
+        *) rest=$bin_dir; entry=$bin_dir; shown=$bin_dir ;;
+    esac
+    plain "$rest" || return 0
+    login=${SHELL:-} rc= first= adds="export PATH=\"\$PATH:$entry\""
+    case "${login##*/}-$platform" in
+        zsh-*)
+            under=$(startup_folder "${ZDOTDIR:-}" '~')
+            rc=${under:+$under/.zshrc} ;;
+        bash-linux-*) rc='~/.bashrc' ;;
+        fish-*)
+            under=$(startup_folder "${XDG_CONFIG_HOME:-}" '~/.config')
+            rc=${under:+$under/fish/config.fish} first=${under:+"mkdir -p $under/fish && "}
+            # Not fish_user_paths, which goes ahead of the system's folders.
+            adds="fish_add_path --append --path $entry" ;;
+    esac
+    [ -n "$rc" ] || return 0
+    case "$rc" in '~'/*) rc_file=$HOME${rc#?} ;; *) rc_file=$rc ;; esac
+    if grep -Fxq -- "$adds" "$rc_file" 2>/dev/null; then reach=added; else reach=open; fi
+}
+
+# Whether adding that line is the person's to choose. mise puts its own commands on PATH.
+path_offered() {
+    [ "$reach" = open ] && [ "$owner" != mise ]
+}
+
+# Whether this run is to write that line.
+adding_path() {
+    path_offered && [ "$path" = yes ]
+}
+
+# The line goes at the end, under one that says where it came from. A line break goes first where the file holds
+# anything, which ends a last line left without its newline, so that nothing is joined to it. Nothing else in the
+# file is read or changed.
+add_to_path() {
+    { mkdir -p "${rc_file%/*}" && if [ -s "$rc_file" ]; then echo >> "$rc_file"; fi &&
+        printf '# Added by the Lithium installer\n%s\n' "$adds" >> "$rc_file"; } 2>/dev/null
+}
+
 script_path() {
-    case ":$PATH:" in
-        *":$bin_dir:"*) ;;
-        *) printf 'Add %s to your PATH and open a new terminal.\n' "$bin_dir" ;;
+    if adding_path; then
+        if add_to_path; then reach=new; else reach=shut; fi
+    fi
+    case "$reach" in
+        new) printf '\nAdded %s to your PATH, in %s. Open a new terminal for it to take effect.\n' "$bin_dir" "$rc" ;;
+        added) printf '\n%s already adds %s to your PATH. Open a new terminal for it to take effect.\n' "$rc" "$bin_dir" ;;
+        open)
+            printf '\n%s is not on your PATH yet. Add it with:\n\n' "$bin_dir"
+            printf "    %sprintf '\\\\n%%s\\\\n' '%s' >> %s\n\n" "$first" "$adds" "$rc"
+            printf 'Then open a new terminal.\n' ;;
+        # A file that cannot be written is the person's to change, in whatever way they keep it.
+        shut)
+            printf '\n%s could not be written, so %s is not on your PATH yet. Add this line to it:\n\n' "$rc" "$bin_dir"
+            printf '    %s\n\nThen open a new terminal.\n' "$adds" ;;
+        none) printf '\n%s is not on your PATH yet. Add it in the startup file of your shell, then open a new terminal.\n' "$bin_dir" ;;
     esac
 }
 
@@ -773,19 +888,25 @@ mise_declare() {
         lithium) archive='^lithium-\d' ;;
         lithium-gui) archive='^lithium-gui-' ;;
     esac
-    case "$channel" in dev) prerelease=true ;; *) prerelease=false ;; esac
     # The alias is first, as it makes the configuration file where there is none and the others do not.
     mise_offline tool-alias set "$1" "github:$repository" &&
         mise_offline config set --global --append settings.versions_host_exclude "$repository" &&
         mise_offline config set --global "tools.$1.version" latest &&
-        mise_offline config set --global "tools.$1.version_prefix" "$channel-" &&
-        mise_offline config set --global --type bool "tools.$1.prerelease" "$prerelease" &&
+        mise_declare_channel "$1" &&
         mise_offline config set --global "tools.$1.minimum_release_age" 0s &&
         mise_offline config set --global "tools.$1.matching_regex" "$archive" ||
         fail "mise did not take the configuration for $1"
     # No other system has an archive of the desktop app, and the configuration may be shared with one.
     [ "$1" != lithium-gui ] || mise_offline config set --global --append "tools.$1.os" linux ||
         fail "mise did not take the configuration for $1"
+}
+
+# The two lines that say which channel a tool follows: its releases' tags begin with the channel, and only Dev's
+# are prereleases.
+mise_declare_channel() {
+    case "$channel" in dev) prerelease=true ;; *) prerelease=false ;; esac
+    mise_offline config set --global "tools.$1.version_prefix" "$channel-" &&
+        mise_offline config set --global --type bool "tools.$1.prerelease" "$prerelease"
 }
 
 # Takes back all that mise_declare wrote for a tool, and every version of it that mise holds.
@@ -802,42 +923,45 @@ mise_forget() {
         fail "mise did not remove $repository from versions_host_exclude"
 }
 
-# Whether the first release date is later than the second, as mise orders them.
-later() {
-    awk -v a="$1" -v b="$2" 'BEGIN {
-        split(a, x, /[-.]/)
-        split(b, y, /[-.]/)
-        for (i = 1; i <= 4; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
-        exit 1
-    }'
+# Whether the person's own mise configuration leads a tool's name to this repository, installed here or not: the
+# desktop app has no archive for a Mac, and the configuration may be shared with one.
+mise_declares() {
+    [ "$(mise_offline config get --global "tool_alias.$1" 2>/dev/null || :)" = "github:$repository" ]
 }
 
-# Whether what mise holds is asked onto another channel. Its channel is told from the daemon installed, so every
-# package then goes to the other channel's newest release at once.
-changing_channel() {
-    [ -n "$was" ] && [ "$channel" != "$was" ]
+# The channel the daemon's tool is declared on, which is the one a machine follows where mise holds the packages:
+# mise takes each tool's next release from it, whoever asks. The builds installed can still be the other channel's,
+# until this one has a release that comes after them.
+mise_declared() {
+    case "$(mise_offline config get --global tools.lithiumd.version_prefix 2>/dev/null || :)" in
+        stable-) printf 'stable\n' ;;
+        dev-) printf 'dev\n' ;;
+        *) return 1 ;;
+    esac
 }
 
-# That release must come after each package as an update does, which the selection has decided, and by its date
-# too: the channels share mise's dates, and its link leads to the highest one installed.
-mise_change_channel() {
-    for package in $held; do
-        name=${package%%=*}
-        from=${package##*@}
-        if grep -Fxq "$(grep "^$name " "$installed")" "$stage/selected" || ! later "${release#*-}" "${from#*-}"; then
-            fail "$release does not come after the installed $name from $from, so mise cannot move to it. \
-Run this again when $channel has a later release, or run lithiumd uninstall and install again with --mise \
---$channel, which keeps your conversations and settings"
+# Declares each of Lithium's tools on the channel, and installs nothing. Only those two lines change, so a version
+# the person pinned stays theirs. The daemon's is last, so that a change that stops part-way still reads as the
+# channel it was.
+mise_follow() {
+    for name in lithium-gui lithium lithiumd; do
+        if mise_declares "$name"; then
+            mise_declare_channel "$name" || fail "mise did not take the channel for $name"
         fi
     done
+}
+
+# Whether what mise holds is asked onto another channel than the one it is declared on.
+changing_channel() {
+    [ "$holder" = mise ] && [ -n "$kept" ] && [ "$channel" != "$kept" ]
 }
 
 # mise unpacks each changed package beside the versions it holds, and its link then leads to the new one. The
 # tools are declared first, so that mise installs each by its own configuration, as it will every later update.
 mise_install() {
     [ "$action" = install ] || fail "mise installs the updates of what it holds"
-    if changing_channel; then mise_change_channel; fi
     undo=yes
+    if changing_channel; then mise_follow; fi
     for name in $commands; do
         case " $held " in *" $name="*) ;; *) added="$added $name" ;; esac
         mise_declare "$name"
@@ -855,7 +979,8 @@ mise_install() {
         mise_fetch "$name@$date" || fail "mise did not install $name"
     done
     while read -r name version threads machines rest; do
-        [ "$name" != "$channel" ] || continue
+        # The first line names a release: the one asked for, or where nothing changes the one installed from.
+        case "$name" in stable|dev) continue ;; esac
         actual=$("$(mise_command "$name")" --package-info) || fail "$name $version does not run on this machine"
         [ "$actual" = "$name $version $threads $machines" ] ||
             fail "mise selected another $name. Check its configuration"
@@ -884,9 +1009,7 @@ mise_remove() {
             *" $name="*) mise_undeclare "$name" ;;
             *)
                 [ -z "$tui$desktop" ] || fail "$name is not installed"
-                # Declared for this repository and not installed here, as the desktop app is on a Mac.
-                leads=$(mise_offline config get --global "tool_alias.$name" 2>/dev/null || :)
-                [ "$leads" != "github:$repository" ] || mise_undeclare "$name" ;;
+                if mise_declares "$name"; then mise_undeclare "$name"; fi ;;
         esac
     done
     [ -n "$tui$desktop" ] || mise_forget
@@ -903,8 +1026,7 @@ mise_take_back() {
     if [ -z "$held" ]; then
         (mise_forget) || :
     elif changing_channel; then
-        channel=$was
-        for package in $held; do (mise_declare "${package%%=*}") || :; done
+        (channel=$kept && mise_follow) || :
     fi
 }
 
@@ -963,17 +1085,18 @@ cleanup() {
 }
 
 main() {
-    action=install channel= startup= tui= desktop= headless=no migrate=no interactive=no asking=no held= owner=
+    action=install channel= startup= path= tui= desktop= headless=no migrate=no interactive=no asking=no held= owner=
     if [ "$#" = 0 ] && terminal; then
         interactive=yes
     else
         # A newly fetched menu must be able to replace an old one. Unattended
         # calls still use the installer packaged with the installed daemon.
         # A plan that names its packages is about what mise holds, not that installer's. A call that names
-        # an owner stays here too, as an installed copy can be from before the owners were told apart.
+        # an owner stays here too, as an installed copy can be from before the owners were told apart, and so
+        # does one that says what to do about PATH, which an older copy cannot be asked.
         current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
         case " $* " in
-            *' lithiumd='*|*' --mise '*|*' --no-mise '*) ;;
+            *' lithiumd='*|*' --mise '*|*' --no-mise '*|*' --path '*|*' --no-path '*) ;;
             *)
                 if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
                     exec sh "$current/install.sh" "$@"
@@ -982,7 +1105,7 @@ main() {
     fi
     for arg do
         case "$arg" in
-            plan|upgrade|remove) action=$arg ;;
+            plan|upgrade|remove|channel) action=$arg ;;
             lithiumd=*@*|lithium=*@*|lithium-gui=*@*) held="$held $arg" ;;
             install|--tui) tui=yes ;;
             headless|--headless) headless=yes ;;
@@ -995,8 +1118,11 @@ main() {
             --service|--no-service)
                 [ -z "$startup" ] || fail "choose one startup option"
                 if [ "$arg" = --service ]; then startup=yes; else startup=no; fi ;;
+            --path|--no-path)
+                [ -z "$path" ] || fail "choose one of --path and --no-path"
+                if [ "$arg" = --path ]; then path=yes; else path=no; fi ;;
             --help|-h)
-                printf '%s\n' 'Usage: install.sh [--stable|--dev] [--headless | --tui | --desktop | --tui --desktop] [--service|--no-service] [--mise|--no-mise] [--migrate]'
+                printf '%s\n' 'Usage: install.sh [--stable|--dev] [--headless | --tui | --desktop | --tui --desktop] [--service|--no-service] [--path|--no-path] [--mise|--no-mise] [--migrate]'
                 return ;;
             *) fail "unknown option $arg. See --help" ;;
         esac
@@ -1005,13 +1131,24 @@ main() {
     case "$action" in
         remove)
             # mise is also asked to remove all that it holds, which the installer's own folders need no script for.
-            { [ "$tui$desktop" = yes ] || [ "$owner$tui$desktop" = mise ]; } && [ -z "$startup$channel" ] &&
+            { [ "$tui$desktop" = yes ] || [ "$owner$tui$desktop" = mise ]; } && [ -z "$startup$path$channel" ] &&
                 [ "$headless$migrate" = nono ] || fail "remove takes --tui or --desktop" ;;
         plan|upgrade)
-            [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection" ;;
+            [ -z "$tui$desktop$startup$path" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection" ;;
+        channel)
+            [ "$owner$tui$desktop$startup$path" = mise ] && [ "$headless$migrate" = nono ] ||
+                fail "channel takes --mise, and --stable or --dev to change it" ;;
     esac
     [ -z "$held" ] || [ "$action" = plan ] || fail "name installed packages only to plan their update"
     repository=john-ezra/lithium
+    # Asked by the daemon, for Settings: the channel mise's configuration declares, or with one named, to declare
+    # it. The installer's own folders follow the channel Settings keeps, and ask nothing here.
+    if [ "$action" = channel ]; then
+        command -v mise >/dev/null 2>&1 || fail "mise is not on PATH"
+        if [ -n "$channel" ]; then mise_follow >/dev/null; fi
+        mise_declared || fail "mise's own configuration declares no channel for lithiumd. Run the install command with --mise to declare it"
+        return
+    fi
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
     LITHIUM_RELEASE_TAG=${LITHIUM_RELEASE_TAG:-}
     if [ -n "$LITHIUM_RELEASE_TAG" ] && [ -z "$channel" ]; then channel=${LITHIUM_RELEASE_TAG%%-*}; fi
@@ -1053,12 +1190,9 @@ main() {
         fail "Lithium in $versions is one combined package, which cannot hand itself over. Run this without --mise first, which moves it to separate packages, then run it again with --mise"
     fi
     if moving && [ "$channel" != "$kept" ]; then
-        # What the installer's folders hold follows the channel chosen in Settings, whichever builds are installed, so
-        # a move on that channel may have no release to install from. Choosing the channel first always has one.
-        if [ "$holder" = script ]; then
-            fail "this machine follows $kept, and this asks for $channel. A move keeps the channel: choose $channel in Settings > Updates first, then run this again"
-        fi
-        fail "a move keeps the programs on $kept, and this asks for $channel. Move them first, then change the channel"
+        # A machine follows the channel chosen in Settings, whichever builds are installed, so a move on that channel
+        # may have no release to install from. Choosing the channel first always has one.
+        fail "this machine follows $kept, and this asks for $channel. A move keeps the channel: choose $channel in Settings > Updates first, then run this again"
     fi
     if [ "$owner" = mise ] && [ "$action" != plan ]; then
         command -v mise >/dev/null 2>&1 || fail "mise is not on PATH. Install mise first, or leave out --mise"
@@ -1103,6 +1237,9 @@ main() {
         if [ -x "$existing/lithium" ]; then tui=keep; fi
         if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
     fi
+    # Only an installation looks at PATH, and one that mise is to hold without being asked has no use for the file.
+    reach=on
+    if [ "$action" = install ] && { [ "$interactive" = yes ] || [ "$owner" != mise ]; }; then find_path; fi
     if [ "$interactive" = yes ]; then
         interactive_install
     else
@@ -1129,9 +1266,6 @@ main() {
         *) installed=$script_rows had=$mise_rows ;;
     esac
     if ! moving; then had=/dev/null; fi
-    # A package kept on a rerun still changes with its channel, by the rule of an update.
-    rule=$action
-    if changing_channel; then rule=upgrade; fi
     select_packages
     if [ "$action" = plan ]; then cat "$stage/selected"; return; fi
     if [ -n "$legacy" ]; then
@@ -1163,11 +1297,14 @@ Check the error above, then run this again or $daemon service install --keep-set
         "$daemon" service install ||
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
     fi
-    "${owner}_path"
-    printf 'Installed on %s\n' "$channel"
+    if changing_channel; then
+        printf 'This machine follows %s now. What is installed stays for the moment:\n' "$channel"
+    else
+        printf 'Installed on %s\n' "$channel"
+    fi
     awk 'NR>1 { print "  " $1 " " $2 }' "$stage/selected"
     if changing_channel; then
-        printf 'A running background server keeps its %s version until it restarts. Settings > Updates and lithium update offer the restart.\n' "$was"
+        printf 'Settings > Updates and lithium update install each package from a %s release that comes after it.\n' "$channel"
     fi
     if moving; then
         printf 'Lithium is held by %s now, and no longer by %s.\n' "$(named "$owner")" "$(named "$holder")"
@@ -1186,11 +1323,14 @@ Check the error above, then run this again or $daemon service install --keep-set
             printf 'Before opening Lithium, finish switching your commands and background server.\n'
         fi
         printf 'https://github.com/%s/blob/%s/docs/TECHNICAL.md#from-the-older-combined-package\n' "$repository" "$release"
+        "${owner}_path"
         return 0
     fi
-    if grep -q '^lithium ' "$stage/selected"; then printf 'Run lithium to get started.\n'; fi
     if grep -q '^lithium-gui ' "$stage/selected"; then printf 'Open Lithium (experimental) in your app launcher.\n'; fi
     if [ "$owner" = mise ]; then mise_offer_left; fi
+    # What the person does next is said last, where it is still on the screen when they do it.
+    "${owner}_path"
+    if grep -q '^lithium ' "$stage/selected"; then printf 'Run lithium to get started.\n'; fi
 }
 
 main "$@"

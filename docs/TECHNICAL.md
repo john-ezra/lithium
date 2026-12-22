@@ -83,15 +83,16 @@ For unattended installs, end the command with `| sh -s --` followed by the optio
 
 | Option | What it does |
 | --- | --- |
-| `--stable` or `--dev` | Choose a release channel. A fresh installation defaults to Stable. Use Settings to change an existing machine's channel, or these options where [mise holds the packages](#changing-channel). |
+| `--stable` or `--dev` | Choose a release channel. A fresh installation defaults to Stable. Use Settings to change an existing machine's channel. Where [mise holds the packages](#changing-channel), these options change it too. |
 | `--headless` | Install just the daemon on a new machine. |
 | `--tui` | Include the terminal interface. This is the default on a new machine. |
 | `--desktop` | Include the experimental Linux desktop app and add it to the desktop launcher. Combine with `--tui` for both interfaces. |
 | `--service` or `--no-service` | Start the background server now and at login (recommended and selected by default) or leave automatic startup off. Neither interface opens. |
+| `--path` or `--no-path` | Add the command directory to your `PATH` by appending one line to your shell's startup file, or leave that file alone. Without either, an unattended install leaves it alone. Neither has any effect where mise holds the programs. See [the command directory and `PATH`](#the-command-directory-and-path). |
 | `--mise` or `--no-mise` | Have [mise hold the programs](#packages-held-by-mise), or the installer's own folders. With neither, a machine keeps the owner it has and a new machine gets the installer's own folders. Naming the owner a machine does not have [moves the installation](#moving-between-owners). |
 | `--migrate` | Agree, where there is no terminal to ask at, to [a move between owners](#moving-between-owners) or to the one-time move of [an older combined installation](#from-the-older-combined-package). |
 
-With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. If you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
+With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. While the command directory is missing from your `PATH` the menu offers to add it, and Enter goes on to the review page even with no interface to add, so running the install command again is enough on a machine installed earlier. Otherwise, if you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
 
 The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. The interactive menu also uses `stty` and `dd`. The installer checks each download against the SHA-256 in the release's `components` file. It stages the whole selection and compares each program's `--package-info` with the release before switching one link. A failed download or incompatible selection leaves the previous installation in use.
 
@@ -109,7 +110,7 @@ The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`.
   lithium-gui          with the desktop app
 ```
 
-The installer leaves shell files and existing unrelated commands alone. If your command directory is missing from `PATH`, add it to the shell you use. Set overrides on the `sh` side of the pipe.
+The installer leaves existing unrelated commands alone. Set overrides on the `sh` side of the pipe.
 
 | Variable | What it sets |
 | --- | --- |
@@ -117,6 +118,24 @@ The installer leaves shell files and existing unrelated commands alone. If your 
 | `LITHIUM_INSTALL_BIN_DIR` | The directory for command links, normally `~/.local/bin`. |
 | `LITHIUM_RELEASE_TAG` | An exact dated release such as `stable-2026-12-21.1`. The tag selects the channel. Any channel flag must match it. |
 | `LITHIUM_RELEASE_BASE_URL` | A different download directory containing `<tag>/components` and the archives. Set `LITHIUM_RELEASE_TAG` as well for a local install. |
+
+### The command directory and `PATH`
+
+A terminal finds `lithium` only when the command directory is on your `PATH`, and no installer can change the `PATH` of the terminal it runs in. When the directory is missing, the menu offers **Add ~/.local/bin to your PATH (recommended)**, selected by default. `--path` asks for the same in an unattended install.
+
+The installer then appends one line to the startup file of the shell your account logs in with, under the comment `# Added by the Lithium installer`:
+
+| Shell | File | Line |
+| --- | --- | --- |
+| zsh | `~/.zshrc`, or `.zshrc` in `ZDOTDIR` where that is set | `export PATH="$PATH:$HOME/.local/bin"` |
+| bash on Linux | `~/.bashrc` | `export PATH="$PATH:$HOME/.local/bin"` |
+| fish | `~/.config/fish/config.fish`, or under `XDG_CONFIG_HOME` where that is set | `fish_add_path --append --path $HOME/.local/bin` |
+
+The directory goes last on `PATH`, so it comes ahead of no command you already have. The installer reads the file only to see whether that exact line is already there, never adds it twice, and changes nothing else in it. Open a new terminal afterwards.
+
+With the option off, and in an unattended install without `--path`, no shell file changes. The installer ends with the command that appends the same line, for you to run. For another shell, or bash on macOS, which reads only the first of several startup files, add the directory in its startup file yourself. If the file cannot be written, the installation still succeeds and the installer shows the line to add. Where [mise holds the programs](#packages-held-by-mise) it puts the commands on `PATH` itself and the option does not appear.
+
+`lithiumd uninstall` leaves the line in place. `~/.local/bin` is a folder other programs install into, and one installed later may rely on its being on `PATH`. Delete the line and its comment yourself if nothing else needs it.
 
 ### Packages held by mise
 
@@ -181,25 +200,26 @@ The lines above are all mise needs. On a machine that has them in its mise confi
 
 #### What Lithium asks of mise
 
-- **Showing versions** asks nothing of it. **Settings > Updates** reads the links and asks each program for its `--package-info`.
+- **Showing versions** reads the links and asks each program for its `--package-info`. For the channel, the `install.sh` that came with the daemon asks mise for one line of your configuration, offline.
 - **Checking** does not run mise. The `install.sh` that came with the daemon decides what a release changes, by the same rules as for its own installation. Lithium names each installed package to it with its version and the release it came from.
 - **Installing** runs `mise install <tool>@<date>` once for each package the confirmed update changes, the daemon last. A package that does not change is not named, so an interface update leaves the daemon running. Lithium then confirms that each `latest` leads to what you confirmed before it restarts anything.
 - **Cleaning up**, when the daemon starts or an interface opens, runs `mise ls --prunable` and then `mise prune` for Lithium's tools alone. mise removes the versions that its configuration does not select, and keeps one that a running program was started from, so a daemon awaiting its restart keeps its files. mise decides what is selected from its configuration, so Lithium first reads mise's list of what it would remove and removes nothing where that list names a version that `latest` leads to, as it would where the configuration no longer declares a tool or pins an older version. No other tool's versions are touched.
+- **Choosing a channel** in Settings has the `install.sh` that came with the daemon declare Lithium's tools on it, as [changing channel](#changing-channel) describes.
 - **Uninstalling** has the `install.sh` that came with the daemon take back what it declared, as [uninstalling](#uninstalling) describes.
 
-Lithium and the installer run mise from your home directory, so that it reads your own configuration and no project's. The running programs never write mise's configuration. Only the install script does, when you install and when you uninstall.
+Lithium and the installer run mise from your home directory, so that it reads your own configuration and no project's. The running programs never write mise's configuration themselves. Only the install script does: when you install, when you uninstall, and when you choose a channel in Settings, where the daemon runs it for that alone.
 
-Checking contacts GitHub as it does for the install script: `github.com` for the `components` file of the newest release and of each release an installed package came from, and on Dev `api.github.com` first for the list of releases. Installing has mise ask `api.github.com` for the release and its attestations and download the archive from GitHub. By default mise would first send the repository's name to its own version service, so Lithium and the installer turn that service off for each install they ask for, with `MISE_USE_VERSIONS_HOST=false`. Every other run of mise, to write the configuration, to remove a tool or to clean up, is offline. Your own `mise install` and `mise upgrade` follow your mise settings, with the `versions_host_exclude` line above.
+Checking contacts GitHub as it does for the install script: `github.com` for the `components` file of the newest release and of each release an installed package came from, and on Dev `api.github.com` first for the list of releases. Installing has mise ask `api.github.com` for the release and its attestations and download the archive from GitHub. By default mise would first send the repository's name to its own version service, so Lithium and the installer turn that service off for each install they ask for, with `MISE_USE_VERSIONS_HOST=false`. Every other run of mise, to read or write the configuration, to remove a tool or to clean up, is offline. Your own `mise install` and `mise upgrade` follow your mise settings, with the `versions_host_exclude` line above.
 
 mise may also ask its own project, `mise.jdx.dev`, whether a newer mise is out, and tell you when one is. That request is mise's own and names nothing of Lithium's. Lithium and the installer ask mise to leave it out of each run they make, with `MISE_DISABLE_UPDATE_WARNING=1`, and change no setting of yours, so your own runs of mise may still make it.
 
 #### Changing channel
 
-The channel is the one the installed daemon was built for: a version with `-build.` is a Dev build. Settings shows it and declines to change it. To change it, run the install command again with `--stable` or `--dev`, or choose the channel on the menu's first page, which the menu shows on every machine mise holds.
+The channel a machine follows is the one your mise configuration declares its tools on: the `version_prefix` of `lithiumd`, `stable-` or `dev-`. **Settings > Updates** shows it and changes it, for one machine or for all reachable ones, as it does for an installation in the installer's own folders. The daemon then has the `install.sh` that came with it declare each of Lithium's tools on the chosen channel. That rewrites the `version_prefix` and `prerelease` lines of `lithiumd`, `lithium` and `lithium-gui`, where your configuration declares them, and nothing else in the file. Running the install command with `--mise` and `--stable` or `--dev` declares the same. Neither changes an installed package.
 
-The installer then declares every tool on the new channel and has mise install that channel's newest release of every package at once. It does so only where that release comes after what is installed, in two ways. Each package must be an update by the rules of [upgrading](#upgrading), a newer version that includes the installed work, so returning to Stable waits for a build that includes the installed Dev work. The release must also be later by date, because both channels share mise's dates and `latest` leads to the highest one installed. Otherwise the installer stops, names the release and changes nothing. Run it again once the channel has a later release, or run `lithiumd uninstall` and install again on the other channel, which keeps your conversations and settings. If the change fails part-way, the installer puts the declaration back on the channel it was on.
+Each package then stays until the chosen channel has a release that comes after it, in two ways. It must be an update by the rules of [upgrading](#upgrading), a newer version that includes the installed work, so returning to Stable waits for a build that includes the installed Dev work. The release must also be later by date, because both channels share mise's dates and `latest` leads to the highest one installed. Checking for updates offers such a release for each package on its own, so for a while the daemon and an interface can be builds of different channels.
 
-A running daemon keeps its version until it restarts. **Settings > Updates** and `lithium update` then offer the restart as they do after any daemon update.
+A machine follows what its configuration declares, whoever changed it, so a mise configuration shared between machines carries the channel to each of them. If declaring stops part-way, the machine still reads as the channel it was on, because the daemon's tool is declared last. Choose the channel again to finish.
 
 ### Moving between owners
 
@@ -207,7 +227,7 @@ Either the installer's own folders or mise hold an installation. Run the install
 
 A move keeps the programs you have on the channel the machine follows, and takes none of them back to an older version. Your conversations, projects, settings and pairings are not touched. The steps come in this order:
 
-1. The installer asks the installed copy what removing it would take away and end, with `lithiumd uninstall --keep-service --dry-run`, and resolves the release to install from. It stops here where that release holds a package older than the one installed, and where the command asks for a channel other than the one the machine follows: change the channel before the move or after it. Where the installer's folders hold the programs, the channel followed is the one chosen in **Settings > Updates**, which can differ from the builds installed, so the installer says to choose the channel there first.
+1. The installer asks the installed copy what removing it would take away and end, with `lithiumd uninstall --keep-service --dry-run`, and resolves the release to install from. It stops here where that release holds a package older than the one installed, and where the command asks for a channel other than the one the machine follows. That channel is the one chosen in **Settings > Updates**, which can differ from the builds installed, so the installer says to choose the channel there first.
 2. It shows what the copy said, with the turns and terminals that stopping the daemon ends, and asks. Nothing changes unless you answer yes. Without a terminal it stops unless the command has `--migrate`, so that a setup command that always names an owner never moves a machine and ends its work by surprise.
 3. The new owner installs the programs as it does on a new machine. If that fails, the installer takes back what the new owner was given, and the installation is as it was.
 4. The earlier copy removes itself with `lithiumd uninstall --keep-service --yes`. It stops its daemon, removes its command links, launcher entry and programs, and leaves the login service's file.
@@ -274,7 +294,7 @@ Known gaps:
 
 ### Upgrading
 
-Open **Settings > Updates** to see the versions installed on each machine and change the channel for one machine or all reachable machines. The page lists the daemon and each installed interface separately. It also shows the running daemon version when a restart is pending. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone. A machine whose [packages mise holds](#packages-held-by-mise) follows the channel in mise's configuration, and says so when asked to change: [the install command changes it](#changing-channel).
+Open **Settings > Updates** to see the versions installed on each machine and change the channel for one machine or all reachable machines. The page lists the daemon and each installed interface separately. It also shows the running daemon version when a restart is pending. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone. For a machine whose [packages mise holds](#packages-held-by-mise), the choice is kept in mise's configuration, as [changing channel](#changing-channel) describes.
 
 **Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface or the desktop app on this machine. The choice stays on this machine. Reopening after an update skips the check.
 
@@ -315,7 +335,7 @@ All of this passes through one file, `userdata/left-<process id>.json`, which on
 - the desktop launcher entry
 - the installed programs in `~/.lithium/versions`, with any unfinished install beside them
 
-Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads. The command prints the one to use. For a Dev installation that is the command of the dated release it came from, which pins the script and the packages to the same release, and where mise holds the programs it ends with `--mise`.
+Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. So is a line the installer added to your shell's startup file for [the command directory](#the-command-directory-and-path). No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads. The command prints the one to use. For a Dev installation that is the command of the dated release it came from, which pins the script and the packages to the same release, and where mise holds the programs it ends with `--mise`.
 
 When a daemon is running from the installation, the command first names the active turns and terminals that stopping it ends, as an update's restart does. On yes it stops that daemon, whether the login service, an interface or you started it, and only then removes anything. If new work starts while you decide, the daemon keeps running and nothing is removed. Run the command from a terminal of your own. In a thread's terminal or through an agent it ends with the daemon, having removed nothing. Run it again to finish.
 
@@ -1053,7 +1073,7 @@ Run any program with `--version` to see its own version. `--package-info` also r
 
 The archive runs wherever you unpack it. The terminal interface finds OpenTUI's library relative to its executable, resolving links so it also runs through a tool manager's shim. A source build uses the absolute path from `.cargo/config.toml`.
 
-On macOS the daemon runs inside an app because macOS keeps a folder permission, such as reaching `~/Documents`, against a bare program's path, and each version unpacks into a folder of its own. A bare daemon would be asked again after every upgrade. An app keeps the permission against its identifier and signing team, wherever it is. `bin/package` signs what goes into the archive:
+On macOS the daemon runs inside an app because macOS keeps a folder permission, such as reaching `~/Documents`, against a bare program's path, and each version unpacks into a folder of its own. A bare daemon would be asked again after every upgrade. An app keeps the permission against its identifier and signing team, wherever it is. The login service starts the daemon by its path inside the app, never through the `bin/lithiumd` link, so that Login Items lists it as Lithium. `bin/package` signs what goes into the archive:
 
 - `LITHIUM_MAC_SIGN_IDENTITY` names the signing identity, as `security find-identity -v -p codesigning` lists it. With none, everything is signed ad hoc and the script says so. Only a Developer ID keeps the permission across upgrades.
 - `LITHIUM_MAC_NOTARY_PROFILE` names a keychain profile that `xcrun notarytool store-credentials` made. Setting a profile requires a Developer ID Application identity. The script sends the library, the app, and the interface to Apple's notary service and makes no archive unless Apple accepts them.

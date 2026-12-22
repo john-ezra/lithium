@@ -137,3 +137,57 @@ fn an_update_preserves_the_installed_interfaces() {
         }
     }
 }
+
+/// An unattended installation for someone who logs in with bash and whose folder of commands is off `PATH`.
+#[cfg(target_os = "linux")]
+fn install_unattended(folder: &TestFolder, home: &Path, options: &[&str]) {
+    let release = folder.path().join("release");
+    let tag = "stable-2026-12-21.1";
+    publish(&release, tag, 1);
+    let output = Command::new("sh")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"))
+        .args(["--no-service", "--tui"])
+        .args(options)
+        .env_clear()
+        .env("PATH", lithium_testing::path_with(folder.path()))
+        .env("HOME", home)
+        .env("SHELL", "/bin/bash")
+        .env("LITHIUM_HOME", home.join(".lithium"))
+        .env("LITHIUM_INSTALL_BIN_DIR", home.join("bin"))
+        .env("LITHIUM_RELEASE_BASE_URL", format!("file://{}", release.display()))
+        .env("LITHIUM_RELEASE_TAG", tag)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unattended_install_leaves_the_shell_startup_file_alone_unless_asked() {
+    let folder = TestFolder::new("unasked", 16);
+    let home = folder.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let startup = home.join(".bashrc");
+    fs::write(&startup, "export KEPT=1").unwrap();
+    install_unattended(&folder, &home, &[]);
+    assert_eq!(fs::read_to_string(&startup).unwrap(), "export KEPT=1");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adding_the_commands_to_path_keeps_what_the_startup_file_held() {
+    let folder = TestFolder::new("asked", 16);
+    let home = folder.path().join("home");
+    fs::create_dir(&home).unwrap();
+    // Without a final newline, so that a line joined to the last one would show.
+    fs::write(home.join(".bashrc"), "export KEPT=1").unwrap();
+    install_unattended(&folder, &home, &["--path"]);
+    let shell = Command::new("sh")
+        .args(["-c", r#". "$HOME/.bashrc" && printf '%s %s' "$KEPT" "$PATH""#])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(shell.stdout).unwrap(), format!("1 /usr/bin:/bin:{}/bin", home.display()));
+}
