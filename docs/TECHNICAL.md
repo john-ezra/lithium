@@ -201,7 +201,7 @@ Everything else in `~/.lithium` is kept: your conversations, projects, settings,
 
 When a daemon is running from the installation, the command first names the active turns and terminals that stopping it ends, as an update's restart does. On yes it stops that daemon, whether the login service, an interface or you started it, and only then removes anything. If new work starts while you decide, the daemon keeps running and nothing is removed. Run the command from a terminal of your own. In a thread's terminal or through an agent it ends with the daemon, having removed nothing. Run it again to finish.
 
-`lithiumd uninstall --tui` or `--desktop` removes one interface. The daemon, its work and the other interface stay as they are, and the command needs no network. An open copy of the removed interface runs until you close it.
+`lithiumd uninstall --tui` or `--desktop` removes one interface. The daemon, its work and the other interface stay as they are, and the command needs no network. An open copy of the removed interface runs until you close it. Its files go with the earlier set, which Lithium removes as it does [after an update](#upgrading).
 
 | Option | What it does |
 | --- | --- |
@@ -211,7 +211,7 @@ When a daemon is running from the installation, the command first names the acti
 | `--yes` | Remove without asking. Required where there is no terminal to ask in. |
 | `--keep-service` | Stop the login service and keep its file, for another installation to take over with `lithiumd service install`. |
 
-The command removes only what leads into the installation it was run from: a service or launcher entry that starts its programs, and command links that point into its folders. It looks for links where it was started from, in `~/.local/bin`, in `LITHIUM_INSTALL_BIN_DIR` and on your `PATH`. What belongs to another installation stays, a running daemon included, and the command says so. Sharing a home with it is not enough.
+The command removes only what leads into the installation it was run from: a service or launcher entry that starts its programs, and command links that point into its folders. It looks for links where it was started from, in `~/.local/bin`, in `LITHIUM_INSTALL_BIN_DIR` and on your `PATH`. What belongs to another installation stays, a running daemon included, and the command says so, even where both use the same home.
 
 - An older combined installation is removed whole. It has no separate interface to remove.
 - A daemon from before this command cannot say which installation it runs from. Stop it or update it first.
