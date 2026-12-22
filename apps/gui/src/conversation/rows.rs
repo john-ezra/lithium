@@ -151,14 +151,16 @@ impl Rows {
     }
 }
 
-/// The conversation's foot: the messages waiting their turn, in the order they will go, each muted on its bar with the
-/// word for how it waits under it, and the one the message box edits on the accent's bar.
+/// Notifications keep their place among the messages waiting their turn.
 pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     if waiting.is_empty() {
         return div().into_any_element();
     }
     let colors = Look::global(cx).colors;
     let messages = waiting.iter().map(|waiting| {
+        if waiting.wake {
+            return note(waiting.said.clone(), colors.muted, colors.muted);
+        }
         let carried = carried(&waiting.message.attachments, gallery::Hangs::Waiting(waiting.message.id), drawing, cx);
         let message = div()
             .border_l(px(2.))
