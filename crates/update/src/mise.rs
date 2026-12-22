@@ -10,7 +10,8 @@
 //!
 //! What a tool's `latest` leads to is the package in use: mise puts it on `PATH`, and the login service and the
 //! launcher start programs through it. Nothing here reads mise's configuration or writes it: the install script
-//! that came with the daemon knows how the tools are declared there, and is asked to take that back.
+//! that came with the daemon knows how the tools are declared there, and is asked which channel they are declared
+//! on, to declare them on another, and to take them back.
 
 use crate::{Components, Interface, PROGRAMS, SCRIPT, components};
 use lithium_protocol::canonical;
@@ -115,6 +116,34 @@ pub(crate) fn installed(installs: &Path) -> Result<Components, String> {
     let held = held(installs)?;
     let versions = held.iter().map(|p| PackageVersion { name: p.name.into(), version: p.version.clone() }).collect();
     Components::held(versions, held[0].threads)
+}
+
+/// The install script that came with the daemon in use, asked about the channel mise's configuration declares.
+fn channel_command(installs: &Path) -> Option<Command> {
+    let mut command = Command::new("sh");
+    command.arg(selected(installs, PROGRAMS[0])?.join(SCRIPT)).args(["channel", "--mise"]).stdin(Stdio::null());
+    Some(command)
+}
+
+/// The channel mise's configuration declares the daemon's tool on. `None` where the script reads none there: the
+/// tools are declared outside the person's own configuration, or mise cannot be run.
+pub(crate) fn channel(installs: &Path) -> Option<Channel> {
+    match components::run(&mut channel_command(installs)?).ok()?.trim() {
+        "stable" => Some(Channel::Stable),
+        "dev" => Some(Channel::Dev),
+        _ => None,
+    }
+}
+
+/// Has the install script declare each of Lithium's tools on `channel`, which changes no package: each stays
+/// until that channel has a release that comes after it.
+pub(crate) fn follow(installs: &Path, channel: Channel) -> Result<(), String> {
+    let mut declare = channel_command(installs).ok_or("The daemon is missing from the installation")?;
+    let declared = components::run(declare.arg(format!("--{}", channel_name(channel))))?;
+    match declared.trim() == channel_name(channel) {
+        true => Ok(()),
+        false => Err("mise's configuration still declares the other channel. Check mise's configuration.".into()),
+    }
 }
 
 /// Each tool's collection, which changes whenever what is selected does.
