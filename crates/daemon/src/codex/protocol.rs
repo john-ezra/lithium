@@ -297,13 +297,23 @@ pub enum ApprovalsReviewer {
     AutoReview,
 }
 
-/// Each kind as Codex takes it unless told more.
-#[derive(Clone, Copy, Debug, Serialize)]
+/// The others as Codex takes them unless told more.
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SandboxPolicy {
     ReadOnly,
-    WorkspaceWrite,
+    WorkspaceWrite(WorkspaceWrite),
     DangerFullAccess,
+}
+
+/// Read from the user's settings and sent with each turn, which names the same members in its own case.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct WorkspaceWrite {
+    pub writable_roots: Vec<String>,
+    pub network_access: bool,
+    pub exclude_slash_tmp: bool,
+    pub exclude_tmpdir_env_var: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -367,13 +377,14 @@ pub struct ConfigReadParams {
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct ConfigReadResponse {
-    pub config: SummarySettings,
+    pub config: TurnConfig,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-pub struct SummarySettings {
+pub struct TurnConfig {
     pub model_reasoning_summary: Option<String>,
+    pub sandbox_workspace_write: Option<WorkspaceWrite>,
 }
 
 /// Each named by its dotted path in Codex's settings, set over the user's for this thread alone.
@@ -1913,7 +1924,10 @@ mod tests {
             (
                 AskForApproval::OnRequest,
                 ApprovalsReviewer::AutoReview,
-                SandboxPolicy::WorkspaceWrite,
+                SandboxPolicy::WorkspaceWrite(WorkspaceWrite {
+                    writable_roots: vec!["/work/out".to_owned()],
+                    ..WorkspaceWrite::default()
+                }),
                 ModeKind::Default,
             ),
             (
@@ -2086,7 +2100,10 @@ mod tests {
             (
                 "v2/ConfigReadResponse",
                 value(ConfigReadResponse {
-                    config: SummarySettings { model_reasoning_summary: Some("none".to_owned()) },
+                    config: TurnConfig {
+                        model_reasoning_summary: Some("none".to_owned()),
+                        sandbox_workspace_write: None,
+                    },
                 }),
                 typed::<ConfigReadResponse>,
             ),
