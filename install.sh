@@ -927,7 +927,7 @@ mise_left() {
     [ "$count" -gt 0 ] || return 1
     left="$count versions"
     if [ "$count" = 1 ]; then left="1 version"; fi
-    left="$left of the older combined package, $(du -sh "$combined" | cut -f1) in $combined"
+    left="$left of the older combined package, $(du -sh "$combined" | awk '{ print $1 }') in $combined"
     unload="mise uninstall --all github:$repository"
 }
 
