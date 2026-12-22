@@ -2,9 +2,10 @@
 //! on any checks them all.
 
 use super::LOGIN;
+use lithium_protocol::canonical;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +29,28 @@ impl Manager {
             () if cfg!(windows) => Self::TaskScheduler,
             () if cfg!(target_os = "macos") => Self::Launchd,
             () => Self::Systemd,
+        }
+    }
+
+    /// The name a service starts `reached` by. macOS reads a program's signature by the name its agent's file gives,
+    /// and by a link from outside an app finds no team. It then lists the agent in Login Items under whoever holds the
+    /// signing certificate, whatever app the file names, and announces it again after every upgrade. So an app's
+    /// program is named inside its app: by `reached` with the program's own links followed and every folder's kept,
+    /// since the link an upgrade moves is a folder's.
+    pub(super) fn named(self, reached: PathBuf) -> PathBuf {
+        if !matches!(self, Self::Launchd) {
+            return reached;
+        }
+        let followed = std::iter::successors(Some(reached.clone()), |named| {
+            let link = std::fs::read_link(named).ok()?;
+            Some(without_steps_back(&named.parent()?.join(link)))
+        });
+        // Each step back was taken from the name, which is the folder a link lies in only where no link led there, so
+        // what was followed counts only if it still leads to the program. macOS follows no more links than these.
+        let leads = |named: &PathBuf| canonical(named).ok() == canonical(&reached).ok();
+        match followed.take(32).last() {
+            Some(named) if app_identifier(&named).is_some() && leads(&named) => named,
+            _ => reached,
         }
     }
 
@@ -83,6 +106,11 @@ impl Manager {
             }
             Self::Launchd => {
                 let (log, home) = (utf8(&self.log_file(home, name))?, utf8(home)?);
+                // With its program named inside an app of the same team, this has Login Items list the agent as the
+                // app, which macOS finds by itself.
+                let app = app_identifier(Path::new(&program)).map_or_else(String::new, |app| {
+                    format!("  <key>AssociatedBundleIdentifiers</key>\n  <string>{}</string>\n", escaped(&app))
+                });
                 let (name, program, home, log) = (escaped(name), escaped(&program), escaped(&home), escaped(&log));
                 let environment = self.environment(settings);
                 Ok(format!(
@@ -99,6 +127,7 @@ impl Manager {
                      \x20   <string>{program}</string>\n\
                      \x20   <string>{LOGIN}</string>\n\
                      \x20 </array>\n\
+                     {app}\
                      {environment}\
                      \x20 <key>WorkingDirectory</key>\n\
                      \x20 <string>{home}</string>\n\
@@ -490,6 +519,30 @@ impl Manager {
     }
 }
 
+/// The identifier of the app `program` is named inside, as `<app>/Contents/MacOS/<program>`, which the app's own
+/// description gives.
+fn app_identifier(program: &Path) -> Option<String> {
+    let contents = program.parent().filter(|folder| folder.ends_with("Contents/MacOS"))?.parent()?;
+    let described = std::fs::read_to_string(contents.join("Info.plist")).ok()?;
+    let identifier = described.split_once("<key>CFBundleIdentifier</key>")?.1;
+    Some(unescaped(identifier.split_once("<string>")?.1.split_once("</string>")?.0))
+}
+
+/// The path with each `..` taken with the name before it, and no link read.
+fn without_steps_back(path: &Path) -> PathBuf {
+    let mut named = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                named.pop();
+            }
+            Component::CurDir => {}
+            part => named.push(part),
+        }
+    }
+    named
+}
+
 fn unit(name: &str) -> String {
     format!("{name}.service")
 }
@@ -573,6 +626,38 @@ mod tests {
             let written = manager.written(Path::new("/home/some one"), "lithiumd", program, &settings).unwrap();
             assert_eq!(manager.program(&written).as_deref(), Some(program), "{manager:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_names_an_apps_program_inside_the_app_and_names_the_app() {
+        use std::os::unix::fs::symlink;
+        let folder = lithium_testing::TestFolder::new("lithiumd-service-test", 32);
+        let (root, version) = (folder.path(), folder.path().join("versions/one"));
+        let contents = version.join("lib/Lithium.app/Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(version.join("bin")).unwrap();
+        let described = "<dict>\n    <key>CFBundleIdentifier</key>\n    <string>null.lithium</string>\n</dict>\n";
+        std::fs::write(contents.join("Info.plist"), described).unwrap();
+        std::fs::write(contents.join("MacOS/lithiumd"), "").unwrap();
+        std::fs::write(version.join("bin/bare"), "").unwrap();
+        symlink("../lib/Lithium.app/Contents/MacOS/lithiumd", version.join("bin/lithiumd")).unwrap();
+        // As an installer links them: the version in use, and each command into it.
+        symlink("one", root.join("versions/current")).unwrap();
+        for command in ["lithiumd", "bare"] {
+            symlink(root.join("versions/current/bin").join(command), root.join(command)).unwrap();
+        }
+        let key = "<key>AssociatedBundleIdentifiers</key>";
+
+        let named = Manager::Launchd.named(root.join("lithiumd"));
+        assert_eq!(named, root.join("versions/current/lib/Lithium.app/Contents/MacOS/lithiumd"));
+        let written = Manager::Launchd.written(root, "lithiumd", &named, &[]).unwrap();
+        assert!(written.contains(&format!("  {key}\n  <string>null.lithium</string>\n")), "{written}");
+        assert_eq!(Manager::Launchd.program(&written), Some(named));
+
+        let bare = Manager::Launchd.named(root.join("bare"));
+        assert_eq!(bare, root.join("bare"));
+        assert!(!Manager::Launchd.written(root, "lithiumd", &bare, &[]).unwrap().contains(key));
     }
 
     #[test]

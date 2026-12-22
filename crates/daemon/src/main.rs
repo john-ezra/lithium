@@ -3,7 +3,7 @@ use lithium_protocol::{Home, ON_OPEN, RESTART_PENDING, canonical, log_panics_by_
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
     Store, TOOLS_MODE, Terminals, TestAgent, UNINSTALL_COMMAND, bridge, claude_writer, codex_writer,
-    end_on_panics_outside_agents, serve, service, take_login_environment, uninstall,
+    end_on_panics_outside_agents, name_this_program_anew, serve, service, take_login_environment, uninstall,
 };
 use std::env::consts::EXE_SUFFIX;
 use std::io::Write;
@@ -96,6 +96,9 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+            }
+            if login {
+                name_this_program_anew();
             }
             if login || on_open {
                 take_login_environment();

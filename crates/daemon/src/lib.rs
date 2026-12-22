@@ -70,8 +70,8 @@ use git::private_files;
 pub use lithium_local::LocalSocket;
 pub use machines::{ListenAddress, listen_addresses};
 pub use service::{
-    COMMAND as SERVICE_COMMAND, LOGIN, command as service, restart_requested, start_if_enabled, stop_requested,
-    take_login_environment,
+    COMMAND as SERVICE_COMMAND, LOGIN, command as service, name_this_program_anew, restart_requested, start_if_enabled,
+    stop_requested, take_login_environment,
 };
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
