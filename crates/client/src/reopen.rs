@@ -148,14 +148,15 @@ impl Typed {
 /// still open to say so and keeps everything: once that app has ended, a launcher-started one has nowhere to say it,
 /// and a terminal shows only the loader's error. Run away from the app's thread, as asking mise starts it.
 pub fn installed_since(running: &Path, program: &str) -> Result<PathBuf, String> {
-    let (mut version, folder) = lithium_update::Installer::of(Path::new("mise"), running)?.selected()?;
-    if let Some(components) = lithium_update::Components::read(&folder)? {
-        version = components.version(program).ok_or_else(|| format!("{program} is not installed"))?.to_owned();
-    }
+    let installer = lithium_update::Installer::of(Path::new("mise"), running)?;
+    let version = match installer.components()? {
+        Some(packages) => packages.version(program).ok_or_else(|| format!("{program} is not installed"))?.to_owned(),
+        None => installer.selected()?,
+    };
     if version == crate::VERSION {
         return Err(format!("the Lithium installed here is still {version}"));
     }
-    let found = folder.join("bin").join(format!("{program}{}", std::env::consts::EXE_SUFFIX));
+    let found = installer.program(program)?;
     // Not the terminal's input, which a terminal interface holds in raw mode.
     let answered = Command::new(&found).arg("--help").stdin(Stdio::null()).output();
     let answered = answered.map_err(|error| format!("cannot run {}: {error}", found.display()))?;

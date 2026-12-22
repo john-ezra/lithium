@@ -106,13 +106,18 @@ fn main() -> ExitCode {
     }
 }
 
-// The installer uses the same channel preference as Settings when adding another interface.
+// The installer uses the same channel as Settings when adding another interface.
 fn update_channel() -> Result<&'static str, String> {
     use lithium_protocol::machines::Channel;
-    let home = Home::of_this_user().map_err(|e| e.to_string())?;
-    let installed = lithium_update::Components::read(&home.path().join("versions/current"))?;
-    let default = installed.map(|components| components.channel).unwrap_or_default();
-    Ok(match lithium_update::channel(&home.userdata(), default)? {
+    use lithium_update::Installer;
+    let state = Home::of_this_user().map_err(|e| e.to_string())?.userdata();
+    let installer = std::env::current_exe().and_then(canonical).ok().and_then(|program| Installer::at(&program));
+    let installed = installer.as_ref().map(Installer::components).transpose()?.flatten();
+    let channel = match (&installer, &installed) {
+        (Some(installer), Some(installed)) => installer.channel(&state, installed)?,
+        _ => lithium_update::channel(&state, Channel::default())?,
+    };
+    Ok(match channel {
         Channel::Stable => "stable",
         Channel::Dev => "dev",
     })

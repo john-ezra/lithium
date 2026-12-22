@@ -22,7 +22,9 @@ find_installation() {
     installed=/dev/null
     existing=$current/bin
     legacy=
-    if [ -n "$previous" ]; then
+    if [ -n "$held" ]; then
+        installed=$held
+    elif [ -n "$previous" ]; then
         if [ -f "$current/components" ]; then
             installed=$current/components
             if [ -z "$channel" ]; then
@@ -316,6 +318,31 @@ confirm_migration() {
     case "$answer" in y|Y|yes|Yes) migrate=yes ;; *) printf 'No changes made.\n'; exit 0 ;; esac
 }
 
+# Another package manager holds the packages, and its caller names each with its version and the release it came
+# from. Those releases give the rows that a set's own components file would.
+held_packages() {
+    installed=$stage/held
+    for package in $held; do
+        name=${package%%=*}
+        version=${package#*=}
+        from=${version##*@}
+        version=${version%@*}
+        case "$from" in stable-[0-9]*|dev-[0-9]*) ;; *) fail "invalid release tag for $name" ;; esac
+        case "$from" in *[!a-z0-9.-]*) fail "invalid release tag for $name" ;; esac
+        [ -f "$stage/$from" ] || fetch "$base/$from/components" "$stage/$from"
+        [ -s "$installed" ] || head -n 1 "$stage/$from" > "$installed"
+        awk -v name="$name" -v version="$version" -v platform="$platform" '
+            $1==name && $2==version && $5==platform { print; found=1 }
+            END { exit !found }
+        ' "$stage/$from" >> "$installed" || fail "$from does not hold the installed $name $version"
+        case "$name" in
+            lithium) tui=keep ;;
+            lithium-gui) desktop=keep ;;
+        esac
+    done
+    grep -q '^lithiumd ' "$installed" || fail "the daemon is missing from the installed packages"
+}
+
 # A Stable release is GitHub's latest. Dev prereleases have their own dated tags.
 # Pin the downloads to the tag in the index, even if another release appears meanwhile.
 index() {
@@ -481,21 +508,27 @@ cleanup() {
 }
 
 main() {
-    action=install channel= startup= tui= desktop= headless=no migrate=no interactive=no
+    action=install channel= startup= tui= desktop= headless=no migrate=no interactive=no held=
     if [ "$#" = 0 ] && ( : </dev/tty ) 2>/dev/null; then
         exec 3<>/dev/tty
         interactive=yes
     else
         # A newly fetched menu must be able to replace an old one. Unattended
         # calls still use the installer packaged with the installed daemon.
+        # A plan that names its packages is about another manager's, not that installer's.
         current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
-        if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
-            exec sh "$current/install.sh" "$@"
-        fi
+        case " $* " in
+            *' lithiumd='*) ;;
+            *)
+                if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
+                    exec sh "$current/install.sh" "$@"
+                fi ;;
+        esac
     fi
     for arg do
         case "$arg" in
             plan|upgrade) action=$arg ;;
+            lithiumd=*@*|lithium=*@*|lithium-gui=*@*) held="$held $arg" ;;
             install|--tui) tui=yes ;;
             headless|--headless) headless=yes ;;
             app|--desktop) desktop=yes ;;
@@ -514,6 +547,7 @@ main() {
     if [ "$action" != install ]; then
         [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection"
     fi
+    [ -z "$held" ] || [ "$action" = plan ] || fail "name installed packages only to plan their update"
     repository=john-ezra/lithium
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
     LITHIUM_RELEASE_TAG=${LITHIUM_RELEASE_TAG:-}
@@ -572,15 +606,18 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    if [ -z "$tui$desktop$previous$legacy" ] && [ "$headless" = no ]; then tui=yes; fi
-    if [ -x "$existing/lithium" ]; then tui=keep; fi
-    if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
+    if [ -z "$held" ]; then
+        if [ -z "$tui$desktop$previous$legacy" ] && [ "$headless" = no ]; then tui=yes; fi
+        if [ -x "$existing/lithium" ]; then tui=keep; fi
+        if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
+    fi
     if [ "$interactive" = yes ]; then
         interactive_install
         if [ -n "$legacy" ]; then confirm_migration; fi
     else
         release=$(index)
         desktop_availability
+        if [ -n "$held" ]; then held_packages; fi
     fi
     commands=lithiumd
     if [ "$tui" = yes ] || [ "$tui" = keep ]; then commands="$commands lithium"; fi
