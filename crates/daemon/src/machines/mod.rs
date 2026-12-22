@@ -18,6 +18,7 @@ mod projects;
 mod reachable;
 mod release;
 mod roster;
+mod stop;
 mod succession;
 mod tailnet;
 #[cfg(test)]
@@ -243,6 +244,7 @@ impl Machines {
             }
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
+            MachinesRequest::Stop { offer } => self.stop(offer).await,
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, false).await

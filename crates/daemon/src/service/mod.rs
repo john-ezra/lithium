@@ -80,11 +80,11 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-struct Service {
-    name: String,
+pub(crate) struct Service {
+    pub(crate) name: String,
     manager: Manager,
     home: PathBuf,
-    file: PathBuf,
+    pub(crate) file: PathBuf,
 }
 
 pub(crate) fn running_as_service() -> bool {
@@ -100,6 +100,29 @@ pub(crate) static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new(
 
 pub async fn restart_requested() {
     RESTART.notified().await
+}
+
+static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Ready once the daemon is asked over its socket to end, as a signal asks it.
+pub async fn stop_requested() {
+    STOP.notified().await
+}
+
+/// Ends this daemon as whatever started it would have it end. A login service starts again a daemon that ends by
+/// itself, so its manager is asked, and not waited on from a thread, since the stop it brings ends the wait.
+pub(crate) async fn end() -> Result<(), String> {
+    if !running_as_service() {
+        STOP.notify_one();
+        return Ok(());
+    }
+    let service = service()?;
+    let mut stopping = tokio::process::Command::from(service.manager.stopping(&service.name));
+    match stopping.stdin(std::process::Stdio::null()).status().await {
+        Ok(stopped) if stopped.success() => Ok(()),
+        Ok(stopped) => Err(format!("The service {} did not stop ({stopped}).", service.name)),
+        Err(error) => Err(format!("Cannot stop the service {}: {error}", service.name)),
+    }
 }
 
 /// Use an enabled service's saved settings without replacing a daemon that is already starting. Windows tasks
@@ -156,7 +179,7 @@ pub(crate) fn startup(program: Result<PathBuf, String>, enabled: Option<bool>) -
 }
 
 /// `LITHIUM_SERVICE` names another, so that one installed to be tried leaves the user's own alone.
-fn service() -> Result<Service, String> {
+pub(crate) fn service() -> Result<Service, String> {
     let lithium_protocol::LoginService { name, home, file } = lithium_protocol::LoginService::of_this_user()?;
     let manager = Manager::of_this_system();
     Ok(Service { name, manager, home, file })
@@ -200,12 +223,22 @@ impl Service {
         Ok(format!("The service {} runs again.", self.name))
     }
 
-    fn uninstall(&self) -> Result<String, String> {
+    pub(crate) fn uninstall(&self) -> Result<String, String> {
         if self.installed().is_err() {
             return Ok(format!("The service {} is not installed.", self.name));
         }
         self.manager.remove(&self.name, &self.file)?;
         Ok(format!("The service {} is stopped and removed.", self.name))
+    }
+
+    /// The program the installed service starts, as its file names it.
+    pub(crate) fn program(&self) -> Option<PathBuf> {
+        self.manager.program(&std::fs::read_to_string(&self.file).ok()?)
+    }
+
+    /// Stops the service's daemon and leaves its file, for another installation's `install` to write anew.
+    pub(crate) fn stop(&self) -> Result<(), String> {
+        self.manager.stop(&self.name)
     }
 
     fn installed(&self) -> Result<(), String> {

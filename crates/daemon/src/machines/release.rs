@@ -13,6 +13,8 @@ pub(super) struct Updates {
     pub(super) threads: Weak<crate::daemon::ThreadTable>,
     checked: Mutex<Option<Plan>>,
     pub(super) installed: Mutex<Vec<PackageVersion>>,
+    /// The last offer to stop, by its number, and the work it counted.
+    pub(super) stop: Mutex<Option<(u64, Ending)>>,
 }
 
 struct Plan {
@@ -30,6 +32,21 @@ struct Work {
     turn: Option<ItemId>,
     terminals: usize,
     starts: u64,
+}
+
+/// The work the daemon's ending would end, as an offer counts and names it.
+pub(super) struct Ending {
+    work: Vec<Work>,
+    pub(super) turns: usize,
+    pub(super) terminals: usize,
+    pub(super) threads: Vec<String>,
+}
+
+impl Ending {
+    /// An earlier count can cover less work now, but never more.
+    pub(super) fn covers(&self, now: &Self) -> bool {
+        now.work.iter().all(|work| covered(&self.work, work))
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -195,6 +212,13 @@ impl Updates {
             .collect())
     }
 
+    pub(super) fn ending(&self) -> Result<Ending, String> {
+        let (work, mut threads): (Vec<_>, Vec<_>) = self.work()?.into_iter().unzip();
+        threads.truncate(4);
+        let turns = work.iter().filter(|work| work.turn.is_some()).count();
+        Ok(Ending { turns, terminals: work.iter().map(|work| work.terminals).sum(), threads, work })
+    }
+
     fn check(
         &self,
         channel: Channel,
@@ -252,10 +276,9 @@ impl Updates {
         let mut work = Vec::new();
         if offer.restarts() {
             crate::service::require_restartable()?;
-            (work, offer.threads) = self.work()?.into_iter().unzip();
-            offer.threads.truncate(4);
-            offer.turns = work.iter().filter(|w| w.turn.is_some()).count();
-            offer.terminals = work.iter().map(|w| w.terminals).sum();
+            let ending = self.ending()?;
+            (work, offer.turns, offer.terminals, offer.threads) =
+                (ending.work, ending.turns, ending.terminals, ending.threads);
         }
         Ok(Some(Plan { offer, channel, installed, proposed, installer, launcher, work }))
     }
@@ -313,10 +336,14 @@ impl Plan {
     }
 
     fn covers(&self, work: &Work) -> bool {
-        self.work.iter().any(|before| {
-            before.thread == work.thread
-                && (work.turn.is_none() || work.turn == before.turn)
-                && (work.terminals == 0 || work.starts == before.starts)
-        })
+        covered(&self.work, work)
     }
+}
+
+fn covered(before: &[Work], work: &Work) -> bool {
+    before.iter().any(|before| {
+        before.thread == work.thread
+            && (work.turn.is_none() || work.turn == before.turn)
+            && (work.terminals == 0 || work.starts == before.starts)
+    })
 }

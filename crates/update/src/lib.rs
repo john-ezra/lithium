@@ -1,8 +1,12 @@
 mod components;
+mod launcher;
+mod removal;
 
 pub use components::{Components, channel};
+pub use launcher::LauncherEntry;
 use lithium_protocol::canonical;
 use lithium_protocol::machines::Channel;
+pub use removal::{Interface, PROGRAMS, command_folders};
 pub use semver::Version;
 use serde::Deserialize;
 use std::collections::BTreeMap;
