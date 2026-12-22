@@ -1,41 +1,125 @@
-#!/bin/bash
-# The latest published release is the baseline. A tag from an unfinished release is not.
-set -euo pipefail
-cd "$(dirname "$0")/.."
-latest=${1:?expected the latest published tag}
-if [[ ! $latest =~ ^v0\.([0-9]+)\.([0-9]+)$ ]]; then
-    echo "Unexpected release tag: $latest" >&2
-    exit 1
-fi
-minor=${BASH_REMATCH[1]}
-patch=${BASH_REMATCH[2]}
+#!/usr/bin/env node
+// Plan the complete set from published releases. A tag left by an unfinished run is never a baseline.
+const { execFileSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, realpathSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
 
-# A delayed check or a rerun can finish after a newer commit has shipped.
-candidate=${2:-HEAD}
-if git merge-base --is-ancestor "$candidate" "$latest"; then
-    exit 0
-fi
-if [[ ${3:-main} == main ]]; then
-    git merge-base --is-ancestor "$latest" "$candidate"
-else
-    # A promotion creates a merge commit on main. Its tree already came from dev, while a hotfix needs
-    # to come back to dev before the next build.
-    base=$(git merge-base "$latest" "$candidate")
-    if ! git diff --quiet "$base" "$latest"; then
-        echo "Bring the changes on main back to dev before releasing." >&2
-        exit 1
-    fi
-    if git diff --quiet "$latest" "$candidate"; then
-        exit 0
-    fi
-fi
+const [mode, candidate, stable, lastDev] = process.argv.slice(2);
+const names = ["lithiumd", "lithium", "lithium-gui"];
+const platforms = ["linux-x64", "linux-arm64", "macos-arm64"];
+const check = mode === "check";
+const channel = check ? "dev" : mode;
+const previous = lastDev || stable;
+const read = (cmd, args, opts) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 16 << 20, ...opts }).trim();
+const git = (...args) => read("git", args);
+const common = (a, b) => git("merge-base", a, b);
+const count = rev => Number(git("rev-list", "--count", rev));
 
-line=$(git show "$candidate:Cargo.toml" | sed -nE 's/^release-line = "(0\.[0-9]+)"$/\1/p')
-case "$line" in
-    "0.$minor") echo "$line.$((patch + 1))" ;;
-    "0.$((minor + 1))") echo "$line.0" ;;
-    *)
-        echo "Expected release-line in Cargo.toml at $candidate to be 0.$minor or 0.$((minor + 1))." >&2
-        exit 1
-        ;;
-esac
+function published(tag) {
+  if (/^v0\.\d+\.\d+$/.test(tag)) return {};
+  if (!/^(stable|dev)-\d{4}-\d{2}-\d{2}\.[1-9]\d*$/.test(tag)) throw Error(`Unexpected tag ${tag}`);
+  const [header, ...rows] = readFileSync(join(tag, "components"), "utf8").trimEnd().split("\n");
+  if (header !== `${tag.split("-")[0]} ${tag}`) throw Error(`Wrong components file for ${tag}`);
+  const result = {};
+  for (const row of rows) {
+    const [name, version, threads, machines, platform, digest, revision, extra] = row.split(" ");
+    if (!names.includes(name) || !/^0\.\d+\.\d+(-build\.\d+)?$/.test(version) ||
+        !/^\d+$/.test(threads) || !/^\d+$/.test(machines) || !supports(name).includes(platform) ||
+        extra !== undefined || !/^[a-f0-9]{64}$/.test(digest) || !/^[1-9]\d*$/.test(revision)) {
+      throw Error(`Invalid row at ${tag}: ${row}`);
+    }
+    const item = result[name] ??= { version, revision: Number(revision), rows: {} };
+    if (item.version !== version || item.revision !== Number(revision) || item.rows[platform]) {
+      throw Error(`Inconsistent ${name} at ${tag}`);
+    }
+    item.rows[platform] = row;
+  }
+  for (const name of names) {
+    if (!supports(name).every(p => result[name]?.rows[p])) throw Error(`Missing ${name} at ${tag}`);
+  }
+  return result;
+}
+
+function supports(name) {
+  return platforms.filter(p => name !== "lithium-gui" || p.startsWith("linux-"));
+}
+
+// Ask Cargo for each program's actual build graph, omitting dev dependencies. The interfaces use
+// the daemon in tests, and a change to the daemon alone mustn't be counted as a change to either.
+function inputs(rev) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "lithium-inputs-")));
+  try {
+    const archive = execFileSync("git", ["archive", rev, "--", "Cargo.toml", "Cargo.lock", "apps", "crates"],
+      { maxBuffer: 128 << 20 });
+    execFileSync("tar", ["-xf", "-", "-C", dir], { input: archive });
+    const cargo = (...args) => read("cargo", [...args, "--locked"], { cwd: dir });
+    const lines = JSON.parse(cargo("metadata", "--format-version", "1", "--no-deps")).metadata["release-lines"];
+    const workspace = readFileSync(join(dir, "Cargo.toml"), "utf8").split(/(?=^\[)/m)
+      .filter(s => /^\[(workspace\.package|profile\.dist[^\]]*)\]/.test(s)).join("");
+    const result = {};
+    for (const name of names) {
+      const gui = name === "lithium-gui";
+      const graph = cargo("tree", "--manifest-path", gui ? "apps/gui/Cargo.toml" : "Cargo.toml", "-p", name,
+        "--edges", "normal,build", "--format", "{p} {f}", "--target", "x86_64-unknown-linux-gnu",
+        "--target", "aarch64-unknown-linux-gnu", ...(gui ? [] : ["--target", "aarch64-apple-darwin"]))
+        .replaceAll(dir + "/", "");
+      const crates = new Set([...graph.matchAll(/\(((?:apps|crates)\/[^)]+)\)/g)].map(m => m[1]));
+      if (!crates.size) throw Error(`No local crates for ${name}`);
+      const files = git("ls-tree", "-r", rev, "--", ".cargo", "licenses", "LICENSE.md", "bin/crate-notices", "bin/archive",
+        ...(gui ? ["bin/package-gui"] : ["bin/package", "bin/package.entitlements"]),
+        name === "lithiumd" ? "install.sh" : "bin/fetch-opentui",
+        ...[...crates].flatMap(c => [`${c}/Cargo.toml`, `${c}/src`, `${c}/build.rs`]));
+      result[name] = { line: lines[name], files, graph, workspace: gui ? "" : workspace };
+    }
+    return result;
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+}
+
+function next(name, line, version) {
+  const [, minor, patch] = version.split(".").map(Number);
+  if (line === `0.${minor}`) return `${line}.${patch + 1}`;
+  if (line === `0.${minor + 1}`) return `${line}.0`;
+  throw Error(`Expected the ${name} release line at ${candidate} to be 0.${minor} or 0.${minor + 1}`);
+}
+
+function plan() {
+  if (!["stable", "dev"].includes(channel) || !candidate) {
+    throw Error("Expected stable|dev <commit> <latest Stable tag> [latest Dev tag], or check <commit>");
+  }
+  const commit = git("rev-parse", candidate);
+  const dev = channel === "dev";
+  if (!check) {
+    const base = common(commit, stable);
+    if (base === commit) return;
+    if (!dev && base !== git("rev-parse", stable)) throw Error("Stable history diverged");
+    if (dev && git("diff", "--name-only", base, stable)) throw Error("Bring main back to dev before releasing");
+    if (dev && !git("diff", "--name-only", stable, commit)) return;
+    if (lastDev) {
+      const shared = common(commit, lastDev);
+      if (shared === commit) return;
+      if (shared !== git("rev-parse", lastDev)) throw Error("Dev history diverged");
+    }
+  }
+  const revision = count(dev ? commit : common(commit, "origin/dev"));
+  const date = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles" }).format(new Date());
+  const tag = `${channel}-${date}.${process.env.GITHUB_RUN_NUMBER || count(commit)}`;
+  const baseline = check ? {} : published(stable);
+  const prior = lastDev ? published(lastDev) : baseline;
+  const before = prior.lithiumd && inputs(previous);
+  const now = inputs(commit);
+  const packages = names.map((name, index) => {
+    const item = { name, platforms: supports(name), revision };
+    if (!/^0\.\d+$/.test(now[name].line)) throw Error(`Missing release line for ${name}`);
+    if (check) return { ...item, version: `0.0.${index + 1}-build.${revision}` };
+    const version = next(name, now[name].line, baseline[name]?.version ?? stable.slice(1));
+    if (before && JSON.stringify(before[name]) === JSON.stringify(now[name])) return { ...item, ...prior[name] };
+    return { ...item, version: dev ? `${version}-build.${revision}` : version };
+  });
+  return { tag, channel, commit, previous, stable, packages };
+}
+
+const release = plan();
+if (release) console.log(JSON.stringify(release));
