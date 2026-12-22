@@ -2,6 +2,7 @@
 
 use super::*;
 use lithium_client::unsent::{Opens, has_draft};
+use lithium_client::welcome::Setup;
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
 
@@ -14,7 +15,10 @@ pub(super) struct Staging {
     /// Avoid reopening a dismissed chooser on each failed reconnect.
     offered_checkout: Option<ProjectAt>,
     pub(super) resume_setup: bool,
+    /// Whether no preferences were kept here before this launch.
     pub(super) fresh: bool,
+    /// Whether nothing but home on this machine was asked for, which alone lets Welcome open.
+    pub(super) plain: bool,
     /// The project the new thread shown is in, which tells whether a project gone took it.
     new_in: Option<ProjectAt>,
     /// A user-created thread appears even when empty. The initial blank page does not.
@@ -27,20 +31,26 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub(super) fn new(start: &StartPage, on: Machine, machines: &Machines, interface: &mut Interface) -> Self {
+    pub(super) fn new(start: &StartPage, on: Machine, interface: &mut Interface) -> Self {
         let homing = matches!(start, StartPage::Home { .. });
-        let home = on == Machine::HERE && matches!(start, StartPage::Home { agent: None });
-        let fresh = home
-            && !machines.several()
-            && interface.initialize().unwrap_or_else(|error| {
-                eprintln!("Cannot initialize interface preferences: {error}");
-                false
-            });
+        let plain = on == Machine::HERE && matches!(start, StartPage::Home { agent: None });
+        // However the app was opened, so that no way of opening a new installation skips its permission choice.
+        let fresh = interface.initialize().unwrap_or_else(|error| {
+            eprintln!("Cannot initialize interface preferences: {error}");
+            false
+        });
+        // A step already begun moves the page to where it left off, which only a plain launch leaves it free to do.
+        let resume_setup = match interface.kept().setup() {
+            Some(Setup::Welcome) => true,
+            Some(_) => plain,
+            None => false,
+        };
         Self {
             homing,
             offered_checkout: None,
-            resume_setup: home && interface.kept().permissions_due(),
+            resume_setup,
             fresh,
+            plain,
             new_in: None,
             explicit_draft: false,
             relisted: (Machine::HERE, Revision::default()),

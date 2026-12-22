@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Setup {
     Welcome,
-    /// The user dismissed setup. The first new conversation still needs a permission choice.
+    /// Setup was dismissed, or the app was opened past it. The first new conversation still needs a permission choice.
     Later,
     /// A paired name survives a restart, while a Machine number does not.
     Workspace(Option<String>),
@@ -46,11 +46,16 @@ impl Setup {
     }
 }
 
-/// This machine, as its daemon first lists what it has on an app's first launch here.
+/// This machine, as its daemon first lists what it has while setup is yet to start.
 pub struct FirstLaunch<'a> {
+    /// Whether no preferences were kept here before this launch.
+    pub new: bool,
+    /// Whether the app opened at home on this machine, in no group, with nothing else asked of it.
+    pub plain: bool,
     /// Whether a dialog already shows.
     pub covered: bool,
     pub any_project: bool,
+    /// On this machine, whatever its group holds.
     pub any_thread: bool,
     /// A controller is set up by joining a group, which its home offers.
     pub controller: bool,
@@ -59,12 +64,22 @@ pub struct FirstLaunch<'a> {
 }
 
 impl FirstLaunch<'_> {
-    /// Whether the dialog opens: on a machine with nothing yet, whose daemon detects providers and has none enabled.
-    pub fn offers(&self) -> bool {
+    /// The step setup starts at. Welcome opens only for an app opened plainly on a machine with nothing yet, whose
+    /// daemon detects providers and has none enabled. Conversations already held here make a new installation a
+    /// returning user's, with nothing left to set up. However else the app was opened, the first new conversation
+    /// still waits for a permission choice.
+    pub fn begins(&self) -> Option<Setup> {
         let unchosen = self
             .accounts
             .is_some_and(|accounts| !accounts.is_empty() && !accounts.iter().any(|account| account.enabled));
-        !self.covered && !self.any_project && !self.any_thread && !self.controller && unchosen
+        let empty = !self.any_project && !self.any_thread;
+        if self.plain && !self.covered && empty && !self.controller && unchosen {
+            Some(Setup::Welcome)
+        } else if self.new && self.any_thread {
+            None
+        } else {
+            Some(Setup::Later)
+        }
     }
 }
 

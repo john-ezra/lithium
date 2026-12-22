@@ -29,18 +29,18 @@ impl Screen {
                 self.staging.resume_setup = false;
                 let offered = self.daemons.offered(Machine::HERE);
                 let first = FirstLaunch {
+                    new: self.staging.fresh,
+                    plain: self.staging.plain && !self.machines.several(),
                     covered: self.stack().covered(),
                     any_project: self.daemons.any_project(),
-                    any_thread: !self.list.read().threads.is_empty(),
+                    any_thread: self.list.read().threads.keys().any(|at| at.machine == Machine::HERE),
                     controller: self.machines.is_controller(Machine::HERE),
                     accounts: offered.as_ref().map(|offer| &offer.accounts[..]),
                 };
-                if first.offers() {
+                let begins = first.begins();
+                self.interface.set_setup(begins.clone());
+                if begins == Some(Setup::Welcome) {
                     self.providers(app, Machine::HERE, true);
-                } else if self.staging.fresh && !first.controller && !first.covered {
-                    self.interface.set_setup(None);
-                } else {
-                    self.defer_setup();
                 }
             }
             Setup::Later => self.staging.resume_setup = false,

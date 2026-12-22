@@ -353,64 +353,69 @@ fn a_thread_started_in_a_worktree_and_let_go_becomes_a_new_thread_without_the_wo
 }
 
 #[test]
-fn skipping_setup_leaves_the_first_draft_unsent_until_permissions_are_confirmed() {
+fn a_new_installation_keeps_the_first_draft_unsent_until_permissions_are_confirmed() {
     use lithium_protocol::Account;
 
-    let state = TestDirectory::new("first-draft");
-    let launch = |enabled| {
-        next_interface(Interface::in_state(&state.0));
-        let (app, sent) = starting(100, 26, StartPage::Home { agent: None });
-        let account = Account {
-            id: "codex".into(),
-            provider: "codex".into(),
-            enabled,
-            missing_programs: Vec::new(),
-            name: "Codex".into(),
-            arguments: None,
-            limits: Limits::NoSource,
+    // Dismissing Welcome and opening past it with an agent named both leave the choice owed.
+    for named in [None, Some("codex")] {
+        let state = TestDirectory::new(if named.is_some() { "first-draft-named" } else { "first-draft" });
+        let launch = |enabled| {
+            next_interface(Interface::in_state(&state.0));
+            let (app, sent) = starting(100, 26, StartPage::Home { agent: named.map(str::to_owned) });
+            let account = Account {
+                id: "codex".into(),
+                provider: "codex".into(),
+                enabled,
+                missing_programs: Vec::new(),
+                name: "Codex".into(),
+                arguments: None,
+                limits: Limits::NoSource,
+            };
+            let agents: Vec<_> = enabled.then(|| account.id.clone()).into_iter().collect();
+            let list =
+                WholeList { agents: agents.clone(), choosing: agents, accounts: vec![account], ..WholeList::default() };
+            app.proxy()
+                .send(GroupUpdate::Reachability {
+                    needs_kind: false,
+                    kind: MachineKind::Both,
+                    by: None,
+                    lan: None,
+                    listening: Vec::new(),
+                })
+                .unwrap();
+            app.proxy().send(list.with_scratch("/scratch")).unwrap();
+            settled(&app);
+            (app, sent)
         };
-        let agents: Vec<_> = enabled.then(|| account.id.clone()).into_iter().collect();
-        let list =
-            WholeList { agents: agents.clone(), choosing: agents, accounts: vec![account], ..WholeList::default() };
-        app.proxy()
-            .send(GroupUpdate::Reachability {
-                needs_kind: false,
-                kind: MachineKind::Both,
-                by: None,
-                lan: None,
-                listening: Vec::new(),
-            })
-            .unwrap();
-        app.proxy().send(list.with_scratch("/scratch")).unwrap();
-        settled(&app);
-        (app, sent)
-    };
-    let (app, _) = launch(false);
-    app.press("escape");
-    drop(app);
+        if named.is_none() {
+            let (app, _) = launch(false);
+            app.press("escape");
+            drop(app);
+        }
 
-    let (app, sent) = launch(true);
-    app.type_text("Check the project");
-    let unsent = || !sent.borrow().iter().any(|m| matches!(m, ClientMessage::Start(_) | ClientMessage::Send(_)));
-    app.press("enter");
-    settled(&app);
-    assert!(unsent());
-    app.press("escape");
-    app.press("enter");
-    settled(&app);
-    assert!(unsent());
-    app.press("enter");
-    app.proxy().send(replying(|m| matches!(m, ClientMessage::SetDefaultMode(_)), Ok(()))).unwrap();
-    settled(&app);
-    assert!(unsent());
-    app.press("enter");
-    let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "codex", "/scratch/first") };
-    app.proxy().send(thread_given(thread)).unwrap();
-    settled(&app);
-    let sent = sent.borrow();
-    let message = sent.iter().find_map(|m| match m {
-        ClientMessage::Send(send) => Some((send.text.as_str(), send.selection.as_ref()?.mode)),
-        _ => None,
-    });
-    assert_eq!(message, Some(("Check the project", RuntimeMode::ApprovalRequired)));
+        let (app, sent) = launch(true);
+        app.type_text("Check the project");
+        let unsent = || !sent.borrow().iter().any(|m| matches!(m, ClientMessage::Start(_) | ClientMessage::Send(_)));
+        app.press("enter");
+        settled(&app);
+        assert!(unsent());
+        app.press("escape");
+        app.press("enter");
+        settled(&app);
+        assert!(unsent());
+        app.press("enter");
+        app.proxy().send(replying(|m| matches!(m, ClientMessage::SetDefaultMode(_)), Ok(()))).unwrap();
+        settled(&app);
+        assert!(unsent());
+        app.press("enter");
+        let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "codex", "/scratch/first") };
+        app.proxy().send(thread_given(thread)).unwrap();
+        settled(&app);
+        let sent = sent.borrow();
+        let message = sent.iter().find_map(|m| match m {
+            ClientMessage::Send(send) => Some((send.text.as_str(), send.selection.as_ref()?.mode)),
+            _ => None,
+        });
+        assert_eq!(message, Some(("Check the project", RuntimeMode::ApprovalRequired)));
+    }
 }

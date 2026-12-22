@@ -142,7 +142,7 @@ pub fn build(
     let popup = dialog::Layer::new(app, &clicks, dialog::VIEW);
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
-    let staging = staging::Staging::new(&start, on, &machines, &mut interface);
+    let staging = staging::Staging::new(&start, on, &mut interface);
     let shown = match start {
         StartPage::Thread(opened) => {
             let copy = daemons.follow(ThreadAt::new(on, opened.thread.id), *opened);

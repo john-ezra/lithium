@@ -53,7 +53,7 @@ Later, use `Ctrl+Alt+K` to choose a project, `Alt+Y` or `/permissions` to change
 
 Close either app partway through setup and the next app you open on this computer resumes where you left off. Lithium keeps the unfinished step in `interface.json` until the computer running the agent accepts your permission choice. If it cannot save the choice, fix the reported problem and choose again.
 
-To look around first, choose **Skip for now** in the agent picker or press Esc on the welcome screen. The welcome screen stays dismissed. Lithium still asks you to choose permissions before your first message in a new conversation.
+To look around first, choose **Skip for now** in the agent picker or press Esc on the welcome screen. The welcome screen stays dismissed. Lithium still asks you to choose permissions before your first message in a new conversation. A new installation first opened with `--agent`, `--on` or `--thread`, or after pairing from the command line, skips the welcome screen and asks the same way.
 
 In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
 

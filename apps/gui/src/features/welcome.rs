@@ -97,20 +97,19 @@ impl Welcome {
         }
         let offer = snapshot.offer(Machine::HERE);
         let first = FirstLaunch {
+            new: fresh,
+            plain: !snapshot.several_machines(),
             // The shell puts it up over no dialog the user opened.
             covered: false,
             any_project: snapshot.any_project(),
-            any_thread: !snapshot.list().threads.is_empty(),
+            any_thread: snapshot.list().threads.keys().any(|at| at.machine == Machine::HERE),
             controller: snapshot.roster().is_controller(Machine::HERE),
             accounts: offer.as_ref().map(|offer| &offer.accounts[..]),
         };
-        let alone = !snapshot.several_machines();
-        if alone && first.offers() {
+        let begins = first.begins();
+        preferences::set_setup(begins.clone(), cx);
+        if begins == Some(Setup::Welcome) {
             cx.emit(Ask::PutUp(Opening::Welcome { on: Machine::HERE, first: true }));
-        } else if fresh && !(alone && first.controller) {
-            preferences::set_setup(None, cx);
-        } else {
-            preferences::set_setup(Some(Setup::Later), cx);
         }
     }
 
