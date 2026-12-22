@@ -14,10 +14,6 @@ fetch() {
     curl -qfsSL --connect-timeout 15 --max-time "${3:-30}" -o "$2" "$1" || fail "cannot download $1"
 }
 
-mark() {
-    if [ "$1" = yes ]; then printf '[x]'; else printf '[ ]'; fi
-}
-
 toggle() {
     if [ "$1" = yes ]; then printf no; else printf yes; fi
 }
@@ -58,62 +54,252 @@ find_installation() {
     fi
 }
 
-choose() {
-    printf '\nLithium  ·  %s\n\n' "$platform" >&3
-    if [ -z "$channel" ]; then
-        printf 'Channel  [1] Stable (default)   [2] Dev\n' >&3
-        while :; do
-            printf 'Choose 1 or 2, or press Enter for Stable: ' >&3
-            IFS= read -r answer <&3 || fail "installation cancelled"
-            case "$answer" in
-                1|'') channel=stable; break ;;
-                2) channel=dev; break ;;
-                q|Q) exit 0 ;;
-            esac
-        done
+# The script itself can be arriving on stdin. Read keys only from the controlling
+# terminal, and give its exact settings and original screen back on every exit.
+open_menu() {
+    for tool in stty dd; do command -v "$tool" >/dev/null || fail "$tool is required for the menu"; done
+    esc=$(printf '\033')
+    enter=$(printf '\r')
+    eof=$(printf '\004')
+    bold=$esc'[1m' reset=$esc'[0m'
+    saved_tty=$(stty -g <&3) || fail "cannot read terminal settings"
+    stty -echo -icanon -icrnl inlcr min 0 time 10 <&3
+    printf '\033[?1049h\033[?25l\033[?2004h' >&3
+}
+
+close_menu() {
+    if [ -n "${saved_tty:-}" ]; then
+        stty "$saved_tty" <&3 || :
+        printf '\033[?2004l\033[?25h\033[?1049l' >&3 || :
+        saved_tty=
     fi
 }
 
-options() {
+cancel() {
+    close_menu
+    printf 'No changes made.\n'
+    exit 0
+}
+
+# POSIX read has no single-key mode. Bound the read so the shell can handle
+# signals. Escape gets a shorter wait to distinguish it from a cursor key.
+read_key() {
+    key=
+    while :; do
+        byte=$(dd bs=1 count=1 <&3 2>/dev/null)
+        case "$byte" in
+            '') continue ;;
+            "$esc")
+                stty time 1 <&3
+                prefix=$(dd bs=1 count=1 <&3 2>/dev/null)
+                seq=
+                case "$prefix" in
+                    '['|O)
+                        while :; do
+                            byte=$(dd bs=1 count=1 <&3 2>/dev/null)
+                            seq=$seq$byte
+                            case "$byte" in [0-9]|';'|'?') ;; *) break ;; esac
+                        done ;;
+                esac
+                stty time 10 <&3
+                case "$prefix$seq" in
+                    '') key=back ;;
+                    '[A'|'[D'|OA|OD) key=prev ;;
+                    '[B'|'[C'|OB|OC) key=next ;;
+                    '[200~') pasting=yes ;;
+                    '[201~') pasting=no ;;
+                esac ;;
+            "$enter") key=enter ;;
+            ' ') key=space ;;
+            q|Q|"$eof") key=cancel ;;
+        esac
+        if [ "$pasting" = yes ]; then key=; continue; fi
+        case "$key" in cancel) cancel ;; '') ;; *) return ;; esac
+    done
+}
+
+line() {
+    screen="$screen  ${1-}
+"
+}
+
+draw() {
+    printf '\033[H\033[J%s' "$screen" >&3
+}
+
+# Count only editable rows, so focus follows the options on this machine.
+checkbox() {
+    if [ "$2" = yes ]; then mark='[x]'; else mark='[ ]'; fi
+    count=$((count + 1))
+    if [ "$focus" = "$count" ]; then
+        field=$1
+        line "${bold}› $mark $3$reset"
+    else
+        line "  $mark $3"
+    fi
+}
+
+channel_option() {
+    if [ "$channel" = "$1" ]; then
+        checkbox "$1" yes "$2"
+    else
+        checkbox "$1" no "$2"
+    fi
+}
+
+app() {
+    if [ "$page" = review ]; then
+        case "$2" in
+            keep) line "  $3 (already installed)" ;;
+            yes) line "  $3" ;;
+        esac
+    elif [ "$2" = keep ]; then
+        line "      $3 (already installed)"
+    else
+        checkbox "$@"
+    fi
+}
+
+apps() {
+    app tui "$tui" "Terminal interface"
+    if [ "$available" = yes ] || [ "$desktop" = keep ]; then
+        app desktop "$desktop" "Desktop app (experimental)"
+    fi
+}
+
+package_menu() {
+    line "${bold}Applications$reset"
+    apps
+    line
+    if [ ! -x "$existing/lithiumd" ] && [ "${tui:-no}" = no ] && [ "${desktop:-no}" = no ]; then
+        line "Only the background server will be installed."
+        line
+    fi
+    if [ "$fresh" = yes ]; then
+        checkbox startup "$startup" "Start the Lithium background server at login (recommended)"
+        if [ "$startup" = yes ]; then
+            line "      Starts now and at login. No app or terminal window opens."
+        elif [ "$tui" = yes ] || [ "$desktop" = yes ]; then
+            line "      The server starts when you open an interface."
+        else
+            line "      Run lithiumd to start the daemon."
+        fi
+    else
+        line "Startup at login stays unchanged."
+    fi
+    line
+    if [ "$count" = 0 ]; then
+        line "All available components are already installed."
+        close_menu
+        printf '%s' "$screen"
+        exit 0
+    fi
+    if [ -n "$notice" ]; then line "$notice"; fi
+    case "$count" in
+        1) line "Space Toggle   Enter Review   $exit_keys" ;;
+        *) line "↑ ↓ Move   Space Toggle   Enter Review   $exit_keys" ;;
+    esac
+}
+
+review() {
+    line "${bold}Review installation$reset"
+    line
+    if [ -x "$existing/lithiumd" ]; then
+        line "  Background server (daemon, already installed)"
+    else
+        line "  Background server (daemon)"
+    fi
+    apps
+    line
+    case "$startup" in
+        yes) line "The background server will start now and at login." ;;
+        no) line "Automatic startup will be off." ;;
+        *) line "Startup at login stays unchanged." ;;
+    esac
+    line
+    line "Enter Install   Esc Back   Q Cancel"
+}
+
+interactive_install() {
+    open_menu
+    pasting=no notice= focus=1 release=
+    fixed_channel=$channel
+    if [ -n "$fixed_channel" ]; then
+        page=load exit_keys="Esc Cancel"
+    else
+        page=channel channel=stable exit_keys="Esc Back   Q Cancel"
+    fi
     if [ "$fresh" = yes ]; then startup=yes; fi
     while :; do
-        printf '\nPackages in %s\n\n' "$release" >&3
-        if [ -x "$existing/lithiumd" ]; then
-            printf '          Daemon (already installed)\n' >&3
-        else
-            printf '          Daemon (required)\n' >&3
-        fi
-        if [ "$tui" = keep ]; then
-            printf '          Terminal interface (already installed)\n' >&3
-        else
-            printf '  1   %s Terminal interface\n' "$(mark "$tui")" >&3
-        fi
-        if [ "$desktop" = keep ]; then
-            printf '          Desktop app (experimental, already installed)\n' >&3
-        elif [ "$available" = yes ]; then
-            printf '  2   %s Desktop app (experimental)\n' "$(mark "$desktop")" >&3
-        fi
-        if [ "$fresh" = yes ]; then
-            printf '\n  S   %s Start the Lithium background server at login (recommended)\n' "$(mark "$startup")" >&3
-            if [ "$startup" = yes ]; then
-                printf '          Starts now and when you log in. No app or terminal window opens.\n' >&3
-            elif [ "$tui" = yes ] || [ "$desktop" = yes ]; then
-                printf '          The server starts when you open an interface.\n' >&3
-            else
-                printf '          Run lithiumd to start the daemon.\n' >&3
-            fi
-        elif [ "$tui" = keep ] && { [ "$desktop" = keep ] || [ "$available" = no ]; }; then
-            printf '\nAll available components are already installed.\n' >&3
-            return
-        fi
-        printf '\nType a key and press Enter to toggle. Enter to install, Q to cancel: ' >&3
-        IFS= read -r answer <&3 || fail "installation cancelled"
-        case "$answer" in
-            1) if [ "$tui" != keep ]; then tui=$(toggle "$tui"); fi ;;
-            2) if [ "$available" = yes ] && [ "$desktop" != keep ]; then desktop=$(toggle "$desktop"); fi ;;
-            s|S) if [ "$fresh" = yes ]; then startup=$(toggle "$startup"); fi ;;
-            q|Q) exit 0 ;;
-            '') return ;;
+        screen= count=0 field=
+        line
+        line "${bold}Lithium$reset   $platform   ${release:-}"
+        line
+        case "$page" in
+            channel)
+                line "${bold}Release channel$reset"
+                line
+                channel_option stable Stable
+                channel_option dev Dev
+                line
+                line "Stable is recommended. Dev gets changes earlier."
+                line
+                if [ -n "$notice" ]; then line "$notice"; fi
+                line "↑ ↓ Move   Space Select   Enter Continue   Esc Cancel" ;;
+            load)
+                line "Checking $channel packages…"
+                draw
+                if ! release=$(index 2>"$stage/error"); then
+                    if [ -n "$fixed_channel" ]; then
+                        close_menu
+                        cat "$stage/error" >&2
+                        exit 1
+                    fi
+                    notice="Could not load $channel packages. Retry or choose the other channel."
+                    page=channel focus=$channel_focus
+                    continue
+                fi
+                desktop_availability
+                if [ "$available" = no ] && [ "$desktop" != keep ]; then desktop=; fi
+                page=packages
+                continue ;;
+            packages) package_menu ;;
+            review) review ;;
+        esac
+        draw
+        read_key
+        notice=
+        case "$key" in
+            prev)
+                if [ "$focus" -le 1 ]; then focus=$count; else focus=$((focus - 1)); fi ;;
+            next)
+                if [ "$focus" -ge "$count" ]; then focus=1; else focus=$((focus + 1)); fi ;;
+            space)
+                case "$field" in
+                    tui) tui=$(toggle "$tui") ;;
+                    desktop) desktop=$(toggle "$desktop") ;;
+                    startup) startup=$(toggle "$startup") ;;
+                    stable|dev) channel=$field ;;
+                esac ;;
+            back)
+                case "$page" in
+                    review) page=packages focus=$package_focus ;;
+                    packages)
+                        if [ -n "$fixed_channel" ]; then cancel; fi
+                        page=channel release= focus=$channel_focus ;;
+                    channel) cancel ;;
+                esac ;;
+            enter)
+                case "$page" in
+                    channel) channel_focus=$focus page=load focus=1 ;;
+                    packages)
+                        if [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
+                            notice="Select an interface with Space to add it."
+                        else
+                            page=review package_focus=$focus focus=1
+                        fi ;;
+                    review) close_menu; return ;;
+                esac ;;
         esac
     done
 }
@@ -150,6 +336,15 @@ index() {
     [ "$found" = "$channel" ] && [ -z "$extra" ] && [ "$release" = "${tag:-$release}" ] &&
         printf '%s\n' "$release" | grep -Eq "^$channel-[0-9]{4}-[0-9]{2}-[0-9]{2}[.][0-9]+$" ||
         fail "unexpected release information"
+    printf '%s\n' "$release"
+}
+
+desktop_availability() {
+    available=no
+    if [ "$platform" != macos-arm64 ] && grep -q "^lithium-gui .* $platform " "$stage/index" &&
+        getconf GNU_LIBC_VERSION 2>/dev/null | awk -F '[ .]' '$2>2 || ($2==2 && $3>=35) { ok=1 } END { exit !ok }'; then
+        available=yes
+    fi
 }
 
 # The first four columns come from the actual binaries. The last is how much of dev
@@ -282,6 +477,7 @@ activate() {
 }
 
 cleanup() {
+    close_menu
     if [ "$locked" = yes ]; then rmdir "$versions/.switching"; fi
     rm -rf "$stage"
 }
@@ -291,6 +487,13 @@ main() {
     if [ "$#" = 0 ] && ( : </dev/tty ) 2>/dev/null; then
         exec 3<>/dev/tty
         interactive=yes
+    else
+        # A newly fetched menu must be able to replace an old one. Unattended
+        # calls still use the installer packaged with the installed daemon.
+        current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
+        if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
+            exec sh "$current/install.sh" "$@"
+        fi
     fi
     for arg do
         case "$arg" in
@@ -349,9 +552,8 @@ main() {
     esac
     fresh=yes
     if [ -n "$previous$legacy" ] || [ "$migrate" = yes ] || [ -e "$service" ] || [ -L "$service" ]; then fresh=no; fi
-    if [ "$interactive" = yes ]; then choose; fi
-    channel=${channel:-stable}
-    case "$channel" in stable|dev) ;; *) fail "unknown update channel" ;; esac
+    if [ "$interactive" = no ]; then channel=${channel:-stable}; fi
+    case "$channel" in ''|stable|dev) ;; *) fail "unknown update channel" ;; esac
     for tool in curl tar awk; do command -v "$tool" >/dev/null || fail "$tool is required"; done
     if command -v sha256sum >/dev/null 2>&1; then
         checksum() { sha256sum < "$1" | cut -d' ' -f1; }
@@ -361,7 +563,7 @@ main() {
         fail "sha256sum or shasum is required"
     fi
 
-    locked=no
+    locked=no saved_tty=
     if [ "$action" = plan ]; then
         stage=$(mktemp -d "${TMPDIR:-/tmp}/lithium.XXXXXXXX")
     else
@@ -371,22 +573,16 @@ main() {
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    index
+    trap 'exit 129' HUP
     if [ -z "$tui$desktop$previous$legacy" ] && [ "$headless" = no ]; then tui=yes; fi
     if [ -x "$existing/lithium" ]; then tui=keep; fi
     if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
-    available=no
-    if [ "$platform" != macos-arm64 ] && grep -q "^lithium-gui .* $platform " "$stage/index" &&
-        getconf GNU_LIBC_VERSION 2>/dev/null | awk -F '[ .]' '$2>2 || ($2==2 && $3>=35) { ok=1 } END { exit !ok }'; then
-        available=yes
-    fi
     if [ "$interactive" = yes ]; then
-        options
-        if [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
-            printf 'No changes made.\n'
-            return 0
-        fi
+        interactive_install
         if [ -n "$legacy" ]; then confirm_migration; fi
+    else
+        release=$(index)
+        desktop_availability
     fi
     commands=lithiumd
     if [ "$tui" = yes ] || [ "$tui" = keep ]; then commands="$commands lithium"; fi
@@ -445,13 +641,4 @@ main() {
     if [ -x "$current/bin/lithium-gui" ]; then printf 'Open Lithium (experimental) in your app launcher.\n'; fi
 }
 
-# A machine that has moved to a dated release must not be switched back to the combined package.
-run() {
-    current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
-    if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
-        exec sh "$current/install.sh" "$@"
-    fi
-    main "$@"
-}
-
-run "$@"
+main "$@"
