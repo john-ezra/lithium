@@ -9,102 +9,126 @@ on:
     workflows: [Check]
     types: [completed]
     branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - apps/*/Cargo.*
+      - apps/*/build.rs
+      - crates/*/Cargo.toml
+      - bin/archive
+      - bin/package*
+      - bin/next-version
+      - bin/release-files
+      - bin/crate-notices
+      - bin/fetch-opentui
+      - licenses/**
+      - install.sh
 
 permissions:
   contents: read
 
-# Let each release see what the previous run published, even during notarization.
+# Only publication needs serialization. A dry run must never delay a release.
 concurrency:
-  group: publish
+  group: ${{ github.event_name == 'pull_request' && format('packages-{0}', github.ref) || 'publish' }}
   queue: max
 
 env:
   BRANCH: ${{ github.event.workflow_run.head_branch || 'dev' }}
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   version:
     if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (vars.AUTOMATIC_RELEASES == 'true' &&
-        (github.event_name == 'schedule' ||
-         (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'))))
+      github.event_name == 'pull_request' ||
+      (github.ref == 'refs/heads/main' &&
+       (github.event_name == 'workflow_dispatch' ||
+        (vars.AUTOMATIC_RELEASES == 'true' &&
+         (github.event_name == 'schedule' ||
+          (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')))))
     permissions:
-      contents: write
+      contents: read
       actions: read
     runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.next.outputs.version }}
-      commit: ${{ steps.next.outputs.commit }}
-      previous: ${{ steps.next.outputs.previous }}
-      draft: ${{ steps.next.outputs.draft }}
+      plan: ${{ steps.next.outputs.plan }}
+      sign: ${{ steps.next.outputs.sign }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: next
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Select the checked commit and fetch the published inventories
+        id: select
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           CHECKED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          previous=$(gh release view --json tagName --jq .tagName)
-          checks="repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=dev&event=push"
+          checks="repos/$GH_REPO/actions/workflows/check.yml/runs?branch=dev&event=push"
           case "$GITHUB_EVENT_NAME" in
             workflow_run) commit=$CHECKED_SHA ;;
-            workflow_dispatch) commit=$(git rev-parse refs/remotes/origin/dev) ;;
+            workflow_dispatch)
+              commit=$(git rev-parse refs/remotes/origin/dev)
+              result=$(gh api "$checks&head_sha=$commit" --jq '.workflow_runs[0].conclusion // "pending"')
+              [[ "$result" == success ]] || { echo "Check on dev at $commit has not passed ($result)."; exit 1; }
+              ;;
             schedule)
               commit=$(gh api "$checks&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
               [[ -n "$commit" ]] || exit 0
               ;;
           esac
           git merge-base --is-ancestor "$commit" "refs/remotes/origin/$BRANCH"
-          start=$previous
-          prerelease=false
-          title=Lithium
-          if [[ "$BRANCH" == main ]]; then
-            version=$(bin/next-version "$previous" "$commit" main)
-          else
-            version=$(bin/next-version "$previous" "$commit" dev)
-            [[ -n "$version" ]] || exit 0
-
-            last=$(gh release list --limit 100 --json tagName,isDraft,isPrerelease --jq '
-              [.[] | select(.isPrerelease and (.isDraft | not)) | .tagName | select(contains("-build."))][0] // empty')
-            if [[ -n "$last" ]]; then
-              if git merge-base --is-ancestor "$commit" "$last"; then exit 0; fi
-              git merge-base --is-ancestor "$last" "$commit"
-              if ! git merge-base --is-ancestor "$last" "$previous"; then start=$last; fi
-            fi
-
-            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-              result=$(gh api "$checks&head_sha=$commit" \
-                --jq '.workflow_runs[0].conclusion // "pending"')
-              if [[ "$result" != success ]]; then
-                echo "Check on dev at $commit has not passed ($result)."
-                exit 1
-              fi
-            fi
-            version="$version-build.$(git rev-list --count "$commit")"
-            prerelease=true
-            title="Lithium Dev"
+          stable=$(gh release view --json tagName --jq .tagName)
+          last=
+          if [[ "$BRANCH" == dev ]]; then
+            last=$(gh release list --exclude-drafts --limit 100 --json tagName,isPrerelease --jq '
+              [.[] | select(.isPrerelease) | .tagName | select(startswith("dev-"))][0] // empty')
           fi
-          [[ -n "$version" ]] || exit 0
-          releases="repos/$GITHUB_REPOSITORY/releases"
-          gh api "$releases/generate-notes" -f tag_name="v$version" -f target_commitish="$commit" \
-            -f previous_tag_name="$start" --jq .body > "$RUNNER_TEMP/notes"
-          draft=$(gh api "$releases" -F draft=true -F prerelease="$prerelease" -F body=@"$RUNNER_TEMP/notes" \
-            -f tag_name="v$version" -f target_commitish="$commit" -f name="$title $version" --jq .id)
-          echo "previous=$previous" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          for tag in "$stable" "$last"; do
+            case "$tag" in
+              dev-*|stable-*) gh release download "$tag" --pattern components --dir "$tag" ;;
+            esac
+          done
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+
+      - name: Select the packages to build or carry forward
+        id: next
+        env:
+          COMMIT: ${{ steps.select.outputs.commit }}
+          STABLE: ${{ steps.select.outputs.stable }}
+          LAST: ${{ steps.select.outputs.last }}
+        run: |
+          [[ "$GITHUB_EVENT_NAME" == pull_request || -n "$COMMIT" ]] || exit 0
+          # The dependency graph includes the desktop app's separate workspace.
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            plan=$(bin/next-version check HEAD)
+          else
+            channel=dev
+            if [[ "$BRANCH" == main ]]; then channel=stable; fi
+            plan=$(bin/next-version "$channel" "$COMMIT" "$STABLE" "$LAST")
+          fi
+          [[ -n "$plan" ]] || exit 0
+          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+          sign=$(jq 'any(.packages[]; .rows == null and (.platforms | index("macos-arm64") != null))' <<< "$plan")
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
 
   package:
     needs: version
-    permissions:
-      contents: read
-    if: needs.version.outputs.draft != ''
-    strategy: &platforms
+    if: needs.version.outputs.plan != ''
+    strategy:
       matrix:
         include:
           - platform: linux-x64
@@ -115,109 +139,96 @@ jobs:
             runner: macos-15
     runs-on: ${{ matrix.runner }}
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      PLAN: ${{ needs.version.outputs.plan }}
       PLATFORM: ${{ matrix.platform }}
-      RUSTUP_TOOLCHAIN: 1.99.1
+      TAG: ${{ fromJSON(needs.version.outputs.plan).tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.version.outputs.commit }}
+          ref: ${{ fromJSON(needs.version.outputs.plan).commit }}
           persist-credentials: false
+      - *node
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 26
-          package-manager-cache: false
-
-      - name: Set the release version in this checkout
+      - name: Carry forward identical downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          sed -E -i.bak "s/^version = \"0[.][0-9]+[.][0-9]+\"$/version = \"$VERSION\"/" Cargo.toml
-          cargo update --workspace
+          mkdir -p "files/$TAG"
+          jq -r --arg platform "$PLATFORM" '
+            .packages[] | select(.platforms | index($platform)) |
+            [.name, .version, (if .rows then "reuse" else "build" end)] | @tsv' <<< "$PLAN" > packages
+          while read -r name version action; do
+            if [[ "$action" == reuse ]]; then
+              file="$name-$version-$PLATFORM.tar.gz"
+              gh release download "$(jq -r .previous <<< "$PLAN")" --dir "files/$TAG" \
+                --pattern "$file" --pattern "$file.sha256"
+            fi
+          done < packages
 
-      - name: Build the release archive
-        run: bin/package
-
-      - name: Check the archive and run both programs
-        working-directory: target/dist
+      - name: Install the libraries the Linux desktop app links
+        if: runner.os == 'Linux'
         run: |
-          name="lithium-$VERSION-$PLATFORM"
-          shasum -a 256 --check "$name.tar.gz.sha256"
-          tar -xzf "$name.tar.gz"
-          "$name/bin/lithium" --help
-          test "$("$name/bin/lithiumd" --version)" = "lithiumd $VERSION"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig-dev libfreetype-dev
 
-          headless="lithiumd-$VERSION-$PLATFORM"
-          shasum -a 256 --check "$headless.tar.gz.sha256"
-          tar -xzf "$headless.tar.gz"
-          test "$("$headless/bin/lithiumd" --version)" = "lithiumd $VERSION"
-          test ! -e "$headless/bin/lithium"
-          test ! -e "$headless/lib/opentui"
+      - name: Build only the changed packages
+        run: |
+          while read -r name version action; do
+            [[ "$action" == build ]] || continue
+            if [[ "$name" == lithium-gui ]]; then
+              rustup toolchain install 1.100.1 --profile minimal
+              RUSTUP_TOOLCHAIN=1.100.1 bin/package-gui "$version"
+            else
+              rustup toolchain install 1.99.1 --profile minimal
+              RUSTUP_TOOLCHAIN=1.99.1 bin/package "$name" "$version"
+            fi
+            file="$name-$version-$PLATFORM.tar.gz"
+            cp "target/dist/$file" "target/dist/$file.sha256" "files/$TAG/"
+          done < packages
 
-      - name: Save the tested archives and checksums
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Run the programs and install them together in an empty home
+        run: bin/release-files check files "$PLATFORM"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ needs.version.outputs.draft }}-${{ matrix.platform }}
-          path: |
-            target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz
-            target/dist/lithium-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
-            target/dist/lithiumd-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz
-            target/dist/lithiumd-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+          name: ${{ github.run_attempt }}-${{ matrix.platform }}
+          path: files/${{ env.TAG }}/
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
-  # The build runs candidate code. Only a fresh runner may write its files to the draft.
-  upload:
-    needs: [version, package]
-    strategy: *platforms
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - name: Add the verified files to the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          DRAFT: ${{ needs.version.outputs.draft }}
-          VERSION: ${{ needs.version.outputs.version }}
-          PLATFORM: ${{ matrix.platform }}
-        shell: bash
-        run: |
-          gh run download "$GITHUB_RUN_ID" --name "$DRAFT-$PLATFORM" --dir files
-          for package in lithium lithiumd; do
-            archive="$package-$VERSION-$PLATFORM.tar.gz"
-            (cd files && sha256sum "$archive" | cmp - "$archive.sha256")
-            gh release upload "v$VERSION" "files/$archive" "files/$archive.sha256"
-          done
-
   sign:
-    needs: [version, upload]
+    needs: [version, package]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.version.outputs.sign == 'true'
     runs-on: macos-15
     permissions:
-      contents: write
+      actions: read
+      contents: read
     environment:
       name: release
       deployment: false
     env:
-      VERSION: ${{ needs.version.outputs.version }}
-      NAME: lithium-${{ needs.version.outputs.version }}-macos-arm64
+      PLAN: ${{ needs.version.outputs.plan }}
     steps:
-      # Use the workflow's main commit for all signing code. Never run a Dev script or binary on this runner.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Only the workflow's trusted main commit can provide signing code. Never execute a candidate here.
+      - &main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Unpack the tested macOS build from the draft
+      - name: Unpack only changed macOS builds
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir staging
-          cd staging
-          gh release download "v$VERSION" --pattern "$NAME.tar.gz" --pattern "$NAME.tar.gz.sha256"
-          shasum -a 256 --check "$NAME.tar.gz.sha256"
-          tar -xzf "$NAME.tar.gz"
+          gh run download "$GITHUB_RUN_ID" --name "$GITHUB_RUN_ATTEMPT-macos-arm64" --dir files
+          jq -r '.packages[] | select(.rows == null and (.platforms | index("macos-arm64"))) |
+            "\(.name)-\(.version)-macos-arm64"' <<< "$PLAN" > changed
+          while read -r name; do
+            (cd files && shasum -a 256 "$name.tar.gz" | cmp - "$name.tar.gz.sha256")
+            mkdir -p "staging/$name"
+            tar -xzf "files/$name.tar.gz" -C "staging/$name"
+          done < changed
 
       - name: Prepare the signing identity and notarization profile
         env:
@@ -230,61 +241,118 @@ jobs:
       - name: Sign and notarize the tested programs
         run: |
           : "${LITHIUM_MAC_SIGN_IDENTITY:?}" "${LITHIUM_MAC_NOTARY_PROFILE:?}"
-          bin/archive "staging/$NAME" signed
-          codesign --verify "staging/$NAME/lib/Lithium.app"
-          codesign --verify "staging/$NAME/bin/lithium"
+          while read -r name; do
+            root="staging/$name/$name"
+            bin/archive "$root" signed
+            if [[ "$name" == lithiumd-* ]]; then
+              codesign --verify "$root/lib/Lithium.app"
+            else
+              codesign --verify "$root/bin/lithium"
+              codesign --verify "$root/lib/opentui/libopentui.dylib"
+            fi
+          done < changed
 
-      - name: Prepare Homebrew formulae from the signed Stable archives
-        if: env.BRANCH == 'main'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.run_attempt }}-signed
+          path: signed/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  assemble:
+    needs: [version, package, sign]
+    if: >-
+      needs.package.result == 'success' && !cancelled() &&
+      (github.event_name == 'pull_request' || needs.version.outputs.sign == 'false' || needs.sign.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PLAN: ${{ needs.version.outputs.plan }}
+      TAG: ${{ fromJSON(needs.version.outputs.plan).tag }}
+    steps:
+      - *main
+      - *node
+      - name: Gather the three tested sets and any newly signed archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ needs.sign.result }}
         run: |
-          for package in lithium lithiumd; do
-            bin/homebrew-formula "signed/$package-$VERSION-macos-arm64.tar.gz" > "signed/$package.rb"
-            ruby -c "signed/$package.rb"
+          for platform in $(jq -r '[.packages[].platforms[]] | unique[]' <<< "$PLAN"); do
+            gh run download "$GITHUB_RUN_ID" --name "$GITHUB_RUN_ATTEMPT-$platform" --dir "files/$platform"
           done
+          if [[ "$SIGNED" == success ]]; then
+            gh run download "$GITHUB_RUN_ID" --name "$GITHUB_RUN_ATTEMPT-signed" --dir files/signed
+          fi
 
-      - name: Replace this run's ad hoc archives and upload the Stable formulae
+      - name: Verify all versions, protocols and digests before creating a draft
+        run: |
+          bin/release-files assemble files > files/notes
+          cat files/notes >> "$GITHUB_STEP_SUMMARY"
+
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.run_attempt }}-collection
+          path: |
+            files/notes
+            files/${{ env.TAG }}/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [version, assemble]
+    if: >-
+      needs.assemble.result == 'success' && !cancelled() &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      PLAN: ${{ needs.version.outputs.plan }}
+      TAG: ${{ fromJSON(needs.version.outputs.plan).tag }}
+      COMMIT: ${{ fromJSON(needs.version.outputs.plan).commit }}
+    steps:
+      - *main
+      - *node
+      - name: Upload the complete collection to a new draft
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for package in lithium lithiumd; do
-            archive="$package-$VERSION-macos-arm64.tar.gz"
-            gh release upload "v$VERSION" "signed/$archive" "signed/$archive.sha256" --clobber
-          done
-          if [[ "$BRANCH" == main ]]; then
-            gh release upload "v$VERSION" signed/lithium.rb signed/lithiumd.rb
-          fi
+          gh run download "$GITHUB_RUN_ID" --name "$GITHUB_RUN_ATTEMPT-collection" --dir files
+          test "$(gh release view --json tagName --jq .tagName)" = "$(jq -r .stable <<< "$PLAN")"
+          releases="repos/$GH_REPO/releases"
+          gh api "$releases/generate-notes" -f tag_name="$TAG" -f target_commitish="$COMMIT" \
+            -f previous_tag_name="$(jq -r .previous <<< "$PLAN")" --jq .body >> files/notes
+          prerelease=false
+          if [[ "$BRANCH" == dev ]]; then prerelease=true; fi
+          draft=$(gh api "$releases" -F draft=true -F prerelease="$prerelease" -F body=@files/notes \
+            -f tag_name="$TAG" -f target_commitish="$COMMIT" -f name="Lithium $TAG" --jq .id)
+          echo "id=$draft" >> "$GITHUB_OUTPUT"
+          gh release upload "$TAG" "files/$TAG/"*
 
-  publish:
-    needs: [version, package, upload, sign]
-    if: always() && needs.version.outputs.draft != ''
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      DRAFT: ${{ needs.version.outputs.draft }}
-      VERSION: ${{ needs.version.outputs.version }}
-      PREVIOUS: ${{ needs.version.outputs.previous }}
-      COMMIT: ${{ needs.version.outputs.commit }}
-    steps:
-      - name: Publish only the complete release
-        if: needs.sign.result == 'success'
+      - name: Publish only after GitHub has every expected file with the right digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ steps.draft.outputs.id }}
+        shell: bash
         run: |
-          test "$(gh release view --json tagName --jq .tagName)" = "$PREVIOUS"
-          gh api "repos/$GH_REPO/releases/$DRAFT" | jq -e --arg v "$VERSION" --arg sha "$COMMIT" '
-            .draft and .prerelease == ($ENV.BRANCH == "dev") and
-            .target_commitish == $sha and .tag_name == "v\($v)" and
-            ([.assets[] | select(.state == "uploaded") | .name] | sort) ==
-            ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
-              ("lithium", "lithiumd") + "-\($v)-\($platform).tar.gz" + ("", ".sha256")] +
-             (if $ENV.BRANCH == "main" then ["lithium.rb", "lithiumd.rb"] else [] end) | sort)'
+          release="repos/$GH_REPO/releases/$DRAFT"
+          gh api "$release" | bin/release-files verify-draft files
           latest=false
           if [[ "$BRANCH" == main ]]; then latest=true; fi
-          gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false -f make_latest="$latest" --jq .html_url
+          gh api --method PATCH "$release" -F draft=false -f make_latest="$latest" --jq .html_url
 
       - name: Discard this run's unfinished draft
-        if: always() && (needs.sign.result != 'success' || failure() || cancelled())
+        if: always() && steps.draft.outputs.id != '' && (failure() || cancelled())
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ steps.draft.outputs.id }}
         run: |
           release="repos/$GH_REPO/releases/$DRAFT"
           if [ "$(gh api "$release" --jq .draft)" = true ]; then

@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+// The native runners may run the programs under test. The signer and publisher must never do so.
+const { execFileSync } = require("node:child_process");
+const { hash } = require("node:crypto");
+const { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { tmpdir } = require("node:os");
+const { pathToFileURL } = require("node:url");
+
+const [action, folder, platform] = process.argv.slice(2);
+const { tag, channel, commit, previous, packages } = JSON.parse(process.env.PLAN);
+const header = `${channel} ${tag}`;
+const read = file => readFileSync(file, "utf8");
+const digest = file => hash("sha256", readFileSync(file));
+const archive = (item, p) => `${item.name}-${item.version}-${p}.tar.gz`;
+const forPlatform = p => packages.filter(item => item.platforms.includes(p));
+const platforms = new Set(packages.flatMap(item => item.platforms));
+
+function checksum(dir, file) {
+  const sha = digest(join(dir, file));
+  if (read(join(dir, file + ".sha256")) !== `${sha}  ${file}\n`) throw Error(`Bad checksum for ${file}`);
+  return sha;
+}
+
+function checkRow(item, p, info, sha) {
+  const [name, version, threads, machines, extra] = info.split(" ");
+  if (name !== item.name || version !== item.version || !/^\d+$/.test(threads) ||
+      !/^\d+$/.test(machines) || extra !== undefined) throw Error(`Wrong package in ${archive(item, p)}: ${info}`);
+  const row = `${info} ${p} ${sha} ${item.revision}`;
+  if (item.rows && item.rows[p] !== row) throw Error(`${archive(item, p)} changed during carry-forward`);
+  return row;
+}
+
+function manifest(rows) {
+  const protocols = new Set(rows.map(r => r.split(" ").slice(2, 4).join(" ")));
+  if (protocols.size !== 1) throw Error(`Incompatible packages:\n${rows.join("\n")}`);
+  return [header, ...rows].join("\n") + "\n";
+}
+
+// Use the same published files and installer as a new user, including a carried-forward daemon.
+function check(home) {
+  const dir = join(folder, tag);
+  const env = {
+    ...process.env,
+    HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"),
+    LITHIUM_SOCKET: join(home, "local.sock"), LITHIUM_HOME: join(home, ".lithium"), LITHIUM_INSTALL_BIN_DIR: join(home, "bin"),
+    LITHIUM_RELEASE_TAG: tag, LITHIUM_RELEASE_BASE_URL: pathToFileURL(folder).href,
+  };
+  const info = program => execFileSync(program, ["--package-info"], { encoding: "utf8", env }).trim();
+  const rows = forPlatform(platform).map(item => {
+    const file = archive(item, platform);
+    const sha = checksum(dir, file);
+    execFileSync("tar", ["-xzf", join(dir, file), "-C", home]);
+    const program = join(home, file.slice(0, -7), "bin", item.name);
+    const version = execFileSync(program, ["--version"], { encoding: "utf8", env }).trim();
+    if (version !== `${item.name} ${item.version}`) throw Error(`Wrong version in ${file}`);
+    return checkRow(item, platform, info(program), sha);
+  });
+  writeFileSync(join(dir, "components"), manifest(rows));
+  const options = [`--${channel}`, "--no-service", "--tui"];
+  if (platform.startsWith("linux-")) options.push("--desktop");
+  execFileSync("sh", ["install.sh", ...options], { env, stdio: "inherit" });
+  for (const row of rows) {
+    const name = row.split(" ")[0];
+    if (info(join(home, "bin", name)) !== row.split(" ").slice(0, 4).join(" ")) {
+      throw Error(`The installer did not select the tested ${name}`);
+    }
+  }
+}
+
+// Each runner's inventory covers its own platform. Only a changed macOS package can be
+// replaced after this check, with the archive the signing job made from exactly that build.
+function assemble() {
+  const rows = [];
+  const out = join(folder, tag);
+  mkdirSync(out);
+  for (const p of platforms) {
+    const dir = join(folder, p);
+    const [title, ...inventory] = read(join(dir, "components")).trimEnd().split("\n");
+    const required = forPlatform(p);
+    if (title !== header || inventory.length !== required.length) throw Error(`Wrong collection for ${p}`);
+    for (const item of required) {
+      const file = archive(item, p);
+      const row = inventory.find(r => r.startsWith(item.name + " "));
+      if (!row) throw Error(`Missing ${file}`);
+      const info = row.split(" ").slice(0, 4).join(" ");
+      if (row !== checkRow(item, p, info, checksum(dir, file))) throw Error(`Wrong inventory for ${file}`);
+      const signed = p === "macos-arm64" && previous && !item.rows;
+      const source = signed ? join(folder, "signed") : dir;
+      rows.push(signed ? checkRow(item, p, info, checksum(source, file)) : row);
+      for (const part of [file, file + ".sha256"]) copyFileSync(join(source, part), join(out, part));
+    }
+  }
+  writeFileSync(join(out, "components"), manifest(rows));
+  console.log("| Package | Version | In this collection |\n| --- | --- | --- |");
+  const labels = { lithiumd: "Daemon", lithium: "Terminal interface", "lithium-gui": "Linux desktop app (experimental)" };
+  for (const item of packages) {
+    console.log(`| ${labels[item.name]} | ${item.version} | ${item.rows ? "Unchanged" : "Updated"} |`);
+  }
+  console.log();
+}
+
+function verifyDraft() {
+  const draft = JSON.parse(read(0));
+  if (!previous || !draft.draft || draft.prerelease !== (channel === "dev") ||
+      draft.target_commitish !== commit || draft.tag_name !== tag) throw Error("Wrong release draft");
+  const expected = new Set(["components"]);
+  for (const item of packages) {
+    for (const p of item.platforms) {
+      const file = archive(item, p);
+      expected.add(file).add(file + ".sha256");
+    }
+  }
+  for (const { name, state, digest: uploaded } of draft.assets) {
+    if (!expected.delete(name) || state !== "uploaded" || uploaded !== `sha256:${digest(join(folder, tag, name))}`) {
+      throw Error(`Unexpected or incomplete upload: ${name}`);
+    }
+  }
+  if (expected.size) throw Error(`Missing release files: ${[...expected].join(", ")}`);
+}
+
+if (action === "check" && platforms.has(platform)) {
+  const home = mkdtempSync(join(tmpdir(), "lithium-release-"));
+  try {
+    check(home);
+  } finally {
+    rmSync(home, { recursive: true });
+  }
+} else if (action === "assemble") {
+  assemble();
+} else if (action === "verify-draft") {
+  verifyDraft();
+} else {
+  throw Error("Expected check <directory> <platform>, assemble <directory> or verify-draft <directory>");
+}
