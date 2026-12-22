@@ -547,7 +547,7 @@ impl Shell {
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
-        self.welcoming = matches!(opening, Opening::Welcome { first: true, .. });
+        self.welcoming = matches!(opening, Opening::Welcome { first: true, .. } | Opening::ResumeSetup);
         self.give_keys(window, cx);
     }
 

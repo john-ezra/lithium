@@ -41,8 +41,6 @@ pub struct Machines {
     focus: FocusHandle,
     scroll: ScrollHandle,
     model: machines_page::MachinesPage<Ticket>,
-    /// The pairing reply can precede this machine's first listing of projects and agents.
-    paired: Option<String>,
     /// Said under the lines once a click copied the code or a link, until the next key or the code is gone.
     copied: bool,
     /// When the page was last drawn: the ticks stop once it no longer is, as it no longer shows.
@@ -360,7 +358,6 @@ impl View for Machines {
     }
 
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.paired = None;
         self.model.hidden();
     }
 
@@ -404,7 +401,8 @@ impl View for Machines {
                     && !self.model.from_settings()
                     && crate::preferences::permissions_due(cx)
                 {
-                    self.paired = Some(name);
+                    crate::preferences::set_setup(Some(lithium_client::welcome::Setup::Workspace(Some(name))), cx);
+                    cx.emit(Ask::PutUp(Opening::ResumeSetup));
                 }
                 cx.notify();
             }
@@ -427,13 +425,6 @@ impl View for Machines {
             }
             _ => {}
         }
-        if let Some(name) = self.paired.as_deref()
-            && let Some(on) = Daemons::global(cx).snapshot().roster().named(name)
-            && let Some(next) = super::welcome::next(on, cx)
-        {
-            self.paired = None;
-            cx.emit(Ask::FirstWorkspace(on, next));
-        }
     }
 }
 
@@ -445,7 +436,6 @@ impl Feature for Machines {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             model: machines_page::MachinesPage::default(),
-            paired: None,
             copied: false,
             drawn: Instant::now(),
             ticking: None,

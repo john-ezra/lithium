@@ -209,10 +209,16 @@ impl Threads {
     }
 
     fn without_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Asking::Folder(on, true)) = self.asking else { return };
         self.said = None;
         self.hide_question(window, cx);
+        self.first_permissions(on, String::new(), cx);
+    }
+
+    pub(super) fn first_permissions(&self, on: Machine, folder: String, cx: &mut Context<Self>) {
+        crate::preferences::await_permissions(on, folder, cx);
         cx.emit(Ask::Close);
-        cx.emit(Ask::Run(Command::Mode));
+        cx.emit(Ask::PutUp(crate::feature::Opening::ResumeSetup));
     }
 
     /// The command chosen from the menu runs as its key would, the menu gone.
