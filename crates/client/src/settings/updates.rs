@@ -523,7 +523,9 @@ impl<T: Copy + Eq> Updates<T> {
                 row.status = Some(status.clone());
             }
             _ => {
-                if matches!(action, ReleaseAction::Choose(_)) {
+                // A machine that refuses still has what it had, and its reason stays under its row. One that gave no
+                // answer may have saved the channel, so its settings are read again.
+                if matches!(action, ReleaseAction::Choose(_)) && !matches!(answer, Some(Response::Refused(_))) {
                     row.status = None;
                 }
                 row.result = Some(match action {
