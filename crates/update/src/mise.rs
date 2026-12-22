@@ -150,13 +150,13 @@ pub(crate) fn plan(installs: &Path, channel: Channel) -> Result<String, String> 
 }
 
 /// mise installs each changed package's version beside the others, and its link then leads to the highest. Packages
-/// that do not change are not named, so their programs go on running.
+/// that do not change are not named, so their programs go on running. Each package has a call of its own, as mise
+/// takes two tools of one repository at one version for a single install. The daemon is last, so that where another
+/// package fails, the one whose change needs a restart has not moved.
 pub(crate) fn install(mise: &Path, installs: &Path, proposed: &Components) -> Result<(), String> {
-    let changes = proposed.changes_from(&installed(installs)?)?;
-    if !changes.is_empty() {
-        let date = proposed.date()?;
+    for package in proposed.changes_from(&installed(installs)?)?.iter().rev() {
         let mut install = command(mise);
-        install.arg("install").args(changes.iter().map(|package| format!("{}@{date}", package.name)));
+        install.arg("install").arg(format!("{}@{}", package.name, proposed.date()?));
         // The collection is one mise has not listed yet. Asking its version service would send it the repository's
         // name, where GitHub answers the same question.
         install.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s").env("MISE_USE_VERSIONS_HOST", "false");
@@ -201,7 +201,7 @@ pub(crate) fn remove_unused(mise: &Path, installs: &Path) -> Vec<(PathBuf, io::E
             return Ok(());
         }
         let mut prune = command(mise);
-        prune.args(["prune", "--tools"]).args(tools()).env("MISE_OFFLINE", "1");
+        prune.args(["prune", "--yes", "--tools"]).args(tools()).env("MISE_OFFLINE", "1");
         run(&mut prune).map(|_| ())
     };
     match removed() {
@@ -228,7 +228,7 @@ fn run(command: &mut Command) -> Result<String, String> {
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         let lines = || said.lines().map(str::trim).filter(|line| !line.is_empty());
-        let why = lines().find_map(|line| line.strip_prefix("mise ERROR ")).or(lines().last());
+        let why = lines().find_map(|line| line.strip_prefix("mise ERROR ")).or(lines().next_back());
         return Err(why.map_or(output.status.to_string(), str::to_owned));
     }
     String::from_utf8(output.stdout).map_err(|_| "cannot read mise's answer".into())

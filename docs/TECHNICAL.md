@@ -117,6 +117,50 @@ The installer leaves shell files and existing unrelated commands alone. If your 
 | `LITHIUM_RELEASE_TAG` | An exact dated release such as `stable-2026-12-21.1`. The tag selects the channel. Any channel flag must match it. |
 | `LITHIUM_RELEASE_BASE_URL` | A different download directory containing `<tag>/components` and the archives. Set `LITHIUM_RELEASE_TAG` as well for a local install. |
 
+### Packages held by mise
+
+Lithium also runs and updates where [mise](https://mise.jdx.dev) holds its packages in place of the install script. The installer does not set this up yet, so the install script above remains the way to install. This section describes what Lithium expects of such an installation and what it does with it.
+
+Each package is a mise tool of its own, named for its program. All three come from the same repository, and each takes its own archive from a release:
+
+```toml
+[tool_alias]
+lithiumd = "github:john-ezra/lithium"
+lithium = "github:john-ezra/lithium"
+lithium-gui = "github:john-ezra/lithium"
+
+[tools]
+lithiumd = { version = "latest", version_prefix = "stable-", minimum_release_age = "0s", matching_regex = "^lithiumd-" }
+lithium = { version = "latest", version_prefix = "stable-", minimum_release_age = "0s", matching_regex = '^lithium-\d' }
+lithium-gui = { version = "latest", version_prefix = "stable-", minimum_release_age = "0s", matching_regex = "^lithium-gui-", os = ["linux"] }
+```
+
+Dev uses `version_prefix = "dev-"` with `prerelease = true`. mise knows each release by its date, the tag without the channel, and unpacks each package it installs into a folder of that name:
+
+```
+<mise's data>/installs/
+  lithiumd/
+    2026-12-21.1/      one release's daemon: bin/lithiumd, install.sh
+    latest             mise's link to the highest date installed
+  lithium/             the terminal interface, laid out the same way
+  lithium-gui/         the desktop app
+```
+
+Lithium records nothing about who installed it. A program that finds itself inside the tool named for it, beside that tool's `latest` link, belongs to this arrangement, and each program's own `--package-info` says which package and version a folder holds. What a tool's `latest` leads to is the package in use: the login service and the launcher start programs through it, and an interface that finds no daemon beside itself starts the one in the daemon's tool through that link. The packages can sit at different releases. The older arrangement, with one mise tool holding the combined package, works as before.
+
+What Lithium asks of mise, and when:
+
+- **Showing versions** asks nothing of it. **Settings > Updates** reads the links and asks each program for its `--package-info`.
+- **Checking** does not run mise. The `install.sh` that came with the daemon decides what a release changes, by the same rules as for its own installation. Lithium names each installed package to it with its version and the release it came from.
+- **Installing** runs `mise install <tool>@<date>` once for each package the confirmed update changes, the daemon last. A package that does not change is not named, so an interface update leaves the daemon running. Lithium then confirms that each `latest` leads to what you confirmed before it restarts anything.
+- **Cleaning up**, when the daemon starts or an interface opens, runs `mise ls --prunable` and then `mise prune` for Lithium's tools alone. mise removes the versions that its configuration does not select, and keeps one that a running program was started from, so a daemon awaiting its restart keeps its files. mise decides what is selected from its configuration, so Lithium first reads mise's list of what it would remove and removes nothing where that list names a version that `latest` leads to, as it would where the configuration no longer declares a tool or pins an older version. No other tool's versions are touched.
+
+Lithium runs mise from your home directory, so that it reads your own configuration and no project's, and never writes mise's configuration.
+
+Checking contacts GitHub as it does for the install script: `api.github.com` for the list of releases and `github.com` for the `components` file of the newest release and of each release an installed package came from. Installing has mise ask `api.github.com` for the release and its attestations and download the archive from GitHub. By default mise would first send the repository's name to its own version service, `mise-versions.jdx.dev`, so Lithium turns that service off for each install it asks for, with `MISE_USE_VERSIONS_HOST=false`. Cleaning up runs mise offline. Your own `mise install` and `mise upgrade` follow your mise settings.
+
+The channel is the one the installed daemon was built for: a version with `-build.` is a Dev build. Settings shows it and declines to change it, because mise's configuration sets the channel. Both channels share mise's dates, so installing an earlier-dated release of the other channel would leave `latest` on the release already there. Changing channel is therefore a reinstall, which is the installer's to do.
+
 ### Windows
 
 Windows (x86-64) is experimental. It is tested on Windows 11 and may lag behind Linux and macOS. No release carries its archive yet, so `install.ps1` finds nothing to download: until one does, [build the archive](#building) on Windows and unpack it where you want Lithium.
@@ -155,7 +199,7 @@ Known gaps:
 
 ### Upgrading
 
-Open **Settings > Updates** to see the versions installed on each machine and change the channel for one machine or all reachable machines. The page lists the daemon and each installed interface separately. It also shows the running daemon version when a restart is pending. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
+Open **Settings > Updates** to see the versions installed on each machine and change the channel for one machine or all reachable machines. The page lists the daemon and each installed interface separately. It also shows the running daemon version when a restart is pending. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone. A machine whose [packages mise holds](#packages-held-by-mise) follows the channel in mise's configuration, and says so when asked to change.
 
 **Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface or the desktop app on this machine. The choice stays on this machine. Reopening after an update skips the check.
 
@@ -173,7 +217,7 @@ An interface update reopens only the updated interface. The daemon, active turns
 
 Where the terminal interface is installed, `lithium update` checks the same channel and applies the same selection rules. The command asks before installing multiple packages together or restarting the daemon. With no interactive terminal, give `--yes` to approve those changes. If you started the daemon manually, finish your work and stop it before a daemon update, then run `lithiumd` again. If a restart is still pending, the next check offers it again.
 
-Each program keeps the set it started from for as long as it runs, so an interface update leaves a running daemon's files in place. When the daemon starts or an interface opens, Lithium removes the earlier sets that no program keeps. A set from an older installer has no `in-use` file and stays until the daemon next starts from the current set, as does a combined installation's folder left beside the sets that replaced it. A combined installation removes its earlier versions once no daemon runs an older one.
+Each program keeps the set it started from for as long as it runs, so an interface update leaves a running daemon's files in place. When the daemon starts or an interface opens, Lithium removes the earlier sets that no program keeps, or has mise remove the earlier versions of [the packages it holds](#packages-held-by-mise). A set from an older installer has no `in-use` file and stays until the daemon next starts from the current set, as does a combined installation's folder left beside the sets that replaced it. A combined installation removes its earlier versions once no daemon runs an older one.
 
 Different releases can work together. Each connection announces its optional capabilities. An absent capability means to use the earlier behavior or offer an update if the feature requires it. Only an incompatible change raises the protocol number. A mismatch stops conversations on the affected machine until it is updated. The local management connection has its own version. Even when those versions differ, peers that both advertise `release_v1` can check the running version, check for an update and install a confirmed update. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
@@ -872,7 +916,7 @@ The main Cargo workspace has eight crates. The desktop app has its own workspace
 - `crates/local`, the crate `lithium-local`, holds where this machine's daemon and its clients meet, how each side makes the connection, and who is at the other end. What is particular to a system is in a file of its own, `unix.rs` for Linux and macOS.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
 - `crates/client`, the crate `lithium-client`, is what every client knows of the daemons it reaches, apart from drawing: the links to each daemon, reconnecting and catching up after a drop, matching each answer to what was asked, and the one copy of the threads followed, the accounts, the models, and the machines. It also holds the commands every app runs, the keys that run them, the reading of `keybindings.json`, and where a key goes among the dialog, the columns, the panes and the page, each app saying only what is showing and what each part does with a key it is offered; what search lists, ranks and explains, and what the keys view lists; how projects group, and the projects list's rules: the order of its projects and threads, the project a new thread is placed in at home and what home's headline says, which row is chosen as the rows move, where cycling and jumping go, what it asks the user, the visits Back and Forward step through, and when the page's thread is marked seen; Lithium's palette and the user's choice of theme; which columns show beside the page, and which the user has shown, kept in `interface.json` for both apps; how both apps start a missing daemon and share it, and the first launch dialog's rows, words and keys; what each app says of a daemon it cannot use, whether not running, of another protocol, dropped or yet to catch up; how a thread stands, on its page and in a list of threads, with its word, its color and its turning mark; what the page's bar says, in what order, and which parts it drops first where it is narrow, each app measuring in its own unit; what a conversation shows of a thread, apart from drawing it: how the agent's work folds, what the **Tool calls in chat** preference leaves out, the words of its notes and task cards, and what the activity line says; what the choosers of model, effort, permissions, machine, branch, project and text generation model list and what a choice in them takes, and what the folder browser lists of a machine's folders as the path is typed; what the row under a new thread's box says of where it will run, and which folder's Git standing it needs; the options the apps start with; and Settings, apart from drawing: its sections and what typing on its first page finds, the rows of each page the apps share, the preferences kept on this machine in `interface.json` and `tool-calls`, the last project used among them, how a group default, a preset and this machine's override make the value in force, and the rows and steps of **Updates** and of **Projects**, with a project's setup command and its environment, whose secret is held only by a field that never shows it. So a setting changed in one app reads the same in the other. It depends on the protocol, local and update crates and on nothing of a terminal's. A native app reaches it through `Client`, which runs the library on a thread of its own: the app posts commands that return a ticket at once, reads owned snapshots, and is told what moved through an observer it implements. The terminal interface assembles the library by hand.
-- `crates/update`, the crate `lithium-update`, selects releases and runs the original installer for the daemon and the update command, and tells the client crate which version is installed, for an app that replaces itself after an update.
+- `crates/update`, the crate `lithium-update`, knows what installed Lithium, the install script or mise, from where a program is. For the daemon and the update command it reads what is installed, has the install script select what a release changes, has that owner install it and removes the versions nothing uses. It tells the client crate which version is installed and where its daemon is, for an app that starts a daemon or replaces itself after an update. What is particular to mise's packages is in `mise.rs`.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with, and `bin/check-gui` the desktop app. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
 

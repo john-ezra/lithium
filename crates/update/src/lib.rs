@@ -192,7 +192,8 @@ impl Installer {
             Self::MisePackages { .. } => return Err("mise holds separate packages. Check for updates again.".into()),
             Self::Mise { mise, tool } => {
                 let mut command = Command::new(mise);
-                command.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s");
+                // Asking mise's version service would send it the repository's name, where GitHub answers the same.
+                command.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s").env("MISE_USE_VERSIONS_HOST", "false");
                 if let Some(version) = target {
                     command.arg("install").arg(format!("{tool}@{version}")).env("MISE_PRERELEASES", "1");
                 } else {

@@ -23,6 +23,7 @@ find_installation() {
     existing=$current/bin
     legacy=
     if [ -n "$held" ]; then
+        # Whatever this home holds is left out. held_packages reads the rows once the release is known.
         installed=$held
     elif [ -n "$previous" ]; then
         if [ -f "$current/components" ]; then

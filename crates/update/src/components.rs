@@ -67,7 +67,8 @@ impl Components {
     /// What mise holds, as the programs themselves tell it. Their protocols are not compared: mise switches each
     /// package on its own, and the plan that follows refuses a selection that cannot run together.
     pub(crate) fn held(versions: Vec<PackageVersion>, threads: u32) -> Result<Self, String> {
-        let daemon = versions.iter().find(|p| p.name == "lithiumd").ok_or("The daemon is missing from the installation")?;
+        let daemon =
+            versions.iter().find(|p| p.name == "lithiumd").ok_or("The daemon is missing from the installation")?;
         let channel = channel_of(&daemon.version)?;
         Ok(Self { channel, versions, threads, tag: String::new(), manifest: String::new() })
     }
@@ -149,9 +150,8 @@ impl Installer {
     /// older-dated release of the other channel would leave mise's link on the newer one. So changing channel is a
     /// reinstall, which is the installer's to do.
     pub fn fixed_channel(&self) -> Option<&'static str> {
-        matches!(self, Self::MisePackages { .. }).then_some(
-            "This machine's channel is set in mise's configuration, and rerunning the installer changes it.",
-        )
+        matches!(self, Self::MisePackages { .. })
+            .then_some("This machine's channel is set in mise's configuration, and rerunning the installer changes it.")
     }
 
     fn script_command(&self, action: &str, channel: Channel) -> Result<Command, String> {
