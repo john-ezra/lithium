@@ -69,7 +69,7 @@ The command above installs the terminal interface and daemon together until the 
 
 Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed.
 
-To add the desktop app later, run the same command again. The installer marks the daemon and terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference. Older combined packages and mise installations need a [one-time migration](docs/TECHNICAL.md#moving-from-the-combined-package-or-mise).
+To add the desktop app later, run the same command again. The installer marks the daemon and terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference.
 
 For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. Choose it in **Connect to another machine** on your other computer. For a one-time pairing link, install the terminal interface here too.
 
