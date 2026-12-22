@@ -57,7 +57,7 @@ In a new thread with no available provider, press `Alt+M` or try to send a messa
 
 ![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.svg)
 
-**Installed** in the picker and **Detected** in Settings mean the daemon found the required executables on its `PATH`. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
+**Installed** in the picker and **Detected** in Settings mean the daemon found the required executables on its `PATH`. On Linux and macOS, a daemon started by its service or by an app also looks in `~/.local/bin`, where the agents’ own installers put them. It checks again every ten seconds on machines that can run agents. Detection starts no provider and checks no credentials. Install a missing program and sign in using the provider’s own CLI. Change subscriptions there, too. The switch applies to the harness on that machine across all projects and launch presets.
 
 After changing accounts or subscriptions in a provider’s CLI, open **Settings > Providers** and choose **Refresh providers** under the machine that runs it. Lithium checks the programs on that machine’s current daemon `PATH` and asks enabled, detected providers for models and usage limits. Connected interfaces receive the results as they arrive. A missing reading is marked unavailable. Refresh leaves provider switches and running conversations alone.
 
