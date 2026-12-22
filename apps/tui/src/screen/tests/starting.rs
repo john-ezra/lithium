@@ -13,7 +13,8 @@ fn startup_checks_require_opt_in_even_on_existing_installations() {
         app.advance(STARTUP_CHECK_AFTER);
         let asked = |action| MachinesRequest::Release { machine: None, action };
         if let Some((request, _)) = machine_requests().into_iter().find(|(_, q)| *q == asked(ReleaseAction::Status)) {
-            let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Dev, update: None };
+            let status =
+                ReleaseStatus { installed: vec![], running: "1.0.0".into(), channel: Channel::Dev, update: None };
             app.proxy().send(MachinesReply { request, answer: Ok(MachinesAnswer::Release { status }) }).unwrap();
             settled(&app);
         }

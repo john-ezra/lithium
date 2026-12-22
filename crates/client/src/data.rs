@@ -14,8 +14,8 @@ pub use lithium_protocol::environment::{
     CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, SharedFiles,
 };
 pub use lithium_protocol::machines::{
-    Availability, Channel, HubAction, MachineKind, Member, PairingCode, ReachableBy, ReleaseAction, ReleaseStatus,
-    TailnetDevice, UnusedCode,
+    Availability, Channel, HubAction, MachineKind, Member, PackageVersion, PairingCode, ReachableBy, ReleaseAction,
+    ReleaseStatus, TailnetDevice, UnusedCode, UpdateOffer,
 };
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 pub use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, ToolCalls, Values};

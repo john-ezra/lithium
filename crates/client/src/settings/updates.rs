@@ -1,15 +1,43 @@
-//! The updates page every app draws: a row for each machine of the group, with the version it runs and the channel it
-//! follows, which it switches; checking for a newer release on one machine or all; and installing it, which restarts
-//! the daemon there, as the user confirms. What is asked of the daemons goes through [`Releases`], which each app
-//! implements over what it sends with, and comes back to [`Updates::heard`].
+//! The updates page every app draws. Each machine follows its own channel and updates just the
+//! packages it has installed. An offer that includes the daemon must explain the cost of restarting.
+//! The apps ask through [`Releases`] and pass each answer to [`Updates::heard`].
 
 use super::pages::Fit;
 use super::{Line, Mark};
-use crate::data::{Availability, Channel, Member, ReleaseAction, ReleaseStatus};
+use crate::data::{Availability, Channel, Member, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
 use std::time::Duration;
+
+/// All the packages in a selection, including any required companions.
+pub fn package_versions(packages: &[PackageVersion]) -> String {
+    packages
+        .iter()
+        .map(|p| {
+            let name = match p.name.as_str() {
+                "lithiumd" => "Daemon",
+                "lithium" => "TUI",
+                "lithium-gui" => "Desktop",
+                name => name,
+            };
+            format!("{name} {}", p.version)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn summary(offer: &UpdateOffer) -> String {
+    if offer.changes.is_empty() { offer.target.clone() } else { package_versions(&offer.changes) }
+}
+
+fn reopen(status: &ReleaseStatus) -> bool {
+    if status.installed.is_empty() {
+        status.running != crate::VERSION
+    } else {
+        crate::reopen::changed(&status.installed)
+    }
+}
 
 /// What an app asks of the daemons for the updates page, and what it reads of them.
 pub trait Releases {
@@ -158,7 +186,7 @@ impl<T: Copy + Eq> Row<T> {
         if let Some(status) = &self.status
             && let Some(update) = &status.update
         {
-            self.send(ReleaseAction::Install { target: update.target.clone(), offer: update.offer }, cx);
+            self.send(update.install(), cx);
         }
     }
 
@@ -328,6 +356,9 @@ impl<T: Copy + Eq> Updates<T> {
         let mut names = Vec::new();
         let mut skipped = Vec::new();
         let mut threads = Vec::new();
+        let mut restarts = Vec::new();
+        let mut impacts = Vec::new();
+        let mut reopening = false;
         let (mut turns, mut terminals) = (0, 0);
         for row in &self.rows {
             let name = row.machine.as_deref().unwrap_or("this machine");
@@ -337,7 +368,19 @@ impl<T: Copy + Eq> Updates<T> {
                 skipped.push(name);
                 continue;
             };
-            names.push(format!("{name} to {} ({channel:?})", update.target));
+            names.push(format!("{name} to {} ({channel:?})", summary(update)));
+            if update.restarts() {
+                restarts.push(name);
+            }
+            if !update.affected.is_empty() {
+                impacts.push(format!(
+                    "Conversations between {name} and {} need matching protocol updates.",
+                    update.affected.join(", ")
+                ));
+            }
+            if row.machine.is_none() && (update.changes.is_empty() || crate::reopen::changed(&update.changes)) {
+                reopening = true;
+            }
             turns += update.turns;
             terminals += update.terminals;
             threads.extend(update.threads.iter().map(String::as_str));
@@ -348,7 +391,18 @@ impl<T: Copy + Eq> Updates<T> {
         let turn = if turns == 1 { "turn" } else { "turns" };
         let terminal = if terminals == 1 { "terminal" } else { "terminals" };
         let question = format!("Update {}?", names.join(", "));
-        let mut costs = format!("Restarting ends {turns} active {turn} and all processes in {terminals} {terminal}.");
+        let mut costs = if restarts.is_empty() {
+            "The daemon, running agents and terminals stay open.".to_owned()
+        } else {
+            format!(
+                "Restarting the daemon on {} ends {turns} active {turn} and all processes in {terminals} {terminal}.",
+                restarts.join(", ")
+            )
+        };
+        for impact in impacts {
+            costs.push(' ');
+            costs.push_str(&impact);
+        }
         if only.is_none() && !skipped.is_empty() {
             costs.push_str(&format!(" Skipping {}.", skipped.join(", ")));
         }
@@ -356,8 +410,8 @@ impl<T: Copy + Eq> Updates<T> {
             threads.truncate(4);
             costs.push_str(&format!(" Affected threads include {}.", threads.join(", ")));
         }
-        if self.rows.iter().any(|row| row.selected && row.machine.is_none()) {
-            costs.push_str(" Lithium then reopens where you are, and keeps what you typed.");
+        if reopening {
+            costs.push_str(" This interface reopens where you are and keeps what you typed.");
         }
         Some((question, costs))
     }
@@ -453,11 +507,13 @@ impl<T: Copy + Eq> Updates<T> {
         match answer {
             Some(Response::Machines(MachinesResponse::Release(status))) => {
                 row.result = match action {
-                    ReleaseAction::Install { .. } => {
-                        if row.machine.is_none() && status.running != crate::VERSION {
+                    ReleaseAction::Install { changes, .. } => {
+                        if row.machine.is_none() && reopen(status) {
                             cx.reopen();
                         }
-                        Some(Outcome::Said(format!("Updated to {}", status.running)))
+                        let updated =
+                            if changes.is_empty() { status.running.clone() } else { package_versions(&changes) };
+                        Some(Outcome::Said(format!("Updated to {updated}")))
                     }
                     ReleaseAction::Check if status.update.is_none() => {
                         Some(Outcome::Said("No newer compatible release".into()))
@@ -519,7 +575,7 @@ impl<T: Copy + Eq> Updates<T> {
             ));
         }
         if installing {
-            lines.push(Line::Said("Updating… Keep Lithium open until the restarts finish.".into()));
+            lines.push(Line::Said("Updating… Keep Lithium open until the updates finish.".into()));
         } else if !busy {
             lines.push(choice(Manage::Refresh, "Refresh", "Read versions and channels".into()));
         }
@@ -544,10 +600,19 @@ impl<T: Copy + Eq> Updates<T> {
                         Channel::Dev => ("Dev", "Stable"),
                     };
                     let version = fit.one_line(&status.running);
-                    lines.push(Line::Heading(format!("{name} · {version}")));
+                    if status.installed.is_empty() {
+                        lines.push(Line::Heading(format!("{name} · {version}")));
+                    } else {
+                        lines.push(Line::Heading(name));
+                        let installed = fit.one_line(&package_versions(&status.installed));
+                        lines.extend(fit.wrapped(&installed).into_iter().map(Line::Said));
+                        if status.installed.iter().any(|p| p.name == "lithiumd" && p.version != status.running) {
+                            lines.push(Line::Said(format!("Daemon {version} still running. Restart pending.")));
+                        }
+                    }
                     let said = match &row.pending {
                         Some((_, ReleaseAction::Check)) => "Checking…".into(),
-                        Some((_, ReleaseAction::Install { .. })) => "Installing and waiting for restart…".into(),
+                        Some((_, ReleaseAction::Install { .. })) => "Installing…".into(),
                         Some(_) => "Saving…".into(),
                         None if self.local_last && i == 0 => "Waiting for remote machines…".into(),
                         None => format!("Switch to {next}"),
@@ -566,11 +631,11 @@ impl<T: Copy + Eq> Updates<T> {
                     }
                     if !installing && row.pending.is_none() {
                         if let Some(update) = &status.update {
-                            lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&update.target)));
+                            lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&summary(update))));
                         } else if group {
                             lines.push(choice(Manage::Check(Some(i)), "Check", "Check this machine only".into()));
                         }
-                        if row.machine.is_none() && status.running != crate::VERSION {
+                        if row.machine.is_none() && reopen(status) {
                             lines.push(choice(Manage::Reopen, "Reopen Lithium", "Use the installed interface".into()));
                         }
                     }

@@ -615,6 +615,8 @@ struct Gone {
 
 /// What was heard, applied.
 pub enum Notice {
+    /// A different copy of this interface was installed from outside this window.
+    InterfaceUpdated,
     /// What the daemon answered to the command that gave out `ticket`.
     Response { ticket: Ticket, response: Response },
     /// Whatever the connection was asked or sent and had yet to answer or take is in `dropped`.

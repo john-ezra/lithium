@@ -12,11 +12,32 @@ use crate::machine::Machine;
 use crate::new_thread::NewThread;
 use crate::unsent::{Draft, Parked};
 use lithium_protocol::ThreadId;
+use lithium_protocol::machines::PackageVersion;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+
+/// The program is named by the archive, even when started through a launcher or a link.
+pub(crate) fn program() -> &'static str {
+    static NAME: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        if std::env::current_exe().is_ok_and(|p| p.file_stem().is_some_and(|n| n == "lithium-gui")) {
+            "lithium-gui"
+        } else {
+            "lithium"
+        }
+    })
+}
+
+pub(crate) fn interface() -> &'static str {
+    if program() == "lithium-gui" { "desktop app" } else { "terminal interface" }
+}
+
+pub(crate) fn changed(installed: &[PackageVersion]) -> bool {
+    installed.iter().any(|p| p.name == program() && p.version != crate::VERSION)
+}
 
 /// Read by a newer Lithium than the one that wrote it, so a field added to it needs a default.
 #[derive(Default, Serialize, Deserialize)]
@@ -127,7 +148,10 @@ impl Typed {
 /// still open to say so and keeps everything: once that app has ended, a launcher-started one has nowhere to say it,
 /// and a terminal shows only the loader's error. Run away from the app's thread, as asking mise starts it.
 pub fn installed_since(running: &Path, program: &str) -> Result<PathBuf, String> {
-    let (version, folder) = lithium_update::Installer::of(Path::new("mise"), running)?.selected()?;
+    let (mut version, folder) = lithium_update::Installer::of(Path::new("mise"), running)?.selected()?;
+    if let Some(components) = lithium_update::Components::read(&folder)? {
+        version = components.version(program).ok_or_else(|| format!("{program} is not installed"))?.to_owned();
+    }
     if version == crate::VERSION {
         return Err(format!("the Lithium installed here is still {version}"));
     }

@@ -65,21 +65,51 @@ pub enum ReleaseAction {
     Status,
     Choose(Channel),
     Check,
-    Install { target: String, offer: u64 },
+    Install {
+        target: String,
+        offer: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<PackageVersion>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageVersion {
+    pub name: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateOffer {
+    /// The daemon version after installation. Older peers always restart to reach it.
     pub target: String,
     pub offer: u64,
     pub turns: usize,
     pub terminals: usize,
     pub threads: Vec<String>,
+    /// Only changed packages. Empty on peers that still update the combined archive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<PackageVersion>,
+    /// A change of thread protocol can leave conversations on these machines unavailable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected: Vec<String>,
+}
+
+impl UpdateOffer {
+    pub fn install(&self) -> ReleaseAction {
+        ReleaseAction::Install { target: self.target.clone(), offer: self.offer, changes: self.changes.clone() }
+    }
+
+    pub fn restarts(&self) -> bool {
+        self.changes.is_empty() || self.changes.iter().any(|p| p.name == "lithiumd")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseStatus {
     pub running: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<PackageVersion>,
     pub channel: Channel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateOffer>,

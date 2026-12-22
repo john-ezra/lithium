@@ -1,12 +1,10 @@
 use super::Machines;
 use super::exchange::{Answer, ExchangeFailure, Request};
 use lithium_protocol::edit_interface;
-use lithium_protocol::machines::UpdateOffer;
-use lithium_protocol::machines::{Channel, MachinesAnswer, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{Channel, MachinesAnswer, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
 use lithium_protocol::{ItemId, RESTART_PENDING, ThreadId};
-use lithium_update::{Installer, next_release};
+use lithium_update::{Components, Installer, channel, next_release};
 use serde::{Deserialize, Serialize};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -14,12 +12,14 @@ use std::sync::{Arc, Mutex, Weak};
 pub(super) struct Updates {
     pub(super) threads: Weak<crate::daemon::ThreadTable>,
     checked: Mutex<Option<Plan>>,
+    pub(super) installed: Mutex<Vec<PackageVersion>>,
 }
 
 struct Plan {
     offer: UpdateOffer,
     channel: Channel,
     installed: String,
+    proposed: Option<Components>,
     installer: Installer,
     launcher: PathBuf,
     work: Vec<Work>,
@@ -61,8 +61,7 @@ impl Machines {
 
     pub(super) async fn handle_release(self: &Arc<Self>, action: ReleaseAction) -> Result<ReleaseStatus, String> {
         let machines = self.clone();
-        let restarting = matches!(action, ReleaseAction::Install { .. });
-        let status = tokio::task::spawn_blocking(move || machines.own_release(action))
+        let (status, restarting) = tokio::task::spawn_blocking(move || machines.own_release(action))
             .await
             .map_err(|_| "Update interrupted")??;
         if restarting && crate::service::on_open() {
@@ -80,19 +79,36 @@ impl Machines {
         Ok(status)
     }
 
-    fn own_release(&self, action: ReleaseAction) -> Result<ReleaseStatus, String> {
+    fn own_release(&self, action: ReleaseAction) -> Result<(ReleaseStatus, bool), String> {
         let state = self.directory.parent().expect("machines is inside userdata");
         let running = env!("CARGO_PKG_VERSION").to_owned();
-        let mut status = ReleaseStatus { running, channel: Channel::Stable, update: None };
+        let launcher = self.launcher.clone()?;
+        let program = lithium_protocol::canonical(&launcher).map_err(|_| "Cannot find the installed daemon")?;
+        // A status request reads the local selection without invoking a package manager or contacting GitHub.
+        let components = Installer::script(&program).map(|i| i.components()).transpose()?.flatten();
+        let default = components.as_ref().map(|c| c.channel).unwrap_or_default();
+        let mut status = ReleaseStatus {
+            running,
+            channel: channel(state, default)?,
+            installed: components.as_ref().map(|c| c.versions.clone()).unwrap_or_default(),
+            update: None,
+        };
+        let mut restarting = false;
         let lock = || self.updates.checked.try_lock().map_err(|_| "An update is already in progress");
         match action {
-            ReleaseAction::Status => status.channel = read_channel(state)?,
+            ReleaseAction::Status => {}
             ReleaseAction::Check => {
-                status.channel = read_channel(state)?;
                 // A background lookup in another window must not block a confirmation while GitHub answers.
-                let mut next = self.updates.check(status.channel, &status.running)?;
+                let installer = Installer::of(Path::new("mise"), &program)?;
+                let mut next = self.updates.check(status.channel, &status.running, installer, launcher, components)?;
+                if let Some(plan) = &mut next
+                    && let Some(proposed) = &plan.proposed
+                    && proposed.threads != lithium_protocol::PROTOCOL_VERSION
+                {
+                    plan.offer.affected = self.members()?.into_iter().filter(|m| !m.off).map(|m| m.name).collect();
+                }
                 let mut checked = lock()?;
-                if read_channel(state)? != status.channel {
+                if channel(state, default)? != status.channel {
                     return Err("The channel changed. Check again.".into());
                 }
                 if let Some(plan) = &mut next {
@@ -105,16 +121,26 @@ impl Machines {
                 }
                 *checked = next;
             }
-            ReleaseAction::Install { offer, target } => {
+            ReleaseAction::Install { offer, target, changes } => {
                 let mut checked = lock()?;
+                if changes.is_empty() && !status.installed.is_empty() {
+                    return Err("Update the controlling machine first so it can confirm individual packages.".into());
+                }
                 let plan = checked
-                    .take_if(|p| p.offer.offer == offer && p.offer.target == target)
+                    .take_if(|p| p.offer.offer == offer && p.offer.target == target && p.offer.changes == changes)
                     .ok_or("The update changed. Check again.")?;
-                status.channel = read_channel(state)?;
-                if status.channel != plan.channel || plan.installer.version()? != plan.installed {
+                if status.channel != plan.channel || plan.installer.selected()?.0 != plan.installed {
                     return Err("The channel or installed version changed. Check again.".into());
                 }
-                self.updates.install(plan, state)?;
+                restarting = plan.offer.restarts();
+                self.updates.install(&plan, state)?;
+                if let Some(proposed) = plan.proposed {
+                    status.installed = proposed.versions;
+                    if !restarting {
+                        *super::lock(&self.updates.installed) = status.installed.clone();
+                        self.changed.send_replace(());
+                    }
+                }
             }
             ReleaseAction::Choose(channel) => {
                 let mut checked = lock()?;
@@ -124,21 +150,28 @@ impl Machines {
                 status.channel = channel;
             }
         }
-        Ok(status)
+        Ok((status, restarting))
     }
 }
 
-fn read_channel(state: &Path) -> Result<Channel, String> {
-    Ok(match std::fs::read(state.join("interface.json")) {
-        Ok(bytes) => {
-            serde_json::from_slice::<Settings>(&bytes).map_err(|_| "Cannot read update channel")?.update_channel
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Channel::Stable,
-        Err(_) => return Err("Cannot read update channel".into()),
-    })
+fn version(value: &str) -> Result<lithium_update::Version, String> {
+    lithium_update::Version::parse(value).map_err(|_| format!("Unknown daemon version {value}"))
 }
 
 impl Updates {
+    // An open app reconnecting after a daemon restart needs the same information as one
+    // that saw an interface-only upgrade over its existing connection.
+    pub(super) fn new() -> Self {
+        let installed = std::env::current_exe()
+            .and_then(lithium_protocol::canonical)
+            .ok()
+            .and_then(|p| Installer::script(&p))
+            .and_then(|installer| installer.components().ok().flatten())
+            .map(|c| c.versions)
+            .unwrap_or_default();
+        Self { installed: Mutex::new(installed), ..Self::default() }
+    }
+
     fn work(&self) -> Result<Vec<(Work, String)>, String> {
         let threads = self.threads.upgrade().ok_or("Cannot check active threads")?;
         let threads = super::lock(&threads);
@@ -162,41 +195,69 @@ impl Updates {
             .collect())
     }
 
-    fn check(&self, channel: Channel, running: &str) -> Result<Option<Plan>, String> {
-        crate::service::require_restartable()?;
-        // The launcher keeps the path through current or latest even after it moves.
-        let launcher = std::env::args_os()
-            .next()
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or("Cannot find the daemon launcher")?;
-        let program = lithium_protocol::canonical(&launcher).map_err(|_| "Cannot find the installed daemon")?;
-        let installer = Installer::of(Path::new("mise"), &program)?;
-        let installed = installer.version()?;
-        let current = lithium_update::Version::parse(&installed).map_err(|_| "Unknown installed version")?;
-        let running = lithium_update::Version::parse(running).map_err(|_| "Unknown running version")?;
-        let target = if current > running && (channel == Channel::Dev) != current.pre.is_empty() {
-            current
-        } else if current < running {
-            return Err("The installer selects an older version. Check the version pin.".into());
-        } else if let Some(next) = next_release(channel, &installed)? {
-            next
-        } else if current != running {
-            return Err("A restart is pending on another channel. Check that channel or use lithium update.".into());
+    fn check(
+        &self,
+        channel: Channel,
+        running: &str,
+        installer: Installer,
+        launcher: PathBuf,
+        components: Option<Components>,
+    ) -> Result<Option<Plan>, String> {
+        let installed = installer.selected()?.0;
+        let (target, proposed, changes) = if let Some(current) = components {
+            // A previously installed daemon may still be waiting for consent to restart.
+            if current.daemon() != running {
+                if version(current.daemon())? < version(running)? {
+                    return Err("The selected daemon is older than the one running.".into());
+                }
+                let daemon = current.versions.iter().find(|p| p.name == "lithiumd").unwrap().clone();
+                (daemon.version.clone(), None, vec![daemon])
+            } else {
+                let proposed = installer.plan(channel)?;
+                let changes = proposed.changes_from(&current)?;
+                if changes.is_empty() {
+                    return Ok(None);
+                }
+                if proposed.channel != channel {
+                    return Err("The installer chose another channel. Check again.".into());
+                }
+                (proposed.daemon().to_owned(), Some(proposed), changes)
+            }
         } else {
-            return Ok(None);
+            let current = version(&installed)?;
+            let running = version(running)?;
+            let target = if current > running && (channel == Channel::Dev) != current.pre.is_empty() {
+                current
+            } else if current < running {
+                return Err("The installer selects an older version. Check the version pin.".into());
+            } else if let Some(next) = next_release(channel, &installed)? {
+                next
+            } else if current != running {
+                return Err("A restart is pending on another channel. Check that channel or use lithium update.".into());
+            } else {
+                return Ok(None);
+            };
+            (target.to_string(), None, Vec::new())
         };
-        let (work, mut threads): (Vec<_>, Vec<_>) = self.work()?.into_iter().unzip();
-        threads.truncate(4);
-        let offer = UpdateOffer {
-            target: target.to_string(),
+        let mut offer = UpdateOffer {
+            target,
+            changes,
+            affected: Vec::new(),
             offer: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
                 as u64,
-            turns: work.iter().filter(|w| w.turn.is_some()).count(),
-            terminals: work.iter().map(|w| w.terminals).sum(),
-            threads,
+            turns: 0,
+            terminals: 0,
+            threads: Vec::new(),
         };
-        Ok(Some(Plan { offer, channel, installer, installed, launcher, work }))
+        let mut work = Vec::new();
+        if offer.restarts() {
+            crate::service::require_restartable()?;
+            (work, offer.threads) = self.work()?.into_iter().unzip();
+            offer.threads.truncate(4);
+            offer.turns = work.iter().filter(|w| w.turn.is_some()).count();
+            offer.terminals = work.iter().map(|w| w.terminals).sum();
+        }
+        Ok(Some(Plan { offer, channel, installed, proposed, installer, launcher, work }))
     }
 
     fn check_work(&self, plan: &Plan) -> Result<(), String> {
@@ -206,11 +267,18 @@ impl Updates {
         Ok(())
     }
 
-    fn install(&self, plan: Plan, state: &Path) -> Result<(), String> {
+    fn install(&self, plan: &Plan, state: &Path) -> Result<(), String> {
         // The offer can date from startup, and work can also start while the installer runs.
-        self.check_work(&plan)?;
+        if plan.offer.restarts() {
+            self.check_work(plan)?;
+        }
         let target = &plan.offer.target;
-        if plan.installed != *target {
+        if let Some(proposal) = &plan.proposed {
+            plan.installer.install(proposal)?;
+            if !plan.offer.restarts() {
+                return Ok(());
+            }
+        } else if plan.offer.changes.is_empty() && plan.installed != *target {
             let version = lithium_update::Version::parse(target).map_err(|_| "Unknown target version")?;
             plan.installer.upgrade(Some(&version))?;
             if plan.installer.version()? != *target {
@@ -228,7 +296,7 @@ impl Updates {
         {
             return Err("The daemon launcher does not follow the new version. Check the install path or pin.".into());
         }
-        self.check_work(&plan)
+        self.check_work(plan)
     }
 }
 
@@ -237,6 +305,9 @@ impl Plan {
     fn still_applies_to(&self, next: &Self) -> bool {
         self.channel == next.channel
             && self.installed == next.installed
+            && self.proposed == next.proposed
+            && self.offer.changes == next.offer.changes
+            && self.offer.affected == next.offer.affected
             && self.offer.target == next.offer.target
             && next.work.iter().all(|work| self.covers(work))
     }

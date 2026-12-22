@@ -49,6 +49,16 @@ fn main() -> ExitCode {
             println!("{HELP}");
             ExitCode::SUCCESS
         }
+        Some(flag) if flag == "--update-channel" => match update_channel() {
+            Ok(channel) => {
+                println!("{channel}");
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("lithiumd: {reason}");
+                ExitCode::FAILURE
+            }
+        },
         Some(flag) if flag == "--version" || flag == "-V" => {
             println!("lithiumd {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -90,6 +100,18 @@ fn main() -> ExitCode {
             result
         }
     }
+}
+
+// The installer uses the same channel preference as Settings when adding another interface.
+fn update_channel() -> Result<&'static str, String> {
+    use lithium_protocol::machines::Channel;
+    let home = Home::of_this_user().map_err(|e| e.to_string())?;
+    let installed = lithium_update::Components::read(&home.path().join("versions/current"))?;
+    let default = installed.map(|components| components.channel).unwrap_or_default();
+    Ok(match lithium_update::channel(&home.userdata(), default)? {
+        Channel::Stable => "stable",
+        Channel::Dev => "dev",
+    })
 }
 
 // Keep the launch path through the installer's link, which now selects the confirmed version.

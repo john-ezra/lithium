@@ -123,7 +123,8 @@ mod tests {
         };
         let on_other = |action| MachinesRequest::Release { machine: Some("Other".into()), action };
         let answer = |action| {
-            let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Stable, update: None };
+            let status =
+                ReleaseStatus { installed: vec![], running: "1.0.0".into(), channel: Channel::Stable, update: None };
             reply(&app, on_other(action), MachinesAnswer::Release { status });
         };
         disconnected(Outage::Older);
@@ -141,11 +142,20 @@ mod tests {
     fn update_all_never_restarts_a_machine_that_answered_after_confirmation_opened() {
         let (app, _) = screen_of_height(36);
         let release = |machine, action, update| {
-            let status = ReleaseStatus { running: "1.0.0".into(), channel: Channel::Stable, update };
+            let status = ReleaseStatus { installed: vec![], running: "1.0.0".into(), channel: Channel::Stable, update };
             reply(&app, MachinesRequest::Release { machine, action }, MachinesAnswer::Release { status });
         };
-        let offer =
-            |offer| Some(UpdateOffer { target: "1.1.0".into(), offer, turns: 1, terminals: 0, threads: vec![] });
+        let offer = |offer| {
+            Some(UpdateOffer {
+                changes: vec![],
+                affected: vec![],
+                target: "1.1.0".into(),
+                offer,
+                turns: 1,
+                terminals: 0,
+                threads: vec![],
+            })
+        };
         in_settings(&app, &["Updates"]);
         reply(
             &app,

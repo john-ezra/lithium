@@ -1565,7 +1565,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         lines.text(pairing_title(group).to_owned());
         if let Some(release) = &self.release {
             let running = fit.one_line(&release.running);
-            lines.said(&format!("This machine · Lithium {running} · {:?} updates", release.channel), 0);
+            lines.said(&format!("This machine · Daemon {running} · {:?} updates", release.channel), 0);
         }
         lines.drawn.push(Line::Gap);
         if self.offer_tailnet() {
