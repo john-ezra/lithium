@@ -48,9 +48,7 @@ impl Setup {
 
 /// This machine, as its daemon first lists what it has while setup is yet to start.
 pub struct FirstLaunch<'a> {
-    /// Whether no preferences were kept here before this launch.
-    pub new: bool,
-    /// Whether the app opened at home on this machine, in no group, with nothing else asked of it.
+    /// Whether this machine is in no group and, in the terminal app, nothing but its home was asked for.
     pub plain: bool,
     /// Whether a dialog already shows.
     pub covered: bool,
@@ -65,7 +63,7 @@ pub struct FirstLaunch<'a> {
 
 impl FirstLaunch<'_> {
     /// The step setup starts at. Welcome opens only for an app opened plainly on a machine with nothing yet, whose
-    /// daemon detects providers and has none enabled. Conversations already held here make a new installation a
+    /// daemon detects providers and has none enabled. Conversations already held here make the installation a
     /// returning user's, with nothing left to set up. However else the app was opened, the first new conversation
     /// still waits for a permission choice.
     pub fn begins(&self) -> Option<Setup> {
@@ -75,7 +73,7 @@ impl FirstLaunch<'_> {
         let empty = !self.any_project && !self.any_thread;
         if self.plain && !self.covered && empty && !self.controller && unchosen {
             Some(Setup::Welcome)
-        } else if self.new && self.any_thread {
+        } else if self.any_thread {
             None
         } else {
             Some(Setup::Later)

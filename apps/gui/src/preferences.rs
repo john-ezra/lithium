@@ -28,10 +28,14 @@ pub struct Preferences {
 impl Global for Preferences {}
 
 pub fn start(state: Option<&Path>, cx: &mut App) {
-    let preferences = match state {
+    let mut preferences = match state {
         Some(state) => Preferences { kept: Kept::in_state(state), tool_calls: StoredToolCalls::in_state(state) },
         None => Preferences { kept: Kept::kept_nowhere(), tool_calls: StoredToolCalls::kept_nowhere() },
     };
+    // Before the app keeps anything else, as only a file not yet written says the installation is new.
+    if let Err(error) = preferences.kept.initialize() {
+        eprintln!("Cannot initialize interface preferences: {error}");
+    }
     cx.set_global(preferences);
 }
 
@@ -71,14 +75,6 @@ pub fn lane_within(width: Pixels, cx: &App) -> Pixels {
         true => width.min(LANE),
         false => width,
     }
-}
-
-/// Whether this is the first launch of an app on this machine, which from now on it is not.
-pub fn initialize(cx: &mut App) -> bool {
-    cx.global_mut::<Preferences>().kept.initialize().unwrap_or_else(|error| {
-        eprintln!("Cannot initialize interface preferences: {error}");
-        false
-    })
 }
 
 /// What this machine keeps, as another app may have changed it since.

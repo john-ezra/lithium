@@ -127,6 +127,13 @@ pub fn needs_provider(facts: &impl Facts) -> bool {
         && facts.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
 }
 
+/// Whether the page's machine says it does not run the new thread's agent. Starting is then the daemon's to refuse,
+/// which says what to check, so a new installation's permissions are not asked for a thread that cannot start.
+pub fn refuses_agent(facts: &impl Facts) -> bool {
+    let offer = facts.offered(facts.on());
+    facts.shown().is_none() && facts.agent().zip(offer).is_some_and(|(agent, offer)| !offer.runs(&agent))
+}
+
 /// Whether the command, one of those the chooser owns, can run now.
 pub fn available(facts: &impl Facts, command: Command) -> bool {
     match command {

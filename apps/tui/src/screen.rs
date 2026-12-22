@@ -1391,6 +1391,9 @@ impl Screen {
                 Ask::SkipSetup => self.defer_setup(),
                 Ask::FirstProject(on, project) => self.first_project(app, on, project),
                 Ask::PermissionsSet => self.interface.set_setup(None),
+                // A goal starts a new thread, and what is typed in its dialog is kept nowhere else, so the dialog opens
+                // only once the thread can start, as the desktop app's does.
+                Ask::Cover(DialogKind::Goal) if self.shown_id().is_none() && self.start_held(app) => {}
                 Ask::Cover(kind) => self.cover(app, kind),
                 Ask::Open(id) => self.open(app, id),
                 Ask::Show(id) => {

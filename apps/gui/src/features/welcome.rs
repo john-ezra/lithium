@@ -26,7 +26,7 @@ pub struct Welcome {
 
 enum Launch {
     Linking,
-    FirstListing { fresh: bool },
+    FirstListing,
     Resuming,
     Done,
 }
@@ -79,7 +79,9 @@ impl Welcome {
     }
 
     fn arrived(&mut self, cx: &mut Context<Self>) {
-        let Launch::FirstListing { fresh } = self.launch else { return };
+        if !matches!(self.launch, Launch::FirstListing) {
+            return;
+        }
         let snapshot = Daemons::global(cx).snapshot();
         if !snapshot.list().listed.contains(&Machine::HERE) {
             return;
@@ -97,7 +99,6 @@ impl Welcome {
         }
         let offer = snapshot.offer(Machine::HERE);
         let first = FirstLaunch {
-            new: fresh,
             plain: !snapshot.several_machines(),
             // The shell puts it up over no dialog the user opened.
             covered: false,
@@ -197,7 +198,7 @@ impl View for Welcome {
                 Part::List | Part::Offers | Part::Group | Part::Machines | Part::NewThread,
             )) => {
                 if matches!(self.launch, Launch::Linking) && Daemons::global(cx).client().is_some() {
-                    self.launch = Launch::FirstListing { fresh: preferences::initialize(cx) };
+                    self.launch = Launch::FirstListing;
                 }
                 if matches!(self.launch, Launch::Resuming) {
                     self.resume(cx);

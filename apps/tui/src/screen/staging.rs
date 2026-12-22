@@ -15,8 +15,6 @@ pub(super) struct Staging {
     /// Avoid reopening a dismissed chooser on each failed reconnect.
     offered_checkout: Option<ProjectAt>,
     pub(super) resume_setup: bool,
-    /// Whether no preferences were kept here before this launch.
-    pub(super) fresh: bool,
     /// Whether nothing but home on this machine was asked for, which alone lets Welcome open.
     pub(super) plain: bool,
     /// The project the new thread shown is in, which tells whether a project gone took it.
@@ -35,10 +33,9 @@ impl Staging {
         let homing = matches!(start, StartPage::Home { .. });
         let plain = on == Machine::HERE && matches!(start, StartPage::Home { agent: None });
         // However the app was opened, so that no way of opening a new installation skips its permission choice.
-        let fresh = interface.initialize().unwrap_or_else(|error| {
+        if let Err(error) = interface.initialize() {
             eprintln!("Cannot initialize interface preferences: {error}");
-            false
-        });
+        }
         // A step already begun moves the page to where it left off, which only a plain launch leaves it free to do.
         let resume_setup = match interface.kept().setup() {
             Some(Setup::Welcome) => true,
@@ -49,7 +46,6 @@ impl Staging {
             homing,
             offered_checkout: None,
             resume_setup,
-            fresh,
             plain,
             new_in: None,
             explicit_draft: false,
@@ -416,17 +412,26 @@ impl Screen {
         }
     }
 
+    /// What holds the page's new thread from starting is put up or said: an agent to choose, something its machine has
+    /// yet to tell, or a new installation's choice of permissions. Whether anything held it.
+    pub(super) fn start_held(&mut self, app: &App) -> bool {
+        if self.model().needs_provider() {
+            self.providers(app, self.on, false);
+        } else if let Some(why) = self.start_waits(app) {
+            self.note(why);
+            self.marks.page(app);
+        } else if self.interface.kept().permissions_due() && !self.model().refuses_agent() {
+            self.first_permissions(app);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// The new thread the page shows starts, with what its box holds as its first message.
     pub(super) fn start_new(&mut self, app: &App, then_new: bool, directive: Option<(String, bool)>) {
-        if self.model().needs_provider() {
-            return self.providers(app, self.on, false);
-        }
-        if let Some(why) = self.start_waits(app) {
-            self.note(why);
-            return self.marks.page(app);
-        }
-        if self.interface.kept().permissions_due() {
-            return self.first_permissions(app);
+        if self.start_held(app) {
+            return;
         }
         let alone = self.alone();
         let Some(new) = self.page.shown.new_mut() else { return };

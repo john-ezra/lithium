@@ -94,14 +94,13 @@ impl Kept {
     }
 
     /// Only a new installation starts setup. Existing files without a step predate guided setup or have finished it.
-    pub fn initialize(&mut self) -> std::io::Result<bool> {
-        let Some(state) = &self.state else { return Ok(false) };
+    pub fn initialize(&mut self) -> std::io::Result<()> {
+        let Some(state) = &self.state else { return Ok(()) };
         if state.join(INTERFACE).try_exists()? {
             self.read_again();
-            return Ok(false);
+            return Ok(());
         }
-        self.set_setup(Some(Setup::Welcome))?;
-        Ok(true)
+        self.set_setup(Some(Setup::Welcome))
     }
 
     pub fn setup(&self) -> Option<Setup> {

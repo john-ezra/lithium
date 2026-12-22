@@ -69,7 +69,7 @@ impl Interface {
         }
     }
 
-    pub fn initialize(&mut self) -> std::io::Result<bool> {
+    pub fn initialize(&mut self) -> std::io::Result<()> {
         self.preferences.initialize()
     }
 

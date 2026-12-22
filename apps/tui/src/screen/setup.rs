@@ -29,7 +29,6 @@ impl Screen {
                 self.staging.resume_setup = false;
                 let offered = self.daemons.offered(Machine::HERE);
                 let first = FirstLaunch {
-                    new: self.staging.fresh,
                     plain: self.staging.plain && !self.machines.several(),
                     covered: self.stack().covered(),
                     any_project: self.daemons.any_project(),
