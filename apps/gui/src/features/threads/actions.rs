@@ -554,9 +554,7 @@ impl Threads {
                     );
                 } else if self.keyed {
                     if first && let Some(added) = read.list().projects.get(&project) {
-                        cx.emit(Ask::MoveNew { machine, folder: added.folder.clone() });
-                        cx.emit(Ask::Close);
-                        cx.emit(Ask::Run(Command::Mode));
+                        self.first_permissions(machine, added.folder.clone(), cx);
                     } else {
                         cx.emit(Ask::Enter(project));
                     }

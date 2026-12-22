@@ -9,7 +9,7 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{TEXT, one_line};
+use crate::look::{Look, TEXT, one_line};
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
@@ -41,6 +41,7 @@ pub struct Chooser {
     setting: Vec<Ticket>,
     /// A first permission choice takes effect only once the selected machine accepts it.
     saving: Option<(Ticket, RuntimeMode)>,
+    refusal: Option<String>,
     /// The project whose defaults it chooses, opened from Settings, which it goes back to.
     defaults: Option<ProjectAt>,
 }
@@ -176,6 +177,7 @@ impl Chooser {
         match taken {
             Taken::Took { selection, .. } if self.choosing.is_first_permissions() => {
                 if let Some(client) = client {
+                    self.refusal = None;
                     let ticket = client.set_default_mode(self.choosing.on(), selection.mode);
                     self.saving = Some((ticket, selection.mode));
                 }
@@ -352,15 +354,15 @@ impl View for Chooser {
                     && Showing::global(cx).page() == lithium_client::daemons::Page::New(self.choosing.on())
                 {
                     client.choose_new_mode(mode);
-                    preferences::set_permissions_due(false, cx);
+                    preferences::set_setup(None, cx);
+                    cx.emit(Ask::Close);
                 } else {
-                    let reason = match outcome {
-                        Outcome::Response(Response::Refused(reason)) => reason.as_str(),
-                        _ => DROPPED,
-                    };
-                    cx.emit(Ask::Note(format!("Cannot save permissions. {reason}")));
+                    self.refusal = Some(match outcome {
+                        Outcome::Response(Response::Refused(reason)) => reason.clone(),
+                        _ => format!("Cannot save permissions. {DROPPED}"),
+                    });
+                    cx.notify();
                 }
-                cx.emit(Ask::Close);
             }
             Notice::Answered { ticket, outcome, .. } if self.setting.contains(ticket) => {
                 self.setting.retain(|asked| asked != ticket);
@@ -378,6 +380,7 @@ impl View for Chooser {
 
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         self.saving = None;
+        self.refusal = None;
     }
 
     fn opened(&mut self, opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
@@ -407,6 +410,9 @@ impl View for Chooser {
         for agent in self.choosing.agents() {
             client.refresh_models(self.choosing.on(), agent.clone());
         }
+        if self.choosing.is_first_permissions() {
+            preferences::await_permissions(page.on(), page.snapshot.new_thread().choices.folder, cx);
+        }
         cx.notify();
     }
 }
@@ -423,6 +429,7 @@ impl Feature for Chooser {
             follow: false,
             setting: Vec::new(),
             saving: None,
+            refusal: None,
             defaults: None,
         }
     }
@@ -455,6 +462,9 @@ impl Render for Chooser {
         };
         let lines = if self.saving.is_some() { vec![Line::Said("Saving permissions…".to_owned())] } else { lines };
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
-        dialog::frame(title, None::<&str>, cx).text_size(TEXT).track_focus(&self.focus).child(rows)
+        let refusal = self.refusal.as_ref().map(|reason| {
+            dialog::said(reason.clone(), cx).text_color(Look::global(cx).colors.error).whitespace_normal()
+        });
+        dialog::frame(title, None::<&str>, cx).text_size(TEXT).track_focus(&self.focus).child(rows).children(refusal)
     }
 }
