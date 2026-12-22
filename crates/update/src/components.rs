@@ -137,6 +137,15 @@ impl Installer {
         }
     }
 
+    /// The tag of the dated release the daemon in use came from. `None` for the older combined package.
+    pub fn collection(&self) -> Result<Option<String>, String> {
+        match self {
+            Self::Mise { .. } => Ok(None),
+            Self::MisePackages { installs, .. } => mise::collection(installs).map(Some),
+            Self::Script { .. } => Ok(self.components()?.map(|components| components.tag)),
+        }
+    }
+
     /// The channel this installation follows. The install script starts it on one and Settings can choose another.
     pub fn channel(&self, state: &Path, installed: &Components) -> Result<Channel, String> {
         match self.fixed_channel() {

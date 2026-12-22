@@ -23,6 +23,9 @@ use std::process::{Command, Stdio};
 
 const LATEST: &str = "latest";
 
+/// Given to every run of mise, which otherwise asks its own project whether a newer mise is out.
+pub(crate) const NO_NEWER_MISE: (&str, &str) = ("MISE_DISABLE_UPDATE_WARNING", "1");
+
 /// The folder of mise's installs that holds `program` in a version of the tool named for it. `program` has every
 /// link resolved.
 pub(crate) fn installs_of(program: &Path) -> Option<&Path> {
@@ -101,6 +104,11 @@ fn held(installs: &Path) -> Result<Vec<Held>, String> {
         return Err("The daemon is missing from the installation".into());
     }
     Ok(packages)
+}
+
+/// The tag of the collection the daemon in use came from.
+pub(crate) fn collection(installs: &Path) -> Result<String, String> {
+    held(installs)?[0].tag()
 }
 
 pub(crate) fn installed(installs: &Path) -> Result<Components, String> {
@@ -239,7 +247,7 @@ pub(crate) fn remove_unused(mise: &Path, installs: &Path) -> Vec<(PathBuf, io::E
 /// Run where mise reads the user's own configuration and no project's.
 fn command(mise: &Path) -> Command {
     let mut command = Command::new(mise);
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::null()).env(NO_NEWER_MISE.0, NO_NEWER_MISE.1);
     if let Some(home) = lithium_protocol::home().filter(|home| home.is_dir()) {
         command.current_dir(home);
     }

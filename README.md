@@ -73,6 +73,8 @@ Run `lithium` to open the terminal interface or open Lithium from the desktop la
 
 Where [mise](https://mise.jdx.dev) is installed, the menu also offers **Install with mise**, and `--mise` chooses it without the menu. mise then holds the programs as tools of its own, declared in your mise configuration so that it can set up another machine, and Lithium has mise install their updates. mise installs from dated releases, so until the first dated Stable release this works on Dev only. See [packages held by mise](docs/TECHNICAL.md#packages-held-by-mise).
 
+To move an installation from the installer's folders to mise or back, run the command again with `--mise` or `--no-mise`, or change **Install with mise** in the menu. The installer shows what the move ends and asks first. Your conversations and settings stay, and a login service keeps its settings. See [moving between owners](docs/TECHNICAL.md#moving-between-owners).
+
 To add the desktop app later, run the same command again. The installer marks the terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference.
 
 To remove Lithium, run `lithiumd uninstall`. It lists what it will remove and asks first. Your conversations, projects and settings stay in `~/.lithium`, so installing again opens the same threads. To remove one interface and leave the daemon running, run `lithiumd uninstall --tui` or `lithiumd uninstall --desktop`. The command works the same where mise holds the programs. See [uninstalling](docs/TECHNICAL.md#uninstalling).
