@@ -88,10 +88,11 @@ For unattended installs, end the command with `| sh -s --` followed by the optio
 | `--tui` | Include the terminal interface. This is the default on a new machine. |
 | `--desktop` | Include the experimental Linux desktop app and add it to the desktop launcher. Combine with `--tui` for both interfaces. |
 | `--service` or `--no-service` | Start the background server now and at login (recommended and selected by default) or leave automatic startup off. Neither interface opens. |
+| `--path` or `--no-path` | Add the command directory to your `PATH` by appending one line to your shell's startup file, or leave that file alone. Without either, an unattended install leaves it alone. See [the command directory and `PATH`](#the-command-directory-and-path). |
 | `--mise` or `--no-mise` | Have [mise hold the programs](#packages-held-by-mise), or the installer's own folders. With neither, a machine keeps the owner it has and a new machine gets the installer's own folders. Naming the owner a machine does not have [moves the installation](#moving-between-owners). |
 | `--migrate` | Agree, where there is no terminal to ask at, to [a move between owners](#moving-between-owners) or to the one-time move of [an older combined installation](#from-the-older-combined-package). |
 
-With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. If you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
+With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. While the command directory is missing from your `PATH` the menu offers to add it, so running the install command again is enough on a machine installed earlier. If you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
 
 The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. The interactive menu also uses `stty` and `dd`. The installer checks each download against the SHA-256 in the release's `components` file. It stages the whole selection and compares each program's `--package-info` with the release before switching one link. A failed download or incompatible selection leaves the previous installation in use.
 
@@ -109,7 +110,7 @@ The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`.
   lithium-gui          with the desktop app
 ```
 
-The installer leaves shell files and existing unrelated commands alone. If your command directory is missing from `PATH`, the installer ends with a command for you to run, which adds the directory to the startup file of zsh, bash on Linux or fish, whichever your account logs in with. A terminal opened afterwards finds the commands. For another shell, or bash on macOS, add the directory in its startup file yourself. Set overrides on the `sh` side of the pipe.
+The installer leaves existing unrelated commands alone. Set overrides on the `sh` side of the pipe.
 
 | Variable | What it sets |
 | --- | --- |
@@ -117,6 +118,24 @@ The installer leaves shell files and existing unrelated commands alone. If your 
 | `LITHIUM_INSTALL_BIN_DIR` | The directory for command links, normally `~/.local/bin`. |
 | `LITHIUM_RELEASE_TAG` | An exact dated release such as `stable-2026-12-21.1`. The tag selects the channel. Any channel flag must match it. |
 | `LITHIUM_RELEASE_BASE_URL` | A different download directory containing `<tag>/components` and the archives. Set `LITHIUM_RELEASE_TAG` as well for a local install. |
+
+### The command directory and `PATH`
+
+A terminal finds `lithium` only when the command directory is on your `PATH`, and no installer can change the `PATH` of the terminal it runs in. When the directory is missing, the menu offers **Add ~/.local/bin to your PATH (recommended)**, selected by default. `--path` asks for the same in an unattended install.
+
+The installer then appends one line to the startup file of the shell your account logs in with, under the comment `# Added by the Lithium installer`:
+
+| Shell | File | Line |
+| --- | --- | --- |
+| zsh | `~/.zshrc`, or `.zshrc` in `ZDOTDIR` where that is set | `export PATH="$PATH:$HOME/.local/bin"` |
+| bash on Linux | `~/.bashrc` | `export PATH="$PATH:$HOME/.local/bin"` |
+| fish | `~/.config/fish/config.fish`, or under `XDG_CONFIG_HOME` where that is set | `fish_add_path --append --path $HOME/.local/bin` |
+
+The directory goes last on `PATH`, so it comes ahead of no command you already have. The installer reads the file only to see whether that exact line is already there, never adds it twice, and changes nothing else in it. Open a new terminal afterwards.
+
+With the option off, and in an unattended install without `--path`, no shell file changes. The installer ends with the command that appends the same line, for you to run. For another shell, or bash on macOS, which reads only the first of several startup files, add the directory in its startup file yourself. If the file cannot be written, the installation still succeeds and the installer shows the line to add. Where [mise holds the programs](#packages-held-by-mise) it puts the commands on `PATH` itself and the option does not appear.
+
+`lithiumd uninstall` leaves the line in place. `~/.local/bin` is a folder other programs install into, and one installed later may rely on its being on `PATH`. Delete the line and its comment yourself if nothing else needs it.
 
 ### Packages held by mise
 
@@ -316,7 +335,7 @@ All of this passes through one file, `userdata/left-<process id>.json`, which on
 - the desktop launcher entry
 - the installed programs in `~/.lithium/versions`, with any unfinished install beside them
 
-Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads. The command prints the one to use. For a Dev installation that is the command of the dated release it came from, which pins the script and the packages to the same release, and where mise holds the programs it ends with `--mise`.
+Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. So is a line the installer added to your shell's startup file for [the command directory](#the-command-directory-and-path). No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads. The command prints the one to use. For a Dev installation that is the command of the dated release it came from, which pins the script and the packages to the same release, and where mise holds the programs it ends with `--mise`.
 
 When a daemon is running from the installation, the command first names the active turns and terminals that stopping it ends, as an update's restart does. On yes it stops that daemon, whether the login service, an interface or you started it, and only then removes anything. If new work starts while you decide, the daemon keeps running and nothing is removed. Run the command from a terminal of your own. In a thread's terminal or through an agent it ends with the daemon, having removed nothing. Run it again to finish.
 

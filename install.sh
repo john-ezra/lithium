@@ -2,6 +2,8 @@
 # curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 # With a terminal, ask which applications to install. For unattended use, choose
 # --headless, --tui, --desktop or both interfaces, --stable or --dev, and --service or --no-service.
+# --path adds the folder of commands to PATH in the login shell's startup file, which an unattended run otherwise
+# leaves alone.
 # --mise has mise hold the programs, where the installer's own folders otherwise do, and --no-mise those folders.
 # Asked of an installation the other holds, either moves it there.
 # Everything runs inside main so a truncated download cannot begin an installation.
@@ -232,10 +234,21 @@ package_menu() {
         fi
         line
     fi
+    # Last, so that choosing mise takes away no row above the one in focus.
+    if [ "$reach" = open ] && [ "$owner" != mise ]; then
+        checkbox path "$path" "Add $shown to your PATH (recommended)"
+        if [ "$path" = yes ]; then
+            line "      Adds one line to $rc, so that a new terminal finds the commands."
+        else
+            line "      The installer ends with the command that adds it."
+        fi
+        line
+    fi
     if [ "$count" = 0 ]; then
         line "All available components are already installed."
         close_menu
         printf '%s' "$screen"
+        "${owner}_path"
         exit 0
     fi
     if [ -n "$notice" ]; then line "$notice"; fi
@@ -261,6 +274,7 @@ review() {
         no) line "Automatic startup will be off." ;;
         *) line "Startup at login stays unchanged." ;;
     esac
+    if adding_path; then line "One line in $rc will add $shown to your PATH."; fi
     if moving; then
         line "The programs move from $(named "$holder") to $(named "$owner")."
         while IFS= read -r ended; do line "$ended"; done < "$stage/ends"
@@ -284,6 +298,7 @@ interactive_install() {
         if [ "$channel" = dev ]; then focus=2; fi
     fi
     if [ "$fresh" = yes ]; then startup=yes; fi
+    if [ "$reach" = open ]; then path=yes; fi
     while :; do
         screen= count=0 field=
         line
@@ -333,6 +348,7 @@ interactive_install() {
                     tui) tui=$(toggle "$tui") ;;
                     desktop) desktop=$(toggle "$desktop") ;;
                     startup) startup=$(toggle "$startup") ;;
+                    path) path=$(toggle "$path") ;;
                     mise) if [ "$owner" = mise ]; then owner=script; else owner=mise; fi ;;
                     stable|dev) channel=$field ;;
                 esac ;;
@@ -350,7 +366,7 @@ interactive_install() {
                     packages)
                         if moving && [ "$channel" != "$kept" ]; then
                             notice="A move keeps the channel, and this machine follows $kept. Choose $channel in Settings > Updates first."
-                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] && ! moving; then
+                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] && ! moving && ! adding_path; then
                             notice="Select an interface with Space to add it."
                         else
                             if moving; then
@@ -738,36 +754,74 @@ startup_folder() {
     if [ -z "$1" ]; then printf '%s' "$2"; elif plain "$1"; then printf '%s' "$1"; fi
 }
 
-# No program can change the PATH of the shell that started it. Where the folder of commands is missing from it, the
-# person is handed the one command that adds it for the shell they log in with, last on PATH so that it comes ahead
-# of no other command. A folder that would need quoting gets no command, and neither does bash on macOS, which reads
-# only the first of several startup files.
-script_path() {
+# No program can change the PATH of the shell that started it, so where the folder of commands is missing from PATH
+# it is added in the startup file of the shell the person logs in with: by the installer where they agree to it, and
+# otherwise by one command they are handed. This finds how things stand, in reach:
+#   on     the folder is on PATH
+#   open   one line in a startup file would add it: adds is the line, rc the file as a person types it and rc_file
+#          the file itself
+#   added  that line is in the file, and a new terminal has the folder
+#   none   there is no such line: an unknown shell, a folder or file that would need quoting, or bash on macOS, which
+#          reads only the first of several startup files
+# and once the installer has tried to add the line, new where it did and shut where the file could not be written.
+# The line puts the folder last, where it comes ahead of no other command.
+find_path() {
+    reach=on
     case ":$PATH:" in *":$bin_dir:"*) return 0 ;; esac
+    reach=none
     # Under the home, the folder is named by $HOME, and only what follows it has to be plain.
     case "$bin_dir" in
-        "$HOME"/*) rest=${bin_dir#"$HOME"}; entry=\$HOME$rest ;;
-        *) rest=$bin_dir; entry=$bin_dir ;;
+        "$HOME"/*) rest=${bin_dir#"$HOME"}; entry=\$HOME$rest; shown="~$rest" ;;
+        *) rest=$bin_dir; entry=$bin_dir; shown=$bin_dir ;;
     esac
-    login=${SHELL:-} startup= first= adds="export PATH=\"\$PATH:$entry\""
+    plain "$rest" || return 0
+    login=${SHELL:-} rc= first= adds="export PATH=\"\$PATH:$entry\""
     case "${login##*/}-$platform" in
         zsh-*)
             under=$(startup_folder "${ZDOTDIR:-}" '~')
-            startup=${under:+$under/.zshrc} ;;
-        bash-linux-*) startup='~/.bashrc' ;;
+            rc=${under:+$under/.zshrc} ;;
+        bash-linux-*) rc='~/.bashrc' ;;
         fish-*)
             under=$(startup_folder "${XDG_CONFIG_HOME:-}" '~/.config')
-            startup=${under:+$under/fish/config.fish} first=${under:+"mkdir -p $under/fish && "}
+            rc=${under:+$under/fish/config.fish} first=${under:+"mkdir -p $under/fish && "}
             # Not fish_user_paths, which goes ahead of the system's folders.
             adds="fish_add_path --append --path $entry" ;;
     esac
-    if [ -n "$startup" ] && plain "$rest"; then
-        printf '\n%s is not on your PATH yet. Add it with:\n\n' "$bin_dir"
-        printf "    %sprintf '\\\\n%%s\\\\n' '%s' >> %s\n\n" "$first" "$adds" "$startup"
-        printf 'Then open a new terminal.\n'
-    else
-        printf '\n%s is not on your PATH yet. Add it in the startup file of your shell, then open a new terminal.\n' "$bin_dir"
+    [ -n "$rc" ] || return 0
+    case "$rc" in '~'/*) rc_file=$HOME${rc#?} ;; *) rc_file=$rc ;; esac
+    if grep -Fxq -- "$adds" "$rc_file" 2>/dev/null; then reach=added; else reach=open; fi
+}
+
+# Whether this run is to write that line. mise puts its own commands on PATH.
+adding_path() {
+    [ "$reach" = open ] && [ "$path" = yes ] && [ "$owner" != mise ]
+}
+
+# The line goes at the end, under one that says where it came from, and a blank line apart from what the file held.
+# That also ends a last line left without its newline, so that nothing is joined to it. Nothing else in the file is
+# read or changed.
+add_to_path() {
+    { mkdir -p "${rc_file%/*}" && if [ -s "$rc_file" ]; then echo >> "$rc_file"; fi &&
+        printf '# Added by the Lithium installer\n%s\n' "$adds" >> "$rc_file"; } 2>/dev/null
+}
+
+script_path() {
+    if adding_path; then
+        if add_to_path; then reach=new; else reach=shut; fi
     fi
+    case "$reach" in
+        new) printf '\nAdded %s to your PATH, in %s. Open a new terminal for it to take effect.\n' "$bin_dir" "$rc" ;;
+        added) printf '\n%s already adds %s to your PATH. Open a new terminal for it to take effect.\n' "$rc" "$bin_dir" ;;
+        open)
+            printf '\n%s is not on your PATH yet. Add it with:\n\n' "$bin_dir"
+            printf "    %sprintf '\\\\n%%s\\\\n' '%s' >> %s\n\n" "$first" "$adds" "$rc"
+            printf 'Then open a new terminal.\n' ;;
+        # A file that cannot be written is the person's to change, in whatever way they keep it.
+        shut)
+            printf '\n%s could not be written, so %s is not on your PATH yet. Add this line to it:\n\n' "$rc" "$bin_dir"
+            printf '    %s\n\nThen open a new terminal.\n' "$adds" ;;
+        none) printf '\n%s is not on your PATH yet. Add it in the startup file of your shell, then open a new terminal.\n' "$bin_dir" ;;
+    esac
 }
 
 # Put the set in use together again without one interface, downloading nothing. No set changes in
@@ -1021,17 +1075,18 @@ cleanup() {
 }
 
 main() {
-    action=install channel= startup= tui= desktop= headless=no migrate=no interactive=no asking=no held= owner=
+    action=install channel= startup= path= tui= desktop= headless=no migrate=no interactive=no asking=no held= owner=
     if [ "$#" = 0 ] && terminal; then
         interactive=yes
     else
         # A newly fetched menu must be able to replace an old one. Unattended
         # calls still use the installer packaged with the installed daemon.
         # A plan that names its packages is about what mise holds, not that installer's. A call that names
-        # an owner stays here too, as an installed copy can be from before the owners were told apart.
+        # an owner stays here too, as an installed copy can be from before the owners were told apart, and so
+        # does one that says what to do about PATH, which an older copy cannot be asked.
         current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
         case " $* " in
-            *' lithiumd='*|*' --mise '*|*' --no-mise '*) ;;
+            *' lithiumd='*|*' --mise '*|*' --no-mise '*|*' --path '*|*' --no-path '*) ;;
             *)
                 if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
                     exec sh "$current/install.sh" "$@"
@@ -1053,8 +1108,11 @@ main() {
             --service|--no-service)
                 [ -z "$startup" ] || fail "choose one startup option"
                 if [ "$arg" = --service ]; then startup=yes; else startup=no; fi ;;
+            --path|--no-path)
+                [ -z "$path" ] || fail "choose one of --path and --no-path"
+                if [ "$arg" = --path ]; then path=yes; else path=no; fi ;;
             --help|-h)
-                printf '%s\n' 'Usage: install.sh [--stable|--dev] [--headless | --tui | --desktop | --tui --desktop] [--service|--no-service] [--mise|--no-mise] [--migrate]'
+                printf '%s\n' 'Usage: install.sh [--stable|--dev] [--headless | --tui | --desktop | --tui --desktop] [--service|--no-service] [--path|--no-path] [--mise|--no-mise] [--migrate]'
                 return ;;
             *) fail "unknown option $arg. See --help" ;;
         esac
@@ -1063,12 +1121,12 @@ main() {
     case "$action" in
         remove)
             # mise is also asked to remove all that it holds, which the installer's own folders need no script for.
-            { [ "$tui$desktop" = yes ] || [ "$owner$tui$desktop" = mise ]; } && [ -z "$startup$channel" ] &&
+            { [ "$tui$desktop" = yes ] || [ "$owner$tui$desktop" = mise ]; } && [ -z "$startup$path$channel" ] &&
                 [ "$headless$migrate" = nono ] || fail "remove takes --tui or --desktop" ;;
         plan|upgrade)
-            [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection" ;;
+            [ -z "$tui$desktop$startup$path" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection" ;;
         channel)
-            [ "$owner$tui$desktop$startup" = mise ] && [ "$headless$migrate" = nono ] ||
+            [ "$owner$tui$desktop$startup$path" = mise ] && [ "$headless$migrate" = nono ] ||
                 fail "channel takes --mise, and --stable or --dev to change it" ;;
     esac
     [ -z "$held" ] || [ "$action" = plan ] || fail "name installed packages only to plan their update"
@@ -1169,6 +1227,9 @@ main() {
         if [ -x "$existing/lithium" ]; then tui=keep; fi
         if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
     fi
+    # Only an installation looks at PATH, and one that mise is to hold without being asked has no use for the file.
+    reach=on
+    if [ "$action" = install ] && { [ "$interactive" = yes ] || [ "$owner" != mise ]; }; then find_path; fi
     if [ "$interactive" = yes ]; then
         interactive_install
     else
