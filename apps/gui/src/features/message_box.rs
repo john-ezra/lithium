@@ -200,10 +200,9 @@ impl MessageBox {
     /// A new thread can also start from a goal. Both paths leave the draft in place until setup is complete.
     fn ready(&self, cx: &mut Context<Self>) -> bool {
         let Page::New(machine) = self.page(cx) else { return true };
-        let page = ChooserPage::of(self.thread, cx);
-        if chooser::needs_provider(&page) {
+        if chooser::needs_provider(&ChooserPage::of(self.thread, cx)) {
             cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
-        } else if preferences::permissions_due(cx) && !chooser::refuses_agent(&page) {
+        } else if preferences::permissions_due(cx) {
             cx.emit(Ask::PutUp(Opening::Chooser(Command::Mode, None)));
         } else {
             return true;
