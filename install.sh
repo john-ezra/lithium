@@ -1053,6 +1053,11 @@ main() {
         fail "Lithium in $versions is one combined package, which cannot hand itself over. Run this without --mise first, which moves it to separate packages, then run it again with --mise"
     fi
     if moving && [ "$channel" != "$kept" ]; then
+        # What the installer's folders hold follows the channel chosen in Settings, whichever builds are installed, so
+        # a move on that channel may have no release to install from. Choosing the channel first always has one.
+        if [ "$holder" = script ]; then
+            fail "this machine follows $kept, and this asks for $channel. A move keeps the channel: choose $channel in Settings > Updates first, then run this again"
+        fi
         fail "a move keeps the programs on $kept, and this asks for $channel. Move them first, then change the channel"
     fi
     if [ "$owner" = mise ] && [ "$action" != plan ]; then
