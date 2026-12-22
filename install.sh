@@ -729,9 +729,10 @@ startup_folder() {
 # only the first of several startup files.
 script_path() {
     case ":$PATH:" in *":$bin_dir:"*) return 0 ;; esac
+    # Under the home, the folder is named by $HOME, and only what follows it has to be plain.
     case "$bin_dir" in
-        "$HOME"/*) entry="\$HOME${bin_dir#"$HOME"}" ;;
-        *) entry=$bin_dir ;;
+        "$HOME"/*) rest=${bin_dir#"$HOME"}; entry=\$HOME$rest ;;
+        *) rest=$bin_dir; entry=$bin_dir ;;
     esac
     login=${SHELL:-} startup= first= adds="export PATH=\"\$PATH:$entry\""
     case "${login##*/}-$platform" in
@@ -745,7 +746,7 @@ script_path() {
             # Not fish_user_paths, which goes ahead of the system's folders.
             adds="fish_add_path --append --path $entry" ;;
     esac
-    if [ -n "$startup" ] && plain "${entry#\$HOME}"; then
+    if [ -n "$startup" ] && plain "$rest"; then
         printf '\n%s is not on your PATH yet. Add it with:\n\n' "$bin_dir"
         printf "    %sprintf '\\\\n%%s\\\\n' '%s' >> %s\n\n" "$first" "$adds" "$startup"
         printf 'Then open a new terminal.\n'
