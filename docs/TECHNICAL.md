@@ -23,7 +23,7 @@ Both routes install `lithium`, `lithiumd` and OpenTUI's native library by defaul
 
 On Linux, either route can also add [the desktop app](#the-desktop-app), `lithium-gui`, once a release carries the app's archive. None does yet. Until one does, the script's `app` stops at the app's download and installs nothing, the mise option for the app is left out, and the app is built from source, as that section describes. It is a package of its own, of the same version as the Lithium it is added to, and its archive is laid over that version's folder, so the app sits in the `bin` that holds `lithium` and `lithiumd`. Each later upgrade by either route brings the app of the new version with it, and a machine without the app gets none.
 
-Open the desktop app or run `lithium` in a terminal. Both apps connect to the same local daemon. If it is absent, the first app to open starts it in the background, even when you open a thread on another machine. On Linux and macOS, an enabled [login service](#running-as-a-service) starts with its saved settings. Otherwise the app starts the `lithiumd` beside it. Closing the apps leaves your work running. Opening an app never enables startup at login or Linux user lingering.
+Open the desktop app or run `lithium` in a terminal. Both apps connect to the same local daemon. If it is absent, the first app to open starts it in the background, even when you open a thread on another machine. On Linux and macOS, an enabled [login service](#running-as-a-service) starts with its saved settings. Otherwise the app starts the `lithiumd` beside it. Closing the apps leaves your work running. Opening an app leaves your startup preference unchanged.
 
 ### What each machine needs
 
@@ -97,7 +97,7 @@ On Linux, once a release carries the desktop app, `| sh -s -- app` installs the 
 
 Adding an interface to the installation keeps the current version, including a Dev build. The installer checks every archive against its own SHA-256 and runs each new program before switching versions. An upgrade carries forward the interfaces you have. If a required archive is missing or fails verification, the previous version stays selected.
 
-To start Lithium at login on an unattended machine, end the first install command with `| sh -s -- --service`. This starts the service immediately and enables user lingering on Linux. Leave login startup off with `--no-service`, the default. Opening either app starts a missing daemon. On a headless installation, run `lithiumd` yourself or set up the login service. Reinstalling or upgrading leaves existing service settings alone.
+To start Lithium at login on an unattended machine, end the first install command with `| sh -s -- --service`. This starts the service immediately. Leave login startup off with `--no-service`, the default. Opening either app starts a missing daemon. On a headless installation, run `lithiumd` yourself or set up the login service. Reinstalling or upgrading leaves existing service settings alone.
 
 | Variable | What it sets |
 | --- | --- |
@@ -726,9 +726,9 @@ To change keys, write rules in `keybindings.json` in the state directory. The fi
 
 ## Running as a service
 
-To make a machine available after a reboot without opening Lithium there, open **Settings > Environments**, choose that machine and turn on **Start at login**. This leaves current work running. On Linux it enables user lingering, which lets every service for this account run after logout. Turning startup off keeps the service definition and Linux user lingering intact. After a reboot, open Lithium or start `lithiumd` on that machine before connecting again. A remote change asks for confirmation before you give up that access.
+In **Settings > Environments**, choose this machine or a connected one and turn **Start at login** on or off. This controls whether Lithium starts when you sign in. After a reboot, you may need to sign in on that machine before connecting. With startup off, open Lithium or start `lithiumd` there before connecting. Lithium asks for confirmation before turning startup off remotely.
 
-Turning startup on uses the saved service settings or creates a service from the running daemon if none exists. A foreground daemon stays in the foreground. The service takes over at the next login on macOS or when the user service manager next starts on Linux, usually at boot. To start it immediately, finish any active work, stop the foreground daemon and run `lithiumd service restart`.
+Changing this setting leaves the current daemon and its work running. Turning startup off preserves the service settings. Turning it on reuses those settings or creates a service from the running daemon. A foreground daemon stays in the foreground. To switch to the service immediately, finish any active work, stop the foreground daemon and run `lithiumd service restart`.
 
 To install or replace the service explicitly, restart it or remove it, use these commands.
 
@@ -746,7 +746,7 @@ lithiumd service uninstall
 - **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through the install script that is a link through `current`, and through mise the `latest` link. An upgrade moves either, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
 - **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
 - **The log.** On Linux it goes to the journal, read with `journalctl --user -u lithiumd.service`. On macOS it goes to `~/Library/Logs/lithiumd.log`.
-- **After logout, on Linux.** systemd stops a user's services when the last session ends unless lingering is on. `install` turns it on with `loginctl enable-linger`. Where it cannot, it stops before writing anything and says to run `sudo loginctl enable-linger "$(id -un)"` and install again.
+- **While signed in.** With startup on or off, agents and thread terminals keep running when you close both apps, lock the screen or let the display turn off. Logging out or shutting down can interrupt work.
 - **On macOS, run `install` from a terminal, not through an agent.** launchd reads a changed agent file only by letting the agent go and taking it again. That is two requests, and an agent's command ends with the daemon before the second is made.
 
 ## Pairing machines

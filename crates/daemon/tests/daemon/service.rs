@@ -1,5 +1,5 @@
 use lithium_testing::TestFolder;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,13 +13,11 @@ fn a_service_installed_from_a_program_reached_through_a_link_runs_it_through_the
     symlink(env!("CARGO_BIN_EXE_lithiumd"), version.join("bin").join("lithiumd")).unwrap();
     symlink("1.0.0", folder.path().join("installs").join("latest")).unwrap();
     let reached = folder.path().join("installs").join("latest").join("bin").join("lithiumd");
-    // Stand-ins for the service managers, and for logind saying the user lingers, so that the user's own are left
-    // alone.
+    // Limit PATH to the manager stand-ins. Service installation must work without loginctl.
     let managers = folder.path().join("managers");
     std::fs::create_dir(&managers).unwrap();
-    for (manager, script) in [("systemctl", "exit 0"), ("launchctl", "exit 0"), ("loginctl", "echo yes")] {
-        std::fs::write(managers.join(manager), format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(managers.join(manager), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for manager in ["systemctl", "launchctl"] {
+        lithium_testing::program(&managers, manager, "#!/bin/sh\nexit 0\n");
     }
     let home = folder.path().join("home");
     std::fs::create_dir(&home).unwrap();
@@ -28,7 +26,7 @@ fn a_service_installed_from_a_program_reached_through_a_link_runs_it_through_the
         .args(["service", "install"])
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("PATH", format!("{}:/usr/bin:/bin", managers.display()))
+        .env("PATH", &managers)
         .env("LITHIUM_SERVICE", "lithiumd-test")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

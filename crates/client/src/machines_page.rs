@@ -851,6 +851,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             Some(Row::Startup) => match self.startup {
                 Some(Startup::Known { enabled, uses_linger }) => {
+                    // Older Linux daemons can still change startup for the whole account.
                     if (enabled && self.shown_member().is_some()) || (!enabled && uses_linger) {
                         self.confirm(Prompt::Startup(!enabled));
                     } else {
@@ -1102,7 +1103,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 match on {
                     true => (
                         format!("Start Lithium at login on {name}?"),
-                        "Linux user lingering lets all services for this account keep running after logout.".to_owned(),
+                        "Enabling startup also lets all services for this account run after logout.".to_owned(),
                         "Enable startup",
                     ),
                     false => (
