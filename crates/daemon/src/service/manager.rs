@@ -339,6 +339,53 @@ impl Manager {
         }
     }
 
+    /// The program a service's file starts, read back as [`Self::written`] writes it.
+    pub(super) fn program(self, written: &str) -> Option<PathBuf> {
+        let program = match self {
+            Self::Systemd => {
+                let started = written.lines().find_map(|line| line.strip_prefix("ExecStart="))?;
+                let program = match started.strip_prefix('"') {
+                    Some(quoted) => quoted.split_once('"')?.0,
+                    None => started.split_whitespace().next()?,
+                };
+                program.replace("%%", "%")
+            }
+            Self::Launchd => {
+                let arguments = written.split_once("<key>ProgramArguments</key>")?.1;
+                let program = arguments.split_once("<string>")?.1.split_once("</string>")?.0;
+                program.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+            }
+            // Nothing asks on Windows yet.
+            Self::TaskScheduler => return None,
+        };
+        Some(program.into())
+    }
+
+    /// The one request that stops the service's daemon and leaves its file.
+    pub(super) fn stopping(self, name: &str) -> Command {
+        let (program, args) = match self {
+            Self::Systemd => ("systemctl", vec!["--user".to_owned(), "stop".to_owned(), unit(name)]),
+            Self::Launchd => ("launchctl", vec!["bootout".to_owned(), target(name)]),
+            Self::TaskScheduler => ("schtasks", vec!["/End".to_owned(), "/TN".to_owned(), name.to_owned()]),
+        };
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    }
+
+    /// Stops the service's daemon where one runs.
+    pub(super) fn stop(self, name: &str) -> Result<(), String> {
+        let stopped = quietly(&mut self.stopping(name)).map_err(|error| format!("could not stop the service: {error}"));
+        match (self, stopped?) {
+            // systemctl ends with 5 for a unit it does not hold, as one that is not running is once its file has gone.
+            (Self::Systemd, stopped) if !stopped.success() && stopped.code() != Some(5) => {
+                Err(format!("could not stop the service: `systemctl --user stop {}` ended with {stopped}", unit(name)))
+            }
+            // An agent launchd has not taken, or a task that is not running, has nothing to stop.
+            _ => Ok(()),
+        }
+    }
+
     /// Stopping the service is the last thing done.
     pub(super) fn remove(self, name: &str, file: &Path) -> Result<(), String> {
         let removed =
@@ -350,13 +397,11 @@ impl Manager {
                 self.set_enabled(name, false)?;
                 removed()?;
                 systemctl("read the units again", &["daemon-reload"])?;
-                systemctl("stop the service", &["stop", &unit(name)])
+                self.stop(name)
             }
             Self::Launchd => {
                 removed()?;
-                // An agent launchd has not taken has nothing to stop.
-                _ = quietly(Command::new("launchctl").args(["bootout", &target(name)]));
-                Ok(())
+                self.stop(name)
             }
             // Deleting a task leaves its daemon running, and ending it first may end this command. So the task is run
             // without its file, which has it end the daemon and delete itself.
@@ -429,4 +474,19 @@ fn ran(what: &str, command: &mut Command) -> Result<(), String> {
 
 fn quietly(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_a_service_starts_is_read_back_from_its_file() {
+        let program = Path::new("/home/some one/100%/R&D <new>/bin/lithiumd");
+        let settings = [("LITHIUM_HOME", "/home/some one/.lithium".to_owned())];
+        for manager in [Manager::Systemd, Manager::Launchd] {
+            let written = manager.written(Path::new("/home/some one"), "lithiumd", program, &settings).unwrap();
+            assert_eq!(manager.program(&written).as_deref(), Some(program), "{manager:?}");
+        }
+    }
 }

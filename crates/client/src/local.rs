@@ -6,7 +6,7 @@ pub use lithium_protocol::{
     Home, LoginService, RESTART_PENDING, canonical, edit_interface, home, log_panics_by_place_only, private_folder,
     program_named, refuse_unread_settings, share_or_device, started_as,
 };
-pub use lithium_update::hold_set;
+pub use lithium_update::{LauncherEntry, hold_set};
 
 /// Run as an app opens, on a thread of its own, as removing a version takes a moment and mise is asked where it
 /// holds the packages. An app cannot know that no older daemon runs.

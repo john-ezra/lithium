@@ -191,6 +191,7 @@ Known gaps:
 - Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
 - Windows checkouts cannot share private project files or save project secrets.
 - The Windows CI job runs Clippy and the tests, then installs an unoptimized archive with `install.ps1` to start and uninstall the service. It skips the reach check.
+- `lithiumd uninstall` does not work on Windows. Run `lithiumd service uninstall`, then delete the `versions` folder in Lithium's home.
 - A task installed from an elevated shell outlives `lithiumd service uninstall`: its daemon stops, but the task, run with least privilege, is refused deleting itself. Delete it with `schtasks /Delete /TN lithiumd`.
 - Signed-in providers and pairing a Windows machine are untried.
 - The service sees no tool that only a PowerShell profile puts on `PATH`.
@@ -231,6 +232,35 @@ The new interface takes over the same process and terminal, on the same thread o
 
 All of this passes through one file, `userdata/left-<process id>.json`, which only you can read. The new interface removes it once it has read it. If the new program does not start, the file stays, and the error names the command that brings everything back: `lithium --resume <file>`, or `lithium-gui --resume <file>` for the desktop app. Before it ends, the interface runs the installed program with `--help`, which every version answers, and where that fails, stays open with everything and says why, since an app opened from the launcher has nowhere to show an error once it has ended, and a terminal would show only the loader's. Quitting Lithium writes no such file and discards what was not sent. Scroll positions are not carried.
 
+### Uninstalling
+
+`lithiumd uninstall` removes Lithium from a machine. It lists what it will remove, then asks, and does nothing unless you answer yes:
+
+- the login service
+- the command links `lithiumd`, `lithium` and `lithium-gui`
+- the desktop launcher entry
+- the installed programs in `~/.lithium/versions`, with any unfinished install beside them
+
+Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads.
+
+When a daemon is running from the installation, the command first names the active turns and terminals that stopping it ends, as an update's restart does. On yes it stops that daemon, whether the login service, an interface or you started it, and only then removes anything. If new work starts while you decide, the daemon keeps running and nothing is removed. Run the command from a terminal of your own. In a thread's terminal or through an agent it ends with the daemon, having removed nothing. Run it again to finish.
+
+`lithiumd uninstall --tui` or `--desktop` removes one interface. The daemon, its work and the other interface stay as they are, and the command needs no network. An open copy of the removed interface runs until you close it. Its files go with the earlier set, which Lithium removes as it does [after an update](#upgrading).
+
+| Option | What it does |
+| --- | --- |
+| `--tui` | Remove only the terminal interface. |
+| `--desktop` | Remove only the desktop app and its launcher entry. |
+| `--dry-run` | Show what would be removed and what work would end. Nothing changes. |
+| `--yes` | Remove without asking. Required where there is no terminal to ask in. |
+| `--keep-service` | Stop the login service and keep its file, for another installation to take over with `lithiumd service install`. |
+
+The command removes only what leads into the installation it was run from: a service or launcher entry that starts its programs, and command links that point into its folders. It looks for links where it was started from, in `~/.local/bin`, in `LITHIUM_INSTALL_BIN_DIR` and on your `PATH`. What belongs to another installation stays, a running daemon included, and the command says so, even where both use the same home.
+
+- An older combined installation is removed whole. It has no separate interface to remove.
+- A daemon from before this command cannot say which installation it runs from. Stop it or update it first.
+- Where another tool such as mise installed Lithium, the command names the tool that removes the programs and removes nothing.
+
 ## Running
 
 From a source tree, start the daemon, then the interface in another terminal:
@@ -254,9 +284,10 @@ lithium update [--yes]
 lithiumd [--login]
 lithiumd (--help | --version)
 lithiumd service (install | restart | uninstall)
+lithiumd uninstall [--tui | --desktop] [--yes]
 ```
 
-`lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. `lithiumd --version` prints the daemon version.
+`lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. `lithiumd uninstall` is described under [Uninstalling](#uninstalling). `lithiumd --version` prints the daemon version.
 
 - `lithium` opens a new thread in the project you last sent a message in from this interface. If that project is unavailable, Lithium uses the most recently active project in the group, or starts without one. Use `--agent <name>` to choose an agent for a new thread or `--thread <id>` to open an existing thread.
 - `--resume <file>` brings back what an interface left when an update replaced it, as [Reopening after an update](#reopening-after-an-update) says.
@@ -991,7 +1022,7 @@ With the newer Cargo on `PATH`, `bin/package-gui 0.4.2` builds the experimental 
 
 Unpacked into an empty folder, the app runs from there, with no setting. An app unpacked on its own can use a running daemon. To start one automatically, install the app alongside `lithiumd`. `bin/check-gui` checks that every crate the app compiles has its notice, as `bin/check` does for the rest.
 
-`lithium-gui launcher install` lists the app in the desktop's app launcher, with `lithium-gui.desktop` in `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`. Its entry starts the app by the path the command was run by, links kept, as `lithiumd service install` names the daemon to the service, so run it through the link an install keeps, not a version's folder. The entry has no icon, as the app has none yet.
+`lithium-gui launcher install` lists the app in the desktop's app launcher, with `lithium-gui.desktop` in `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`. Its entry starts the app by the path the command was run by, links kept, as `lithiumd service install` names the daemon to the service, so run it through the link an install keeps, not a version's folder. The entry has no icon, as the app has none yet. `lithium-gui launcher uninstall` removes the entry where it starts this app, and leaves one that starts another.
 
 The window is a shell and the views that fill it. The shell, `apps/gui/src/shell.rs`, lays the frame out as the terminal interface lays out its screen, offers each key to the shared command table (`keys.rs`) and then to what has the keys, runs its own commands, names the keys of what has the keys where that view is, as the terminal interface does (inside the projects column, under a dialog's panel, or at the foot of the pane the view is in: the page's and the details column's on one line under the message box, and a pane beside the thread its own, whether or not it has the keys), draws confirmations, and carries out what views ask (`shell/asks.rs`). `apps/gui/src/feature.rs` holds the contract every view is built to, and its module doc is the guide to building one. In short:
 

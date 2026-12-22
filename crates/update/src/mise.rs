@@ -11,7 +11,7 @@
 //! What a tool's `latest` leads to is the package in use: mise puts it on `PATH`, and the login service and the
 //! launcher start programs through it. Nothing here reads mise's configuration or writes it.
 
-use crate::{Components, SCRIPT, components};
+use crate::{Components, PROGRAMS, SCRIPT, components};
 use lithium_protocol::canonical;
 use lithium_protocol::machines::{Channel, PackageVersion};
 use serde::Deserialize;
@@ -20,16 +20,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The tools, each named for its package's program. The daemon is first, as a set lists them.
-const PACKAGES: [&str; 3] = ["lithiumd", "lithium", "lithium-gui"];
-
 const LATEST: &str = "latest";
 
 /// The folder of mise's installs that holds `program` in a version of the tool named for it. `program` has every
 /// link resolved.
 pub(crate) fn installs_of(program: &Path) -> Option<&Path> {
     let name = program.file_stem()?;
-    if !PACKAGES.iter().any(|package| name == *package) {
+    if !PROGRAMS.iter().any(|package| name == *package) {
         return None;
     }
     // The macOS daemon is inside an app within its version, so the depth is not assumed.
@@ -80,7 +77,7 @@ fn selected(installs: &Path, tool: &str) -> Option<PathBuf> {
 /// name is left alone.
 fn held(installs: &Path) -> Result<Vec<Held>, String> {
     let mut packages = Vec::new();
-    for name in PACKAGES {
+    for name in PROGRAMS {
         let Some(folder) = selected(installs, name) else { continue };
         let program = program_in(&folder, name);
         let answered = match Command::new(&program).arg("--package-info").stdin(Stdio::null()).output() {
@@ -113,7 +110,7 @@ pub(crate) fn installed(installs: &Path) -> Result<Components, String> {
 
 /// Each tool's collection, which changes whenever what is selected does.
 pub(crate) fn selection(installs: &Path) -> Result<String, String> {
-    let selected = PACKAGES.iter().filter_map(|tool| {
+    let selected = PROGRAMS.iter().filter_map(|tool| {
         let folder = selected(installs, tool)?;
         Some(format!("{tool}@{}", folder.file_name()?.to_str()?))
     });
@@ -134,7 +131,7 @@ pub(crate) fn program(installs: &Path, name: &str) -> Result<PathBuf, String> {
 pub(crate) fn daemon_beside(program: &Path) -> Option<PathBuf> {
     let installs = installs_of(program)?;
     held(installs).ok()?;
-    Some(program_in(&installs.join(PACKAGES[0]).join(LATEST), PACKAGES[0]))
+    Some(program_in(&installs.join(PROGRAMS[0]).join(LATEST), PROGRAMS[0]))
 }
 
 /// The install script that came with the daemon holds the rules for what a release changes. It is told what is

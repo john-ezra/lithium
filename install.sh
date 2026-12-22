@@ -504,6 +504,17 @@ activate() {
     locked=no
 }
 
+# Put the set in use together again without one interface, downloading nothing. No set changes in
+# place, so the daemon and an open interface keep the files they run from.
+remove_interface() {
+    if [ "$tui" = yes ]; then name=lithium; else name=lithium-gui; fi
+    channel=$(head -n 1 "$installed" | cut -d' ' -f1)
+    awk -v name="$name" '$1 != name' "$installed" > "$stage/selected"
+    ! cmp -s "$installed" "$stage/selected" || fail "$name is not installed"
+    assemble
+    activate
+}
+
 cleanup() {
     close_menu
     if [ "$locked" = yes ]; then rmdir "$versions/.switching"; fi
@@ -530,7 +541,7 @@ main() {
     fi
     for arg do
         case "$arg" in
-            plan|upgrade) action=$arg ;;
+            plan|upgrade|remove) action=$arg ;;
             lithiumd=*@*|lithium=*@*|lithium-gui=*@*) held="$held $arg" ;;
             install|--tui) tui=yes ;;
             headless|--headless) headless=yes ;;
@@ -547,9 +558,13 @@ main() {
         esac
     done
     [ "$headless" = no ] || [ -z "$tui$desktop" ] || fail "choose --headless or an interface"
-    if [ "$action" != install ]; then
-        [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection"
-    fi
+    case "$action" in
+        remove)
+            [ "$tui$desktop" = yes ] && [ -z "$startup$channel" ] && [ "$headless$migrate" = nono ] ||
+                fail "remove takes --tui or --desktop" ;;
+        plan|upgrade)
+            [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection" ;;
+    esac
     [ -z "$held" ] || [ "$action" = plan ] || fail "name installed packages only to plan their update"
     repository=john-ezra/lithium
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
@@ -609,6 +624,10 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
+    if [ "$action" = remove ]; then
+        remove_interface
+        return
+    fi
     if [ -z "$held" ]; then
         if [ -z "$tui$desktop$previous$legacy" ] && [ "$headless" = no ]; then tui=yes; fi
         if [ -x "$existing/lithium" ]; then tui=keep; fi
