@@ -7,9 +7,11 @@ use crate::data::{ItemId, Thread, WaitingMessage};
 
 pub struct Waiting<'a> {
     pub message: &'a WaitingMessage,
-    /// What it says, or what woke the agent, as the line `line` gives of each title or summary.
+    /// A notification from a pull request watch or a task the agent delegated.
+    pub wake: bool,
+    /// The user's words or a notification with its pending state inline.
     pub said: String,
-    /// How it waits, or nothing for the message about to start its turn.
+    /// The label under a message, empty for a notification or a turn about to start.
     pub word: &'static str,
     /// The message box edits it.
     pub edited: bool,
@@ -28,19 +30,57 @@ pub fn shown<'a>(
         thread.waiting.iter().filter(|message| !(message.requests_compaction() && starting == Some(message.id)));
     shown
         .map(|message| {
-            let said = match message.requests_compaction() {
-                true => words::COMPACTION.to_owned(),
-                false => words::wake(thread, message.id, &line).unwrap_or_else(|| comments::shown(&message.text)),
-            };
+            let wake = words::wake(thread, message.id, &line);
             let edited = editing == Some(message.id);
             let word = match (edited, message.held) {
                 (true, _) => "editing",
                 (false, true) => "queue paused",
                 (false, false) if message.steering => "waiting to be read",
-                (false, false) if starting == Some(message.id) => "",
+                (false, false) if wake.is_none() && starting == Some(message.id) => "",
                 (false, false) => "queued",
             };
-            Waiting { message, said, word, edited }
+            if let Some(wake) = wake {
+                let said = format!("{wake} · {word}");
+                return Waiting { message, wake: true, said, word: "", edited: false };
+            }
+            let said = match message.requests_compaction() {
+                true => words::COMPACTION.to_owned(),
+                false => comments::shown(&message.text),
+            };
+            Waiting { message, wake: false, said, word, edited }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithium_protocol::{ThreadEvent, ThreadId};
+
+    #[test]
+    fn a_queued_watch_update_keeps_its_source_even_when_the_user_sends_the_same_text() {
+        let mut thread = Thread::new(ThreadId(1), "test", "/srv/p");
+        let update = "#7: checks passed";
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: update.to_owned(),
+            agent: None,
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+        });
+        thread.apply(&ThreadEvent::WakeWaiting {
+            item: ItemId(2),
+            text: update.to_owned(),
+            tasks: Vec::new(),
+            news: Some(update.to_owned()),
+            held: false,
+        });
+
+        let waiting = shown(&thread, true, None, str::to_owned);
+        let sources: Vec<_> = waiting.iter().map(|row| (row.message.id, row.wake)).collect();
+        assert_eq!(sources, [(ItemId(1), false), (ItemId(2), true)]);
+    }
 }
