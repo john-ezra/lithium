@@ -9,9 +9,10 @@
 //! ```
 //!
 //! What a tool's `latest` leads to is the package in use: mise puts it on `PATH`, and the login service and the
-//! launcher start programs through it. Nothing here reads mise's configuration or writes it.
+//! launcher start programs through it. Nothing here reads mise's configuration or writes it: the install script
+//! that came with the daemon knows how the tools are declared there, and is asked to take that back.
 
-use crate::{Components, PROGRAMS, SCRIPT, components};
+use crate::{Components, Interface, PROGRAMS, SCRIPT, components};
 use lithium_protocol::canonical;
 use lithium_protocol::machines::{Channel, PackageVersion};
 use serde::Deserialize;
@@ -163,6 +164,34 @@ pub(crate) fn install(mise: &Path, installs: &Path, proposed: &Components) -> Re
         return Err("mise selected other packages. Check mise's configuration.".into());
     }
     Ok(())
+}
+
+/// Whether `path` leads into a version of a tool that holds one of Lithium's packages.
+pub(crate) fn holds(installs: &Path, path: &Path) -> bool {
+    let Ok(path) = canonical(path) else { return false };
+    held(installs).is_ok_and(|held| held.iter().any(|package| path.starts_with(installs.join(package.name))))
+}
+
+/// Each tool that holds one of Lithium's packages, with the folder of its versions.
+pub(crate) fn tools(installs: &Path) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    Ok(held(installs)?.iter().map(|package| (package.name, installs.join(package.name))).collect())
+}
+
+/// Has the install script take `interface` from mise, or with none every tool that holds a package of Lithium's:
+/// the tool's entry in mise's configuration, its alias and all its versions. mise removes a version whatever runs
+/// from it, and a program goes on running without its file.
+pub(crate) fn remove(installs: &Path, interface: Option<Interface>) -> Result<(), String> {
+    let held = held(installs)?;
+    let mut remove = Command::new("sh");
+    remove.arg(held[0].folder.join(SCRIPT)).args(["remove", "--mise"]).args(interface.map(Interface::option));
+    // The script and mise look where these tools were found, whatever this program's environment says.
+    remove.env("MISE_DATA_DIR", installs.parent().ok_or("Cannot locate mise's folders")?);
+    components::run(&mut remove)?;
+    let gone = |package: &&Held| interface.is_none_or(|interface| interface.package() == package.name);
+    match held.iter().filter(gone).find(|package| installs.join(package.name).exists()) {
+        Some(package) => Err(format!("mise still holds {}. Check mise's configuration.", package.name)),
+        None => Ok(()),
+    }
 }
 
 /// Has mise remove the versions of Lithium's tools that its configuration does not select and no running program was

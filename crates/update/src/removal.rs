@@ -3,7 +3,7 @@
 //! can share one.
 
 use crate::components::run;
-use crate::{CURRENT, Installer};
+use crate::{CURRENT, Installer, mise};
 use lithium_protocol::canonical;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,7 +31,7 @@ impl Interface {
     }
 
     /// As the install script is told of it.
-    fn option(self) -> &'static str {
+    pub(crate) fn option(self) -> &'static str {
         match self {
             Self::Tui => "--tui",
             Self::Desktop => "--desktop",
@@ -40,15 +40,12 @@ impl Interface {
 }
 
 impl Installer {
-    /// `Err` names the tool that removes the programs, where that is not Lithium's to do.
+    /// `Err` names the tool that removes the programs, where that is not Lithium's to do: the install script set up
+    /// its own folders and mise's separate packages, and the combined package was given to mise by hand.
     pub fn removes(&self) -> Result<(), String> {
-        let tools = match self {
-            Self::Script { .. } => return Ok(()),
-            Self::Mise { tool, .. } => tool,
-            Self::MisePackages { .. } => "a tool for each program",
-        };
+        let Self::Mise { tool, .. } = self else { return Ok(()) };
         Err(format!(
-            "mise installed this copy of Lithium, as {tools}, and removes its programs: use mise unuse or mise \
+            "mise installed this copy of Lithium, as {tool}, and removes its programs: use mise unuse or mise \
              uninstall. lithiumd service uninstall removes the login service."
         ))
     }
@@ -56,11 +53,28 @@ impl Installer {
     /// Whether `path` leads into this installation: it lies among its versions, itself or through links, or it is the
     /// install script's link to a program of the version in use.
     pub fn holds(&self, path: &Path) -> bool {
-        let Self::Script { versions, .. } = self else { return false };
-        canonical(path).is_ok_and(|path| path.starts_with(versions)) || selects(path, versions)
+        match self {
+            Self::Mise { .. } => false,
+            Self::MisePackages { installs, .. } => mise::holds(installs, path),
+            Self::Script { versions, .. } => {
+                canonical(path).is_ok_and(|path| path.starts_with(versions)) || selects(path, versions)
+            }
+        }
     }
 
-    /// The install script's links to this installation's programs, for each of `programs` in each of `folders`.
+    /// The home whose folders hold the programs. `None` where a package manager holds them outside any home.
+    pub fn home(&self) -> Option<&Path> {
+        let Self::Script { versions, .. } = self else { return None };
+        versions.parent()
+    }
+
+    /// What the install script is told so that it sets up this owner again. Its own folders need nothing said.
+    pub fn option(&self) -> Option<&'static str> {
+        matches!(self, Self::MisePackages { .. }).then_some("--mise")
+    }
+
+    /// The install script's links to this installation's programs, for each of `programs` in each of `folders`. mise
+    /// puts its tools on `PATH` itself, with what goes when the tools do.
     pub fn links(&self, folders: impl IntoIterator<Item = PathBuf>, programs: &[&str]) -> Vec<PathBuf> {
         let Self::Script { versions, .. } = self else { return Vec::new() };
         let mut links = Vec::new();
@@ -75,34 +89,52 @@ impl Installer {
         links
     }
 
-    /// The folders that hold the installed programs: every version, and what an install that was cut short left
-    /// beside them. Everything else in the home is the user's.
-    pub fn folders(&self) -> Vec<PathBuf> {
-        let Self::Script { versions, .. } = self else { return Vec::new() };
+    /// The folders that hold the installed programs, each with what it is in words for the user. The install script's
+    /// are every version, and what an install that was cut short left beside them, and everything else in the home is
+    /// the user's. mise's are its tools that hold a package of Lithium's.
+    pub fn folders(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let versions = match self {
+            Self::Mise { .. } => return Ok(Vec::new()),
+            Self::MisePackages { installs, .. } => {
+                let tool = |(name, folder)| (format!("mise's tool {name}, with its configuration,"), folder);
+                return Ok(mise::tools(installs)?.into_iter().map(tool).collect());
+            }
+            Self::Script { versions, .. } => versions,
+        };
         let left = versions.parent().and_then(|home| std::fs::read_dir(home).ok()).into_iter().flatten().flatten();
         let staged = left.filter(|entry| {
             entry.file_name().to_string_lossy().starts_with(STAGING)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
         });
-        std::iter::once(versions.clone()).chain(staged.map(|entry| entry.path())).collect()
+        let staged = staged.map(|entry| ("an unfinished install".to_owned(), entry.path()));
+        Ok(std::iter::once(("the installed programs".to_owned(), versions.clone())).chain(staged).collect())
     }
 
     /// For once no daemon runs from this installation, as one that does goes on naming its own program to its agents.
     pub fn remove_programs(&self) -> Result<(), String> {
-        for folder in self.folders() {
+        if let Self::MisePackages { installs, .. } = self {
+            return mise::remove(installs, None);
+        }
+        for (_, folder) in self.folders()? {
             std::fs::remove_dir_all(&folder).map_err(|error| format!("cannot remove {}: {error}", folder.display()))?;
         }
         Ok(())
     }
 
-    /// Selects a set without `interface`, put together from the one in use with nothing downloaded. No set changes in
-    /// place, so the daemon and an open interface go on running from theirs.
+    /// Takes `interface` out of the installation, with nothing downloaded. The install script selects a set without
+    /// it, put together from the one in use, and no set changes in place, so the daemon and an open interface go on
+    /// running from theirs. mise removes the interface's tool, which leaves the daemon's as it is.
     pub fn remove_interface(&self, interface: Interface) -> Result<(), String> {
-        let Self::Script { versions, script } = self else { return self.removes() };
-        let mut remove = Command::new("sh");
-        remove.arg(script).args(["remove", interface.option()]);
-        remove.env("LITHIUM_HOME", versions.parent().ok_or("Cannot locate Lithium's home")?);
-        run(&mut remove)?;
+        match self {
+            Self::Mise { .. } => return self.removes(),
+            Self::MisePackages { installs, .. } => mise::remove(installs, Some(interface))?,
+            Self::Script { versions, script } => {
+                let mut remove = Command::new("sh");
+                remove.arg(script).args(["remove", interface.option()]);
+                remove.env("LITHIUM_HOME", versions.parent().ok_or("Cannot locate Lithium's home")?);
+                run(&mut remove)?;
+            }
+        }
         match self.components()? {
             Some(installed) if installed.version(interface.package()).is_none() => Ok(()),
             _ => Err(format!("The installer still selects {}. Check the installation.", interface.package())),
