@@ -71,9 +71,11 @@ Use the arrow keys to move and Space to select. Press Enter to review your choic
 
 Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed.
 
+Where [mise](https://mise.jdx.dev) is installed, the menu also offers **Install with mise**, and `--mise` chooses it without the menu. mise then holds the programs as tools of its own, declared in your mise configuration so that it can set up another machine, and Lithium has mise install their updates. mise installs from dated releases, so until the first dated Stable release this works on Dev only. See [packages held by mise](docs/TECHNICAL.md#packages-held-by-mise).
+
 To add the desktop app later, run the same command again. The installer marks the terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference.
 
-To remove Lithium, run `lithiumd uninstall`. It lists what it will remove and asks first. Your conversations, projects and settings stay in `~/.lithium`, so installing again opens the same threads. To remove one interface and leave the daemon running, run `lithiumd uninstall --tui` or `lithiumd uninstall --desktop`. See [uninstalling](docs/TECHNICAL.md#uninstalling).
+To remove Lithium, run `lithiumd uninstall`. It lists what it will remove and asks first. Your conversations, projects and settings stay in `~/.lithium`, so installing again opens the same threads. To remove one interface and leave the daemon running, run `lithiumd uninstall --tui` or `lithiumd uninstall --desktop`. The command works the same where mise holds the programs. See [uninstalling](docs/TECHNICAL.md#uninstalling).
 
 For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. Choose it in **Connect to another machine** on your other computer. For a one-time pairing link, install the terminal interface here too.
 

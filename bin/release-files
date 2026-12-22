@@ -43,6 +43,8 @@ function check(home) {
   const env = {
     ...process.env,
     HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"),
+    // The installer looks in mise's folder for an installation mise holds.
+    MISE_DATA_DIR: join(home, ".local/share/mise"),
     LITHIUM_SOCKET: join(home, "local.sock"), LITHIUM_HOME: join(home, ".lithium"), LITHIUM_INSTALL_BIN_DIR: join(home, "bin"),
     LITHIUM_RELEASE_TAG: tag, LITHIUM_RELEASE_BASE_URL: pathToFileURL(folder).href,
   };

@@ -2,6 +2,7 @@
 # curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 # With a terminal, ask which applications to install. For unattended use, choose
 # --headless, --tui, --desktop or both interfaces, --stable or --dev, and --service or --no-service.
+# --mise has mise hold the programs, where the installer's own folders otherwise do.
 # Everything runs inside main so a truncated download cannot begin an installation.
 set -eu
 
@@ -18,14 +19,33 @@ toggle() {
     if [ "$1" = yes ]; then printf no; else printf yes; fi
 }
 
+# Nothing records who installed Lithium. The installer's own folders hold an installation where their link is, and
+# mise holds one where its tools do. An owner asked for is looked at first, and with none asked the installer's own.
 find_installation() {
     installed=/dev/null
     existing=$current/bin
-    legacy=
+    legacy= was=
     if [ -n "$held" ]; then
         # Whatever this home holds is left out. held_packages reads the rows once the release is known.
         installed=$held
+        return
+    fi
+    if [ "$owner" = mise ] || [ -z "$previous" ]; then mise_held; fi
+    if [ -n "$held" ] && [ "$owner" = script ]; then
+        [ "$action" != install ] ||
+            fail "mise holds Lithium on this machine, and this installer cannot move it out of mise yet"
+        held= was=
+    fi
+    if [ -n "$held" ]; then
+        owner=mise
+        installed=$held
+        existing=$installs/lithiumd/latest/bin
+        if [ -z "$channel" ]; then channel=$was; fi
+    elif [ "$owner" = mise ] && [ "$action" != install ]; then
+        fail "mise holds no Lithium packages here"
     elif [ -n "$previous" ]; then
+        [ "$owner" != mise ] || fail "Lithium is installed in $versions, and this installer cannot move it to mise yet"
+        owner=script
         if [ -f "$current/components" ]; then
             installed=$current/components
             if [ -z "$channel" ]; then
@@ -37,15 +57,17 @@ find_installation() {
     elif [ -e "$current" ]; then
         fail "$current is not an installer link"
     elif [ "$action" = install ]; then
-        # Recognize the package on PATH without running mise or reading its configuration.
-        mise=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}
+        # Recognize the combined package on PATH without running mise or reading its configuration.
         found=$(command -v lithiumd || :)
         case "$found" in
-            "$mise"/installs/github-john-ezra-lithium/*/bin/lithiumd)
+            "$installs"/github-john-ezra-lithium/*/bin/lithiumd)
+                [ "$owner" != mise ] ||
+                    fail "mise holds Lithium as one combined tool, and this installer cannot move it to separate tools yet"
                 legacy=mise
                 existing=${found%/*} ;;
         esac
     fi
+    owner=${owner:-script}
     if [ -n "$legacy" ]; then
         if [ "$interactive" = no ] && [ "$migrate" = no ]; then
             fail "found a $legacy installation. Finish active work and run with --migrate to move it once"
@@ -191,7 +213,17 @@ package_menu() {
         line "Startup at login stays unchanged."
     fi
     line
-    if [ "$count" = 0 ]; then
+    if [ "$choice" = yes ]; then
+        if [ "$owner" = mise ]; then
+            checkbox mise yes "Install with mise"
+            line "      mise holds the programs, and its configuration can set them up again."
+        else
+            checkbox mise no "Install with mise"
+            line "      The installer keeps the programs in $home."
+        fi
+        line
+    fi
+    if [ "$count" = 0 ] && ! moving; then
         line "All available components are already installed."
         close_menu
         printf '%s' "$screen"
@@ -199,6 +231,7 @@ package_menu() {
     fi
     if [ -n "$notice" ]; then line "$notice"; fi
     case "$count" in
+        0) line "Enter Review   $exit_keys" ;;
         1) line "Space Toggle   Enter Review   $exit_keys" ;;
         *) line "↑ ↓ Move   Space Toggle   Enter Review   $exit_keys" ;;
     esac
@@ -219,6 +252,12 @@ review() {
         no) line "Automatic startup will be off." ;;
         *) line "Startup at login stays unchanged." ;;
     esac
+    if [ "$owner" = mise ]; then
+        line "mise holds the programs and installs their updates."
+    elif [ "$choice" = yes ]; then
+        line "The installer keeps the programs in $home."
+    fi
+    if moving; then line "Every program moves from $was to $channel."; fi
     line
     line "Enter Install   Esc Back   Q Cancel"
 }
@@ -227,10 +266,13 @@ interactive_install() {
     open_menu
     pasting=no notice= focus=1 release=
     fixed_channel=$channel
+    # Settings cannot choose the channel of what mise holds, as mise's configuration says it, so it is chosen here.
+    if [ -n "$was" ]; then fixed_channel=; fi
     if [ -n "$fixed_channel" ]; then
         page=load exit_keys="Esc Cancel"
     else
-        page=channel channel=stable exit_keys="Esc Back   Q Cancel"
+        page=channel channel=${channel:-stable} exit_keys="Esc Back   Q Cancel"
+        if [ "$channel" = dev ]; then focus=2; fi
     fi
     if [ "$fresh" = yes ]; then startup=yes; fi
     while :; do
@@ -282,6 +324,7 @@ interactive_install() {
                     tui) tui=$(toggle "$tui") ;;
                     desktop) desktop=$(toggle "$desktop") ;;
                     startup) startup=$(toggle "$startup") ;;
+                    mise) if [ "$owner" = mise ]; then owner=script; else owner=mise; fi ;;
                     stable|dev) channel=$field ;;
                 esac ;;
             back)
@@ -296,7 +339,7 @@ interactive_install() {
                 case "$page" in
                     channel) channel_focus=$focus page=load focus=1 ;;
                     packages)
-                        if [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
+                        if [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] && ! moving; then
                             notice="Select an interface with Space to add it."
                         else
                             page=review package_focus=$focus focus=1
@@ -336,10 +379,6 @@ held_packages() {
             $1==name && $2==version && $5==platform { print; found=1 }
             END { exit !found }
         ' "$stage/$from" >> "$installed" || fail "$from does not hold the installed $name $version"
-        case "$name" in
-            lithium) tui=keep ;;
-            lithium-gui) desktop=keep ;;
-        esac
     done
     grep -q '^lithiumd ' "$installed" || fail "the daemon is missing from the installed packages"
 }
@@ -378,7 +417,7 @@ desktop_availability() {
 # The first four columns come from the actual binaries. The last is how much of dev
 # the build includes. A Stable hotfix need not include a user's latest Dev work.
 select_packages() {
-    awk -v platform="$platform" -v commands="$commands" -v action="$action" '
+    awk -v platform="$platform" -v commands="$commands" -v action="$rule" '
         function refuse(why) {
             print "lithium install: " why > "/dev/stderr"
             failed=1
@@ -504,9 +543,49 @@ activate() {
     locked=no
 }
 
+# The installer's own folders: a verified set of the selection, switched to with one link, and a link to each
+# command in the command directory.
+script_install() {
+    if [ "$action" = upgrade ]; then
+        [ "$(cat "$stage/selected")" = "${LITHIUM_EXPECTED_COMPONENTS:-}" ] ||
+            fail "the update changed. Check again in Settings or use lithium update"
+    else
+        for name in $commands; do
+            link=$bin_dir/$name
+            if [ -L "$link" ]; then
+                [ "$(readlink "$link")" = "$current/bin/$name" ] || fail "$link points elsewhere. Set LITHIUM_INSTALL_BIN_DIR"
+            elif [ -e "$link" ]; then
+                fail "$link already exists. Set LITHIUM_INSTALL_BIN_DIR"
+            fi
+        done
+        mkdir -p "$bin_dir"
+    fi
+    if ! cmp -s "$installed" "$stage/selected"; then
+        mkdir -p "$versions"
+        assemble
+        activate
+    fi
+    [ "$action" = install ] || return 0
+    for name in $commands; do
+        [ -L "$bin_dir/$name" ] || ln -s "$current/bin/$name" "$bin_dir/$name"
+    done
+}
+
+# The path a command is started by, which leads to the version in use whatever that comes to be.
+script_command() {
+    printf '%s\n' "$bin_dir/$1"
+}
+
+script_path() {
+    case ":$PATH:" in
+        *":$bin_dir:"*) ;;
+        *) printf 'Add %s to your PATH and open a new terminal.\n' "$bin_dir" ;;
+    esac
+}
+
 # Put the set in use together again without one interface, downloading nothing. No set changes in
 # place, so the daemon and an open interface keep the files they run from.
-remove_interface() {
+script_remove() {
     if [ "$tui" = yes ]; then name=lithium; else name=lithium-gui; fi
     channel=$(head -n 1 "$installed" | cut -d' ' -f1)
     awk -v name="$name" '$1 != name' "$installed" > "$stage/selected"
@@ -515,24 +594,202 @@ remove_interface() {
     activate
 }
 
+# mise is run from the home directory, where it reads the person's own configuration and no project's. Only a
+# fetch reaches anything: every other run is offline.
+mise_offline() {
+    (CDPATH='' cd "$HOME" && MISE_OFFLINE=1 mise "$@")
+}
+
+# mise's version service would be sent this repository's name, where GitHub answers the same questions, so the
+# fetch does not ask it. A release published a moment ago is not in the list mise remembers.
+mise_fetch() {
+    (CDPATH='' cd "$HOME" &&
+        MISE_USE_VERSIONS_HOST=false MISE_FETCH_REMOTE_VERSIONS_CACHE=0s mise install "$1")
+}
+
+# What mise holds, in the words a plan is told it by. A tool counts where the program its link leads to says it is
+# that package, so another's tool of the same name is left alone.
+mise_held() {
+    held=
+    for name in lithiumd lithium lithium-gui; do
+        tool=$(CDPATH='' cd -P "$installs/$name" 2>/dev/null && pwd -P) || continue
+        folder=$(CDPATH='' cd -P "$tool/latest" 2>/dev/null && pwd -P) || continue
+        [ "${folder%/*}" = "$tool" ] || continue
+        set -- $("$folder/bin/$name" --package-info 2>/dev/null || :)
+        [ "$#" = 4 ] && [ "$1" = "$name" ] || continue
+        # Only a Dev build's version says which build it is.
+        case "$2" in *-build.*) from=dev ;; *) from=stable ;; esac
+        held="$held $name=$2@$from-${folder##*/}"
+        if [ "$name" = lithiumd ]; then was=$from; fi
+    done
+    if [ -z "$was" ]; then held=; fi
+}
+
+# The one place that says how mise holds a package: a tool named for its program, which follows its channel's
+# newest release and takes its own archive from it. The alias leads the name to this repository, and the
+# repository's line keeps it from mise's version service when the person runs mise themselves. Each is written by
+# mise, into the person's own configuration, and writing one again changes nothing.
+mise_declare() {
+    case "$1" in
+        lithiumd) archive='^lithiumd-' ;;
+        lithium) archive='^lithium-\d' ;;
+        lithium-gui) archive='^lithium-gui-' ;;
+    esac
+    case "$channel" in dev) prerelease=true ;; *) prerelease=false ;; esac
+    # The alias is first, as it makes the configuration file where there is none and the others do not.
+    mise_offline tool-alias set "$1" "github:$repository" &&
+        mise_offline config set --global --append settings.versions_host_exclude "$repository" &&
+        mise_offline config set --global "tools.$1.version" latest &&
+        mise_offline config set --global "tools.$1.version_prefix" "$channel-" &&
+        mise_offline config set --global --type bool "tools.$1.prerelease" "$prerelease" &&
+        mise_offline config set --global "tools.$1.minimum_release_age" 0s &&
+        mise_offline config set --global "tools.$1.matching_regex" "$archive" ||
+        fail "mise did not take the configuration for $1"
+    # No other system has an archive of the desktop app, and the configuration may be shared with one.
+    [ "$1" != lithium-gui ] || mise_offline config set --global --append "tools.$1.os" linux ||
+        fail "mise did not take the configuration for $1"
+}
+
+# Takes back all that mise_declare wrote for a tool, and every version of it that mise holds.
+mise_undeclare() {
+    mise_offline --quiet unuse --global --no-prune "$1" &&
+        mise_offline --quiet uninstall --yes --all "$1" &&
+        mise_offline tool-alias unset "$1" ||
+        fail "mise did not remove $1"
+}
+
+# The repository's line goes with the last of the tools.
+mise_forget() {
+    mise_offline config set --global --remove settings.versions_host_exclude "$repository" ||
+        fail "mise did not remove $repository from versions_host_exclude"
+}
+
+# Whether the first release date is later than the second, as mise orders them.
+later() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, /[-.]/)
+        split(b, y, /[-.]/)
+        for (i = 1; i <= 4; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+        exit 1
+    }'
+}
+
+# Whether what mise holds is asked onto another channel. Its channel is told from the daemon installed, so every
+# package then moves to the other channel's newest release at once.
+moving() {
+    [ -n "$was" ] && [ "$channel" != "$was" ]
+}
+
+# That release must come after each package as an update does, which the selection has decided, and by its date
+# too: the channels share mise's dates, and its link leads to the highest one installed.
+mise_move() {
+    for package in $held; do
+        name=${package%%=*}
+        from=${package##*@}
+        if grep -Fxq "$(grep "^$name " "$installed")" "$stage/selected" || ! later "${release#*-}" "${from#*-}"; then
+            fail "$release does not come after the installed $name from $from, so mise cannot move to it. \
+Run this again when $channel has a later release, or run lithiumd uninstall and install again with --mise \
+--$channel, which keeps your conversations and settings"
+        fi
+    done
+}
+
+# mise unpacks each changed package beside the versions it holds, and its link then leads to the new one. The
+# tools are declared first, so that mise installs each by its own configuration, as it will every later update.
+mise_install() {
+    [ "$action" = install ] || fail "mise installs the updates of what it holds"
+    if moving; then mise_move; fi
+    undo=yes
+    for name in $commands; do
+        case " $held " in *" $name="*) ;; *) added="$added $name" ;; esac
+        mise_declare "$name"
+    done
+    # A package has a call of its own, as mise takes two tools of one repository at one version for a single
+    # install. The daemon is last, so that where another fails, the one whose change needs a restart has not moved.
+    date=${release#*-}
+    for name in $(awk '
+        FILENAME==ARGV[1] { had[$0]; next }
+        FNR>1 && !($0 in had) { changed = $1 " " changed }
+        END { print changed }
+    ' "$installed" "$stage/selected"); do
+        [ -e "$installs/$name/$date" ] || fetched="$fetched $name@$date"
+        printf 'Installing %s with mise\n' "$name" >&2
+        mise_fetch "$name@$date" || fail "mise did not install $name"
+    done
+    while read -r name version threads machines rest; do
+        [ "$name" != "$channel" ] || continue
+        actual=$("$(mise_command "$name")" --package-info) || fail "$name $version does not run on this machine"
+        [ "$actual" = "$name $version $threads $machines" ] ||
+            fail "mise selected another $name. Check its configuration"
+    done < "$stage/selected"
+    undo=no
+}
+
+mise_command() {
+    printf '%s\n' "$installs/$1/latest/bin/$1"
+}
+
+mise_path() {
+    case ":$PATH:" in *":${installs%/installs}/shims:"*) return ;; esac
+    [ -n "${MISE_SHELL:-}" ] || printf 'Activate mise in your shell to have the commands on your PATH.\n'
+}
+
+# One interface, or with none named everything of Lithium's that mise holds. The daemon goes last, as this script
+# is in its folder.
+mise_remove() {
+    case "$tui$desktop" in
+        '') names="lithium-gui lithium lithiumd" ;;
+        *) if [ "$tui" = yes ]; then names=lithium; else names=lithium-gui; fi ;;
+    esac
+    for name in $names; do
+        case " $held " in
+            *" $name="*) mise_undeclare "$name" ;;
+            *)
+                [ -z "$tui$desktop" ] || fail "$name is not installed"
+                # Declared for this repository and not installed here, as the desktop app is on a Mac.
+                leads=$(mise_offline config get --global "tool_alias.$name" 2>/dev/null || :)
+                [ "$leads" != "github:$repository" ] || mise_undeclare "$name" ;;
+        esac
+    done
+    [ -n "$tui$desktop" ] || mise_forget
+}
+
+# A run that fails leaves mise as it found it: without the versions it fetched and the tools it declared, and with
+# the packages it holds on the channel they were on.
+mise_take_back() {
+    [ "$undo" = yes ] || return 0
+    undo=no
+    printf 'Taking back what was installed with mise\n' >&2
+    for version in $fetched; do mise_offline --quiet uninstall --yes "$version" || :; done
+    for name in $added; do (mise_undeclare "$name") || :; done
+    if [ -z "$held" ]; then
+        (mise_forget) || :
+    elif moving; then
+        channel=$was
+        for package in $held; do (mise_declare "${package%%=*}") || :; done
+    fi
+}
+
 cleanup() {
     close_menu
     if [ "$locked" = yes ]; then rmdir "$versions/.switching"; fi
+    mise_take_back
     rm -rf "$stage"
 }
 
 main() {
-    action=install channel= startup= tui= desktop= headless=no migrate=no interactive=no held=
+    action=install channel= startup= tui= desktop= headless=no migrate=no interactive=no held= owner=
     if [ "$#" = 0 ] && ( : </dev/tty ) 2>/dev/null; then
         exec 3<>/dev/tty
         interactive=yes
     else
         # A newly fetched menu must be able to replace an old one. Unattended
         # calls still use the installer packaged with the installed daemon.
-        # A plan that names its packages is about another manager's, not that installer's.
+        # A plan that names its packages is about another manager's, not that installer's. A call that names
+        # an owner stays here too, as an installed copy can be from before the owners were told apart.
         current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
         case " $* " in
-            *' lithiumd='*) ;;
+            *' lithiumd='*|*' --mise '*|*' --no-mise '*) ;;
             *)
                 if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
                     exec sh "$current/install.sh" "$@"
@@ -547,12 +804,15 @@ main() {
             headless|--headless) headless=yes ;;
             app|--desktop) desktop=yes ;;
             --migrate) migrate=yes ;;
+            --mise|--no-mise)
+                [ -z "$owner" ] || fail "choose one of --mise and --no-mise"
+                if [ "$arg" = --mise ]; then owner=mise; else owner=script; fi ;;
             --stable|--dev) [ -z "$channel" ] || fail "choose one channel"; channel=${arg#--} ;;
             --service|--no-service)
                 [ -z "$startup" ] || fail "choose one startup option"
                 if [ "$arg" = --service ]; then startup=yes; else startup=no; fi ;;
             --help|-h)
-                printf '%s\n' 'Usage: install.sh [--stable|--dev] [--headless | --tui | --desktop | --tui --desktop] [--service|--no-service] [--migrate]'
+                printf '%s\n' 'Usage: install.sh [--stable|--dev] [--headless | --tui | --desktop | --tui --desktop] [--service|--no-service] [--mise|--no-mise] [--migrate]'
                 return ;;
             *) fail "unknown option $arg. See --help" ;;
         esac
@@ -560,8 +820,9 @@ main() {
     [ "$headless" = no ] || [ -z "$tui$desktop" ] || fail "choose --headless or an interface"
     case "$action" in
         remove)
-            [ "$tui$desktop" = yes ] && [ -z "$startup$channel" ] && [ "$headless$migrate" = nono ] ||
-                fail "remove takes --tui or --desktop" ;;
+            # mise is also asked to remove all that it holds, which the installer's own folders need no script for.
+            { [ "$tui$desktop" = yes ] || [ "$owner$tui$desktop" = mise ]; } && [ -z "$startup$channel" ] &&
+                [ "$headless$migrate" = nono ] || fail "remove takes --tui or --desktop" ;;
         plan|upgrade)
             [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection" ;;
     esac
@@ -583,6 +844,7 @@ main() {
     versions=${home%/}/versions
     current=$versions/current
     previous=$(readlink "$current" || :)
+    installs=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/installs
     case "$(uname -s)-$(uname -m)" in
         Linux-x86_64) platform=linux-x64 ;;
         Linux-aarch64) platform=linux-arm64 ;;
@@ -590,8 +852,14 @@ main() {
         *) fail "no release is built for $(uname -s) $(uname -m)" ;;
     esac
 
+    undo=no added= fetched=
     find_installation
     if [ "$action" != install ] && [ "$installed" = /dev/null ]; then fail "no component installation to update"; fi
+    if [ "$owner" = mise ] && [ "$action" != plan ]; then
+        command -v mise >/dev/null 2>&1 || fail "mise is not on PATH. Install mise first, or leave out --mise"
+    fi
+    choice=no
+    if [ "$interactive" = yes ] && [ -z "$previous$legacy$held" ] && command -v mise >/dev/null 2>&1; then choice=yes; fi
 
     service_name=${LITHIUM_SERVICE:-lithiumd}
     case "$platform" in
@@ -601,7 +869,7 @@ main() {
             service=$config/systemd/user/$service_name.service ;;
     esac
     fresh=yes
-    if [ -n "$previous$legacy" ] || [ "$migrate" = yes ] || [ -e "$service" ] || [ -L "$service" ]; then fresh=no; fi
+    if [ -n "$previous$legacy$held" ] || [ "$migrate" = yes ] || [ -e "$service" ] || [ -L "$service" ]; then fresh=no; fi
     if [ "$interactive" = no ]; then channel=${channel:-stable}; fi
     case "$channel" in ''|stable|dev) ;; *) fail "unknown update channel" ;; esac
     for tool in curl tar awk; do command -v "$tool" >/dev/null || fail "$tool is required"; done
@@ -617,7 +885,7 @@ main() {
     if [ "$action" = plan ]; then
         stage=$(mktemp -d "${TMPDIR:-/tmp}/lithium.XXXXXXXX")
     else
-        mkdir -p "$versions"
+        mkdir -p "$home"
         stage=$(mktemp -d "$home/.install.XXXXXXXX")
     fi
     trap cleanup EXIT
@@ -625,7 +893,7 @@ main() {
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     if [ "$action" = remove ]; then
-        remove_interface
+        "${owner}_remove"
         return
     fi
     if [ -z "$held" ]; then
@@ -633,59 +901,48 @@ main() {
         if [ -x "$existing/lithium" ]; then tui=keep; fi
         if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
     fi
+    for package in $held; do
+        case "${package%%=*}" in
+            lithium) tui=keep ;;
+            lithium-gui) desktop=keep ;;
+        esac
+    done
     if [ "$interactive" = yes ]; then
         interactive_install
         if [ -n "$legacy" ]; then confirm_migration; fi
     else
         release=$(index)
         desktop_availability
-        if [ -n "$held" ]; then held_packages; fi
     fi
+    if [ -n "$held" ]; then held_packages; fi
     commands=lithiumd
     if [ "$tui" = yes ] || [ "$tui" = keep ]; then commands="$commands lithium"; fi
     if [ "$desktop" = yes ] || [ "$desktop" = keep ]; then
         [ "$available" = yes ] || fail "the experimental desktop app needs a Linux archive and glibc 2.35 or newer"
         commands="$commands lithium-gui"
     fi
+    # A package kept on a rerun still moves with its channel, by the rule of an update.
+    rule=$action
+    if moving; then rule=upgrade; fi
     select_packages
     if [ "$action" = plan ]; then cat "$stage/selected"; return; fi
-    if [ "$action" = upgrade ]; then
-        [ "$(cat "$stage/selected")" = "${LITHIUM_EXPECTED_COMPONENTS:-}" ] ||
-            fail "the update changed. Check again in Settings or use lithium update"
-    else
-        for name in $commands; do
-            link=$bin_dir/$name
-            if [ -L "$link" ]; then
-                [ "$(readlink "$link")" = "$current/bin/$name" ] || fail "$link points elsewhere. Set LITHIUM_INSTALL_BIN_DIR"
-            elif [ -e "$link" ]; then
-                fail "$link already exists. Set LITHIUM_INSTALL_BIN_DIR"
-            fi
-        done
-        mkdir -p "$bin_dir"
-    fi
-    if ! cmp -s "$installed" "$stage/selected"; then
-        assemble
-        activate
-    fi
+    "${owner}_install"
     [ "$action" = install ] || return 0
-    for name in $commands; do
-        [ -L "$bin_dir/$name" ] || ln -s "$current/bin/$name" "$bin_dir/$name"
-    done
-    if [ -x "$current/bin/lithium-gui" ]; then
-        "$bin_dir/lithium-gui" launcher install >/dev/null || fail "retry with lithium-gui launcher install"
+    if grep -q '^lithium-gui ' "$stage/selected"; then
+        "$("${owner}_command" lithium-gui)" launcher install >/dev/null || fail "retry with lithium-gui launcher install"
     fi
     if [ "$fresh" = no ]; then
         printf 'Background server startup at login is unchanged.\n'
     elif [ "${startup:-yes}" = yes ]; then
-        "$bin_dir/lithiumd" service install ||
+        "$("${owner}_command" lithiumd)" service install ||
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
     fi
-    case ":$PATH:" in
-        *":$bin_dir:"*) ;;
-        *) printf 'Add %s to your PATH and open a new terminal.\n' "$bin_dir" ;;
-    esac
+    "${owner}_path"
     printf 'Installed on %s\n' "$channel"
-    awk 'NR>1 { print "  " $1 " " $2 }' "$current/components"
+    awk 'NR>1 { print "  " $1 " " $2 }' "$stage/selected"
+    if moving; then
+        printf 'A running background server keeps its %s version until it restarts. Settings > Updates and lithium update offer the restart.\n' "$was"
+    fi
     if [ "$migrate" = yes ]; then
         if [ "$legacy" = mise ]; then
             printf 'Your mise installation is still in place. Verify the commands in %s.\n' "$bin_dir"
@@ -694,8 +951,8 @@ main() {
         printf 'https://github.com/%s/blob/%s/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise\n' "$repository" "$release"
         return 0
     fi
-    if [ -x "$current/bin/lithium" ]; then printf 'Run lithium to get started.\n'; fi
-    if [ -x "$current/bin/lithium-gui" ]; then printf 'Open Lithium (experimental) in your app launcher.\n'; fi
+    if grep -q '^lithium ' "$stage/selected"; then printf 'Run lithium to get started.\n'; fi
+    if grep -q '^lithium-gui ' "$stage/selected"; then printf 'Open Lithium (experimental) in your app launcher.\n'; fi
 }
 
 main "$@"

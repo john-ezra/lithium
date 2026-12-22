@@ -119,7 +119,7 @@ fn uninstall(options: &Options) -> Result<(), String> {
 
 fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     let listed = Installed::of(installer, &PROGRAMS)?;
-    let folders = installer.folders();
+    let folders = installer.folders()?;
     let running = Listening::at_socket(installer)?;
 
     println!("This will remove:");
@@ -127,21 +127,25 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         println!("  the login service {}, {}", service.name, service.file.display());
     }
     listed.list();
-    let held = std::iter::once("the installed programs").chain(std::iter::repeat("an unfinished install"));
-    for (folder, what) in folders.iter().zip(held) {
+    for (what, folder) in &folders {
         println!("  {what} in {}", folder.display());
     }
     if let Some(service) = listed.service.as_ref().filter(|_| options.keep_service) {
         println!("The login service {} is stopped, and its file stays: {}", service.name, service.file.display());
     }
-    if let Some(home) = folders.first().and_then(|versions| versions.parent()) {
+    // A package manager holds the programs outside the home, where nothing then goes.
+    let (all, home) = match installer.home() {
+        Some(home) => ("Everything else", Some(home.to_owned())),
+        None => ("Everything", lithium_protocol::Home::of_this_user().ok().map(|home| home.path().to_owned())),
+    };
+    if let Some(home) = home {
         println!(
-            "Everything else in {} is kept: your conversations, projects, settings, pairings, worktrees and agent \
-             library.",
+            "{all} in {} is kept: your conversations, projects, settings, pairings, worktrees and agent library.",
             home.display()
         );
     }
-    println!("To install Lithium again: {INSTALL}");
+    let option = installer.option().map(|option| format!(" -s -- {option}")).unwrap_or_default();
+    println!("To install Lithium again: {INSTALL}{option}");
     listed.say_left();
     match &running {
         Listening::Here(daemon) => daemon.say_work(),
@@ -204,11 +208,13 @@ fn remove_interface(installer: &Installer, interface: Interface, options: &Optio
         return Ok(());
     }
 
-    // The set is selected first: where that fails, nothing has changed.
+    // What leads to the interface is found before it goes, as a package manager's tool then says nothing. The
+    // interface goes first: where that fails, nothing has changed.
+    let now = Installed::of(installer, &[package])?;
     if installed.is_some() {
         installer.remove_interface(interface)?;
     }
-    listed.remove(&Installed::of(installer, &[package])?)?;
+    listed.remove(&now)?;
     println!("The {name} is removed.");
     Ok(())
 }

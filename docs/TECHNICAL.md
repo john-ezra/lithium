@@ -83,11 +83,12 @@ For unattended installs, end the command with `| sh -s --` followed by the optio
 
 | Option | What it does |
 | --- | --- |
-| `--stable` or `--dev` | Choose a release channel. A fresh installation defaults to Stable. Use Settings to change an existing machine's channel. |
+| `--stable` or `--dev` | Choose a release channel. A fresh installation defaults to Stable. Use Settings to change an existing machine's channel, or these options where [mise holds the packages](#changing-channel). |
 | `--headless` | Install just the daemon on a new machine. |
 | `--tui` | Include the terminal interface. This is the default on a new machine. |
 | `--desktop` | Include the experimental Linux desktop app and add it to the desktop launcher. Combine with `--tui` for both interfaces. |
 | `--service` or `--no-service` | Start the background server now and at login (recommended and selected by default) or leave automatic startup off. Neither interface opens. |
+| `--mise` or `--no-mise` | Have [mise hold the programs](#packages-held-by-mise), or the installer's own folders. With neither, a machine keeps the owner it has and a new machine gets the installer's own folders. |
 | <a name="moving-from-the-combined-package-or-mise"></a>`--migrate` | Allow the installer to move an existing installation to separate packages. [Original upgrade notes](https://github.com/john-ezra/lithium/blob/dev-2026-12-21.78/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise) |
 
 With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. If you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
@@ -119,9 +120,11 @@ The installer leaves shell files and existing unrelated commands alone. If your 
 
 ### Packages held by mise
 
-Lithium also runs and updates where [mise](https://mise.jdx.dev) holds its packages in place of the install script. The installer does not set this up yet, so the install script above remains the way to install. This section describes what Lithium expects of such an installation and what it does with it.
+[mise](https://mise.jdx.dev) can hold Lithium's programs in place of the installer's own folders. Add `--mise` to the install command, as in `| sh -s -- --mise --dev`, or select **Install with mise** in the menu, which offers it on a new machine where `mise` is on your `PATH` and leaves it off unless you choose it. The review page says which of the two will hold the programs. The installer never installs mise: with `--mise` and no `mise` on `PATH` it stops and changes nothing.
 
-Each package is a mise tool of its own, named for its program. All three come from the same repository, and each takes its own archive from a release:
+mise installs only from a dated release. Until the first dated Stable release this works on Dev alone: `--mise --stable` stops where the installer finds no dated Stable release to read, and changes nothing.
+
+Each package is a mise tool of its own, named for its program. All three come from the same repository, and each takes its own archive from a release. This is everything the installer writes, into your own global configuration, normally `~/.config/mise/config.toml`:
 
 ```toml
 [tool_alias]
@@ -129,13 +132,39 @@ lithiumd = "github:john-ezra/lithium"
 lithium = "github:john-ezra/lithium"
 lithium-gui = "github:john-ezra/lithium"
 
-[tools]
-lithiumd = { version = "latest", version_prefix = "stable-", minimum_release_age = "0s", matching_regex = "^lithiumd-" }
-lithium = { version = "latest", version_prefix = "stable-", minimum_release_age = "0s", matching_regex = '^lithium-\d' }
-lithium-gui = { version = "latest", version_prefix = "stable-", minimum_release_age = "0s", matching_regex = "^lithium-gui-", os = ["linux"] }
+[settings]
+versions_host_exclude = ["john-ezra/lithium"]
+
+[tools.lithiumd]
+version = "latest"
+version_prefix = "dev-"
+prerelease = true
+minimum_release_age = "0s"
+matching_regex = "^lithiumd-"
+
+[tools.lithium]
+version = "latest"
+version_prefix = "dev-"
+prerelease = true
+minimum_release_age = "0s"
+matching_regex = '^lithium-\d'
+
+[tools.lithium-gui]
+version = "latest"
+version_prefix = "dev-"
+prerelease = true
+minimum_release_age = "0s"
+matching_regex = "^lithium-gui-"
+os = ["linux"]
 ```
 
-Dev uses `version_prefix = "dev-"` with `prerelease = true`. mise knows each release by its date, the tag without the channel, and unpacks each package it installs into a folder of that name:
+Stable has `version_prefix = "stable-"` and `prerelease = false`. Only the tools you selected are declared, each with its alias. The installer writes each line with mise's own commands, `mise tool-alias set` and `mise config set --global`, and never edits the file itself, so your other tools, aliases, settings and comments stay as they are, as do the other entries of `versions_host_exclude`. Writing the same lines again changes nothing. That setting keeps this repository's name from mise's version service, `mise-versions.jdx.dev`, when you run mise yourself.
+
+The installer then has mise install each selected package from the release it resolved, the channel's newest or the one `LITHIUM_RELEASE_TAG` names, with `mise install <tool>@<date>`, the daemon last. The declaration says `latest`, so the next update moves forward from there. It confirms that each tool's program is the package the release lists, then adds the launcher entry and the login service as for its own folders, each naming the program through its tool's `latest` link so that both follow updates. If any step of a first install fails, the installer has mise remove what it declared and installed, so no half-declared tool stays behind. mise puts the commands on your `PATH` through its shims or its shell activation, and the installer says so where it finds neither.
+
+Run the install command again to add an interface. With no owner option the installer keeps the owner a machine has, and where both hold an installation it works on its own folders. It cannot yet move an installation between the two: `--mise` on a machine its own folders hold, `--no-mise` on a machine mise holds, and `--mise` where one mise tool holds the older combined package each stop with a message and change nothing.
+
+mise knows each release by its date, the tag without the channel, and unpacks each package it installs into a folder of that name:
 
 ```
 <mise's data>/installs/
@@ -148,18 +177,29 @@ Dev uses `version_prefix = "dev-"` with `prerelease = true`. mise knows each rel
 
 Lithium records nothing about who installed it. A program that finds itself inside the tool named for it, beside that tool's `latest` link, belongs to this arrangement, and each program's own `--package-info` says which package and version a folder holds. What a tool's `latest` leads to is the package in use: the login service and the launcher start programs through it, and an interface that finds no daemon beside itself starts the one in the daemon's tool through that link. The packages can sit at different releases. The older arrangement, with one mise tool holding the combined package, works as before.
 
-What Lithium asks of mise, and when:
+#### Setting up another machine from the configuration
+
+The lines above are all mise needs. On a machine that has them in its mise configuration, `mise install` installs every declared tool at its channel's newest release. Then run `lithiumd service install` for the login service and, with the desktop app, `lithium-gui launcher install` for its launcher entry. Running the install command with `--mise` does all three in one step: it writes the same lines, installs, and adds the service and the launcher entry.
+
+#### What Lithium asks of mise
 
 - **Showing versions** asks nothing of it. **Settings > Updates** reads the links and asks each program for its `--package-info`.
 - **Checking** does not run mise. The `install.sh` that came with the daemon decides what a release changes, by the same rules as for its own installation. Lithium names each installed package to it with its version and the release it came from.
 - **Installing** runs `mise install <tool>@<date>` once for each package the confirmed update changes, the daemon last. A package that does not change is not named, so an interface update leaves the daemon running. Lithium then confirms that each `latest` leads to what you confirmed before it restarts anything.
 - **Cleaning up**, when the daemon starts or an interface opens, runs `mise ls --prunable` and then `mise prune` for Lithium's tools alone. mise removes the versions that its configuration does not select, and keeps one that a running program was started from, so a daemon awaiting its restart keeps its files. mise decides what is selected from its configuration, so Lithium first reads mise's list of what it would remove and removes nothing where that list names a version that `latest` leads to, as it would where the configuration no longer declares a tool or pins an older version. No other tool's versions are touched.
+- **Uninstalling** has the `install.sh` that came with the daemon take back what it declared, as [uninstalling](#uninstalling) describes.
 
-Lithium runs mise from your home directory, so that it reads your own configuration and no project's, and never writes mise's configuration.
+Lithium and the installer run mise from your home directory, so that it reads your own configuration and no project's. The running programs never write mise's configuration. Only the install script does, when you install and when you uninstall.
 
-Checking contacts GitHub as it does for the install script: `github.com` for the `components` file of the newest release and of each release an installed package came from, and on Dev `api.github.com` first for the list of releases. Installing has mise ask `api.github.com` for the release and its attestations and download the archive from GitHub. By default mise would first send the repository's name to its own version service, `mise-versions.jdx.dev`, so Lithium turns that service off for each install it asks for, with `MISE_USE_VERSIONS_HOST=false`. Cleaning up runs mise offline. Your own `mise install` and `mise upgrade` follow your mise settings.
+Checking contacts GitHub as it does for the install script: `github.com` for the `components` file of the newest release and of each release an installed package came from, and on Dev `api.github.com` first for the list of releases. Installing has mise ask `api.github.com` for the release and its attestations and download the archive from GitHub. By default mise would first send the repository's name to its own version service, so Lithium and the installer turn that service off for each install they ask for, with `MISE_USE_VERSIONS_HOST=false`. Every other run of mise, to write the configuration, to remove a tool or to clean up, is offline. Your own `mise install` and `mise upgrade` follow your mise settings, with the `versions_host_exclude` line above.
 
-The channel is the one the installed daemon was built for: a version with `-build.` is a Dev build. Settings shows it and declines to change it, because mise's configuration sets the channel. Both channels share mise's dates, so installing an earlier-dated release of the other channel would leave `latest` on the release already there. Changing channel is therefore a reinstall, which is the installer's to do.
+#### Changing channel
+
+The channel is the one the installed daemon was built for: a version with `-build.` is a Dev build. Settings shows it and declines to change it. To change it, run the install command again with `--stable` or `--dev`, or choose the channel on the menu's first page, which the menu shows on every machine mise holds.
+
+The installer then declares every tool on the new channel and has mise install that channel's newest release of every package at once. It does so only where that release comes after what is installed, in two ways. Each package must be an update by the rules of [upgrading](#upgrading), a newer version that includes the installed work, so returning to Stable waits for a build that includes the installed Dev work. The release must also be later by date, because both channels share mise's dates and `latest` leads to the highest one installed. Otherwise the installer stops, names the release and changes nothing. Run it again once the channel has a later release, or run `lithiumd uninstall` and install again on the other channel, which keeps your conversations and settings. If the change fails part-way, the installer puts the declaration back on the channel it was on.
+
+A running daemon keeps its version until it restarts. **Settings > Updates** and `lithium update` then offer the restart as they do after any daemon update.
 
 ### Windows
 
@@ -200,7 +240,7 @@ Known gaps:
 
 ### Upgrading
 
-Open **Settings > Updates** to see the versions installed on each machine and change the channel for one machine or all reachable machines. The page lists the daemon and each installed interface separately. It also shows the running daemon version when a restart is pending. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone. A machine whose [packages mise holds](#packages-held-by-mise) follows the channel in mise's configuration, and says so when asked to change.
+Open **Settings > Updates** to see the versions installed on each machine and change the channel for one machine or all reachable machines. The page lists the daemon and each installed interface separately. It also shows the running daemon version when a restart is pending. Refresh reads the settings again. Any member can manage a directly reachable member when both have each other switched on. Switched-off, offline and older machines show why they were skipped. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone. A machine whose [packages mise holds](#packages-held-by-mise) follows the channel in mise's configuration, and says so when asked to change: [the install command changes it](#changing-channel).
 
 **Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface or the desktop app on this machine. The choice stays on this machine. Reopening after an update skips the check.
 
@@ -257,9 +297,11 @@ When a daemon is running from the installation, the command first names the acti
 
 The command removes only what leads into the installation it was run from: a service or launcher entry that starts its programs, and command links that point into its folders. It looks for links where it was started from, in `~/.local/bin`, in `LITHIUM_INSTALL_BIN_DIR` and on your `PATH`. What belongs to another installation stays, a running daemon included, and the command says so, even where both use the same home.
 
+Where [mise holds the packages](#packages-held-by-mise) the command takes the same options and keeps the same promises. What it lists are mise's tools, and it has the `install.sh` that came with the daemon ask mise to remove each one: `mise unuse` takes the tool's entry out of your global configuration, `mise uninstall --all` removes its versions and `mise tool-alias unset` removes its alias. Removing everything also takes `john-ezra/lithium` out of `versions_host_exclude`. Where that was your only setting, mise leaves an empty `[settings]` heading, which does nothing. A tool counts as Lithium's only where the program its `latest` link leads to says it is that package, so no other tool, alias or setting changes. Removing one interface leaves the daemon's tool alone, so the daemon and its work carry on. mise removes the interface's files at once, and an open copy runs until you close it. The command needs `mise` on your `PATH` and runs it offline.
+
 - An older combined installation is removed whole. It has no separate interface to remove.
 - A daemon from before this command cannot say which installation it runs from. Stop it or update it first.
-- Where another tool such as mise installed Lithium, the command names the tool that removes the programs and removes nothing.
+- Where one mise tool holds the older combined package, or something else put the programs where they are, the command says what removes them and removes nothing.
 
 ## Running
 
