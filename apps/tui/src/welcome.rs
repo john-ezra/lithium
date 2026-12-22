@@ -1,7 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Context, Feature};
+use crate::feature::{Answer, Ask, Context, Feature};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
@@ -93,6 +93,10 @@ impl Welcome {
             Step::Passed => DialogOutcome::Passed,
             Step::Took => DialogOutcome::Took,
             Step::Close => DialogOutcome::Close,
+            Step::Enabled(machine) => {
+                around.queue(Ask::AgentEnabled(machine));
+                DialogOutcome::Took
+            }
             Step::Run(command) => DialogOutcome::Run(command),
         }
     }
@@ -162,8 +166,8 @@ impl Feature for Welcome {
             Answer::Dropped => Some(DROPPED.into()),
             _ => None,
         };
-        if self.state.heard(ticket, refused) == Step::Close {
-            cx.close();
+        if let Step::Enabled(machine) = self.state.heard(ticket, refused) {
+            cx.queue(Ask::AgentEnabled(machine));
         }
     }
 }

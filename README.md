@@ -110,7 +110,9 @@ For the daemon alone, add `matching_regex = "^lithiumd-"` inside the braces afte
 Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon automatically. On macOS, set your terminal to send Option as Alt.
 
 1. Choose **Start working on this machine** or [**Connect to another machine**](#connect-your-machines). Connecting needs no local agent.
-2. To work here, select an installed agent and press `Enter` to enable it. You can start typing right away. If you need to sign in, use the agent’s own CLI.
+2. Choose an installed agent on the computer where you want to work. If you need to sign in, use the agent’s own CLI there.
+3. Add a project folder or press `Esc` to start without a project. If you connected to a computer with existing projects or conversations, Lithium shows them in the project list.
+4. Choose permissions before sending your first message in a new conversation. **Supervised** asks before commands and file changes. The choice sets the default for new conversations on the computer shown.
 
 Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 

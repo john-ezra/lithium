@@ -1,8 +1,9 @@
 //! Choosing where a new thread starts, keeping the draft there and waiting for its checkout.
 
 use super::*;
+use crate::dialogs::DialogOpen;
 use lithium_client::unsent::{Opens, has_draft};
-use lithium_client::welcome::FirstLaunch;
+use lithium_client::welcome::{self, FirstLaunch, Next};
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
 
@@ -15,6 +16,8 @@ pub(super) struct Staging {
     /// Avoid reopening a dismissed chooser on each failed reconnect.
     offered_checkout: Option<ProjectAt>,
     welcome: bool,
+    pub(super) permissions_due: bool,
+    pub(super) paired: Option<String>,
     /// The project the new thread shown is in, which tells whether a project gone took it.
     new_in: Option<ProjectAt>,
     /// A user-created thread appears even when empty. The initial blank page does not.
@@ -40,6 +43,8 @@ impl Staging {
             homing,
             offered_checkout: None,
             welcome,
+            permissions_due: false,
+            paired: None,
             new_in: None,
             explicit_draft: false,
             relisted: (Machine::HERE, Revision::default()),
@@ -211,11 +216,91 @@ impl Screen {
                 controller: self.machines.is_controller(Machine::HERE),
                 accounts: offered.as_ref().map(|offer| &offer.accounts[..]),
             };
+            self.staging.permissions_due = first.offers() || first.controller;
             if first.offers() {
                 self.providers(app, Machine::HERE, true);
             }
         }
         self.follow_avoided(app);
+        if let Some(name) = &self.staging.paired {
+            if self.stack().dialog() != Some(DialogKind::Machines) {
+                self.staging.paired = None;
+            } else if let Some(on) = self.machines.named(name) {
+                self.daemons.connect(on);
+                self.continue_setup(app, on);
+            }
+        }
+    }
+
+    pub(super) fn enabled(&mut self, app: &App, on: Machine) {
+        if self.stack().dialog() != Some(DialogKind::Welcome) {
+            return;
+        }
+        self.put_away(app);
+        if self.staging.permissions_due && self.new_shown().is_some() {
+            if self.has_draft() || self.new_project().is_some() {
+                self.first_permissions(app);
+            } else {
+                self.continue_setup(app, on);
+            }
+        }
+    }
+
+    fn continue_setup(&mut self, app: &App, on: Machine) {
+        let list = self.list.read();
+        let offer = self.offered(on);
+        let Some(next) = welcome::next(on, &list, offer.as_ref(), self.machines.hosts_projects(on)) else { return };
+        self.staging.paired = None;
+        if next == Next::Unavailable || self.new_shown().is_none() {
+            return;
+        }
+        let project = match next {
+            Next::Projects(project) => project,
+            _ => None,
+        };
+        let folder = project
+            .and_then(|at| list.projects.get(&at).map(|p| p.folder.clone()))
+            .or_else(|| offer.and_then(|o| o.scratch))
+            .unwrap_or_default();
+        self.reveal(app);
+        self.move_new(app, on, folder);
+        self.staging.homing = false;
+        match next {
+            Next::Agent => self.providers(app, on, false),
+            Next::Projects(project) => {
+                self.show_list(app);
+                if let Some(at) = project {
+                    self.list.choose_project(at);
+                }
+            }
+            Next::Folder => {
+                self.daemons.choose_new_mode(lithium_client::data::RuntimeMode::ApprovalRequired);
+                self.show_list(app);
+                // Keep the list focused until the daemon answers the add request.
+                self.list.ask_first_project(on);
+                self.marks.list(app);
+            }
+            Next::Unavailable => {}
+        }
+    }
+
+    pub(super) fn first_project(&mut self, app: &App, on: Machine, project: Option<ProjectAt>) {
+        if self.on != on || self.new_shown().is_none() {
+            return;
+        }
+        self.reveal(app);
+        if let Some(at) = project {
+            self.enter(app, at);
+        }
+        if self.new_shown().is_some() {
+            self.first_permissions(app);
+        }
+    }
+
+    fn first_permissions(&mut self, app: &App) {
+        self.daemons.choose_new_mode(lithium_client::data::RuntimeMode::ApprovalRequired);
+        self.cover(app, DialogKind::Chooser);
+        self.drive(app, DialogKind::Chooser, |dialogs, around| dialogs.open(app, DialogOpen::FirstPermissions, around));
     }
 
     pub(super) fn refresh_new_thread(&mut self, app: &App) {
@@ -426,6 +511,9 @@ impl Screen {
         if let Some(why) = self.start_waits(app) {
             self.note(why);
             return self.marks.page(app);
+        }
+        if self.staging.permissions_due {
+            return self.first_permissions(app);
         }
         let alone = self.alone();
         let Some(new) = self.page.shown.new_mut() else { return };

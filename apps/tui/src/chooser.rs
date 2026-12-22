@@ -11,13 +11,14 @@ use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::chooser::{self, Facts, Row, Subject, Taken};
 use lithium_client::daemons::{DaemonOffer, Ticket};
-use lithium_client::data::{BranchList, GitStanding, Selection, Thread};
+use lithium_client::data::{BranchList, GitStanding, RuntimeMode, Selection, Thread};
 use lithium_client::keys::{Command, Hint};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::models::Catalog;
 use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
+use lithium_client::response::agent::AgentResponse;
 use lithium_client::revision::Revision;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -41,6 +42,7 @@ pub struct Chooser {
     room: Room,
     /// The tickets that a project's defaults set come back under.
     setting: Vec<Ticket>,
+    saving: Option<(Ticket, RuntimeMode)>,
 }
 
 impl Chooser {
@@ -63,6 +65,7 @@ impl Chooser {
             window,
             room: room.clone(),
             setting: Vec::new(),
+            saving: None,
         }
     }
 
@@ -116,7 +119,11 @@ impl Chooser {
         let inside = usize::from(width).saturating_sub(2);
         let models = &self.models;
         self.title.set_text(cut_end(app, &one_line(app, &self.choosing.title(models)), inside));
-        self.keys.set_text(self.named.row(app, self.choosing.hints(models), usize::from(width)));
+        if self.saving.is_some() {
+            self.keys.set_text("Saving permissions…");
+        } else {
+            self.keys.set_text(self.named.row(app, self.choosing.hints(models), usize::from(width)));
+        }
         let said = |said: &str| wrapped(app, &shown_reason(app, said), inside).into_iter().map(ChooserLine::Said);
         let lines: Vec<ChooserLine> = self
             .choosing
@@ -219,12 +226,16 @@ impl Chooser {
         app: &App,
         command: Command,
         thread: Option<ThreadAt>,
+        first: bool,
         around: &mut dyn DialogSurroundings,
     ) -> DialogOutcome {
         let model = around.model();
         let model = thread.map_or(model, |id| model.for_thread(id));
         if !self.choosing.open(&model, &self.models, command, thread) {
             return DialogOutcome::Close;
+        }
+        if first {
+            self.choosing.first_permissions(&model.machine_name(model.on()));
         }
         if self.choosing.runs_on() {
             for at in around.model().run_on() {
@@ -257,7 +268,14 @@ impl Dialog for Chooser {
         true
     }
 
+    fn hidden(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
+        self.saving = None;
+    }
+
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if self.saving.is_some() {
+            return DialogOutcome::Took;
+        }
         if key.matches("escape") || back {
             return match self.choosing.defaults() {
                 Some(_) => DialogOutcome::Settings(None),
@@ -272,6 +290,19 @@ impl Dialog for Chooser {
         }
         match Chooser::key(self, app, key) {
             Some(Taken::Took { agent, selection, part }) => {
+                if self.choosing.is_first_permissions() {
+                    let on = self.choosing.on();
+                    if around.model().on() != on || around.model().shown().is_some() {
+                        return DialogOutcome::Close;
+                    }
+                    let Ok(ticket) = around.daemons().set_default_mode(on, selection.mode) else {
+                        around.queue(Ask::Note(DROPPED.to_owned()));
+                        return DialogOutcome::Close;
+                    };
+                    self.saving = Some((ticket, selection.mode));
+                    around.hear(ticket);
+                    return DialogOutcome::Took;
+                }
                 around.daemons().apply_choice(self.choosing.thread(), agent, selection, part);
                 around.close();
             }
@@ -359,6 +390,22 @@ impl Feature for Chooser {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        if let Some((asked, mode)) = self.saving
+            && asked == ticket
+        {
+            self.saving = None;
+            if matches!(answer, Answer::Response(Response::Agent(AgentResponse::DefaultModeSet)))
+                && cx.model().on() == self.choosing.on()
+                && cx.model().shown().is_none()
+            {
+                cx.daemons().choose_new_mode(mode);
+                cx.queue(Ask::PermissionsSet);
+            } else {
+                cx.queue(Ask::Note("Permissions were not saved. Choose them again before sending.".into()));
+            }
+            cx.close();
+            return;
+        }
         let Some(at) = self.setting.iter().position(|asked| *asked == ticket) else { return };
         self.setting.remove(at);
         let reason = match answer {

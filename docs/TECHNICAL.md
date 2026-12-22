@@ -41,7 +41,13 @@ The daemon looks for these programs on its `PATH`. You can add a program to a di
 
 All providers start off on a new machine. The first time you open either app, choose **Start working on this machine** or [**Connect to another machine**](#pairing-machines). You can connect without installing an agent. A controller goes straight to its home screen, where Enter starts pairing.
 
-To work here, click an installed agent or highlight it and press Enter. This enables just that provider on this machine and opens an empty conversation. Start typing or press `Ctrl+Alt+K` to open a project folder. A worker can only take tasks from another machine, so after you enable an agent it offers to connect.
+To work here, click an installed agent or highlight it and press Enter. This enables just that provider on this machine. **Add project** suggests the folder you started in. Press Enter to add the folder, browse for another one, or press Esc to start without a project. A worker can only take tasks from another machine, so after you enable an agent it offers to connect.
+
+When you connect during setup, Lithium offers to enable an agent on the other computer if needed, then shows its projects and conversations. On an empty computer, add a folder there or start without a project. Existing conversations keep their permissions.
+
+Both project choices open **Permissions** with **Supervised** highlighted. This asks before commands and file changes. The mode you confirm applies to this conversation and becomes the default for new conversations on the named computer. A project can have its own default. If you dismiss the dialog, the first attempt to send brings it back and keeps your draft. Confirm the mode, then send the message.
+
+Later, use `Ctrl+Alt+K` to choose a project, `Alt+Y` or `/permissions` to change permissions in the current conversation, or **Settings > Threads** to change the default.
 
 Choose **Skip for now** in the agent picker or press Esc on the welcome screen to leave setup. Lithium keeps your local preferences in `interface.json` so setup stays dismissed even if you disable every provider.
 

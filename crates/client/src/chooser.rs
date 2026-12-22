@@ -33,7 +33,7 @@ pub fn mode_description(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
         RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
-        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
+        RuntimeMode::Auto => "Approve routine actions if supported, else ask.",
         RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
     }
 }
@@ -673,9 +673,7 @@ impl Chooser {
                 }
             }
             Shows::FirstPermissions(_) => {
-                rows.push(Row::Said(
-                    "Choose permissions for this conversation and future ones on this machine.".into(),
-                ));
+                rows.push(Row::Said("Your choice also sets the default for new conversations.".into()));
                 rows.extend(modes(Choice::Mode));
             }
             Shows::Mode => {

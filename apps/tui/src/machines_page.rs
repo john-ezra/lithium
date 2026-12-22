@@ -426,6 +426,9 @@ impl Feature for MachinesPage {
         };
         let fit = TerminalFit { app, inside: 0 };
         self.model.heard(ticket, answer, &mut Asks(cx), &fit);
+        if let Some(name) = self.model.take_paired() {
+            cx.queue(Ask::Paired(name));
+        }
     }
 
     fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {

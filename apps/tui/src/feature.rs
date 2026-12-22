@@ -391,6 +391,10 @@ pub enum Ask {
     Close,
     Cover(DialogKind),
     Providers(Machine),
+    AgentEnabled(Machine),
+    Paired(String),
+    FirstProject(Machine, Option<ProjectAt>),
+    PermissionsSet,
     /// The page shows the thread, opening it.
     Open(ThreadAt),
     /// The page shows the thread, which the daemons hold a copy of.

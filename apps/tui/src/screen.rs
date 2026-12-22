@@ -1385,6 +1385,14 @@ impl Screen {
                     _ => {}
                 },
                 Ask::Providers(on) => self.providers(app, on, false),
+                Ask::AgentEnabled(on) => self.enabled(app, on),
+                Ask::Paired(name) => {
+                    if self.staging.permissions_due {
+                        self.staging.paired = Some(name);
+                    }
+                }
+                Ask::FirstProject(on, project) => self.first_project(app, on, project),
+                Ask::PermissionsSet => self.staging.permissions_due = false,
                 Ask::Cover(kind) => self.cover(app, kind),
                 Ask::Open(id) => self.open(app, id),
                 Ask::Show(id) => {
@@ -1425,6 +1433,12 @@ impl Screen {
                 Ask::Found { thread, find } => self.open_found(app, thread, find),
                 Ask::New { machine, folder, text } => self.new_with(app, machine, folder, text),
                 Ask::OpenDialog(open) => {
+                    let open = match open {
+                        crate::dialogs::DialogOpen::Chooser(Command::Mode, None) if self.staging.permissions_due => {
+                            crate::dialogs::DialogOpen::FirstPermissions
+                        }
+                        _ => open,
+                    };
                     let kind = open.kind();
                     if self.stack().dialog() != Some(kind) {
                         self.cover(app, kind);
