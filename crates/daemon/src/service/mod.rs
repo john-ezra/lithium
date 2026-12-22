@@ -15,7 +15,7 @@ pub use login::take_login_environment;
 
 use crate::machines::Own;
 use lithium_protocol::machines::{MachineKind, ReachableBy, SHARED_PORT};
-use lithium_protocol::started_as;
+use lithium_protocol::{canonical, started_as};
 use manager::Manager;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -166,7 +166,39 @@ pub(crate) fn require_restartable() -> Result<(), String> {
 }
 
 pub(crate) fn launcher() -> Result<PathBuf, String> {
-    started_as().map_err(|error| format!("cannot name this program to the service: {error}"))
+    let reached = started_as().map_err(|error| format!("cannot name this program to the service: {error}"))?;
+    Ok(Manager::of_this_system().named(reached))
+}
+
+/// Run as the login service starts this daemon: has the service's file name this program as this version would,
+/// where an older version named it otherwise. Its settings stay, and so does whether it starts at login. Its manager
+/// goes on with the file it read, both names leading here, and takes the new one when it next reads the file, so
+/// nothing is started or stopped.
+pub fn name_this_program_anew() {
+    let named = || -> Result<(), String> {
+        let service = service()?;
+        let Ok(had) = std::fs::read_to_string(&service.file) else { return Ok(()) };
+        let Some(was) = service.manager.program(&had) else { return Ok(()) };
+        let program = service.manager.named(was.clone());
+        let here = std::env::current_exe().and_then(canonical);
+        if program == was || !matches!((canonical(&was), here), (Ok(was), Ok(here)) if was == here) {
+            return Ok(());
+        }
+        let settings = service.manager.settings(had.as_bytes()).map_err(|why| {
+            format!(
+                "the service {} still starts this program as {}, as its file {} cannot be written anew with its \
+                 settings kept: {why}",
+                service.name,
+                was.display(),
+                service.file.display()
+            )
+        })?;
+        service.save(&service.manager.written(&service.home, &service.name, &program, &settings)?)?;
+        service.manager.read_again()
+    };
+    if let Err(error) = named() {
+        eprintln!("lithiumd: {error}");
+    }
 }
 
 /// A settings change applies at the next login. Installing again would replace the saved
