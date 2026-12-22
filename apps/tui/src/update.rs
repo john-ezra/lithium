@@ -118,7 +118,7 @@ impl Update {
                 }
                 println!("Update on {channel:?}: {}", package_versions(&changes));
                 if before.threads != proposed.threads {
-                    println!("Conversations with linked machines will need matching protocol updates there.");
+                    println!("Conversations with linked machines may need matching protocol updates.");
                 }
                 if changes.len() > 1 && !self.confirm("Install these packages together?")? {
                     return Ok(());
@@ -139,7 +139,7 @@ impl Update {
         println!("Update on {:?}: {}", status.channel, printable_line(&package_versions(&offer.changes)));
         if !offer.affected.is_empty() {
             println!(
-                "Conversations with {} need matching protocol updates.",
+                "Conversations with {} may need matching protocol updates.",
                 printable_line(&offer.affected.join(", "))
             );
         }

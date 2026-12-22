@@ -103,7 +103,7 @@ impl Left {
     /// What the page says of the update, where the app that left this was of another version.
     pub fn updated(&self) -> Option<String> {
         (!self.version.is_empty() && self.version != crate::VERSION)
-            .then(|| format!("Lithium is updated to {}.", crate::VERSION))
+            .then(|| format!("Updated the {} to {}.", interface(), crate::VERSION))
     }
 }
 

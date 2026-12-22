@@ -374,7 +374,7 @@ impl<T: Copy + Eq> Updates<T> {
             }
             if !update.affected.is_empty() {
                 impacts.push(format!(
-                    "Conversations between {name} and {} need matching protocol updates.",
+                    "Conversations between {name} and {} may need matching protocol updates.",
                     update.affected.join(", ")
                 ));
             }
