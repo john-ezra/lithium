@@ -38,7 +38,7 @@ find_installation() {
         mise=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}
         found=$(command -v lithiumd || :)
         case "$found" in
-            "$mise"/installs/github-john-ezra-lithium/*/bin/lithiumd)
+            "$mise"/installs/github-john-ezra-lithium/*/bin/lithiumd|"$mise"/shims/lithiumd)
                 legacy=mise
                 existing=${found%/*} ;;
         esac
@@ -47,7 +47,10 @@ find_installation() {
         if [ "$interactive" = no ] && [ "$migrate" = no ]; then
             fail "found a $legacy installation. Finish active work and run with --migrate to move it once"
         fi
-        if [ -z "$channel" ]; then
+        # A shim hides the active version. Never run it to infer the channel.
+        if [ -z "$channel" ] && [ "${existing##*/}" = shims ]; then
+            [ "$interactive" = yes ] || fail "choose --stable or --dev for this mise migration"
+        elif [ -z "$channel" ]; then
             version=$(CDPATH='' cd -P "$existing/.." && pwd -P)
             case "${version##*/}" in *-build.*) channel=dev ;; *) channel=stable ;; esac
         fi
@@ -133,7 +136,7 @@ checkbox() {
     count=$((count + 1))
     if [ "$focus" = "$count" ]; then
         field=$1
-        line "$bold› $mark $3$reset"
+        line "${bold}› $mark $3$reset"
     else
         line "  $mark $3"
     fi
@@ -199,7 +202,7 @@ package_menu() {
     fi
     if [ -n "$notice" ]; then line "$notice"; fi
     case "$count" in
-        0) line "Enter Review   Esc Cancel" ;;
+        0) line "Enter Review   $exit_keys" ;;
         1) line "Space Toggle   Enter Review   $exit_keys" ;;
         *) line "↑ ↓ Move   Space Toggle   Enter Review   $exit_keys" ;;
     esac
@@ -259,7 +262,11 @@ interactive_install() {
                 choice stable Stable
                 choice dev Dev
                 line
-                line "Stable is recommended. Dev gets changes earlier."
+                if [ "$legacy" = mise ]; then
+                    line "Choose the channel you use with mise."
+                else
+                    line "Stable is recommended. Dev gets changes earlier."
+                fi
                 line
                 if [ -n "$notice" ]; then line "$notice"; fi
                 line "↑ ↓ Move   Space Select   Enter Continue   Esc Cancel" ;;
