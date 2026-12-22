@@ -192,39 +192,6 @@ impl Manager {
         }
     }
 
-    /// systemd's user manager runs a service from boot on, and after the user's last session ends, only for a user who
-    /// lingers. Turning lingering on asks for no password where the system's policy lets users do it for themselves, as
-    /// it commonly does. launchd and the Task Scheduler have no such thing.
-    pub(super) fn linger(self) -> Result<(), String> {
-        let Self::Systemd = self else { return Ok(()) };
-        let user = user();
-        let shown = Command::new("loginctl")
-            .args(["show-user", &user, "--property=Linger", "--value"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        let lingers = shown.ok().filter(|shown| shown.status.success()).map(|shown| shown.stdout);
-        match lingers.as_deref().map(|lingers| String::from_utf8_lossy(lingers).trim().to_owned()).as_deref() {
-            Some("yes") => Ok(()),
-            Some("no") => {
-                let enabled = Command::new("loginctl")
-                    .args(["enable-linger", "--no-ask-password", &user])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .status();
-                match enabled {
-                    Ok(status) if status.success() => Ok(()),
-                    _ => Err("Linux needs user lingering to keep services running after logout. Run `sudo loginctl \
-                              enable-linger \"$(id -un)\"` on that machine, then retry."
-                        .to_owned()),
-                }
-            }
-            _ => Err("cannot tell whether systemd keeps the service running once you log out: run `loginctl \
-                      show-user \"$(id -un)\" --property=Linger`, and check that systemd-logind runs"
-                .to_owned()),
-        }
-    }
-
     pub(super) fn enabled(self, name: &str) -> Result<bool, String> {
         let mut command = match self {
             Self::Systemd => {

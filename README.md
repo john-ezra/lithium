@@ -72,7 +72,7 @@ For a machine you use through another computer, [install just the daemon](docs/T
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- headless
 ```
 
-On a machine signed in to your Tailscale account, run `lithiumd service install --kind both` to start now and at login and let your own devices connect. On Linux this also enables user lingering. Choose the machine from the app on your other computer. For a one-time pairing link, install the terminal app here too.
+On a machine signed in to your Tailscale account, run `lithiumd service install --kind both` to start now and at login and let your own devices connect. Choose the machine from the app on your other computer. For a one-time pairing link, install the terminal app here too.
 
 </details>
 
@@ -116,7 +116,7 @@ Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon a
 
 If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 
-Agents keep working after you close the app. To make a machine available before you open Lithium, turn on **Start at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service).
+Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service) to choose whether Lithium starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
 
 After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
 

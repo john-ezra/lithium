@@ -31,7 +31,9 @@ Usage: lithiumd service <command>
   uninstall                Stop and remove the service
 
 Kinds: controller (send), worker (receive), both
-By default, all kinds let your Tailscale devices pair without a code.
+A fresh service starts locally. Choosing a kind on a new machine lets
+your own Tailscale devices pair without a code when Tailscale is installed.
+After a reboot, you may need to sign in before connecting remotely.
 
 Installing again restarts the service. A restart ends running turns and
 processes in thread terminals.";
@@ -143,8 +145,6 @@ pub(crate) fn startup(program: Result<PathBuf, String>, enabled: Option<bool>) -
     if let Some(on) = enabled {
         if !installed {
             service.configure(&program?, None)?;
-        } else if on {
-            service.manager.linger()?;
         }
         service.manager.set_enabled(&service.name, on)?;
     }
@@ -173,7 +173,6 @@ impl Service {
             settings.insert(0, ("LITHIUM_LISTEN", crate::machines::AFTER_KIND.to_owned()));
         }
         let written = self.manager.written(&self.home, &self.name, program, &settings)?;
-        self.manager.linger()?;
         if let Some(kind) = kind {
             crate::machines::install_kind(kind)?;
         }
@@ -187,7 +186,7 @@ impl Service {
         let settings = self.configure(&program, kind)?;
         self.manager.start(&self.name, &self.file)?;
         Ok(format!(
-            "The service {} runs {} from every login on, and runs now. Its log: {}\n{}",
+            "The service {} starts {} now and at login. Its log: {}\n{}",
             self.name,
             program.display(),
             self.manager.log(&self.home, &self.name),

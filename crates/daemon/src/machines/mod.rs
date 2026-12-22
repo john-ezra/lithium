@@ -315,11 +315,7 @@ impl Machines {
         let result = tokio::task::spawn_blocking(move || crate::service::startup(launcher, enabled))
             .await
             .unwrap_or_else(|_| Err("Could not check startup at login".into()));
-        exchange::Answer::Startup {
-            result,
-            uses_linger: cfg!(target_os = "linux"),
-            managed: crate::service::running_as_service(),
-        }
+        exchange::Answer::Startup { result, uses_linger: false, managed: crate::service::running_as_service() }
     }
 
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
