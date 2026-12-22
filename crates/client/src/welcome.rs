@@ -3,12 +3,48 @@
 
 use crate::daemons::DaemonOffer;
 use crate::data::{Account, AccountChange};
+use crate::home::LastProject;
 use crate::keys::{Command, Hint};
 use crate::link::DROPPED;
 use crate::machine::{Machine, ProjectAt};
 use crate::models::provider_name;
 use crate::palette::Tone;
 use crate::thread_list::ThreadList;
+
+use serde::{Deserialize, Serialize};
+
+/// The next unfinished step, shared between the terminal and desktop on this computer.
+/// An existing preferences file with no step is also how an upgrade keeps a user's choices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Setup {
+    Welcome,
+    /// The user dismissed setup. The first new conversation still needs a permission choice.
+    Later,
+    /// A paired name survives a restart, while a Machine number does not.
+    Workspace(Option<String>),
+    /// An empty folder means the user chose to start without a project.
+    Permissions(LastProject),
+}
+
+impl Setup {
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Workspace(name) => name.as_deref(),
+            Self::Permissions(place) => place.machine.as_deref(),
+            Self::Welcome | Self::Later => None,
+        }
+    }
+
+    /// Resolve against the target's current listing. A saved folder cannot authorize reopening a removed project.
+    pub fn permission_folder(&self, list: &ThreadList, on: Machine, offer: &DaemonOffer) -> Option<String> {
+        let Self::Permissions(place) = self else { return None };
+        if place.folder.is_empty() {
+            return offer.scratch.clone();
+        }
+        list.project_in(on, &place.folder).map(|project| project.folder.clone())
+    }
+}
 
 /// This machine, as its daemon first lists what it has on an app's first launch here.
 pub struct FirstLaunch<'a> {

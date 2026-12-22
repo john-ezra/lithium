@@ -3,7 +3,8 @@
 //! whether details list skills (on by default), `readable_line_length` whether a thread keeps to the lane (on by
 //! default), `update_channel` the release channel this machine's daemon chose (Stable by default),
 //! `check_updates_on_startup` whether opening an interface checks the group (off by default), and `last_project` the
-//! project the user last sent a message in, which an unreadable one leaves as none; and in `tool-calls`, as
+//! project the user last sent a message in, which an unreadable one leaves as none. `setup` is present only while
+//! first-run setup is unfinished. In `tool-calls`, as
 //! one word, which tool calls a conversation shows. A key that is missing, or a file that is missing, cannot be read,
 //! or is not that shape, means its default. A write changes one key and keeps every other as it was, including keys
 //! this does not know, which an app keeps there of its own.
@@ -16,6 +17,7 @@ use crate::data::{Channel, Profile, ToolCalls};
 use crate::files::write_whole;
 use crate::home::LastProject;
 use crate::local::edit_interface;
+use crate::welcome::Setup;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -38,6 +40,8 @@ struct KeptFile {
     readable_line_length: bool,
     #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
     last_project: Option<LastProject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup: Option<Setup>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -60,6 +64,7 @@ impl Default for KeptFile {
             check_updates_on_startup: false,
             readable_line_length: true,
             last_project: None,
+            setup: None,
             rest: Map::new(),
         }
     }
@@ -88,15 +93,32 @@ impl Kept {
         Self { kept: KeptFile::default(), state: None }
     }
 
-    /// Written once, with nothing changed, where no app on the machine has written it: so that it says this is the
-    /// first launch of an app here, and from then on that it is not, even where setup was skipped without a change.
-    pub fn initialize(&self) -> std::io::Result<bool> {
+    /// Only a new installation starts setup. Existing files without a step predate guided setup or have finished it.
+    pub fn initialize(&mut self) -> std::io::Result<bool> {
         let Some(state) = &self.state else { return Ok(false) };
         if state.join(INTERFACE).try_exists()? {
+            self.read_again();
             return Ok(false);
         }
-        edit_interface(state, |_: &mut KeptFile| {})?;
+        self.set_setup(Some(Setup::Welcome))?;
         Ok(true)
+    }
+
+    pub fn setup(&self) -> Option<Setup> {
+        self.kept.setup.clone()
+    }
+
+    pub fn permissions_due(&self) -> bool {
+        self.kept.setup.is_some()
+    }
+
+    pub fn set_setup(&mut self, setup: Option<Setup>) -> std::io::Result<()> {
+        if self.kept.setup == setup {
+            return Ok(());
+        }
+        self.kept.setup = setup.clone();
+        let Some(state) = &self.state else { return Ok(()) };
+        edit_interface(state, |file: &mut KeptFile| file.setup = setup)
     }
 
     /// Read again, as another app on the machine may have changed it.
