@@ -727,11 +727,47 @@ script_command() {
     printf '%s\n' "$bin_dir/$1"
 }
 
+# Whether $1 can be pasted into a shell as it stands, with nothing in it to quote.
+plain() {
+    case "$1" in ''|*[!A-Za-z0-9_./-]*) return 1 ;; esac
+}
+
+# The folder a shell reads its startup file from: $1 where the person set one, else $2. One that would need quoting
+# gives none, as the usual folder is not read then.
+startup_folder() {
+    if [ -z "$1" ]; then printf '%s' "$2"; elif plain "$1"; then printf '%s' "$1"; fi
+}
+
+# No program can change the PATH of the shell that started it. Where the folder of commands is missing from it, the
+# person is handed the one command that adds it for the shell they log in with, last on PATH so that it comes ahead
+# of no other command. A folder that would need quoting gets no command, and neither does bash on macOS, which reads
+# only the first of several startup files.
 script_path() {
-    case ":$PATH:" in
-        *":$bin_dir:"*) ;;
-        *) printf 'Add %s to your PATH and open a new terminal.\n' "$bin_dir" ;;
+    case ":$PATH:" in *":$bin_dir:"*) return 0 ;; esac
+    # Under the home, the folder is named by $HOME, and only what follows it has to be plain.
+    case "$bin_dir" in
+        "$HOME"/*) rest=${bin_dir#"$HOME"}; entry=\$HOME$rest ;;
+        *) rest=$bin_dir; entry=$bin_dir ;;
     esac
+    login=${SHELL:-} startup= first= adds="export PATH=\"\$PATH:$entry\""
+    case "${login##*/}-$platform" in
+        zsh-*)
+            under=$(startup_folder "${ZDOTDIR:-}" '~')
+            startup=${under:+$under/.zshrc} ;;
+        bash-linux-*) startup='~/.bashrc' ;;
+        fish-*)
+            under=$(startup_folder "${XDG_CONFIG_HOME:-}" '~/.config')
+            startup=${under:+$under/fish/config.fish} first=${under:+"mkdir -p $under/fish && "}
+            # Not fish_user_paths, which goes ahead of the system's folders.
+            adds="fish_add_path --append --path $entry" ;;
+    esac
+    if [ -n "$startup" ] && plain "$rest"; then
+        printf '\n%s is not on your PATH yet. Add it with:\n\n' "$bin_dir"
+        printf "    %sprintf '\\\\n%%s\\\\n' '%s' >> %s\n\n" "$first" "$adds" "$startup"
+        printf 'Then open a new terminal.\n'
+    else
+        printf '\n%s is not on your PATH yet. Add it in the startup file of your shell, then open a new terminal.\n' "$bin_dir"
+    fi
 }
 
 # Put the set in use together again without one interface, downloading nothing. No set changes in
@@ -1190,7 +1226,6 @@ Check the error above, then run this again or $daemon service install --keep-set
         "$daemon" service install ||
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
     fi
-    "${owner}_path"
     if changing_channel; then
         printf 'This machine follows %s now. What is installed stays for the moment:\n' "$channel"
     else
@@ -1217,11 +1252,14 @@ Check the error above, then run this again or $daemon service install --keep-set
             printf 'Before opening Lithium, finish switching your commands and background server.\n'
         fi
         printf 'https://github.com/%s/blob/%s/docs/TECHNICAL.md#from-the-older-combined-package\n' "$repository" "$release"
+        "${owner}_path"
         return 0
     fi
-    if grep -q '^lithium ' "$stage/selected"; then printf 'Run lithium to get started.\n'; fi
     if grep -q '^lithium-gui ' "$stage/selected"; then printf 'Open Lithium (experimental) in your app launcher.\n'; fi
     if [ "$owner" = mise ]; then mise_offer_left; fi
+    # What the person does next is said last, where it is still on the screen when they do it.
+    "${owner}_path"
+    if grep -q '^lithium ' "$stage/selected"; then printf 'Run lithium to get started.\n'; fi
 }
 
 main "$@"

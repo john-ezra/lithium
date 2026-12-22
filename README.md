@@ -69,7 +69,7 @@ Use the arrow keys to move and Space to select. Press Enter to review your choic
 - Every installation includes the daemon. Keep the **Terminal interface** selected, add the **Desktop app (experimental)** on Linux, or choose both. For a machine you use only through another computer, you can leave both off.
 - **Start the Lithium background server at login (recommended)** starts the daemon now and whenever you log in. Neither interface opens. You can turn this off during installation or later in Settings. Connecting machines is a separate step.
 
-Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed.
+Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. If `~/.local/bin` is missing from your `PATH`, the installer ends with the command that adds it. Run that command and open a new terminal first.
 
 Where [mise](https://mise.jdx.dev) is installed, the menu also offers **Install with mise**, and `--mise` chooses it without the menu. mise then holds the programs as tools of its own, declared in your mise configuration so that it can set up another machine, and Lithium has mise install their updates. See [packages held by mise](docs/TECHNICAL.md#packages-held-by-mise).
 

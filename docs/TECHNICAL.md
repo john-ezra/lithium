@@ -109,7 +109,7 @@ The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`.
   lithium-gui          with the desktop app
 ```
 
-The installer leaves shell files and existing unrelated commands alone. If your command directory is missing from `PATH`, add it to the shell you use. Set overrides on the `sh` side of the pipe.
+The installer leaves shell files and existing unrelated commands alone. If your command directory is missing from `PATH`, the installer ends with a command for you to run, which adds the directory to the startup file of zsh, bash on Linux or fish, whichever your account logs in with. A terminal opened afterwards finds the commands. For another shell, or bash on macOS, add the directory in its startup file yourself. Set overrides on the `sh` side of the pipe.
 
 | Variable | What it sets |
 | --- | --- |
