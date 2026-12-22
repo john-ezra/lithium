@@ -1,11 +1,11 @@
 //! Each of [`SETTINGS`] set where `install` runs is written into the service, and nothing else gives them to its
 //! daemon, so that an interface started where `install` ran agrees with it. An installation that takes the service
-//! over from another runs where none is set, so [`KEEP_SETTINGS`] has it keep those the service's file holds. The
-//! service runs the program by the path it was reached by, links and all, so that one reached through a link an upgrade
-//! moves, as mise's for a version is, runs the new version once the service restarts. The daemon ends its terminals'
-//! processes as it stops, and its agents end their commands, either of which may be a command here. So each command
-//! changes the disk first, and ends with the one request that stops the daemon, which the manager carries out whether
-//! or not the command lives to hear the answer.
+//! over from another runs where none is set, so [`KEEP_SETTINGS`] has it keep those the service's file holds, and
+//! whether the service starts at login. The service runs the program by the path it was reached by, links and all, so
+//! that one reached through a link an upgrade moves, as mise's for a version is, runs the new version once the service
+//! restarts. The daemon ends its terminals' processes as it stops, and its agents end their commands, either of which
+//! may be a command here. So each command changes the disk first, and ends with the one request that stops the daemon,
+//! which the manager carries out whether or not the command lives to hear the answer.
 
 #[cfg_attr(windows, path = "login/windows.rs")]
 mod login;
@@ -40,7 +40,8 @@ After a reboot, you may need to sign in before connecting remotely.
 
 install sets the service's LITHIUM_LISTEN, LITHIUM_HOME and LITHIUM_SOCKET
 from where it runs, and drops any not set there. --keep-settings keeps the
-ones the installed service has, for an installation that takes it over.
+ones the installed service has, for an installation that takes it over. A
+service turned off at login stays off, and is not started.
 
 Installing again restarts the service. A restart ends running turns and
 processes in thread terminals.";
@@ -229,6 +230,7 @@ impl Service {
 
     /// Installs the service for this program with the settings its file has, and none from where this runs: the
     /// machine's kind and how it is reached are in the home those settings name, which may not be the one named here.
+    /// Whether it starts at login is kept as well, so one turned off is neither turned on nor started.
     fn take_over(&self) -> Result<String, String> {
         let program = launcher()?;
         let had = match std::fs::read(&self.file) {
@@ -250,13 +252,26 @@ impl Service {
                 self.file.display()
             )
         })?;
+        let at_login = self.manager.enabled(&self.name).map_err(|why| {
+            format!("cannot tell whether the service {} starts at login, so nothing was changed: {why}", self.name)
+        })?;
         self.save(&self.manager.written(&self.home, &self.name, &program, &settings)?)?;
-        let settings = format!(
-            "It runs with {}, as the service it replaces did: {KEEP_SETTINGS} takes these from that service's file, \
-             and none from where it runs.",
+        let kept = format!(
+            "{}, as the service it replaces did: {KEEP_SETTINGS} takes these from that service's file, and none from \
+             where it runs.",
             shown(&settings)
         );
-        self.start(&program, &settings)
+        if at_login {
+            return self.start(&program, &format!("It runs with {kept}"));
+        }
+        self.manager.read_again()?;
+        Ok(format!(
+            "The service {} is installed for {} and stays off at login, as it was. Nothing was started or stopped: \
+             the daemon starts when an interface opens. Its log: {}\nOnce turned on, it runs with {kept}",
+            self.name,
+            program.display(),
+            self.manager.log(&self.home, &self.name)
+        ))
     }
 
     fn start(&self, program: &Path, settings: &str) -> Result<String, String> {

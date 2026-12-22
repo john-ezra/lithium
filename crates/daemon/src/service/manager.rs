@@ -316,6 +316,18 @@ impl Manager {
         }
     }
 
+    /// Has the manager know a service's file as it is now written, where the service is left off at login and nothing
+    /// is started or stopped.
+    pub(super) fn read_again(self) -> Result<(), String> {
+        match self {
+            Self::Systemd => systemctl("read the units again", &["daemon-reload"]),
+            // launchd reads an agent's file only as it takes the agent, and the Task Scheduler a task's only as it is
+            // handed it, which starting the service does. An agent launchd still holds from this login runs on as it
+            // was read, until it is let go.
+            Self::Launchd | Self::TaskScheduler => Ok(()),
+        }
+    }
+
     pub(super) fn start(self, name: &str, file: &Path) -> Result<(), String> {
         match self {
             Self::Systemd => {
@@ -377,7 +389,8 @@ impl Manager {
                 if held {
                     // One request, which launchd carries out even if the command that made it is ended first. It starts
                     // the agent as launchd last read it, which is as written, since `install`, the one command that
-                    // writes the file, has launchd take the agent again.
+                    // writes the file, has launchd take the agent again, but for one taken over while it is off at
+                    // login.
                     let mut kick = Command::new("launchctl");
                     kick.arg("kickstart");
                     if restart {
