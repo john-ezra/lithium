@@ -1,7 +1,6 @@
 [package]
 name = "lithium-gui"
 description = "The Lithium desktop app, a client of the daemon"
-# The program's version is the client library's, which the repository's one version sets: see `lithium_client::VERSION`.
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"

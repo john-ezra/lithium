@@ -82,7 +82,7 @@ impl Machines {
 
     fn own_release(&self, action: ReleaseAction) -> Result<ReleaseStatus, String> {
         let state = self.directory.parent().expect("machines is inside userdata");
-        let running = env!("CARGO_PKG_VERSION").to_owned();
+        let running = lithium_protocol::PACKAGE_VERSION.to_owned();
         let mut status = ReleaseStatus { running, channel: Channel::Stable, update: None };
         let lock = || self.updates.checked.try_lock().map_err(|_| "An update is already in progress");
         match action {

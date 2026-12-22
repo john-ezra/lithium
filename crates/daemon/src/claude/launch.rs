@@ -61,7 +61,7 @@ pub(super) fn configure(
     arguments: &[String],
     purpose: &Purpose<'_>,
 ) -> Result<Option<Scratch>, String> {
-    command.current_dir(&agent.folder).env("PWD", &agent.folder).env(CLIENT_APP.0, CLIENT_APP.1).args([
+    command.current_dir(&agent.folder).env("PWD", &agent.folder).env(CLIENT_APP.0, &CLIENT_APP.1).args([
         "-p",
         "--input-format",
         "stream-json",
