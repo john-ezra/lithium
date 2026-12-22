@@ -4,7 +4,7 @@ use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::Machine;
 use crate::response::agent::AgentResponse;
 use crate::response::{self, Response};
-use lithium_protocol::{AccountChange, Failure, ModelList, Writer, request};
+use lithium_protocol::{AccountChange, Failure, ModelList, RuntimeMode, Writer, request};
 
 impl Daemons {
     pub fn toggle_favorite(&self, machine: Machine, agent: &str, id: &str) {
@@ -39,6 +39,13 @@ impl Daemons {
     pub fn change_account(&self, machine: Machine, change: AccountChange) -> Result<Ticket, NotSent> {
         self.call(machine, request::ChangeAccount { change }, |_, _, changed| {
             Some(response::read(changed, |_| Response::Agent(AgentResponse::AccountChanged)))
+        })
+    }
+
+    /// Wait for the host to accept the default before considering first-run setup complete.
+    pub fn set_default_mode(&self, machine: Machine, mode: RuntimeMode) -> Result<Ticket, NotSent> {
+        self.call(machine, request::SetDefaultMode { mode }, |_, _, changed| {
+            Some(response::read(changed, |_| Response::Agent(AgentResponse::DefaultModeSet)))
         })
     }
 

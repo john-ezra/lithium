@@ -21,6 +21,7 @@ use lithium_client::group::{self, Group, GroupKey};
 use lithium_client::home::{Aside, BUILD_IN, Finding, Headline, NewPage, controller_setup};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::unsent::DraftOf;
+use lithium_client::welcome::Setup;
 
 /// The headline's size: the page's one large line, as the terminal sets its headline apart by place alone.
 const HEADLINE: f32 = 18.;
@@ -62,6 +63,10 @@ impl Home {
         self.within = project;
         // Whether a machine is one a new thread goes to is not known until its daemon has said its kind.
         if !self.homing || !snapshot.draft(DraftOf::New).is_empty() || snapshot.reachability().is_none() {
+            return;
+        }
+        // An unfinished setup places its own draft, even when home would pick a different machine.
+        if !gone && matches!(preferences::setup(cx), Some(Setup::Workspace(_) | Setup::Permissions(_))) {
             return;
         }
         let (groups, roster, avoided) = (groups(snapshot, &list), snapshot.roster(), snapshot.avoided());

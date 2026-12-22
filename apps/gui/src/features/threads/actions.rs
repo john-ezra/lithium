@@ -43,7 +43,7 @@ pub(super) enum Awaiting {
     Remove(String),
     RenameProject,
     /// With the folder as typed, to ask for again if the daemon does not add it.
-    AddProject(Machine, String),
+    AddProject(Machine, String, bool),
     /// The folders of the path typed, which the browser tells apart by their tickets.
     Browse(Machine),
 }
@@ -539,7 +539,10 @@ impl Threads {
                     self.say(format!("Cannot rename it: {reason}"), true);
                 }
             }
-            (Awaiting::AddProject(machine, _), Outcome::Response(Response::Project(ProjectResponse::Made(id)))) => {
+            (
+                Awaiting::AddProject(machine, _, first),
+                Outcome::Response(Response::Project(ProjectResponse::Made(id))),
+            ) => {
                 let project = ProjectAt::new(machine, *id);
                 let read = Listed::of(cx);
                 let roster = read.snapshot().roster();
@@ -550,12 +553,16 @@ impl Threads {
                         false,
                     );
                 } else if self.keyed {
-                    cx.emit(Ask::Enter(project));
+                    if first && let Some(added) = read.list().projects.get(&project) {
+                        self.first_permissions(machine, added.folder.clone(), cx);
+                    } else {
+                        cx.emit(Ask::Enter(project));
+                    }
                 }
             }
-            (Awaiting::AddProject(machine, folder), outcome) => {
+            (Awaiting::AddProject(machine, folder, first), outcome) => {
                 if let Some(reason) = refused(outcome) {
-                    self.not_added(machine, &folder, &reason, window, cx);
+                    self.not_added(machine, &folder, first, &reason, window, cx);
                 }
             }
             (Awaiting::Worktree(at), outcome) => {

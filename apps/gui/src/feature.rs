@@ -197,7 +197,10 @@ pub enum Heard<'a> {
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Word {
     /// The thread goes on the page's message box as a reference to read.
-    Refer { thread: ThreadAt, title: String },
+    Refer {
+        thread: ThreadAt,
+        title: String,
+    },
     /// What the page's message box holds changed, as though typed: the conversation marks the message edited, and the
     /// panes show what goes with it.
     Typed,
@@ -210,6 +213,9 @@ pub enum Word {
     Goal(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
+    /// On first use, browse the machine's folders or select one of its projects.
+    FirstFolder(Machine),
+    FirstProject(Option<ProjectAt>),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
     Archive,
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
@@ -324,6 +330,8 @@ pub enum Opening {
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },
+    /// Continue where setup left off, waiting for the chosen machine if necessary.
+    ResumeSetup,
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
@@ -359,7 +367,7 @@ impl Opening {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
             Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
-            Self::Welcome { .. } => DialogKind::Welcome,
+            Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,
@@ -402,6 +410,8 @@ pub enum Ask {
     ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
+    /// Where setup continues after enabling an agent or reaching a newly paired machine.
+    FirstWorkspace(Machine, lithium_client::welcome::Next),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },
     /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in

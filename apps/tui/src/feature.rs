@@ -249,6 +249,10 @@ impl<'a> Model<'a> {
         lithium_client::chooser::needs_provider(self)
     }
 
+    pub fn refuses_agent(&self) -> bool {
+        lithium_client::chooser::refuses_agent(self)
+    }
+
     /// The agent the next message of the thread shown would run on, or the one the new thread would start on.
     pub fn agent(&self) -> Option<String> {
         match self.shown {
@@ -391,6 +395,11 @@ pub enum Ask {
     Close,
     Cover(DialogKind),
     Providers(Machine),
+    AgentEnabled(Machine),
+    SkipSetup,
+    Paired(String),
+    FirstProject(Machine, Option<ProjectAt>),
+    PermissionsSet,
     /// The page shows the thread, opening it.
     Open(ThreadAt),
     /// The page shows the thread, which the daemons hold a copy of.

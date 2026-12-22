@@ -324,6 +324,7 @@ pub struct MachinesPage<T> {
     reachable: Option<Reachability>,
     opened: Option<Destination>,
     from_settings: bool,
+    paired: Option<String>,
     release: Option<ReleaseStatus>,
     reading_release: Option<T>,
     startup: Option<Startup<T>>,
@@ -368,6 +369,7 @@ impl<T: Copy + Eq> Default for MachinesPage<T> {
             reachable: None,
             opened: None,
             from_settings: false,
+            paired: None,
             release: None,
             reading_release: None,
             startup: None,
@@ -394,6 +396,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// Opened from Settings, at the group's machines, or to pair, at adding a machine.
     pub fn open(&mut self, pairing: bool, asking: &mut impl Asking<Ticket = T>) {
         self.from_settings = !pairing;
+        self.paired = None;
         (self.asking, self.apart, self.code, self.said, self.tailnet, self.opened) =
             (None, None, None, None, None, None);
         (self.choosing, self.refused, self.pairing) = (None, None, None);
@@ -406,6 +409,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
             self.cursor = self.group.as_ref().map(initial_row);
             self.send(Asked::Refresh, asking);
         }
+    }
+
+    /// Only a successful outgoing connection identifies the member the user chose to work on.
+    pub fn take_paired(&mut self) -> Option<String> {
+        self.paired.take()
     }
 
     /// Whether it was opened from Settings, which going back returns to.
@@ -640,6 +648,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             _ => None,
         };
         if let Some(name) = paired {
+            self.paired = Some(name.clone());
             self.back();
             self.cursor = Some(Row::Open(Destination::Member(name.clone())));
         }

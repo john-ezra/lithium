@@ -6,7 +6,7 @@
 
 use super::Shell;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Asked, Heard, Place, Word};
+use crate::feature::{Ask, Asked, Heard, Opening, Place, Word};
 use crate::features::ChooserPage;
 use crate::keys::{Column, Owner};
 use crate::look;
@@ -24,6 +24,7 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::panes::kept;
 use lithium_client::response::Response;
 use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp, Opens, has_draft};
+use lithium_client::welcome::Next;
 
 /// A thread the page is to show once the library holds it, as it opens it.
 pub(super) struct Wanted {
@@ -64,14 +65,8 @@ impl Asked for Shell {
             Ask::DiscardDraft => self.discard_draft(window, cx),
             Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, true, window, cx),
             Ask::Enter(project) => self.enter(project, window, cx),
-            Ask::MoveNew { machine, folder } => {
-                if matches!(Showing::global(cx).page(), Page::New(_)) {
-                    if let Some(client) = Daemons::global(cx).client() {
-                        client.move_new(machine, folder);
-                    }
-                    self.turn_to(Page::New(machine), None, false, window, cx);
-                }
-            }
+            Ask::FirstWorkspace(on, next) => self.first_workspace(on, next, window, cx),
+            Ask::MoveNew { machine, folder } => self.move_new(machine, folder, window, cx),
             Ask::Start { alone, then_new, text } => self.start(alone, then_new, text, window, cx),
             Ask::Note(note) => self.showing(|showing| showing.note(note), window, cx),
             Ask::ClearNotes => self.showing(|showing| showing.clear_notes(), window, cx),
@@ -88,6 +83,45 @@ impl Asked for Shell {
 }
 
 impl Shell {
+    fn move_new(&mut self, machine: Machine, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(Showing::global(cx).page(), Page::New(_)) {
+            if let Some(client) = Daemons::global(cx).client() {
+                client.move_new(machine, folder);
+            }
+            self.turn_to(Page::New(machine), None, false, window, cx);
+        }
+    }
+
+    /// Start on the machine chosen in setup even if home would normally choose another one.
+    fn first_workspace(&mut self, on: Machine, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        if Showing::global(cx).page().thread().is_some() {
+            return;
+        }
+        let snapshot = Daemons::global(cx).snapshot();
+        let folder = match next {
+            Next::Unavailable => return,
+            Next::Projects(Some(at)) => project_folder(at, cx),
+            _ => snapshot.offer(on).and_then(|offer| offer.scratch),
+        };
+        self.put_away_dialog(window, cx);
+        self.move_new(on, folder.unwrap_or_default(), window, cx);
+        let word = match next {
+            Next::Agent => return self.put_up(Opening::Welcome { on, first: false }, window, cx),
+            Next::Folder => {
+                if let Some(client) = Daemons::global(cx).client() {
+                    client.choose_new_mode(lithium_client::data::RuntimeMode::ApprovalRequired);
+                }
+                Word::FirstFolder(on)
+            }
+            Next::Projects(project) => Word::FirstProject(project),
+            Next::Unavailable => return,
+        };
+        if self.column != Some(Column::Threads) {
+            self.show_threads(window, cx);
+        }
+        self.tell_all(Heard::Word(&word), window, cx);
+    }
+
     /// Whether the view is the dialog shown.
     fn shows_dialog(&self, view: EntityId) -> bool {
         let shown = self.dialog.and_then(|kind| self.features.owning(Owner::Dialog(kind)));

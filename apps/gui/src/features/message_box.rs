@@ -197,21 +197,32 @@ impl MessageBox {
         }
     }
 
+    /// A new thread can also start from a goal. Both paths leave the draft in place until setup is complete.
+    fn ready(&self, cx: &mut Context<Self>) -> bool {
+        let Page::New(machine) = self.page(cx) else { return true };
+        if chooser::needs_provider(&ChooserPage::of(self.thread, cx)) {
+            cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
+        } else if preferences::permissions_due(cx) {
+            cx.emit(Ask::PutUp(Opening::Chooser(Command::Mode, None)));
+        } else {
+            return true;
+        }
+        false
+    }
+
     /// What the box holds goes as `how` says, to the page's thread or as the first message of its new thread.
     fn send(&mut self, how: SendMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.take_command(window, cx) {
             return;
         }
         let sending = self.stands(cx).sending(how);
+        if matches!(sending, Sending::Start { .. }) && !self.ready(cx) {
+            return;
+        }
         let (page, daemons) = (self.page(cx), Daemons::global(cx));
         let Some(client) = daemons.client() else { return };
         match (sending, page) {
             (Sending::Nothing, _) => {}
-            (Sending::Start { .. }, Page::New(machine))
-                if chooser::needs_provider(&ChooserPage::of(self.thread, cx)) =>
-            {
-                cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
-            }
             (Sending::Start { then_new }, Page::New(machine)) => {
                 cx.emit(Ask::Start { alone: alone(machine, cx), then_new, text: None });
             }
@@ -479,6 +490,9 @@ impl MessageBox {
     fn goal(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if let Some(reason) = self.here(cx, |here| slash::reason(Command::Goal, here)) {
             cx.emit(Ask::Note(reason.to_owned()));
+            return false;
+        }
+        if !self.ready(cx) {
             return false;
         }
         let Some(client) = Daemons::global(cx).client() else { return false };
@@ -981,7 +995,7 @@ impl View for MessageBox {
             Command::NewLocal => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
             Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
-            Command::Goal => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
+            Command::Goal if self.ready(cx) => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
             Command::Compact | Command::Handoff => _ = self.direct(command, cx),
             _ => {}

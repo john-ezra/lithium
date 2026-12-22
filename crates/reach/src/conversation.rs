@@ -512,10 +512,12 @@ impl DaemonRuns {
         made.map_err(|error| format!("cannot write the settings for git: {error}"))?;
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         let state = places.lithium.userdata();
+        // Preferences already kept make the conversations a returning user's, which first-run setup leaves alone.
         let chosen = std::fs::create_dir(places.lithium.path())
             .and_then(|()| std::fs::DirBuilder::new().mode(0o700).create(&state))
-            .and_then(|()| std::fs::write(state.join("writer.json"), serde_json::to_vec(&writer)?));
-        chosen.map_err(|error| format!("cannot choose who writes for the daemon: {error}"))?;
+            .and_then(|()| std::fs::write(state.join("writer.json"), serde_json::to_vec(&writer)?))
+            .and_then(|()| std::fs::write(state.join("interface.json"), "{}"));
+        chosen.map_err(|error| format!("cannot prepare the daemon's state: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
         let (git, git_programs) = (PathBuf::new(), PathBuf::new());
         let mut runs = Self { bin, path, git, git_programs, silent, claude: None, settings, shell };
