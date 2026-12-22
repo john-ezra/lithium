@@ -14,10 +14,13 @@ pub(super) enum Manager {
     TaskScheduler,
 }
 
+const LAUNCHD_ENVIRONMENT: &str = "<key>EnvironmentVariables</key>";
+
 const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
                           LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale-after-kind where that was not \
-                          set and Tailscale is installed: to change them, run it again with every one the service \
-                          should have. The daemon takes PATH from your login shell.";
+                          set and Tailscale is installed, or with --keep-settings those of the service it replaced: to \
+                          change them, run it again with every one the service should have. The daemon takes PATH from \
+                          your login shell.";
 
 impl Manager {
     pub(super) fn of_this_system() -> Self {
@@ -56,11 +59,7 @@ impl Manager {
                         "systemd cannot run {program:?}, whose path holds a quote, a backslash, or a control character"
                     ));
                 }
-                let program = systemd_quoted(&program);
-                let environment: String = settings
-                    .iter()
-                    .map(|(variable, value)| format!("Environment={variable}={}\n", systemd_quoted(value)))
-                    .collect();
+                let (program, environment) = (systemd_quoted(&program), self.environment(settings));
                 Ok(format!(
                     "# {WRITTEN_BY}\n\
                      [Unit]\n\
@@ -85,17 +84,7 @@ impl Manager {
             Self::Launchd => {
                 let (log, home) = (utf8(&self.log_file(home, name))?, utf8(home)?);
                 let (name, program, home, log) = (escaped(name), escaped(&program), escaped(&home), escaped(&log));
-                let environment = if settings.is_empty() {
-                    String::new()
-                } else {
-                    let variables: String = settings
-                        .iter()
-                        .map(|(variable, value)| {
-                            format!("    <key>{variable}</key>\n    <string>{}</string>\n", escaped(value))
-                        })
-                        .collect();
-                    format!("  <key>EnvironmentVariables</key>\n  <dict>\n{variables}  </dict>\n")
-                };
+                let environment = self.environment(settings);
                 Ok(format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                      <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -179,6 +168,72 @@ impl Manager {
                      </Task>\n"
                 ))
             }
+        }
+    }
+
+    /// The lines of a service's file that give its daemon its settings. A task is given them as arguments instead.
+    fn environment(self, settings: &[(&str, String)]) -> String {
+        match self {
+            Self::Systemd => settings
+                .iter()
+                .map(|(variable, value)| format!("Environment={variable}={}\n", systemd_quoted(value)))
+                .collect(),
+            Self::Launchd if !settings.is_empty() => {
+                let variables: String = settings
+                    .iter()
+                    .map(|(variable, value)| {
+                        format!("    <key>{variable}</key>\n    <string>{}</string>\n", escaped(value))
+                    })
+                    .collect();
+                format!("  {LAUNCHD_ENVIRONMENT}\n  <dict>\n{variables}  </dict>\n")
+            }
+            Self::Launchd | Self::TaskScheduler => String::new(),
+        }
+    }
+
+    /// The settings a service's file gives its daemon, in its order, read back as [`Self::written`] writes them.
+    /// `Err` says why they are not known for certain: what was read, written again, must be the very lines the file
+    /// has, so that a file in another form, as one edited by hand may be, is never taken to hold less than it does.
+    pub(super) fn settings(self, file: &[u8]) -> Result<Vec<(&str, String)>, String> {
+        let text = || std::str::from_utf8(file).map_err(|_| "that file is not UTF-8".to_owned());
+        let (had, settings): (Vec<&str>, Vec<(&str, String)>) = match self {
+            Self::Systemd => {
+                // Every line that bears on the daemon's environment, whichever of systemd's settings it is.
+                let bears = |line: &&str| {
+                    !line.trim_start().starts_with(['#', ';'])
+                        && line.split_once('=').is_some_and(|(setting, _)| setting.contains("Environment"))
+                };
+                let had: Vec<&str> = text()?.lines().filter(bears).collect();
+                let settings = had.iter().filter_map(|line| {
+                    let (variable, value) = line.strip_prefix("Environment=")?.split_once('=')?;
+                    Some((variable, systemd_unquoted(value)))
+                });
+                let settings = settings.collect();
+                (had, settings)
+            }
+            Self::Launchd => {
+                let text = text()?;
+                // From the line of the key to the line that closes what it holds, and nothing where no setting was
+                // written.
+                let had = text.find(LAUNCHD_ENVIRONMENT).map_or("", |key| {
+                    let held = &text[text[..key].rfind('\n').map_or(0, |line| line + 1)..];
+                    held.find("</dict>\n").map_or(held, |end| &held[..end + "</dict>\n".len()])
+                });
+                let mut variables = had.split("<key>").skip(2);
+                let settings = std::iter::from_fn(|| {
+                    let (variable, value) = variables.next()?.split_once("</key>")?;
+                    let value = value.split_once("<string>")?.1.split_once("</string>")?.0;
+                    Some((variable, unescaped(value)))
+                });
+                (had.lines().collect(), settings.collect())
+            }
+            Self::TaskScheduler => return Err("a task's settings cannot be read back on Windows yet".to_owned()),
+        };
+        let written = self.environment(&settings);
+        let mut written = written.lines();
+        match had.iter().find(|line| Some(**line) != written.next()) {
+            Some(line) => Err(format!("{line:?} is not as lithiumd service install writes a setting")),
+            None => Ok(settings),
         }
     }
 
@@ -353,7 +408,7 @@ impl Manager {
             Self::Launchd => {
                 let arguments = written.split_once("<key>ProgramArguments</key>")?.1;
                 let program = arguments.split_once("<string>")?.1.split_once("</string>")?.0;
-                program.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+                unescaped(program)
             }
             // Nothing asks on Windows yet.
             Self::TaskScheduler => return None,
@@ -451,8 +506,25 @@ fn systemd_quoted(value: &str) -> String {
     }
 }
 
+/// What [`systemd_quoted`] wrote, read back.
+fn systemd_unquoted(written: &str) -> String {
+    let Some(quoted) = written.strip_prefix('"').and_then(|quoted| quoted.strip_suffix('"')) else {
+        return written.replace("%%", "%");
+    };
+    let mut value = String::new();
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        value.push(if character == '\\' { characters.next().unwrap_or(character) } else { character });
+    }
+    value.replace("%%", "%")
+}
+
 fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn unescaped(text: &str) -> String {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn systemctl(what: &str, args: &[&str]) -> Result<(), String> {
@@ -487,6 +559,28 @@ mod tests {
         for manager in [Manager::Systemd, Manager::Launchd] {
             let written = manager.written(Path::new("/home/some one"), "lithiumd", program, &settings).unwrap();
             assert_eq!(manager.program(&written).as_deref(), Some(program), "{manager:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_of_a_service_are_read_back_from_its_file_or_refused() {
+        let settings = [
+            ("LITHIUM_LISTEN", "127.0.0.1:7300,[::1]:7300".to_owned()),
+            ("LITHIUM_HOME", r#"/home/some one/100%/R&D <new>/"it's"\here"#.to_owned()),
+        ];
+        let edits = [
+            (Manager::Systemd, "Environment=LITHIUM_LISTEN=", "Environment=MORE=1 LITHIUM_LISTEN="),
+            (Manager::Launchd, "<key>LITHIUM_LISTEN</key>\n    <string>", "<key>LITHIUM_LISTEN</key><string>"),
+        ];
+        for (manager, written, edited) in edits {
+            let file = |settings| {
+                manager.written(Path::new("/home/some one"), "lithiumd", Path::new("/bin/lithiumd"), settings).unwrap()
+            };
+            for settings in [&settings[..], &[]] {
+                assert_eq!(manager.settings(file(settings).as_bytes()).as_deref(), Ok(settings), "{manager:?}");
+            }
+            let edited = file(&settings).replace(written, edited);
+            assert!(manager.settings(edited.as_bytes()).is_err(), "{manager:?} took {edited}");
         }
     }
 }
