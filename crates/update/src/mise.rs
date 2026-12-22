@@ -168,39 +168,46 @@ pub(crate) fn install(mise: &Path, installs: &Path, proposed: &Components) -> Re
     Ok(())
 }
 
-/// mise removes the versions of Lithium's tools that its configuration does not select and no running program was
-/// started from. It decides what is selected from its configuration alone, so where that no longer declares a tool,
-/// or pins another version, it would remove the one `latest` leads to: then nothing is removed.
-pub(crate) fn remove_unused(mise: &Path, installs: &Path) -> Result<(), String> {
+/// Has mise remove the versions of Lithium's tools that its configuration does not select and no running program was
+/// started from, and returns the earlier versions where mise could not be asked. mise decides what is selected from
+/// its configuration alone, so where that no longer declares a tool, or pins another version, it would remove the one
+/// `latest` leads to: then nothing is removed.
+pub(crate) fn remove_unused(mise: &Path, installs: &Path) -> Vec<(PathBuf, io::Error)> {
     #[derive(Deserialize)]
     struct Version {
         install_path: PathBuf,
     }
-    let held = held(installs)?;
-    let alone = |package: &Held| {
+    let Ok(held) = held(installs) else { return Vec::new() };
+    let earlier = |package: &Held| {
         let versions = std::fs::read_dir(installs.join(package.name)).into_iter().flatten().flatten();
-        !versions.into_iter().any(|version| {
-            version.file_type().is_ok_and(|kind| kind.is_dir()) && version.path() != package.folder
-        })
+        let folders = versions.filter(|version| version.file_type().is_ok_and(|kind| kind.is_dir()));
+        folders.map(|version| version.path()).filter(|folder| *folder != package.folder).collect::<Vec<_>>()
     };
-    if held.iter().all(alone) {
-        return Ok(());
+    let earlier = held.iter().flat_map(earlier).collect::<Vec<_>>();
+    if earlier.is_empty() {
+        return Vec::new();
     }
     let tools = || held.iter().map(|package| package.name);
-    let mut list = command(mise);
-    list.args(["ls", "--prunable", "--json"]).args(tools()).env("MISE_OFFLINE", "1");
-    let prunable: Vec<Version> = serde_json::from_str(&run(&mut list)?)
-        .map_err(|error| format!("mise's list of what it would remove is {error}"))?;
-    let in_use = |version: &Version| {
-        let folder = canonical(&version.install_path).unwrap_or_else(|_| version.install_path.clone());
-        held.iter().any(|package| package.folder == folder)
+    let removed = || {
+        let mut list = command(mise);
+        list.args(["ls", "--prunable", "--json"]).args(tools()).env("MISE_OFFLINE", "1");
+        let prunable: Vec<Version> = serde_json::from_str(&run(&mut list)?)
+            .map_err(|error| format!("mise's list of what it would remove is {error}"))?;
+        let in_use = |version: &Version| {
+            let folder = canonical(&version.install_path).unwrap_or_else(|_| version.install_path.clone());
+            held.iter().any(|package| package.folder == folder)
+        };
+        if prunable.is_empty() || prunable.iter().any(in_use) {
+            return Ok(());
+        }
+        let mut prune = command(mise);
+        prune.args(["prune", "--tools"]).args(tools()).env("MISE_OFFLINE", "1");
+        run(&mut prune).map(|_| ())
     };
-    if prunable.is_empty() || prunable.iter().any(in_use) {
-        return Ok(());
+    match removed() {
+        Ok(()) => Vec::new(),
+        Err(why) => earlier.into_iter().map(|folder| (folder, io::Error::other(why.clone()))).collect(),
     }
-    let mut prune = command(mise);
-    prune.args(["prune", "--tools"]).args(tools()).env("MISE_OFFLINE", "1");
-    run(&mut prune).map(|_| ())
 }
 
 /// Run where mise reads the user's own configuration and no project's.
