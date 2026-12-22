@@ -140,13 +140,12 @@ option() {
     if [ "$page" = review ]; then
         case "$2" in
             keep) line "  $3 (already installed)" ;;
-            required|yes) line "  $3" ;;
+            yes) line "  $3" ;;
         esac
         return
     fi
     case "$2" in
         keep) line "      $3 (already installed)"; return ;;
-        required) line "      $3 (required)"; return ;;
         yes) mark='[x]' ;;
         *) mark='[ ]' ;;
     esac
@@ -159,12 +158,7 @@ option() {
     fi
 }
 
-components() {
-    if [ -x "$existing/lithiumd" ]; then
-        option daemon keep Daemon
-    else
-        option daemon required Daemon
-    fi
+apps() {
     option tui "$tui" "Terminal interface"
     if [ "$available" = yes ] || [ "$desktop" = keep ]; then
         option desktop "$desktop" "Desktop app (experimental)"
@@ -173,9 +167,13 @@ components() {
 
 package_menu() {
     count=0 field=
-    line "${bold}Components$reset"
-    components
+    line "${bold}Applications$reset"
+    apps
     line
+    if [ "$installed" = /dev/null ] && [ "${tui:-no}" = no ] && [ "${desktop:-no}" = no ]; then
+        line "Only the background server will be installed."
+        line
+    fi
     if [ "$fresh" = yes ]; then
         option startup "$startup" "Start the Lithium background server at login (recommended)"
         if [ "$startup" = yes ]; then
@@ -209,7 +207,12 @@ package_menu() {
 review() {
     line "${bold}Review installation$reset"
     line
-    components
+    if [ -x "$existing/lithiumd" ]; then
+        line "  Background server (daemon, already installed)"
+    else
+        line "  Background server (daemon)"
+    fi
+    apps
     line
     case "$startup" in
         yes) line "The background server will start now and at login." ;;
