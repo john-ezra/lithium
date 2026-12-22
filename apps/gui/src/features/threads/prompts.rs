@@ -34,7 +34,7 @@ pub(super) enum Asking {
     /// The machine under the cursor, of those a project can be added on.
     Machine(Machine),
     /// The folder of a project added on the machine.
-    Folder(Machine),
+    Folder(Machine, bool),
     /// The actions of the row, with the one under the menu's cursor.
     Actions(Spot, Command),
 }
@@ -42,7 +42,7 @@ pub(super) enum Asking {
 impl Asking {
     /// Whether its field takes what is typed.
     pub(super) fn types(self) -> bool {
-        matches!(self, Self::Thread(_) | Self::Project(_) | Self::Folder(_))
+        matches!(self, Self::Thread(_) | Self::Project(_) | Self::Folder(..))
     }
 }
 
@@ -75,7 +75,7 @@ impl Threads {
             return cx.emit(Ask::Run(Command::Pair));
         }
         match self.add_on(read)[..] {
-            [only] => self.ask(Asking::Folder(only), ADD_FROM, window, cx),
+            [only] => self.ask(Asking::Folder(only, false), ADD_FROM, window, cx),
             [] => self.say("No machine is available to add a folder.".to_owned(), true),
             [first, ..] => {
                 self.asking = Some(Asking::Machine(first));
@@ -125,10 +125,14 @@ impl Threads {
         asking::add_on(&read.snapshot().roster(), |machine| down.contains(&machine))
     }
 
+    pub(super) fn first_folder(&mut self, machine: Machine, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(Asking::Folder(machine, true), &lithium_client::welcome::project_path(machine), window, cx);
+    }
+
     fn ask(&mut self, asking: Asking, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.asking = Some(asking);
         self.browser = match asking {
-            Asking::Folder(machine) => Some(Browser::new(machine, self.start_from(&Listed::of(cx), machine, cx))),
+            Asking::Folder(machine, _) => Some(Browser::new(machine, self.start_from(&Listed::of(cx), machine, cx))),
             _ => None,
         };
         let value = value.to_owned();
@@ -152,7 +156,7 @@ impl Threads {
     pub(super) fn prompt_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(asking) = self.asking else { return false };
         let key = keystroke.key.as_str();
-        if let Asking::Folder(machine) = asking
+        if let Asking::Folder(machine, _) = asking
             && key != "escape"
         {
             self.said = None;
@@ -167,11 +171,12 @@ impl Threads {
             _ => 0,
         };
         match (asking, key) {
+            (Asking::Folder(_, true), "escape") => self.without_project(window, cx),
             (_, "escape") => {
                 self.said = None;
                 self.hide_question(window, cx);
             }
-            (Asking::Machine(at), "enter") => self.ask(Asking::Folder(at), ADD_FROM, window, cx),
+            (Asking::Machine(at), "enter") => self.ask(Asking::Folder(at, false), ADD_FROM, window, cx),
             (Asking::Machine(at), _) if by != 0 => {
                 let machines = self.add_on(&Listed::of(cx));
                 let place = machines.iter().position(|machine| *machine == at).unwrap_or(0);
@@ -201,6 +206,13 @@ impl Threads {
         }
         cx.notify();
         true
+    }
+
+    fn without_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.said = None;
+        self.hide_question(window, cx);
+        cx.emit(Ask::Close);
+        cx.emit(Ask::Run(Command::Mode));
     }
 
     /// The command chosen from the menu runs as its key would, the menu gone.
@@ -237,7 +249,7 @@ impl Threads {
                 self.awaiting.insert(client.rename_project(at, value.trim().to_owned()), Awaiting::RenameProject);
                 self.hide_question(window, cx);
             }
-            Asking::Folder(machine) => self.add_folder(machine, &value, window, cx),
+            Asking::Folder(machine, _) => self.add_folder(machine, &value, window, cx),
             Asking::Machine(_) | Asking::Actions(..) => {}
         }
     }
@@ -250,7 +262,8 @@ impl Threads {
         match asking::folder_from(path, self.start_from(&Listed::of(cx), machine, cx).as_deref()) {
             Ok(folder) => {
                 let ticket = client.add_project(machine, folder.clone());
-                self.awaiting.insert(ticket, Awaiting::AddProject(machine, folder));
+                let first = matches!(self.asking, Some(Asking::Folder(_, true)));
+                self.awaiting.insert(ticket, Awaiting::AddProject(machine, folder, first));
                 self.hide_question(window, cx);
             }
             Err(why) => self.say(why.to_owned(), true),
@@ -277,13 +290,14 @@ impl Threads {
         &mut self,
         machine: Machine,
         folder: &str,
+        first: bool,
         reason: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let reason = reason.to_owned();
         if self.keyed {
-            self.ask(Asking::Folder(machine), folder, window, cx);
+            self.ask(Asking::Folder(machine, first), folder, window, cx);
         }
         self.say(format!("Cannot add it: {reason}"), true);
     }
@@ -292,7 +306,14 @@ impl Threads {
         let keys = match self.asking? {
             Asking::Thread(_) | Asking::Project(_) => RENAME_KEYS,
             Asking::Machine(_) | Asking::Actions(..) => CHOOSE_KEYS,
-            Asking::Folder(_) => return self.folder_hints(cx),
+            Asking::Folder(_, first) => {
+                let mut keys = self.folder_hints(cx)?;
+                if first {
+                    keys.retain(|hint| hint.key != "esc");
+                    keys.push(Hint::own("esc", "start without a project"));
+                }
+                return Some(keys);
+            }
         };
         Some(keys.to_vec())
     }
@@ -321,7 +342,7 @@ impl Threads {
                 ("Rename project", on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty()))
             }
             Asking::Machine(_) => ("Add project", None),
-            Asking::Folder(machine) => {
+            Asking::Folder(machine, _) => {
                 ("Add project", roster.paired_name(machine).map(|name| format!("on {}", one_line(&name))))
             }
             Asking::Actions(..) => return None,
@@ -350,7 +371,7 @@ impl Threads {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |threads, _, window, cx| {
-                                    threads.ask(Asking::Folder(machine), ADD_FROM, window, cx)
+                                    threads.ask(Asking::Folder(machine, false), ADD_FROM, window, cx)
                                 }),
                             )
                             .child(name)
@@ -370,8 +391,15 @@ impl Threads {
         let said = self.said.as_ref().map(|said| {
             div().text_color(if said.refusing { colors.error } else { colors.muted }).child(said.text.clone())
         });
+        let inherited = match asking {
+            Asking::Folder(machine, false) => read.snapshot().offer(machine).map(|offer| {
+                let mode = lithium_client::chooser::mode_name(offer.default_mode);
+                div().text_color(colors.muted).child(format!("{mode} · /permissions in chat"))
+            }),
+            _ => None,
+        };
         let folders = match asking {
-            Asking::Folder(machine) => self.folders(machine, cx),
+            Asking::Folder(machine, _) => self.folders(machine, cx),
             _ => None,
         };
         Some(
@@ -382,6 +410,20 @@ impl Threads {
                 .gap(UNIT * 2.)
                 .child(head)
                 .child(body)
+                .when(matches!(asking, Asking::Folder(_, true)), |list| {
+                    list.child(
+                        div()
+                            .id("without-project")
+                            .cursor_pointer()
+                            .text_color(colors.muted)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|threads, _, window, cx| threads.without_project(window, cx)),
+                            )
+                            .child("Start without a project"),
+                    )
+                })
+                .children(inherited)
                 .children(said)
                 .children(folders)
                 .into_any_element(),

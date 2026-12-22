@@ -381,6 +381,15 @@ impl View for Threads {
                 self.rows_moved(cx);
                 cx.notify();
             }
+            Heard::Word(Word::FirstFolder(on)) => self.first_folder(*on, window, cx),
+            Heard::Word(Word::FirstProject(project)) => {
+                let read = Listed::of(cx);
+                let group = project.map_or(lithium_client::group::GroupKey::NoProject, |at| read.group_of(at));
+                self.cursor = Some(Spot::Project(group));
+                self.rows_moved(cx);
+                self.follow_cursor();
+                cx.notify();
+            }
             Heard::Word(Word::Archive) => {
                 self.archive = true;
                 self.cursor = None;

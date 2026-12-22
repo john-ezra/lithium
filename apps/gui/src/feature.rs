@@ -197,7 +197,10 @@ pub enum Heard<'a> {
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Word {
     /// The thread goes on the page's message box as a reference to read.
-    Refer { thread: ThreadAt, title: String },
+    Refer {
+        thread: ThreadAt,
+        title: String,
+    },
     /// What the page's message box holds changed, as though typed: the conversation marks the message edited, and the
     /// panes show what goes with it.
     Typed,
@@ -210,6 +213,9 @@ pub enum Word {
     Goal(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
+    /// On first use, browse the machine's folders or select one of its projects.
+    FirstFolder(Machine),
+    FirstProject(Option<ProjectAt>),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
     Archive,
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
@@ -402,6 +408,8 @@ pub enum Ask {
     ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
+    /// Where setup continues after enabling an agent or reaching a newly paired machine.
+    FirstWorkspace(Machine, lithium_client::welcome::Next),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },
     /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in

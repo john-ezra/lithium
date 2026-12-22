@@ -20,6 +20,7 @@ use lithium_client::settings::{self, Kept, StoredToolCalls};
 use std::path::Path;
 
 pub struct Preferences {
+    permissions_due: bool,
     kept: Kept,
     tool_calls: StoredToolCalls,
 }
@@ -28,8 +29,16 @@ impl Global for Preferences {}
 
 pub fn start(state: Option<&Path>, cx: &mut App) {
     let preferences = match state {
-        Some(state) => Preferences { kept: Kept::in_state(state), tool_calls: StoredToolCalls::in_state(state) },
-        None => Preferences { kept: Kept::kept_nowhere(), tool_calls: StoredToolCalls::kept_nowhere() },
+        Some(state) => Preferences {
+            permissions_due: false,
+            kept: Kept::in_state(state),
+            tool_calls: StoredToolCalls::in_state(state),
+        },
+        None => Preferences {
+            permissions_due: false,
+            kept: Kept::kept_nowhere(),
+            tool_calls: StoredToolCalls::kept_nowhere(),
+        },
     };
     cx.set_global(preferences);
 }
@@ -146,4 +155,12 @@ pub fn use_page_project(cx: &mut App) {
     }
     let used = LastProject { machine: snapshot.roster().paired_name(machine), folder };
     cx.global_mut::<Preferences>().kept.use_project(used);
+}
+
+pub fn permissions_due(cx: &App) -> bool {
+    cx.global::<Preferences>().permissions_due
+}
+
+pub fn set_permissions_due(pending: bool, cx: &mut App) {
+    cx.global_mut::<Preferences>().permissions_due = pending;
 }

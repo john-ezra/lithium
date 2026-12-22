@@ -4,15 +4,32 @@ use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
-use crate::keys::{DialogKind, Hint, Owner};
+use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look;
+use crate::preferences;
+use crate::shown::Showing;
 use gpui::{App, Context, EventEmitter, IntoElement, Keystroke, ParentElement, Render, ScrollHandle, Styled, Window};
 use lithium_client::client::{Notice, Outcome, Part, Snapshot, Ticket};
+use lithium_client::daemons::Page;
 use lithium_client::data::Account;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
-use lithium_client::welcome::{FirstLaunch, Key, Step, Welcome as Setup};
+use lithium_client::unsent::DraftOf;
+use lithium_client::welcome::{self, FirstLaunch, Key, Next, Step, Welcome as Setup};
+
+pub(super) fn next(on: Machine, cx: &App) -> Option<Next> {
+    let daemons = Daemons::global(cx);
+    let snapshot = daemons.snapshot();
+    if !snapshot.list().listed.contains(&on) {
+        daemons.client()?.connect(on);
+        return None;
+    }
+    if !daemons.reaches(on) {
+        return None;
+    }
+    welcome::next(on, &snapshot.list(), snapshot.offer(on).as_ref(), snapshot.roster().hosts_projects(on))
+}
 
 pub struct Welcome {
     state: Setup<Ticket>,
@@ -41,6 +58,20 @@ impl Welcome {
         match step {
             Step::Passed => return false,
             Step::Took => {}
+            Step::Enabled(on) => {
+                let snapshot = Daemons::global(cx).snapshot();
+                let shown = Showing::global(cx);
+                let placed = snapshot.list().project_in(on, &snapshot.new_thread().choices.folder).is_some();
+                if !preferences::permissions_due(cx) || shown.page() != Page::New(on) {
+                    cx.emit(Ask::Close);
+                } else if placed || shown.asked() || !snapshot.draft(DraftOf::New).is_empty() {
+                    cx.emit(Ask::Run(Command::Mode));
+                } else if let Some(next @ (Next::Folder | Next::Projects(_))) = next(on, cx) {
+                    cx.emit(Ask::FirstWorkspace(on, next));
+                } else {
+                    cx.emit(Ask::Close);
+                }
+            }
             Step::Close => cx.emit(Ask::Close),
             Step::Run(command) => cx.emit(Ask::Run(command)),
         }
@@ -65,6 +96,7 @@ impl Welcome {
             controller: snapshot.roster().is_controller(Machine::HERE),
             accounts: offer.as_ref().map(|offer| &offer.accounts[..]),
         };
+        preferences::set_permissions_due(first.offers() || first.controller, cx);
         if first.offers() {
             cx.emit(Ask::PutUp(Opening::Welcome { on: Machine::HERE, first: true }));
         }
@@ -110,10 +142,10 @@ impl View for Welcome {
                 self.arrived(cx);
                 cx.notify();
             }
-            Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
+            Heard::Notice(Notice::Answered { ticket, outcome, last: true }) => {
                 let refused = match outcome {
                     Outcome::Response(Response::Refused(reason)) => Some(reason.clone()),
-                    Outcome::Dropped => Some(DROPPED.to_owned()),
+                    Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => Some(DROPPED.to_owned()),
                     _ => None,
                 };
                 let step = self.state.heard(*ticket, refused);

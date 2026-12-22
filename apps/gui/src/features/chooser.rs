@@ -10,6 +10,7 @@ use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
 use crate::look::{TEXT, one_line};
+use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
@@ -18,12 +19,13 @@ use gpui::{
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Subject, Taken};
 use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
 use lithium_client::daemons::DaemonOffer;
-use lithium_client::data::{BranchList, GitStanding, Selection, Thread};
+use lithium_client::data::{BranchList, GitStanding, RuntimeMode, Selection, Thread};
 use lithium_client::link::DROPPED;
 use lithium_client::listing;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
+use lithium_client::response::agent::AgentResponse;
 use lithium_client::revision::Revision;
 use std::sync::Arc;
 
@@ -37,6 +39,8 @@ pub struct Chooser {
     follow: bool,
     /// The tickets that a project's defaults set come back under.
     setting: Vec<Ticket>,
+    /// A first permission choice takes effect only once the selected machine accepts it.
+    saving: Option<(Ticket, RuntimeMode)>,
     /// The project whose defaults it chooses, opened from Settings, which it goes back to.
     defaults: Option<ProjectAt>,
 }
@@ -164,9 +168,18 @@ impl Chooser {
 
     /// What the cursor is on is taken, and carried out.
     fn choose(&mut self, cx: &mut Context<Self>) {
+        if self.saving.is_some() {
+            return;
+        }
         let Some(taken) = self.choosing.choose(Self::models(cx)) else { return };
         let client = Daemons::global(cx).client();
         match taken {
+            Taken::Took { selection, .. } if self.choosing.is_first_permissions() => {
+                if let Some(client) = client {
+                    let ticket = client.set_default_mode(self.choosing.on(), selection.mode);
+                    self.saving = Some((ticket, selection.mode));
+                }
+            }
             Taken::Took { agent, selection, part } => {
                 if let Some(client) = client {
                     client.apply_choice(self.choosing.thread(), agent, selection, part);
@@ -330,6 +343,25 @@ impl View for Chooser {
                     cx.notify();
                 }
             }
+            Notice::Answered { ticket, outcome, last: true }
+                if self.saving.is_some_and(|(asked, _)| asked == *ticket) =>
+            {
+                let Some((_, mode)) = self.saving.take() else { return };
+                if matches!(outcome, Outcome::Response(Response::Agent(AgentResponse::DefaultModeSet)))
+                    && let Some(client) = Daemons::global(cx).client()
+                    && Showing::global(cx).page() == lithium_client::daemons::Page::New(self.choosing.on())
+                {
+                    client.choose_new_mode(mode);
+                    preferences::set_permissions_due(false, cx);
+                } else {
+                    let reason = match outcome {
+                        Outcome::Response(Response::Refused(reason)) => reason.as_str(),
+                        _ => DROPPED,
+                    };
+                    cx.emit(Ask::Note(format!("Cannot save permissions. {reason}")));
+                }
+                cx.emit(Ask::Close);
+            }
             Notice::Answered { ticket, outcome, .. } if self.setting.contains(ticket) => {
                 self.setting.retain(|asked| asked != ticket);
                 let reason = match outcome {
@@ -342,6 +374,10 @@ impl View for Chooser {
             }
             _ => {}
         }
+    }
+
+    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.saving = None;
     }
 
     fn opened(&mut self, opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
@@ -359,6 +395,10 @@ impl View for Chooser {
         self.drawn = models.revision();
         (self.scroll, self.follow) = (ScrollHandle::new(), true);
         let Some(client) = Daemons::global(cx).client() else { return };
+        if *command == Command::Mode && page.shown.is_none() && preferences::permissions_due(cx) {
+            self.choosing.first_permissions(&one_line(&page.machine_name(page.on())));
+            client.choose_new_mode(RuntimeMode::ApprovalRequired);
+        }
         if self.choosing.runs_on() {
             for at in page.run_on() {
                 client.ask_head(at.machine, at.folder);
@@ -382,6 +422,7 @@ impl Feature for Chooser {
             scroll: ScrollHandle::new(),
             follow: false,
             setting: Vec::new(),
+            saving: None,
             defaults: None,
         }
     }
@@ -412,6 +453,7 @@ impl Render for Chooser {
             chooser.choosing.point(choice);
             chooser.choose(cx);
         };
+        let lines = if self.saving.is_some() { vec![Line::Said("Saving permissions…".to_owned())] } else { lines };
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
         dialog::frame(title, None::<&str>, cx).text_size(TEXT).track_focus(&self.focus).child(rows)
     }

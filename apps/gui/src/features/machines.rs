@@ -41,6 +41,8 @@ pub struct Machines {
     focus: FocusHandle,
     scroll: ScrollHandle,
     model: machines_page::MachinesPage<Ticket>,
+    /// The pairing reply can precede this machine's first listing of projects and agents.
+    paired: Option<String>,
     /// Said under the lines once a click copied the code or a link, until the next key or the code is gone.
     copied: bool,
     /// When the page was last drawn: the ticks stop once it no longer is, as it no longer shows.
@@ -155,26 +157,21 @@ impl Machines {
     fn leave(&mut self, leave: Option<Leave>, cx: &mut Context<Self>) {
         match leave {
             None => {}
-            Some(Leave::Back) => {
-                self.model.hidden();
-                match self.model.from_settings() {
-                    true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
-                    false => cx.emit(Ask::Close),
-                }
-            }
+            Some(Leave::Back) => match self.model.from_settings() {
+                true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
+                false => cx.emit(Ask::Close),
+            },
             Some(Leave::CopyLink) => self.model.copy_link(|link| {
                 cx.write_to_clipboard(ClipboardItem::new_string(link.to_owned()));
                 true
             }),
             Some(Leave::Updates) => {
-                self.model.hidden();
                 cx.emit(Ask::PutUp(Opening::Settings(Section::Updates)));
             }
             Some(Leave::Providers(name)) => {
                 let daemons = Daemons::global(cx);
                 match daemons.snapshot().roster().named(&name).filter(|on| daemons.reaches(*on)) {
                     Some(on) => {
-                        self.model.hidden();
                         cx.emit(Ask::PutUp(Opening::Welcome { on, first: false }));
                     }
                     None => self.model.not_reached(),
@@ -362,6 +359,11 @@ impl View for Machines {
         cx.notify();
     }
 
+    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.paired = None;
+        self.model.hidden();
+    }
+
     fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(press) = keys::typed(keystroke, false) else { return true };
         if press.matches("ctrl+v") {
@@ -398,6 +400,12 @@ impl View for Machines {
                 if self.with(cx, |model, asks| model.heard(*ticket, answer, asks, &DesktopFit)) == Some(true) {
                     self.scroll_to_cursor();
                 }
+                if let Some(name) = self.model.take_paired()
+                    && !self.model.from_settings()
+                    && crate::preferences::permissions_due(cx)
+                {
+                    self.paired = Some(name);
+                }
                 cx.notify();
             }
             Heard::Notice(Notice::Changed(Part::Group)) => {
@@ -419,6 +427,13 @@ impl View for Machines {
             }
             _ => {}
         }
+        if let Some(name) = self.paired.as_deref()
+            && let Some(on) = Daemons::global(cx).snapshot().roster().named(name)
+            && let Some(next) = super::welcome::next(on, cx)
+        {
+            self.paired = None;
+            cx.emit(Ask::FirstWorkspace(on, next));
+        }
     }
 }
 
@@ -430,6 +445,7 @@ impl Feature for Machines {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             model: machines_page::MachinesPage::default(),
+            paired: None,
             copied: false,
             drawn: Instant::now(),
             ticking: None,
