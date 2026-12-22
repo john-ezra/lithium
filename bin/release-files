@@ -60,6 +60,12 @@ function check(home) {
   const options = [`--${channel}`, "--no-service", "--tui"];
   if (platform.startsWith("linux-")) options.push("--desktop");
   execFileSync("sh", ["install.sh", ...options], { env, stdio: "inherit" });
+  // An installation can run every program and still have no working path to its next update.
+  const installed = { cwd: home, env, encoding: "utf8", timeout: 60_000 };
+  execFileSync(join(home, "bin", "lithium"), ["update"], installed);
+  if (execFileSync(join(home, "bin", "lithiumd"), ["--update-channel"], installed).trim() !== channel) {
+    throw Error("The installed daemon selected the wrong release channel");
+  }
   for (const row of rows) {
     const name = row.split(" ")[0];
     if (info(join(home, "bin", name)) !== row.split(" ").slice(0, 4).join(" ")) {
