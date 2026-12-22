@@ -68,7 +68,7 @@ impl Screen {
 
     fn left(&self) -> Left {
         Left {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: lithium_client::VERSION.to_owned(),
             machine: self.machines.paired_name(self.on),
             thread: self.shown_id().map(|id| id.id),
             explicit_draft: self.staging.explicit_draft,

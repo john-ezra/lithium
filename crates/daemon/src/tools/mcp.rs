@@ -177,7 +177,7 @@ fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Inco
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": true}},
-                "serverInfo": {"name": "lithium", "title": "Lithium", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "lithium", "title": "Lithium", "version": lithium_protocol::PACKAGE_VERSION},
             })
         }
         "ping" => json!({}),

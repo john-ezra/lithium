@@ -100,6 +100,17 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 
+/// A distribution build compiles one program at a time, including the libraries it identifies itself through.
+pub const PACKAGE_VERSION: &str = match option_env!("LITHIUM_PACKAGE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// Use the connection definitions themselves when producing and verifying a release.
+pub fn package_info(name: &str) -> String {
+    format!("{name} {PACKAGE_VERSION} {PROTOCOL_VERSION} {}", machines::MACHINES_VERSION)
+}
+
 /// Raise on any change a peer of the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 119;
 

@@ -81,7 +81,7 @@ impl Machines {
 
     fn own_release(&self, action: ReleaseAction) -> Result<(ReleaseStatus, bool), String> {
         let state = self.directory.parent().expect("machines is inside userdata");
-        let running = env!("CARGO_PKG_VERSION").to_owned();
+        let running = lithium_protocol::PACKAGE_VERSION.to_owned();
         let launcher = self.launcher.clone()?;
         let program = lithium_protocol::canonical(&launcher).map_err(|_| "Cannot find the installed daemon")?;
         // A status request reads the local selection without invoking a package manager or contacting GitHub.
