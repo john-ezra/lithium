@@ -180,6 +180,7 @@ impl Shell {
                 self.follow(cx);
                 self.tell_all(Heard::Link, window, cx);
             }
+            Told::Notice(lithium_client::client::Notice::InterfaceUpdated) => self.reopen(window, cx),
             Told::Notice(notice) => {
                 self.page_hears(notice, window, cx);
                 self.navigation.visit(window, cx);

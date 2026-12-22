@@ -66,6 +66,8 @@ pub struct Ticket(u64);
 /// What happened, told once the snapshot holds it.
 #[derive(Clone, Debug)]
 pub enum Notice {
+    /// A different copy of this interface was installed from outside this window.
+    InterfaceUpdated,
     /// The thread's copy, or what its next message would run on, moved, or the library let go of it. What changed of
     /// the thread is [`OfThread::since`] the revision last drawn.
     Thread(ThreadAt),

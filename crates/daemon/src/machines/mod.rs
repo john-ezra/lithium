@@ -160,7 +160,7 @@ impl Machines {
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
             launcher: crate::service::launcher(),
-            updates: release::Updates::default(),
+            updates: release::Updates::new(),
             environments: projects::environment::Environments::default(),
             project_view: std::sync::OnceLock::new(),
             list,
@@ -416,6 +416,7 @@ impl Machines {
         let local_name = here.map(|kept| kept.entry.name.clone()).filter(|name| !name.is_empty());
         let preferences = own.and_then(|key| roster.preference_profile(key, key)).map(Box::new);
         Ok(MachinesListed {
+            installed: lock(&self.updates.installed).clone(),
             member_names: roster.member_names(own),
             hub: roster.hub_name(own),
             is_hub: own.is_some() && roster.hub() == own,

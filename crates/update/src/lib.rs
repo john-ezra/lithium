@@ -1,3 +1,6 @@
+mod components;
+
+pub use components::{Components, channel};
 use lithium_protocol::canonical;
 use lithium_protocol::machines::Channel;
 pub use semver::Version;
@@ -96,14 +99,21 @@ struct InstalledVersion {
 
 impl Installer {
     /// `program` with every link resolved, so that it lies inside the install that holds it.
-    pub fn of(mise: &Path, program: &Path) -> Result<Self, String> {
+    pub fn script(program: &Path) -> Option<Self> {
         // A resolved daemon can be inside the macOS app bundle. Find the version that holds the program
         // without assuming how deep inside that version the executable lives.
         if let Some(version) = program.ancestors().find(|p| p.parent().is_some_and(|dir| dir.ends_with("versions")))
             && let Some(versions) = version.parent()
             && versions.join(CURRENT).is_symlink()
         {
-            return Ok(Self::Script { versions: versions.to_owned(), script: version.join(SCRIPT) });
+            return Some(Self::Script { versions: versions.to_owned(), script: version.join(SCRIPT) });
+        }
+        None
+    }
+
+    pub fn of(mise: &Path, program: &Path) -> Result<Self, String> {
+        if let Some(script) = Self::script(program) {
+            return Ok(script);
         }
         // The folder of all the tool's versions is enough, as an upgrade may have removed the one that held `program`.
         let holds = |version: &InstalledVersion| {
@@ -125,8 +135,11 @@ impl Installer {
         }
     }
 
-    /// The version selected by the installer.
+    /// The selected daemon version. Older installations give every program the same version.
     pub fn version(&self) -> Result<String, String> {
+        if let Some(installed) = self.components()? {
+            return Ok(installed.daemon().to_owned());
+        }
         self.selected().map(|(version, _)| version)
     }
 
@@ -189,6 +202,10 @@ impl Installer {
     pub fn remove_older(&self) {
         let Self::Script { versions, .. } = self else { return };
         let Some(in_use) = in_use(versions) else { return };
+        // A compatible update can leave a daemon running from an earlier generation.
+        if in_use.join("components").exists() {
+            return;
+        }
         let Ok(folders) = std::fs::read_dir(versions) else { return };
         for folder in folders.flatten() {
             let path = versions.join(folder.file_name());

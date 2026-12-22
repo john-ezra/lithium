@@ -32,8 +32,8 @@ struct KeptFile {
     every_project: bool,
     #[serde(default = "on")]
     loaded_skills: bool,
-    #[serde(default)]
-    update_channel: Channel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_channel: Option<Channel>,
     #[serde(default)]
     check_updates_on_startup: bool,
     #[serde(default = "on")]
@@ -60,7 +60,7 @@ impl Default for KeptFile {
         Self {
             every_project: false,
             loaded_skills: true,
-            update_channel: Channel::Stable,
+            update_channel: None,
             check_updates_on_startup: false,
             readable_line_length: true,
             last_project: None,
@@ -156,7 +156,7 @@ impl Kept {
 
     /// Written by this machine's daemon as it chooses a channel.
     pub fn update_channel(&self) -> Channel {
-        self.kept.update_channel
+        self.kept.update_channel.unwrap_or_default()
     }
 
     pub fn checks_updates_on_startup(&self) -> bool {
