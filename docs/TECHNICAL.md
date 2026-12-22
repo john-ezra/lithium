@@ -75,7 +75,9 @@ Set any environment variables your provider needs outside Lithium. To resume a s
 
 ### The install script
 
-Run the [install command](../README.md#installing) in a terminal. It reads your choices from the terminal even when you pipe the script to `sh`. Choose Stable or Dev. Enter accepts Stable. Type the key beside an option and press Enter to toggle it. Press Enter on an empty line to install or Q to cancel.
+Run the [install command](../README.md#installing) in a terminal. It reads keys from the terminal even when you pipe the script to `sh`. If the installer offers a channel, move with the arrow keys, select Stable (the default) or Dev with Space and press Enter to continue. Selecting one channel clears the other. A dated release command already selects its channel.
+
+Use the arrow keys to move between options and Space to toggle the highlighted choice. Leave both apps off to install just the background server. Enter shows the server and the apps that will be installed. Press Escape to go back and change your choices, or Enter to install. Press Q to cancel at any step.
 
 For unattended installs, end the command with `| sh -s --` followed by the options. For example, `| sh -s -- --dev --headless --no-service` installs only the Dev daemon and leaves startup off.
 
@@ -88,9 +90,9 @@ For unattended installs, end the command with `| sh -s --` followed by the optio
 | `--service` or `--no-service` | Start the background server now and at login (recommended and selected by default) or leave automatic startup off. Neither interface opens. |
 | <a name="moving-from-the-combined-package-or-mise"></a>`--migrate` | Allow the installer to move an existing installation to separate packages. [Original upgrade notes](https://github.com/john-ezra/lithium/blob/dev-2026-12-21.78/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise) |
 
-With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing components as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. Pressing Enter with nothing new selected leaves the installation alone. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
+With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. If you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
 
-The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. It checks each download against the SHA-256 in the release's `components` file. It stages the whole selection and compares each program's `--package-info` with the release before switching one link. A failed download or incompatible selection leaves the previous installation in use.
+The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. The interactive menu also uses `stty` and `dd`. The installer checks each download against the SHA-256 in the release's `components` file. It stages the whole selection and compares each program's `--package-info` with the release before switching one link. A failed download or incompatible selection leaves the previous installation in use.
 
 ```
 ~/.lithium/versions/
