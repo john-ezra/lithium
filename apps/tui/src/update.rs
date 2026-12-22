@@ -95,7 +95,9 @@ impl Update {
             return Ok(());
         }
         if self.restart(socket, &after).await {
-            self.installer.remove_older();
+            for (folder, error) in self.installer.remove_unused(true) {
+                println!("Cannot remove the older version in {}: {error}.", folder.display());
+            }
         }
         Ok(())
     }
