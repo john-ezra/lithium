@@ -1102,12 +1102,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     self.shown_member().map_or_else(|| "this machine".into(), |member| fit.one_line(&member.name));
                 match on {
                     true => (
-                        format!("Start Lithium at login on {name}?"),
+                        format!("Start Lithium's background server at login on {name}?"),
                         "Enabling startup also lets all services for this account run after logout.".to_owned(),
                         "Enable startup",
                     ),
                     false => (
-                        format!("Turn off startup at login on {name}?"),
+                        format!("Turn off server startup at login on {name}?"),
                         format!("After a reboot, open Lithium on {name} before reconnecting."),
                         "Disable startup",
                     ),
@@ -1740,15 +1740,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     fn startup_line(&self, lines: &mut Lines, width: Width) {
         let (state, hint) = match &self.startup {
-            Some(Startup::Known { enabled: true, .. }) => ("On", ""),
-            Some(Startup::Known { enabled: false, .. }) => ("Off", "Starts when you open Lithium"),
+            Some(Startup::Known { enabled: true, .. }) => ("On", "Runs in the background. No window opens."),
+            Some(Startup::Known { enabled: false, .. }) => ("Off", "Starts when you open either interface"),
             Some(Startup::Pending(_, true)) => ("Saving…", ""),
             Some(Startup::Failed(_)) => ("Unavailable", ""),
             _ if self.lost => ("Unknown", ""),
             _ => ("Checking…", ""),
         };
         let cells = vec![Cell::new(state, Tone::Foreground), Cell::new(hint, Tone::Muted)];
-        lines.setting(Row::Startup, "Start at login", width, cells);
+        lines.setting(Row::Startup, "Start server at login", width, cells);
         if let Some(Startup::Failed(reason)) = &self.startup {
             lines.said(&shown_reason(lines.fit, reason), 4);
         }

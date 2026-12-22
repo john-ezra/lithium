@@ -22,6 +22,42 @@ toggle() {
     if [ "$1" = yes ]; then printf no; else printf yes; fi
 }
 
+find_installation() {
+    installed=/dev/null
+    existing=$current/bin
+    legacy=
+    if [ -n "$previous" ]; then
+        if [ -f "$current/components" ]; then
+            installed=$current/components
+            if [ -z "$channel" ]; then
+                channel=$("$current/bin/lithiumd" --update-channel 2>/dev/null) || channel=$(head -1 "$installed" | cut -d' ' -f1)
+            fi
+        else
+            legacy=combined
+        fi
+    elif [ -e "$current" ]; then
+        fail "$current is not an installer link"
+    elif [ "$action" = install ]; then
+        # Recognize the package on PATH without running mise or reading its configuration.
+        mise=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}
+        found=$(command -v lithiumd || :)
+        case "$found" in
+            "$mise"/installs/github-john-ezra-lithium/*/bin/lithiumd)
+                legacy=mise
+                existing=${found%/*} ;;
+        esac
+    fi
+    if [ -n "$legacy" ]; then
+        if [ "$interactive" = no ] && [ "$migrate" = no ]; then
+            fail "found a $legacy installation. Finish active work and run with --migrate to move it once"
+        fi
+        if [ -z "$channel" ]; then
+            version=$(CDPATH='' cd -P "$existing/.." && pwd -P)
+            case "${version##*/}" in *-build.*) channel=dev ;; *) channel=stable ;; esac
+        fi
+    fi
+}
+
 choose() {
     printf '\nLithium  ·  %s\n\n' "$platform" >&3
     if [ -z "$channel" ]; then
@@ -39,30 +75,36 @@ choose() {
 }
 
 options() {
-    if [ -x "$current/bin/lithium" ]; then tui=keep; else tui=yes; fi
-    if [ -x "$current/bin/lithium-gui" ]; then desktop=keep; fi
     if [ "$fresh" = yes ]; then startup=yes; fi
     while :; do
-        printf '\nPackages in %s\n\n          Daemon (required)\n' "$release" >&3
+        printf '\nPackages in %s\n\n' "$release" >&3
+        if [ -x "$existing/lithiumd" ]; then
+            printf '          Daemon (already installed)\n' >&3
+        else
+            printf '          Daemon (required)\n' >&3
+        fi
         if [ "$tui" = keep ]; then
-            printf '          Terminal interface (installed)\n' >&3
+            printf '          Terminal interface (already installed)\n' >&3
         else
             printf '  1   %s Terminal interface\n' "$(mark "$tui")" >&3
         fi
         if [ "$desktop" = keep ]; then
-            printf '          Desktop app (experimental, installed)\n' >&3
+            printf '          Desktop app (experimental, already installed)\n' >&3
         elif [ "$available" = yes ]; then
             printf '  2   %s Desktop app (experimental)\n' "$(mark "$desktop")" >&3
         fi
         if [ "$fresh" = yes ]; then
-            printf '\n  S   %s Start Lithium automatically (recommended)\n' "$(mark "$startup")" >&3
+            printf '\n  S   %s Start the Lithium background server at login (recommended)\n' "$(mark "$startup")" >&3
             if [ "$startup" = yes ]; then
-                printf '          Starts now and whenever you sign in.\n' >&3
+                printf '          Starts now and when you log in. No app or terminal window opens.\n' >&3
             elif [ "$tui" = yes ] || [ "$desktop" = yes ]; then
-                printf '          Starts when you open an interface.\n' >&3
+                printf '          The server starts when you open an interface.\n' >&3
             else
                 printf '          Run lithiumd to start the daemon.\n' >&3
             fi
+        elif [ "$tui" = keep ] && { [ "$desktop" = keep ] || [ "$available" = no ]; }; then
+            printf '\nAll available components are already installed.\n' >&3
+            return
         fi
         printf '\nType a key and press Enter to toggle. Enter to install, Q to cancel: ' >&3
         IFS= read -r answer <&3 || fail "installation cancelled"
@@ -74,6 +116,18 @@ options() {
             '') return ;;
         esac
     done
+}
+
+confirm_migration() {
+    printf '\nYour %s installation needs a one-time move to separate packages.\n' "$legacy" >&3
+    printf 'The installer will add all selected commands to %s and keep your data.\n' "$bin_dir" >&3
+    printf 'Finish active work first. The running server will not restart.\n' >&3
+    if [ "$legacy" = mise ]; then
+        printf 'You will need to switch your commands and any login service from mise.\n' >&3
+    fi
+    printf 'Continue with the one-time migration? [y/N] ' >&3
+    IFS= read -r answer <&3 || fail "installation cancelled"
+    case "$answer" in y|Y|yes|Yes) migrate=yes ;; *) printf 'No changes made.\n'; exit 0 ;; esac
 }
 
 # A Stable release is GitHub's latest. Dev prereleases have their own dated tags.
@@ -280,21 +334,7 @@ main() {
         *) fail "no release is built for $(uname -s) $(uname -m)" ;;
     esac
 
-    installed=/dev/null
-    if [ -n "$previous" ]; then
-        if [ -f "$current/components" ]; then
-            installed=$current/components
-            if [ -z "$channel" ]; then
-                channel=$("$current/bin/lithiumd" --update-channel 2>/dev/null) || channel=$(head -1 "$installed" | cut -d' ' -f1)
-            fi
-        elif [ "$migrate" = no ]; then
-            fail "this is a combined installation. Finish active work and run with --migrate to move it once"
-        elif [ -z "$channel" ]; then
-            case "$previous" in *-build.*) channel=dev ;; esac
-        fi
-    elif [ -e "$current" ]; then
-        fail "$current is not an installer link"
-    fi
+    find_installation
     if [ "$action" != install ] && [ "$installed" = /dev/null ]; then fail "no component installation to update"; fi
 
     service_name=${LITHIUM_SERVICE:-lithiumd}
@@ -305,7 +345,7 @@ main() {
             service=$config/systemd/user/$service_name.service ;;
     esac
     fresh=yes
-    if [ -n "$previous" ] || [ "$migrate" = yes ] || [ -e "$service" ] || [ -L "$service" ]; then fresh=no; fi
+    if [ -n "$previous$legacy" ] || [ "$migrate" = yes ] || [ -e "$service" ] || [ -L "$service" ]; then fresh=no; fi
     if [ "$interactive" = yes ]; then choose; fi
     channel=${channel:-stable}
     case "$channel" in stable|dev) ;; *) fail "unknown update channel" ;; esac
@@ -329,16 +369,25 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     index
-    if [ -z "$tui$desktop$previous" ] && [ "$headless" = no ]; then tui=yes; fi
+    if [ -z "$tui$desktop$previous$legacy" ] && [ "$headless" = no ]; then tui=yes; fi
+    if [ -x "$existing/lithium" ]; then tui=keep; fi
+    if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
     available=no
     if [ "$platform" != macos-arm64 ] && grep -q "^lithium-gui .* $platform " "$stage/index" &&
         getconf GNU_LIBC_VERSION 2>/dev/null | awk -F '[ .]' '$2>2 || ($2==2 && $3>=35) { ok=1 } END { exit !ok }'; then
         available=yes
     fi
-    if [ "$interactive" = yes ]; then options; fi
+    if [ "$interactive" = yes ]; then
+        options
+        if [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
+            printf 'No changes made.\n'
+            return 0
+        fi
+        if [ -n "$legacy" ]; then confirm_migration; fi
+    fi
     commands=lithiumd
-    if [ "$tui" = yes ] || [ -x "$current/bin/lithium" ]; then commands="$commands lithium"; fi
-    if [ "$desktop" = yes ] || [ -x "$current/bin/lithium-gui" ]; then
+    if [ "$tui" = yes ] || [ "$tui" = keep ]; then commands="$commands lithium"; fi
+    if [ "$desktop" = yes ] || [ "$desktop" = keep ]; then
         [ "$available" = yes ] || fail "the experimental desktop app needs a Linux archive and glibc 2.35 or newer"
         commands="$commands lithium-gui"
     fi
@@ -370,7 +419,7 @@ main() {
         "$bin_dir/lithium-gui" launcher install >/dev/null || fail "retry with lithium-gui launcher install"
     fi
     if [ "$fresh" = no ]; then
-        printf 'Startup at login is unchanged.\n'
+        printf 'Background server startup at login is unchanged.\n'
     elif [ "${startup:-yes}" = yes ]; then
         "$bin_dir/lithiumd" service install ||
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
@@ -381,6 +430,14 @@ main() {
     esac
     printf 'Installed on %s\n' "$channel"
     awk 'NR>1 { print "  " $1 " " $2 }' "$current/components"
+    if [ "$migrate" = yes ]; then
+        if [ "$legacy" = mise ]; then
+            printf 'Your mise installation is still in place. Verify the commands in %s.\n' "$bin_dir"
+        fi
+        printf 'Before opening Lithium, finish switching your commands and background server.\n'
+        printf 'https://github.com/%s/blob/main/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise\n' "$repository"
+        return 0
+    fi
     if [ -x "$current/bin/lithium" ]; then printf 'Run lithium to get started.\n'; fi
     if [ -x "$current/bin/lithium-gui" ]; then printf 'Open Lithium (experimental) in your app launcher.\n'; fi
 }

@@ -85,10 +85,10 @@ For unattended installs, end the command with `| sh -s --` followed by the optio
 | `--headless` | Install just the daemon on a new machine. |
 | `--tui` | Include the terminal interface. This is the default on a new machine. |
 | `--desktop` | Include the experimental Linux desktop app and add it to the desktop launcher. Combine with `--tui` for both interfaces. |
-| `--service` or `--no-service` | Start now and at login (recommended and selected by default) or leave automatic startup off. |
+| `--service` or `--no-service` | Start the background server now and at login (recommended and selected by default) or leave automatic startup off. Neither interface opens. |
 | `--migrate` | Move an existing installation to separate packages. See [migration](#moving-from-the-combined-package-or-mise). |
 
-With no terminal or with arguments the script uses the defaults for any choices you leave out. Reinstalling keeps your components and startup setting. To add an interface, run the installer again. It reuses your daemon. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
+With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing components as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. Pressing Enter with nothing new selected leaves the installation alone. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
 
 The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. It checks each download against the SHA-256 in the release's `components` file. It stages the whole selection and compares each program's `--package-info` with the release before switching one link. A failed download or incompatible selection leaves the previous installation in use.
 
@@ -154,7 +154,9 @@ Known gaps:
 
 Wait until the first dated release for your channel. Your old updater expects a daemon inside the terminal archive. Run the new installer once instead. No migration is needed for conversations, worktrees, linked machines or preferences. Keep the same user account and `LITHIUM_HOME` throughout.
 
-1. Finish active turns and terminal work. Close the interfaces. Record which commands you use, the channel and whether **Start at login** is enabled. If a service exists, keep its settings and launcher path for recovery.
+When you add an interface, the interactive installer recognizes the old script’s installation or a `lithiumd` on your `PATH` inside mise’s Lithium package directory. It asks before moving to separate packages. Press Enter to decline. If you accept, it installs the selected components together and leaves the running server and any mise configuration alone. Follow step 1 before accepting, then finish with steps 4 and 5. To migrate without adding an interface or when the installer cannot see your mise commands, follow all the applicable steps below.
+
+1. Finish active turns and terminal work. Close the interfaces. Record which commands you use, the channel and whether startup at login is enabled. If a service exists, keep its settings and launcher path for recovery.
 2. For an install made by the old script, run the [install command](../README.md#installing) ending in `| sh -s -- --migrate`. It keeps the interfaces already installed and the old service settings. Use the same command directory as before.
 3. For mise, leave the old install in place. Use `--migrate` with the interfaces you want to keep, for example `--migrate --tui` or `--migrate --headless`. Add `--dev` for a Dev installation. Choose a command directory outside mise. Verify each new command by its full path with `--version`.
 4. If a login service followed the old installer's `current` link, restart it once with `lithiumd service restart` when ready. If it points into mise, repoint it to the new launcher with `~/.local/bin/lithiumd service install` using the [same service environment](#running-as-a-service). This starts the service. If you had disabled startup, turn it off again in Settings. If you had no service, quit the old daemon when idle and open the new interface.
@@ -704,7 +706,7 @@ To change keys, write rules in `keybindings.json` in the state directory. The fi
 
 ## Running as a service
 
-In **Settings > Environments**, choose this machine or a connected one and turn **Start at login** on or off. This controls whether Lithium starts when you sign in. After a reboot, you may need to sign in on that machine before connecting. With startup off, open Lithium or start `lithiumd` there before connecting. Lithium asks for confirmation before turning startup off remotely.
+In **Settings > Environments**, choose this machine or a connected one and turn **Start server at login** on or off. This controls the background server. Signing in opens neither the desktop app nor a terminal window. After a reboot, you may need to sign in on that machine before connecting. With startup off, open Lithium or start `lithiumd` there before connecting. Lithium asks for confirmation before turning startup off remotely.
 
 Changing this setting leaves the current daemon and its work running. Turning startup off preserves the service settings. Turning it on reuses those settings or creates a service from the running daemon. A foreground daemon stays in the foreground. To switch to the service immediately, finish any active work, stop the foreground daemon and run `lithiumd service restart`.
 
