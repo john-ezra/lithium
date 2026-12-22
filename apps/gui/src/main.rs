@@ -36,7 +36,9 @@ mod viewer;
 
 use gpui::App;
 use lithium_client::launch::Request;
-use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};
+use lithium_client::local::{
+    Home, hold_set, home, log_panics_by_place_only, refuse_unread_settings, remove_unused_sets,
+};
 use lithium_client::reopen::{Left, kept_in};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -64,6 +66,7 @@ pub struct Places {
 }
 
 fn main() -> ExitCode {
+    let _set = hold_set();
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--package-info") {
         println!("{}", lithium_client::package_info(env!("CARGO_PKG_NAME")));
         return ExitCode::SUCCESS;
@@ -111,6 +114,7 @@ fn main() -> ExitCode {
         }
     };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
+    remove_unused_sets();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         reopen::start(&places, resumed, cx);

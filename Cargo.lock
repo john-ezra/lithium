@@ -787,6 +787,7 @@ name = "lithium-update"
 version = "0.0.0"
 dependencies = [
  "lithium-protocol",
+ "lithium-testing",
  "semver",
  "serde",
  "serde_json",

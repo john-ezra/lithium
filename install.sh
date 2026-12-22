@@ -444,6 +444,8 @@ assemble() {
         [ "$actual" = "$name $version $threads $machines" ] || fail "wrong package or protocols in $name $version"
     done < "$stage/selected"
     cp "$stage/selected" "$stage/set/components"
+    # Each program started from this set locks the file while it runs, which keeps the set from being removed.
+    : > "$stage/set/in-use"
 }
 
 take() {

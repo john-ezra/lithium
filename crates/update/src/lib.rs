@@ -6,6 +6,7 @@ use lithium_protocol::machines::Channel;
 pub use semver::Version;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -90,6 +91,12 @@ pub const CURRENT: &str = "current";
 /// The install script that comes with each version.
 pub const SCRIPT: &str = if cfg!(windows) { "install.ps1" } else { "install.sh" };
 
+/// The empty file the install script puts in each set, for the programs started from that set to lock.
+const IN_USE: &str = "in-use";
+
+/// The folder the install script makes among the versions while it selects one, which is its lock and no version.
+const SWITCHING: &str = ".switching";
+
 #[derive(Deserialize)]
 struct InstalledVersion {
     version: String,
@@ -100,15 +107,8 @@ struct InstalledVersion {
 impl Installer {
     /// `program` with every link resolved, so that it lies inside the install that holds it.
     pub fn script(program: &Path) -> Option<Self> {
-        // A resolved daemon can be inside the macOS app bundle. Find the version that holds the program
-        // without assuming how deep inside that version the executable lives.
-        if let Some(version) = program.ancestors().find(|p| p.parent().is_some_and(|dir| dir.ends_with("versions")))
-            && let Some(versions) = version.parent()
-            && versions.join(CURRENT).is_symlink()
-        {
-            return Some(Self::Script { versions: versions.to_owned(), script: version.join(SCRIPT) });
-        }
-        None
+        let version = version_of(program)?;
+        Some(Self::Script { versions: version.parent()?.to_owned(), script: version.join(SCRIPT) })
     }
 
     pub fn of(mise: &Path, program: &Path) -> Result<Self, String> {
@@ -154,11 +154,11 @@ impl Installer {
                     .map(|v| (v.version, v.install_path))
                     .ok_or_else(|| format!("mise has no active version of {tool}. Nothing was restarted"))
             }
-            Self::Script { versions, .. } => {
-                in_use(versions).and_then(|folder| Some((folder.file_name()?.to_str()?.to_owned(), folder))).ok_or_else(
-                    || format!("{} leads to no version: nothing was restarted", versions.join(CURRENT).display()),
-                )
-            }
+            Self::Script { versions, .. } => selection(versions)
+                .and_then(|folder| Some((folder.file_name()?.to_str()?.to_owned(), folder)))
+                .ok_or_else(|| {
+                    format!("{} leads to no version: nothing was restarted", versions.join(CURRENT).display())
+                }),
         }
     }
 
@@ -197,32 +197,70 @@ impl Installer {
         }
     }
 
-    /// For once no daemon runs an older version: one that does goes on finding its parts in that version's folder.
-    /// What mise installed is mise's to remove.
-    pub fn remove_older(&self) {
-        let Self::Script { versions, .. } = self else { return };
-        let Some(in_use) = in_use(versions) else { return };
-        // A compatible update can leave a daemon running from an earlier generation.
-        if in_use.join("components").exists() {
-            return;
-        }
-        let Ok(folders) = std::fs::read_dir(versions) else { return };
-        for folder in folders.flatten() {
+    /// Removes the versions beside the selected one that nothing keeps, and returns those it could not remove, which
+    /// the next call tries again. What mise installed is mise's to remove.
+    ///
+    /// A set is kept by each program started from it, which holds [`hold_set`]'s lock for as long as it runs. A set
+    /// from an installer older than that lock has no file to hold, and neither has any version of the combined
+    /// package, one left beside the sets that replaced it included, so their programs cannot say that they run: those
+    /// go only where `no_older_daemon`, as a daemon gives its agents its own path for Lithium's tools until it ends.
+    pub fn remove_unused(&self, no_older_daemon: bool) -> Vec<(PathBuf, io::Error)> {
+        let mut failed = Vec::new();
+        let Self::Script { versions, .. } = self else { return failed };
+        // Listed before the link is read, so that a set an installer adds and selects meanwhile is not taken for an
+        // older one.
+        let Ok(folders) = std::fs::read_dir(versions) else { return failed };
+        let folders: Vec<_> = folders.flatten().collect();
+        let Some(selected) = selection(versions) else { return failed };
+        for folder in folders {
             let path = versions.join(folder.file_name());
-            if folder.file_type().is_ok_and(|kind| kind.is_dir())
-                && canonical(&path).is_ok_and(|path| path != in_use)
-                && let Err(error) = std::fs::remove_dir_all(&path)
+            if !folder.file_type().is_ok_and(|kind| kind.is_dir())
+                || !canonical(&path).is_ok_and(|path| path != selected)
+                || folder.file_name() == SWITCHING
             {
-                println!("Cannot remove the older version in {}: {error}.", path.display());
+                continue;
+            }
+            // Held until the folder is gone, so that no program starts from a set that is going.
+            let in_use = File::open(path.join(IN_USE));
+            let unused = match &in_use {
+                Ok(in_use) => in_use.try_lock().is_ok(),
+                Err(error) => no_older_daemon && error.kind() == io::ErrorKind::NotFound,
+            };
+            if unused && let Err(error) = std::fs::remove_dir_all(&path) {
+                failed.push((path, error));
             }
         }
+        failed
     }
 }
 
+/// Keeps the set this program started from, for as long as what is returned is held: a shared lock on the set's
+/// [`IN_USE`] file, which [`Installer::remove_unused`] finds taken. Every program holds it until it ends. The lock
+/// ends with the program, and passes neither to the programs it starts nor to one that takes its place. `None` where
+/// the program started from no set: a build in its repository, mise's, the combined package's.
+#[must_use = "the set is kept only while this is held"]
+pub fn hold_set() -> Option<File> {
+    hold(&std::env::current_exe().and_then(canonical).ok()?)
+}
+
+fn hold(program: &Path) -> Option<File> {
+    let in_use = File::open(version_of(program)?.join(IN_USE)).ok()?;
+    in_use.lock_shared().ok()?;
+    Some(in_use)
+}
+
+/// The folder directly inside the install script's versions that holds `program`, which has every link resolved.
+fn version_of(program: &Path) -> Option<&Path> {
+    // A resolved daemon can be inside the macOS app bundle. Find the version that holds the program
+    // without assuming how deep inside that version the executable lives.
+    let version = program.ancestors().find(|p| p.parent().is_some_and(|dir| dir.ends_with("versions")))?;
+    version.parent()?.join(CURRENT).is_symlink().then_some(version)
+}
+
 /// The folder [`CURRENT`] leads to, where that is a version's, directly inside `versions`.
-fn in_use(versions: &Path) -> Option<PathBuf> {
-    let in_use = canonical(versions.join(CURRENT)).ok()?;
-    (in_use.parent()? == canonical(versions).ok()?).then_some(in_use)
+fn selection(versions: &Path) -> Option<PathBuf> {
+    let selected = canonical(versions.join(CURRENT)).ok()?;
+    (selected.parent()? == canonical(versions).ok()?).then_some(selected)
 }
 
 /// mise lists a tool's versions oldest first.
@@ -243,4 +281,52 @@ fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, Str
         return Err(format!("mise did not list what it installed ({}): {}", listed.status, why.trim()));
     }
     serde_json::from_slice(&listed.stdout).map_err(|error| format!("mise's list of what it installed is {error}"))
+}
+
+// Only `install.sh` makes sets.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{CURRENT, IN_USE, Installer, SWITCHING, hold};
+    use lithium_testing::TestFolder;
+
+    #[test]
+    fn a_set_is_removed_only_once_nothing_keeps_it() {
+        let folder = TestFolder::new("lithium-sets", 0);
+        let versions = folder.path().join("versions");
+        let set = |name: &str, lockable: bool| {
+            let set = versions.join(name);
+            std::fs::create_dir_all(set.join("bin")).unwrap();
+            std::fs::write(set.join("components"), "").unwrap();
+            if lockable {
+                std::fs::write(set.join(IN_USE), "").unwrap();
+            }
+            set
+        };
+        let (selected, held, unheld) = (set("set-selected", true), set("set-held", true), set("set-unheld", true));
+        let older = set("set-older", false);
+        let combined = versions.join("0.28.0");
+        std::fs::create_dir_all(combined.join("bin")).unwrap();
+        let switching = versions.join(SWITCHING);
+        std::fs::create_dir(&switching).unwrap();
+        std::os::unix::fs::symlink("set-selected", versions.join(CURRENT)).unwrap();
+        let installer = Installer::script(&selected.join("bin/lithium")).unwrap();
+        let running = hold(&held.join("bin/lithiumd")).expect("a program started from a set holds it");
+
+        assert!(installer.remove_unused(false).is_empty());
+        assert!(!unheld.exists(), "a set that nothing holds was kept");
+        assert!(held.is_dir(), "a set was removed while a program started from it runs");
+        assert!(older.is_dir(), "a set whose daemon cannot say that it runs was removed though one may run");
+
+        drop(running);
+        assert!(installer.remove_unused(false).is_empty());
+        assert!(!held.exists(), "a set was kept though the program started from it has ended");
+        assert!(older.is_dir(), "a set whose daemon cannot say that it runs was removed though one may run");
+        assert!(combined.is_dir(), "the combined package was removed though its daemon may run");
+
+        assert!(installer.remove_unused(true).is_empty());
+        assert!(!older.exists(), "a set from an older installer was kept though no older daemon runs");
+        assert!(!combined.exists(), "the combined package was kept beside the sets that replaced it");
+        assert!(selected.join("components").is_file(), "the selected set was removed");
+        assert!(switching.is_dir(), "the install script's lock was removed");
+    }
 }
