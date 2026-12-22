@@ -98,6 +98,7 @@ The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`.
 ~/.lithium/versions/
   set-<id>/            one verified combination of packages
     components         the release and the packages installed here
+    in-use             locked by each program while it runs from this set
     install.sh         the installer for future updates
     bin/               the selected programs
   current              a link to the set in use
@@ -171,7 +172,9 @@ The confirmation names each changing package and its new version. Lithium checks
 
 An interface update reopens only the updated interface. The daemon, active turns and terminal processes keep running. A daemon update requires a restart, which ends running turns and processes in thread terminals. The confirmation lists affected work. If new work starts before the restart, check again to review it. Settings can restart daemons launched by either app or by the login service, including on a machine with only the daemon installed.
 
-Where the terminal interface is installed, `lithium update` checks the same channel and applies the same selection rules. The command asks before installing multiple packages together or restarting the daemon. With no interactive terminal, give `--yes` to approve those changes. If you started the daemon manually, finish your work and stop it before a daemon update, then run `lithiumd` again. If a restart is still pending, the next check offers it again. Earlier installation folders are kept because a running program may still use them.
+Where the terminal interface is installed, `lithium update` checks the same channel and applies the same selection rules. The command asks before installing multiple packages together or restarting the daemon. With no interactive terminal, give `--yes` to approve those changes. If you started the daemon manually, finish your work and stop it before a daemon update, then run `lithiumd` again. If a restart is still pending, the next check offers it again.
+
+Each program keeps the set it started from for as long as it runs, so an interface update leaves a running daemon's files in place. When the daemon starts or an interface opens, Lithium removes the earlier sets that no program keeps. A set from an older installer has no `in-use` file and stays until the daemon next starts from the current set, as does a combined installation's folder left beside the sets that replaced it. A combined installation removes its earlier versions once no daemon runs an older one.
 
 Different releases can work together. Each connection announces its optional capabilities. An absent capability means to use the earlier behavior or offer an update if the feature requires it. Only an incompatible change raises the protocol number. A mismatch stops conversations on the affected machine until it is updated. The local management connection has its own version. Even when those versions differ, peers that both advertise `release_v1` can check the running version, check for an update and install a confirmed update. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 

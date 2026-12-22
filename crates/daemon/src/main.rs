@@ -35,6 +35,7 @@ Run 'lithiumd uninstall --help' to remove Lithium or one interface.";
 
 /// The tool bridge needs a runtime only for Windows pipes.
 fn main() -> ExitCode {
+    let _set = lithium_update::hold_set();
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref().is_some_and(|word| word == TOOLS_MODE) {
@@ -175,6 +176,7 @@ async fn daemon(restart: &mut bool) -> ExitCode {
         }
     };
     eprintln!("lithiumd: listening at {}", path.display());
+    remove_unused_versions(&home);
     clear_restart_pending(&home.userdata().join(RESTART_PENDING));
     let Ok(stop) = stop::asked() else {
         eprintln!("lithiumd: cannot watch for signals");
@@ -240,22 +242,29 @@ fn raise_open_files_limit() {
     }
 }
 
+/// Run once this daemon has its home's store. Where it is the daemon the home's installer selects, no older one runs
+/// from the installer's other versions. The combined package's installer unpacks among its versions, so those go only
+/// once the restart that an update awaited has come.
+fn remove_unused_versions(home: &Home) {
+    let Ok(program) = std::env::current_exe().and_then(canonical) else { return };
+    let Some(installer) = lithium_update::Installer::script(&program) else { return };
+    let current = lithium_protocol::PACKAGE_VERSION;
+    let selected = canonical(home.path().join(format!("versions/current/bin/lithiumd{EXE_SUFFIX}")))
+        .is_ok_and(|binary| binary == program)
+        && installer.version().as_deref() == Ok(current);
+    let sets = installer.components().is_ok_and(|installed| installed.is_some());
+    let awaited = || {
+        std::fs::read_to_string(home.userdata().join(RESTART_PENDING)).is_ok_and(|awaited| awaited.trim() == current)
+    };
+    for (folder, error) in installer.remove_unused(selected && (sets || awaited())) {
+        eprintln!("lithiumd: cannot remove {}: {error}", folder.display());
+    }
+}
+
 fn clear_restart_pending(marker: &Path) {
     let Ok(awaited) = std::fs::read_to_string(marker) else { return };
-    let current = lithium_protocol::PACKAGE_VERSION;
-    if newer(awaited.trim(), current) {
+    if newer(awaited.trim(), lithium_protocol::PACKAGE_VERSION) {
         return;
-    }
-    // Only a daemon actually running the requested script install can retire its predecessor.
-    if awaited.trim() == current
-        && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
-        && let Ok(binary) = canonical(versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")))
-        && std::env::current_exe().and_then(canonical).is_ok_and(|p| p == binary)
-        && let Ok(script @ lithium_update::Installer::Script { .. }) =
-            lithium_update::Installer::of(Path::new("mise"), &binary)
-        && script.version().as_deref() == Ok(current)
-    {
-        script.remove_older();
     }
     if let Err(error) = std::fs::remove_file(marker) {
         eprintln!("lithiumd: cannot remove {}: {error}", marker.display());
