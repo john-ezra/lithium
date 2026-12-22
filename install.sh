@@ -314,6 +314,7 @@ main() {
     repository=john-ezra/lithium
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
     LITHIUM_RELEASE_TAG=${LITHIUM_RELEASE_TAG:-}
+    if [ -n "$LITHIUM_RELEASE_TAG" ] && [ -z "$channel" ]; then channel=${LITHIUM_RELEASE_TAG%%-*}; fi
     if [ -n "${LITHIUM_RELEASE_BASE_URL:-}" ] && [ -z "$LITHIUM_RELEASE_TAG" ]; then
         fail "set LITHIUM_RELEASE_TAG to select a release on the custom download server"
     fi
@@ -435,7 +436,7 @@ main() {
             printf 'Your mise installation is still in place. Verify the commands in %s.\n' "$bin_dir"
         fi
         printf 'Before opening Lithium, finish switching your commands and background server.\n'
-        printf 'https://github.com/%s/blob/main/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise\n' "$repository"
+        printf 'https://github.com/%s/blob/%s/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise\n' "$repository" "$release"
         return 0
     fi
     if [ -x "$current/bin/lithium" ]; then printf 'Run lithium to get started.\n'; fi
