@@ -76,7 +76,7 @@ fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolic
 
 /// The experimental fields carry the collaboration mode that puts a turn in Plan.
 fn initialize() -> ClientRequest {
-    let client_info = ClientInfo { name: "lithium".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
+    let client_info = ClientInfo { name: "lithium".to_owned(), version: lithium_protocol::PACKAGE_VERSION.to_owned() };
     ClientRequest::Initialize(InitializeParams {
         client_info,
         capabilities: InitializeCapabilities { experimental_api: true },

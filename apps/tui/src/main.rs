@@ -122,11 +122,20 @@ Options:
   --agent <name>  Choose the agent for a new thread
   --thread <id>   Open an existing thread
   --resume <file> Bring back what an update kept
+  -V, --version   Show the version
   -h, --help      Show help
 
 Run 'lithium <command> --help' for details.";
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--package-info") {
+        println!("{}", lithium_client::package_info(env!("CARGO_PKG_NAME")));
+        return ExitCode::SUCCESS;
+    }
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
+        println!("lithium {}", lithium_client::VERSION);
+        return ExitCode::SUCCESS;
+    }
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
     log_panics_by_place_only("lithium");
     if let Err(unread) = refuse_unread_settings() {

@@ -1,24 +1,8 @@
 #!/bin/sh
-# Installs Lithium from a release's archive. Needs sh, curl, tar, and sha256sum or shasum.
-#
-#   curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
-#
-# With no arguments, install the terminal interface and daemon. With headless, install only the daemon.
-# On a first install, --service also starts it now and at login. --no-service keeps login startup off.
-# Given `upgrade`, as lithium update gives it, it moves an install it made to the newest release and leaves the
-# commands where they are.
-# Given `app`, on Linux, it installs the desktop app and daemon,
-# links lithium-gui beside the commands and lists the app in the desktop's launcher.
-#
-#   LITHIUM_VERSION           the version to install, in place of the newest release
-#   LITHIUM_HOME              Lithium's home, in place of ~/.lithium
-#   LITHIUM_INSTALL_BIN_DIR   where the commands go, in place of ~/.local/bin
-#   LITHIUM_RELEASE_BASE_URL  where a release's files are downloaded from, in place of GitHub
-#
-# Each version unpacks into a folder of its own in the home's versions, where `current` is a link to the one in use.
-# The commands are links through `current`, so an upgrade moves that one link, and the path a service was installed by
-# goes on leading to the newest. The desktop app's archive is laid over a version's folder, and every version this
-# makes carries the app where the version in use has it, so an upgrade moves the app with the rest.
+# curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
+# With a terminal, ask which applications to install. For unattended use, choose
+# --headless, --tui, --desktop or both interfaces, --stable or --dev, and --service or --no-service.
+# Everything runs inside main so a truncated download cannot begin an installation.
 set -eu
 
 fail() {
@@ -26,107 +10,306 @@ fail() {
     exit 1
 }
 
-# A 404 is told apart so that a release still waiting for this system's archive says so.
 fetch() {
-    code=$(curl -sSL -o "$2" -w '%{http_code}' "$1") || fail "cannot download $1"
-    case "$code" in
-        404) fail "release $version has no archive for $platform, or not yet: $1 is not there" ;;
-        [45]??) fail "$1 answered HTTP $code" ;;
-    esac
+    curl -qfsSL --connect-timeout 15 --max-time "${3:-30}" -o "$2" "$1" || fail "cannot download $1"
 }
 
-# A folder of its own in the versions, removed however the script ends.
-stage() {
-    mkdir -p "$versions"
-    staging=$(mktemp -d "$versions/.staging-XXXXXX")
-    trap 'rm -rf "$staging"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+mark() {
+    if [ "$1" = yes ]; then printf '[x]'; else printf '[ ]'; fi
 }
 
-# Verify the complete download before extracting or running anything from it.
-unpack() {
-    archive=$1-$version-$platform.tar.gz
-    printf 'Downloading %s %s\n' "$1" "$version" >&2
-    fetch "$base/v$version/$archive.sha256" "$staging/sha256"
-    fetch "$base/v$version/$archive" "$staging/$archive"
-    expected=$(cut -d' ' -f1 < "$staging/sha256")
-    [ -n "$expected" ] && [ "$(checksum "$staging/$archive")" = "$expected" ] ||
-        fail "$archive is not the file its release's checksum is of"
-    tar -xzf "$staging/$archive" -C "$2"
+toggle() {
+    if [ "$1" = yes ]; then printf no; else printf yes; fi
 }
 
-# On a same-version addition, install the library first and expose the command last.
-# A retry replaces only an incomplete library. The running daemon stays in place.
-add_interface() {
-    [ ! -e "$1/bin/$2" ] || return 0
-    if [ "$2" = "$app" ]; then
-        source=$staging/$app
-        mkdir "$source"
-        unpack "$app" "$source"
-        library=$app
-        "$source/bin/$app" --version >/dev/null 2>&1 || fail "the desktop app in $archive does not run here"
-    else
-        unpack lithium "$staging"
-        source=$staging/lithium-$version-$platform
-        library=opentui
-        "$source/bin/lithium" --help >/dev/null 2>&1 || fail "the terminal in $archive does not run here"
+choose() {
+    printf '\nLithium  ·  %s\n\n' "$platform" >&3
+    if [ -z "$channel" ]; then
+        printf 'Channel  [1] Stable (default)   [2] Dev\n' >&3
+        while :; do
+            printf 'Choose 1 or 2, or press Enter for Stable: ' >&3
+            IFS= read -r answer <&3 || fail "installation cancelled"
+            case "$answer" in
+                1|'') channel=stable; break ;;
+                2) channel=dev; break ;;
+                q|Q) exit 0 ;;
+            esac
+        done
     fi
-    mkdir -p "$1/lib"
-    rm -rf "$1/lib/$library"
-    mv "$source/lib/$library" "$1/lib/$library"
-    mv "$source/bin/$2" "$1/bin/$2"
 }
 
-# Nothing runs until the whole script has arrived, so one cut short in the pipe from curl does nothing.
-main() {
-    mode=
-    login=
-    for option do
-        case "$option" in
-            install | upgrade | app | headless)
-                [ -z "$mode" ] || fail "choose just one installation mode"
-                mode=$option ;;
-            --service | --no-service)
-                [ -z "$login" ] || fail "choose either --service or --no-service"
-                login=$option ;;
-            *) fail "expected install, headless, app, upgrade, --service or --no-service, got $option" ;;
+options() {
+    if [ -x "$current/bin/lithium" ]; then tui=keep; else tui=yes; fi
+    if [ -x "$current/bin/lithium-gui" ]; then desktop=keep; fi
+    if [ "$fresh" = yes ]; then startup=yes; fi
+    while :; do
+        printf '\nPackages in %s\n\n          Daemon (required)\n' "$release" >&3
+        if [ "$tui" = keep ]; then
+            printf '          Terminal interface (installed)\n' >&3
+        else
+            printf '  1   %s Terminal interface\n' "$(mark "$tui")" >&3
+        fi
+        if [ "$desktop" = keep ]; then
+            printf '          Desktop app (experimental, installed)\n' >&3
+        elif [ "$available" = yes ]; then
+            printf '  2   %s Desktop app (experimental)\n' "$(mark "$desktop")" >&3
+        fi
+        if [ "$fresh" = yes ]; then
+            printf '\n  S   %s Start Lithium automatically (recommended)\n' "$(mark "$startup")" >&3
+            if [ "$startup" = yes ]; then
+                printf '          Starts now and whenever you sign in.\n' >&3
+            elif [ "$tui" = yes ] || [ "$desktop" = yes ]; then
+                printf '          Starts when you open an interface.\n' >&3
+            else
+                printf '          Run lithiumd to start the daemon.\n' >&3
+            fi
+        fi
+        printf '\nType a key and press Enter to toggle. Enter to install, Q to cancel: ' >&3
+        IFS= read -r answer <&3 || fail "installation cancelled"
+        case "$answer" in
+            1) if [ "$tui" != keep ]; then tui=$(toggle "$tui"); fi ;;
+            2) if [ "$available" = yes ] && [ "$desktop" != keep ]; then desktop=$(toggle "$desktop"); fi ;;
+            s|S) if [ "$fresh" = yes ]; then startup=$(toggle "$startup"); fi ;;
+            q|Q) exit 0 ;;
+            '') return ;;
         esac
     done
+}
 
-    mode=${mode:-install}
+# A Stable release is GitHub's latest. Dev prereleases have their own dated tags.
+# Pin the downloads to the tag in the index, even if another release appears meanwhile.
+index() {
+    tag=$LITHIUM_RELEASE_TAG
+    if [ -z "$tag" ] && [ "$channel" = dev ]; then
+        fetch "https://api.github.com/repos/$repository/releases?per_page=100" "$stage/releases"
+        tag=$(tr ',' '\n' < "$stage/releases" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\(dev-[0-9.-]*\)".*/\1/p' | head -n 1)
+        [ -n "$tag" ] || fail "no dated Dev release is available yet"
+    fi
+    if [ -z "$tag" ]; then
+        fetch "https://github.com/$repository/releases/latest/download/components" "$stage/index"
+    else
+        case "$tag" in "$channel"-[0-9]*) ;; *) fail "expected a $channel release tag" ;; esac
+        case "$tag" in *[!a-z0-9.-]*) fail "invalid release tag" ;; esac
+        fetch "$base/$tag/components" "$stage/index"
+    fi
+    read -r found release extra < "$stage/index" || fail "missing release information"
+    [ "$found" = "$channel" ] && [ -z "$extra" ] && [ "$release" = "${tag:-$release}" ] &&
+        printf '%s\n' "$release" | grep -Eq "^$channel-[0-9]{4}-[0-9]{2}-[0-9]{2}[.][0-9]+$" ||
+        fail "unexpected release information"
+}
+
+# The first four columns come from the actual binaries. The last is how much of dev
+# the build includes. A Stable hotfix need not include a user's latest Dev work.
+select_packages() {
+    awk -v platform="$platform" -v commands="$commands" -v action="$action" '
+        function refuse(why) {
+            print "lithium install: " why > "/dev/stderr"
+            failed=1
+            exit 1
+        }
+        function newer(a,b,    i,x,y) {
+            split(a,x,/[.-]/)
+            split(b,y,/[.-]/)
+            for (i=1; i<=3; i++) if (x[i]+0 != y[i]+0) return x[i]+0 > y[i]+0
+            if (x[4] != y[4]) return !x[4]
+            return x[5]+0 > y[5]+0
+        }
+        FNR==1 {
+            if (FILENAME==ARGV[1]) before=$0
+            else header=$0
+            next
+        }
+        $5==platform {
+            if (NF!=7 || $2 !~ /^[0-9]+\.[0-9]+\.[0-9]+(-build\.[0-9]+)?$/ ||
+                $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || length($6)!=64 ||
+                $6 !~ /^[a-f0-9]+$/ || $7 !~ /^[0-9]+$/) refuse("invalid component information for " $1)
+            if (FILENAME==ARGV[1]) installed[$1]=$0
+            else {
+                if ($1 in offered) refuse("duplicate download for " $1)
+                offered[$1]=$0
+            }
+        }
+        END {
+            if (failed) exit 1
+            n=split(commands,want," ")
+            for (i=1; i<=n; i++) {
+                name=want[i]
+                if (!(name in offered)) refuse("no download for " name " on " platform)
+                split(offered[name],nextrow)
+                split(installed[name],old)
+                keep=old[2] && (action=="install" || !newer(nextrow[2],old[2]) || nextrow[7]+0 < old[7]+0)
+                if (old[2]==nextrow[2] && old[6]!=nextrow[6]) refuse(name " changed without a new version")
+                row[i]=keep ? installed[name] : offered[name]
+                split(row[i],pkg)
+                if (i==1) { threads=pkg[3]; machines=pkg[4] }
+                if (threads!=pkg[3] || machines!=pkg[4])
+                    refuse(name " is incompatible with this daemon. Update the installed components together first.")
+                if (!keep) changed=1
+            }
+            print changed ? header : before
+            for (i=1; i<=n; i++) print row[i]
+        }
+    ' "$installed" "$stage/index" > "$stage/selected"
+}
+
+# Every package owns its files. Keep unchanged files on the same filesystem, including
+# the running daemon. Never unpack over them or change the installation being used.
+assemble() {
+    mkdir -p "$stage/set/bin" "$stage/set/lib" "$stage/set/licenses"
+    while read -r name version threads machines system digest revision; do
+        [ "$name" != "$channel" ] || continue
+        if grep -Fq "$name $version $threads $machines $system $digest $revision" "$installed"; then
+            source=$current
+        else
+            archive=$name-$version-$platform
+            printf 'Downloading %s %s\n' "$name" "$version" >&2
+            fetch "$base/$release/$archive.tar.gz" "$stage/$archive.tar.gz" 1800
+            [ "$(checksum "$stage/$archive.tar.gz")" = "$digest" ] || fail "checksum mismatch for $archive"
+            tar -xzf "$stage/$archive.tar.gz" -C "$stage"
+            source=$stage/$archive
+        fi
+        case "$name" in
+            lithiumd)
+                take bin/lithiumd
+                if [ "$platform" = macos-arm64 ]; then take lib/Lithium.app; fi
+                take install.sh
+                ;;
+            lithium)
+                take bin/lithium
+                take lib/opentui
+                ;;
+            lithium-gui)
+                take bin/lithium-gui
+                take lib/lithium-gui
+                ;;
+        esac
+        if [ "$name" != lithium-gui ]; then
+            if [ "$source" = "$current" ]; then
+                take "licenses/$name"
+            else
+                mv "$source/licenses" "$stage/set/licenses/$name"
+                mv "$source/LICENSE.md" "$stage/set/licenses/$name/"
+            fi
+        fi
+        actual=$("$stage/set/bin/$name" --package-info) || fail "$name $version does not run on this machine"
+        [ "$actual" = "$name $version $threads $machines" ] || fail "wrong package or protocols in $name $version"
+    done < "$stage/selected"
+    cp "$stage/selected" "$stage/set/components"
+}
+
+take() {
+    if [ "$source" != "$current" ]; then
+        mv "$source/$1" "$stage/set/$1"
+    elif [ "$platform" = macos-arm64 ]; then
+        cp -RPp "$source/$1" "$stage/set/$1"
+    else
+        cp -al "$source/$1" "$stage/set/$1"
+    fi
+}
+
+activate() {
+    # Serialize the compare and rename, including two interfaces updating at once.
+    mkdir "$versions/.switching" 2>/dev/null || fail "another installation is switching versions. Try again"
+    locked=yes
+    [ "$(readlink "$current" || :)" = "$previous" ] || fail "the installation changed. Try again"
+    folder=set-${stage##*.}
+    [ ! -e "$versions/$folder" ] || fail "cannot create $folder"
+    mv "$stage/set" "$versions/$folder"
+    ln -s "$folder" "$stage/current"
+    if [ "$platform" = macos-arm64 ]; then
+        mv -fh "$stage/current" "$current"
+    else
+        mv -Tf "$stage/current" "$current"
+    fi
+    rmdir "$versions/.switching"
+    locked=no
+}
+
+cleanup() {
+    if [ "$locked" = yes ]; then rmdir "$versions/.switching"; fi
+    rm -rf "$stage"
+}
+
+main() {
+    action=install channel= startup= tui= desktop= headless=no migrate=no interactive=no
+    if [ "$#" = 0 ] && ( : </dev/tty ) 2>/dev/null; then
+        exec 3<>/dev/tty
+        interactive=yes
+    fi
+    for arg do
+        case "$arg" in
+            plan|upgrade) action=$arg ;;
+            install|--tui) tui=yes ;;
+            headless|--headless) headless=yes ;;
+            app|--desktop) desktop=yes ;;
+            --migrate) migrate=yes ;;
+            --stable|--dev) [ -z "$channel" ] || fail "choose one channel"; channel=${arg#--} ;;
+            --service|--no-service)
+                [ -z "$startup" ] || fail "choose one startup option"
+                if [ "$arg" = --service ]; then startup=yes; else startup=no; fi ;;
+            --help|-h)
+                printf '%s\n' 'Usage: install.sh [--stable|--dev] [--headless | --tui | --desktop | --tui --desktop] [--service|--no-service] [--migrate]'
+                return ;;
+            *) fail "unknown option $arg. See --help" ;;
+        esac
+    done
+    [ "$headless" = no ] || [ -z "$tui$desktop" ] || fail "choose --headless or an interface"
+    if [ "$action" != install ]; then
+        [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection"
+    fi
     repository=john-ezra/lithium
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
+    LITHIUM_RELEASE_TAG=${LITHIUM_RELEASE_TAG:-}
+    if [ -n "${LITHIUM_RELEASE_BASE_URL:-}" ] && [ -z "$LITHIUM_RELEASE_TAG" ]; then
+        fail "set LITHIUM_RELEASE_TAG to select a release on the custom download server"
+    fi
+    if [ -n "${LITHIUM_VERSION:-}" ]; then
+        fail "each package has its own version. Unset LITHIUM_VERSION and select a channel or LITHIUM_RELEASE_TAG"
+    fi
     home=${LITHIUM_HOME:-$HOME/.lithium}
     bin_dir=${LITHIUM_INSTALL_BIN_DIR:-$HOME/.local/bin}
     case "$home" in /*) ;; *) home=$PWD/$home ;; esac
     case "$bin_dir" in /*) ;; *) bin_dir=$PWD/$bin_dir ;; esac
-    home=${home%/}
-    bin_dir=${bin_dir%/}
-    versions=$home/versions
-
+    versions=${home%/}/versions
+    current=$versions/current
+    previous=$(readlink "$current" || :)
     case "$(uname -s)-$(uname -m)" in
         Linux-x86_64) platform=linux-x64 ;;
         Linux-aarch64) platform=linux-arm64 ;;
         Darwin-arm64) platform=macos-arm64 ;;
         *) fail "no release is built for $(uname -s) $(uname -m)" ;;
     esac
-    app=lithium-gui
-    case "$mode-$platform" in
-        app-linux-*) ;;
-        app-*) fail "the desktop app is built for Linux only, as yet" ;;
+
+    installed=/dev/null
+    if [ -n "$previous" ]; then
+        if [ -f "$current/components" ]; then
+            installed=$current/components
+            if [ -z "$channel" ]; then
+                channel=$("$current/bin/lithiumd" --update-channel 2>/dev/null) || channel=$(head -1 "$installed" | cut -d' ' -f1)
+            fi
+        elif [ "$migrate" = no ]; then
+            fail "this is a combined installation. Finish active work and run with --migrate to move it once"
+        elif [ -z "$channel" ]; then
+            case "$previous" in *-build.*) channel=dev ;; esac
+        fi
+    elif [ -e "$current" ]; then
+        fail "$current is not an installer link"
+    fi
+    if [ "$action" != install ] && [ "$installed" = /dev/null ]; then fail "no component installation to update"; fi
+
+    service_name=${LITHIUM_SERVICE:-lithiumd}
+    case "$platform" in
+        macos-*) service=$HOME/Library/LaunchAgents/$service_name.plist ;;
+        linux-*)
+            case "${XDG_CONFIG_HOME:-}" in /*) config=$XDG_CONFIG_HOME ;; *) config=$HOME/.config ;; esac
+            service=$config/systemd/user/$service_name.service ;;
     esac
-    commands=lithiumd
-    package=lithiumd
-    if [ "$mode" = install ] || [ -e "$versions/current/bin/lithium" ]; then
-        commands="$commands lithium"
-        package=lithium
-    fi
-    if [ "$mode" = app ] || [ -e "$versions/current/bin/$app" ]; then
-        commands="$commands $app"
-    fi
-    command -v curl >/dev/null 2>&1 || fail "curl is required"
-    command -v tar >/dev/null 2>&1 || fail "tar is required"
+    fresh=yes
+    if [ -n "$previous" ] || [ "$migrate" = yes ] || [ -e "$service" ] || [ -L "$service" ]; then fresh=no; fi
+    if [ "$interactive" = yes ]; then choose; fi
+    channel=${channel:-stable}
+    case "$channel" in stable|dev) ;; *) fail "unknown update channel" ;; esac
+    for tool in curl tar awk; do command -v "$tool" >/dev/null || fail "$tool is required"; done
     if command -v sha256sum >/dev/null 2>&1; then
         checksum() { sha256sum < "$1" | cut -d' ' -f1; }
     elif command -v shasum >/dev/null 2>&1; then
@@ -135,109 +318,71 @@ main() {
         fail "sha256sum or shasum is required"
     fi
 
-    # Before anything is downloaded, so that a refusal leaves nothing behind.
-    if [ "$mode" = upgrade ]; then
-        [ -L "$versions/current" ] || fail "$home holds no install this script made"
+    locked=no
+    if [ "$action" = plan ]; then
+        stage=$(mktemp -d "${TMPDIR:-/tmp}/lithium.XXXXXXXX")
     else
-        for command in $commands; do
-            link=$bin_dir/$command
+        mkdir -p "$versions"
+        stage=$(mktemp -d "$home/.install.XXXXXXXX")
+    fi
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    index
+    if [ -z "$tui$desktop$previous" ] && [ "$headless" = no ]; then tui=yes; fi
+    available=no
+    if [ "$platform" != macos-arm64 ] && grep -q "^lithium-gui .* $platform " "$stage/index" &&
+        getconf GNU_LIBC_VERSION 2>/dev/null | awk -F '[ .]' '$2>2 || ($2==2 && $3>=35) { ok=1 } END { exit !ok }'; then
+        available=yes
+    fi
+    if [ "$interactive" = yes ]; then options; fi
+    commands=lithiumd
+    if [ "$tui" = yes ] || [ -x "$current/bin/lithium" ]; then commands="$commands lithium"; fi
+    if [ "$desktop" = yes ] || [ -x "$current/bin/lithium-gui" ]; then
+        [ "$available" = yes ] || fail "the experimental desktop app needs a Linux archive and glibc 2.35 or newer"
+        commands="$commands lithium-gui"
+    fi
+    select_packages
+    if [ "$action" = plan ]; then cat "$stage/selected"; return; fi
+    if [ "$action" = upgrade ]; then
+        [ "$(cat "$stage/selected")" = "${LITHIUM_EXPECTED_COMPONENTS:-}" ] ||
+            fail "the update changed. Check again in Settings or use lithium update"
+    else
+        for name in $commands; do
+            link=$bin_dir/$name
             if [ -L "$link" ]; then
-                [ "$(readlink "$link")" = "$versions/current/bin/$command" ] ||
-                    fail "$link is a link to something else: remove it and run this again, or set LITHIUM_INSTALL_BIN_DIR"
+                [ "$(readlink "$link")" = "$current/bin/$name" ] || fail "$link points elsewhere. Set LITHIUM_INSTALL_BIN_DIR"
             elif [ -e "$link" ]; then
-                fail "another $command is already at $link: remove it and run this again, or set LITHIUM_INSTALL_BIN_DIR"
+                fail "$link already exists. Set LITHIUM_INSTALL_BIN_DIR"
             fi
         done
+        mkdir -p "$bin_dir"
     fi
-
-    version=${LITHIUM_VERSION:-}
-    # Add an interface at the installed version, including on Dev.
-    if [ -z "$version" ] && [ -L "$versions/current" ] && [ "$mode" != upgrade ] &&
-        { [ "$mode" = app ] || [ ! -e "$versions/current/bin/lithium" ]; }; then
-        version=$(readlink "$versions/current")
-        version=${version##*/}
+    if ! cmp -s "$installed" "$stage/selected"; then
+        assemble
+        activate
     fi
-    if [ -z "$version" ]; then
-        # A page of github.com, which is not held to the hourly limit of GitHub's API.
-        newest=$(curl -fsSL -H 'Accept: application/json' "https://github.com/$repository/releases/latest") ||
-            fail "cannot ask GitHub for the newest release"
-        version=$(printf '%s\n' "$newest" | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
-    fi
-    # It names a folder beside `current`.
-    case "$version" in
-        [0-9]*) ;;
-        *) fail "cannot tell which version to install: set LITHIUM_VERSION, as 1.2.3" ;;
-    esac
-    case "$version" in
-        *[!0-9A-Za-z.-]*) fail "$version is not a version: set LITHIUM_VERSION, as 1.2.3" ;;
-    esac
-
-    destination=$versions/$version
-    stage
-    root=$destination
-    if [ ! -d "$destination" ]; then
-        unpack "$package" "$staging"
-        root=$staging/$package-$version-$platform
-        "$root/bin/lithiumd" --version >/dev/null 2>&1 || fail "the daemon in $archive does not run here"
-        if [ "$package" = lithium ]; then
-            "$root/bin/lithium" --help >/dev/null 2>&1 || fail "the terminal in $archive does not run here"
-        fi
-    fi
-    for command in $commands; do
-        [ "$command" = lithiumd ] || add_interface "$root" "$command"
+    [ "$action" = install ] || return 0
+    for name in $commands; do
+        [ -L "$bin_dir/$name" ] || ln -s "$current/bin/$name" "$bin_dir/$name"
     done
-    # Publish a version only after every selected program is ready.
-    [ "$root" = "$destination" ] || mv "$root" "$destination"
-    rm -rf "$staging"
-    trap - EXIT
-    fresh=yes
-    [ ! -L "$versions/current" ] || fresh=no
-    if [ "$fresh" = yes ] || [ "$(readlink "$versions/current")" != "$version" ]; then
-        ln -sfn "$version" "$versions/current"
+    if [ -x "$current/bin/lithium-gui" ]; then
+        "$bin_dir/lithium-gui" launcher install >/dev/null || fail "retry with lithium-gui launcher install"
     fi
-
-    [ "$mode" != upgrade ] || return 0
-    mkdir -p "$bin_dir"
-    for command in $commands; do
-        [ -L "$bin_dir/$command" ] || ln -s "$versions/current/bin/$command" "$bin_dir/$command"
-    done
-    printf 'Lithium %s is installed.\n' "$version"
-    if [ "$mode" = app ]; then
-        # Run through its link, which the launcher then starts it by, so that an upgrade moves what it starts.
-        "$bin_dir/$app" launcher install >/dev/null ||
-            fail "the app is installed as $bin_dir/$app. Check the error above, then retry with $app launcher install"
-        printf 'Open Lithium from your app launcher or run %s.\n' "$bin_dir/$app"
-    fi
-    case ":$PATH:" in
-        *":$bin_dir:"*) ;;
-        *) printf '%s is not on your PATH: add it, then open a new terminal.\n' "$bin_dir" ;;
-    esac
-    # A previous install (including through mise) can own the service. Reinstalling
-    # it would discard its settings and stop running work.
-    name=${LITHIUM_SERVICE:-lithiumd}
-    case "$platform" in
-        macos-*) service=$HOME/Library/LaunchAgents/$name.plist ;;
-        linux-*)
-            case "${XDG_CONFIG_HOME:-}" in
-                /*) config=$XDG_CONFIG_HOME ;;
-                *) config=$HOME/.config ;;
-            esac
-            service=$config/systemd/user/$name.service ;;
-    esac
-    if [ "$fresh" = no ] || [ -e "$service" ] || [ -L "$service" ]; then
+    if [ "$fresh" = no ]; then
         printf 'Startup at login is unchanged.\n'
-    elif [ "$login" = --service ]; then
+    elif [ "${startup:-yes}" = yes ]; then
         "$bin_dir/lithiumd" service install ||
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
     fi
-    case "$mode" in
-        install) printf 'Run %s to open Lithium.\n' "$bin_dir/lithium" ;;
-        headless)
-            if [ "$fresh" = yes ] && [ "$login" != --service ] && [ ! -e "$service" ]; then
-                printf 'Run %s in the foreground, or run %s service install to start now and at login.\n' \
-                    "$bin_dir/lithiumd" "$bin_dir/lithiumd"
-            fi ;;
+    case ":$PATH:" in
+        *":$bin_dir:"*) ;;
+        *) printf 'Add %s to your PATH and open a new terminal.\n' "$bin_dir" ;;
     esac
+    printf 'Installed on %s\n' "$channel"
+    awk 'NR>1 { print "  " $1 " " $2 }' "$current/components"
+    if [ -x "$current/bin/lithium" ]; then printf 'Run lithium to get started.\n'; fi
+    if [ -x "$current/bin/lithium-gui" ]; then printf 'Open Lithium (experimental) in your app launcher.\n'; fi
 }
 
 main "$@"
