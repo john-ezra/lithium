@@ -146,21 +146,25 @@ impl Installer {
         }
     }
 
-    /// The channel this installation follows. The install script starts it on one and Settings can choose another.
+    /// The channel this installation follows, which the install script starts and Settings can change. The
+    /// installer's own folders follow the choice kept in `state`. What mise holds follows the channel its own
+    /// configuration declares the tools on, as that is where mise takes each next release from whoever asks it, and
+    /// the channel that built the daemon where the configuration cannot be read.
     pub fn channel(&self, state: &Path, installed: &Components) -> Result<Channel, String> {
-        match self.fixed_channel() {
-            Some(_) => Ok(installed.channel),
-            None => channel(state, installed.channel),
+        match self {
+            Self::MisePackages { installs, .. } => Ok(mise::channel(installs).unwrap_or(installed.channel)),
+            _ => channel(state, installed.channel),
         }
     }
 
-    /// Why Settings cannot choose this installation's channel, where it cannot. mise's configuration says which
-    /// channel its packages follow, and its versions are dates that both channels share: moving a package to an
-    /// older-dated release of the other channel would leave mise's link on the newer one. So changing channel is a
-    /// reinstall, which is the installer's to do.
-    pub fn fixed_channel(&self) -> Option<&'static str> {
-        matches!(self, Self::MisePackages { .. })
-            .then_some("This machine's channel is set in mise's configuration, and rerunning the installer changes it.")
+    /// Has the owner follow `channel` where the owner keeps that choice itself, and says whether it does: mise,
+    /// whose configuration then declares each of Lithium's tools on it. Nothing is installed. The installer's own
+    /// folders keep no choice, so theirs is the caller's to keep in `state`, where [`Installer::channel`] reads it.
+    pub fn follow(&self, channel: Channel) -> Result<bool, String> {
+        match self {
+            Self::MisePackages { installs, .. } => mise::follow(installs, channel).map(|()| true),
+            _ => Ok(false),
+        }
     }
 
     fn script_command(&self, action: &str, channel: Channel) -> Result<Command, String> {

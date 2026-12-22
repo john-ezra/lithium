@@ -43,7 +43,7 @@ find_installation() {
     case "$holder" in
         mise)
             existing=$installs/lithiumd/latest/bin
-            kept=$was ;;
+            kept=$(mise_declared) || kept=$was ;;
         script)
             if [ -f "$current/components" ]; then
                 kept=$("$current/bin/lithiumd" --update-channel 2>/dev/null) || kept=$(head -n 1 "$current/components" | cut -d' ' -f1)
@@ -232,7 +232,7 @@ package_menu() {
         fi
         line
     fi
-    if [ "$count" = 0 ] && ! changing_channel; then
+    if [ "$count" = 0 ]; then
         line "All available components are already installed."
         close_menu
         printf '%s' "$screen"
@@ -269,7 +269,6 @@ review() {
     elif [ "$choice" = yes ]; then
         line "The installer keeps the programs in $home."
     fi
-    if changing_channel; then line "Every program moves from $was to $channel."; fi
     line
     line "Enter Install   Esc Back   Q Cancel"
 }
@@ -278,8 +277,6 @@ interactive_install() {
     open_menu
     pasting=no notice= focus=1 release=
     fixed_channel=$channel
-    # Settings cannot choose the channel of what mise holds, as mise's configuration says it, so it is chosen here.
-    if [ -n "$was" ]; then fixed_channel=; fi
     if [ -n "$fixed_channel" ]; then
         page=load exit_keys="Esc Cancel"
     else
@@ -352,9 +349,8 @@ interactive_install() {
                     channel) channel_focus=$focus page=load focus=1 ;;
                     packages)
                         if moving && [ "$channel" != "$kept" ]; then
-                            notice="A move keeps the programs on $kept. Go back and choose it."
-                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] &&
-                            ! moving && ! changing_channel; then
+                            notice="A move keeps the channel, and this machine follows $kept. Choose $channel in Settings > Updates first."
+                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] && ! moving; then
                             notice="Select an interface with Space to add it."
                         else
                             if moving; then
@@ -538,8 +534,14 @@ desktop_availability() {
 # The first four columns come from the actual binaries. The last is how much of dev
 # the build includes. A Stable hotfix need not include a user's latest Dev work.
 # In a move, $had holds what the other owner does, and no program is taken back to an older version than that.
+# What mise holds changes only for a release dated after the one it came from: the channels share mise's dates, and
+# its link leads to the highest one installed. So a package asked onto the other channel stays until that channel
+# has such a release, as one waits for a build that includes its work.
 select_packages() {
-    awk -v platform="$platform" -v commands="$commands" -v action="$rule" -v had="$had" '
+    dated=
+    if [ "$owner" = mise ]; then dated=$held; fi
+    awk -v platform="$platform" -v commands="$commands" -v action="$action" -v had="$had" \
+        -v dated="$dated" -v release="${release#*-}" '
         function refuse(why) {
             print "lithium install: " why > "/dev/stderr"
             failed=1
@@ -552,10 +554,22 @@ select_packages() {
             if (x[4] != y[4]) return !x[4]
             return x[5]+0 > y[5]+0
         }
+        function later(a,b,    i,x,y) {
+            split(a,x,/[.-]/)
+            split(b,y,/[.-]/)
+            for (i=1; i<=4; i++) if (x[i]+0 != y[i]+0) return x[i]+0 > y[i]+0
+            return 0
+        }
         BEGIN {
             while ((getline theirs < had) > 0) {
                 split(theirs, held)
                 if (held[5]==platform) moved[held[1]]=theirs
+            }
+            n=split(dated,each," ")
+            for (i=1; i<=n; i++) {
+                split(each[i],part,/[=@]/)
+                sub(/^[a-z]+-/,"",part[3])
+                from[part[1]]=part[3]
             }
         }
         FNR==1 {
@@ -581,7 +595,8 @@ select_packages() {
                 if (!(name in offered)) refuse("no download for " name " on " platform)
                 split(offered[name],nextrow)
                 split(installed[name],old)
-                keep=old[2] && (action=="install" || !newer(nextrow[2],old[2]) || nextrow[7]+0 < old[7]+0)
+                keep=old[2] && (action=="install" || !newer(nextrow[2],old[2]) || nextrow[7]+0 < old[7]+0 ||
+                    ((name in from) && !later(release,from[name])))
                 if (old[2]==nextrow[2] && old[6]!=nextrow[6]) refuse(name " changed without a new version")
                 row[i]=keep ? installed[name] : offered[name]
                 split(row[i],pkg)
@@ -773,19 +788,25 @@ mise_declare() {
         lithium) archive='^lithium-\d' ;;
         lithium-gui) archive='^lithium-gui-' ;;
     esac
-    case "$channel" in dev) prerelease=true ;; *) prerelease=false ;; esac
     # The alias is first, as it makes the configuration file where there is none and the others do not.
     mise_offline tool-alias set "$1" "github:$repository" &&
         mise_offline config set --global --append settings.versions_host_exclude "$repository" &&
         mise_offline config set --global "tools.$1.version" latest &&
-        mise_offline config set --global "tools.$1.version_prefix" "$channel-" &&
-        mise_offline config set --global --type bool "tools.$1.prerelease" "$prerelease" &&
+        mise_declare_channel "$1" &&
         mise_offline config set --global "tools.$1.minimum_release_age" 0s &&
         mise_offline config set --global "tools.$1.matching_regex" "$archive" ||
         fail "mise did not take the configuration for $1"
     # No other system has an archive of the desktop app, and the configuration may be shared with one.
     [ "$1" != lithium-gui ] || mise_offline config set --global --append "tools.$1.os" linux ||
         fail "mise did not take the configuration for $1"
+}
+
+# The two lines that say which channel a tool follows: its releases' tags begin with the channel, and only Dev's
+# are prereleases.
+mise_declare_channel() {
+    case "$channel" in dev) prerelease=true ;; *) prerelease=false ;; esac
+    mise_offline config set --global "tools.$1.version_prefix" "$channel-" &&
+        mise_offline config set --global --type bool "tools.$1.prerelease" "$prerelease"
 }
 
 # Takes back all that mise_declare wrote for a tool, and every version of it that mise holds.
@@ -802,42 +823,45 @@ mise_forget() {
         fail "mise did not remove $repository from versions_host_exclude"
 }
 
-# Whether the first release date is later than the second, as mise orders them.
-later() {
-    awk -v a="$1" -v b="$2" 'BEGIN {
-        split(a, x, /[-.]/)
-        split(b, y, /[-.]/)
-        for (i = 1; i <= 4; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
-        exit 1
-    }'
+# Whether the person's own mise configuration leads a tool's name to this repository, installed here or not: the
+# desktop app has no archive for a Mac, and the configuration may be shared with one.
+mise_declares() {
+    [ "$(mise_offline config get --global "tool_alias.$1" 2>/dev/null || :)" = "github:$repository" ]
 }
 
-# Whether what mise holds is asked onto another channel. Its channel is told from the daemon installed, so every
-# package then goes to the other channel's newest release at once.
-changing_channel() {
-    [ -n "$was" ] && [ "$channel" != "$was" ]
+# The channel the daemon's tool is declared on, which is the one a machine follows where mise holds the packages:
+# mise takes each tool's next release from it, whoever asks. The builds installed can still be the other channel's,
+# until this one has a release that comes after them.
+mise_declared() {
+    case "$(mise_offline config get --global tools.lithiumd.version_prefix 2>/dev/null || :)" in
+        stable-) printf 'stable\n' ;;
+        dev-) printf 'dev\n' ;;
+        *) return 1 ;;
+    esac
 }
 
-# That release must come after each package as an update does, which the selection has decided, and by its date
-# too: the channels share mise's dates, and its link leads to the highest one installed.
-mise_change_channel() {
-    for package in $held; do
-        name=${package%%=*}
-        from=${package##*@}
-        if grep -Fxq "$(grep "^$name " "$installed")" "$stage/selected" || ! later "${release#*-}" "${from#*-}"; then
-            fail "$release does not come after the installed $name from $from, so mise cannot move to it. \
-Run this again when $channel has a later release, or run lithiumd uninstall and install again with --mise \
---$channel, which keeps your conversations and settings"
+# Declares each of Lithium's tools on the channel, and installs nothing. Only those two lines change, so a version
+# the person pinned stays theirs. The daemon's is last, so that a change that stops part-way still reads as the
+# channel it was.
+mise_follow() {
+    for name in lithium-gui lithium lithiumd; do
+        if mise_declares "$name"; then
+            mise_declare_channel "$name" || fail "mise did not take the channel for $name"
         fi
     done
+}
+
+# Whether what mise holds is asked onto another channel than the one it is declared on.
+changing_channel() {
+    [ "$holder" = mise ] && [ -n "$kept" ] && [ "$channel" != "$kept" ]
 }
 
 # mise unpacks each changed package beside the versions it holds, and its link then leads to the new one. The
 # tools are declared first, so that mise installs each by its own configuration, as it will every later update.
 mise_install() {
     [ "$action" = install ] || fail "mise installs the updates of what it holds"
-    if changing_channel; then mise_change_channel; fi
     undo=yes
+    if changing_channel; then mise_follow; fi
     for name in $commands; do
         case " $held " in *" $name="*) ;; *) added="$added $name" ;; esac
         mise_declare "$name"
@@ -855,7 +879,8 @@ mise_install() {
         mise_fetch "$name@$date" || fail "mise did not install $name"
     done
     while read -r name version threads machines rest; do
-        [ "$name" != "$channel" ] || continue
+        # The first line names a release: the one asked for, or where nothing changes the one installed from.
+        case "$name" in stable|dev) continue ;; esac
         actual=$("$(mise_command "$name")" --package-info) || fail "$name $version does not run on this machine"
         [ "$actual" = "$name $version $threads $machines" ] ||
             fail "mise selected another $name. Check its configuration"
@@ -884,9 +909,7 @@ mise_remove() {
             *" $name="*) mise_undeclare "$name" ;;
             *)
                 [ -z "$tui$desktop" ] || fail "$name is not installed"
-                # Declared for this repository and not installed here, as the desktop app is on a Mac.
-                leads=$(mise_offline config get --global "tool_alias.$name" 2>/dev/null || :)
-                [ "$leads" != "github:$repository" ] || mise_undeclare "$name" ;;
+                if mise_declares "$name"; then mise_undeclare "$name"; fi ;;
         esac
     done
     [ -n "$tui$desktop" ] || mise_forget
@@ -903,8 +926,7 @@ mise_take_back() {
     if [ -z "$held" ]; then
         (mise_forget) || :
     elif changing_channel; then
-        channel=$was
-        for package in $held; do (mise_declare "${package%%=*}") || :; done
+        (channel=$kept && mise_follow) || :
     fi
 }
 
@@ -982,7 +1004,7 @@ main() {
     fi
     for arg do
         case "$arg" in
-            plan|upgrade|remove) action=$arg ;;
+            plan|upgrade|remove|channel) action=$arg ;;
             lithiumd=*@*|lithium=*@*|lithium-gui=*@*) held="$held $arg" ;;
             install|--tui) tui=yes ;;
             headless|--headless) headless=yes ;;
@@ -1009,9 +1031,20 @@ main() {
                 [ "$headless$migrate" = nono ] || fail "remove takes --tui or --desktop" ;;
         plan|upgrade)
             [ -z "$tui$desktop$startup" ] && [ "$headless$migrate" = nono ] || fail "updates keep the installed selection" ;;
+        channel)
+            [ "$owner$tui$desktop$startup" = mise ] && [ "$headless$migrate" = nono ] ||
+                fail "channel takes --mise, and --stable or --dev to change it" ;;
     esac
     [ -z "$held" ] || [ "$action" = plan ] || fail "name installed packages only to plan their update"
     repository=john-ezra/lithium
+    # Asked by the daemon, for Settings: the channel mise's configuration declares, or with one named, to declare
+    # it. The installer's own folders follow the channel Settings keeps, and ask nothing here.
+    if [ "$action" = channel ]; then
+        command -v mise >/dev/null 2>&1 || fail "mise is not on PATH"
+        if [ -n "$channel" ]; then mise_follow >/dev/null; fi
+        mise_declared || fail "mise's own configuration declares no channel for lithiumd. Run the install command with --mise to declare it"
+        return
+    fi
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
     LITHIUM_RELEASE_TAG=${LITHIUM_RELEASE_TAG:-}
     if [ -n "$LITHIUM_RELEASE_TAG" ] && [ -z "$channel" ]; then channel=${LITHIUM_RELEASE_TAG%%-*}; fi
@@ -1053,12 +1086,9 @@ main() {
         fail "Lithium in $versions is one combined package, which cannot hand itself over. Run this without --mise first, which moves it to separate packages, then run it again with --mise"
     fi
     if moving && [ "$channel" != "$kept" ]; then
-        # What the installer's folders hold follows the channel chosen in Settings, whichever builds are installed, so
-        # a move on that channel may have no release to install from. Choosing the channel first always has one.
-        if [ "$holder" = script ]; then
-            fail "this machine follows $kept, and this asks for $channel. A move keeps the channel: choose $channel in Settings > Updates first, then run this again"
-        fi
-        fail "a move keeps the programs on $kept, and this asks for $channel. Move them first, then change the channel"
+        # A machine follows the channel chosen in Settings, whichever builds are installed, so a move on that channel
+        # may have no release to install from. Choosing the channel first always has one.
+        fail "this machine follows $kept, and this asks for $channel. A move keeps the channel: choose $channel in Settings > Updates first, then run this again"
     fi
     if [ "$owner" = mise ] && [ "$action" != plan ]; then
         command -v mise >/dev/null 2>&1 || fail "mise is not on PATH. Install mise first, or leave out --mise"
@@ -1129,9 +1159,6 @@ main() {
         *) installed=$script_rows had=$mise_rows ;;
     esac
     if ! moving; then had=/dev/null; fi
-    # A package kept on a rerun still changes with its channel, by the rule of an update.
-    rule=$action
-    if changing_channel; then rule=upgrade; fi
     select_packages
     if [ "$action" = plan ]; then cat "$stage/selected"; return; fi
     if [ -n "$legacy" ]; then
@@ -1164,10 +1191,14 @@ Check the error above, then run this again or $daemon service install --keep-set
             fail "the commands are installed. Check the error above, then retry with lithiumd service install"
     fi
     "${owner}_path"
-    printf 'Installed on %s\n' "$channel"
+    if changing_channel; then
+        printf 'This machine follows %s now. What is installed stays for the moment:\n' "$channel"
+    else
+        printf 'Installed on %s\n' "$channel"
+    fi
     awk 'NR>1 { print "  " $1 " " $2 }' "$stage/selected"
     if changing_channel; then
-        printf 'A running background server keeps its %s version until it restarts. Settings > Updates and lithium update offer the restart.\n' "$was"
+        printf 'Settings > Updates and lithium update install each package from a %s release that comes after it.\n' "$channel"
     fi
     if moving; then
         printf 'Lithium is held by %s now, and no longer by %s.\n' "$(named "$owner")" "$(named "$holder")"

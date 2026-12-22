@@ -165,12 +165,13 @@ impl Machines {
                 }
             }
             ReleaseAction::Choose(channel) => {
-                if let Some(why) = installer.as_ref().and_then(Installer::fixed_channel) {
-                    return Err(why.into());
-                }
                 let mut checked = lock()?;
-                edit_interface(state, |settings: &mut Settings| settings.update_channel = channel)
-                    .map_err(|_| "Cannot save update channel")?;
+                // One place keeps the choice: the owner's own where it has one, and the settings otherwise.
+                let kept = installer.as_ref().map(|installer| installer.follow(channel)).transpose()?;
+                if kept != Some(true) {
+                    edit_interface(state, |settings: &mut Settings| settings.update_channel = channel)
+                        .map_err(|_| "Cannot save update channel")?;
+                }
                 *checked = None;
                 status.channel = channel;
             }
