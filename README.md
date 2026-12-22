@@ -63,6 +63,8 @@ curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh |
 
 The command above installs the terminal interface and daemon together until the first dated Stable release. To use the choices below on Dev, use the command in the latest [dated Dev release](https://github.com/john-ezra/lithium/releases). The [experimental Linux desktop app](docs/TECHNICAL.md#the-desktop-app) can be built from source.
 
+Use the arrow keys to move and Space to select. Press Enter to review your choices and Enter again to install. Escape goes back. Q cancels.
+
 - **Stable** is selected by default. Choose **Dev** to try changes earlier.
 - Every installation includes the daemon. Keep the **Terminal interface** selected, add the **Desktop app (experimental)** on Linux, or choose both. For a machine you use only through another computer, you can leave both off.
 - **Start the Lithium background server at login (recommended)** starts the daemon now and whenever you log in. Neither interface opens. You can turn this off during installation or later in Settings. Connecting machines is a separate step.
