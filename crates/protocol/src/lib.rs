@@ -522,6 +522,9 @@ pub struct MemberId(pub String);
 /// The group as this daemon knows it. Only other machines are in `members`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinesListed {
+    /// Only the local group stream carries installation changes to open interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<machines::PackageVersion>,
     /// Only on the local group stream. `None` names this daemon.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_names: BTreeMap<MemberId, Option<String>>,

@@ -265,10 +265,19 @@ pub async fn local_release(path: &Path, action: ReleaseAction) -> io::Result<cra
 /// reporting the selected version confirms it. Never repeat the install request.
 async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<MachinesAnswer> {
     let answer = Link::for_request(path, asked).await?.ask(asked).await;
-    let MachinesRequest::Release { machine, action: ReleaseAction::Install { target, .. } } = asked else {
+    let MachinesRequest::Release { machine, action: ReleaseAction::Install { target, changes, .. } } = asked else {
         return answer;
     };
     if matches!(answer, Ok(MachinesAnswer::Refused { .. })) {
+        return answer;
+    }
+    // Interface updates keep this connection. The unchanged daemon version alone proves nothing.
+    let matches = |status: &crate::data::ReleaseStatus| {
+        status.running == *target && changes.iter().all(|package| status.installed.contains(package))
+    };
+    if let Ok(MachinesAnswer::Release { status }) = &answer
+        && matches(status)
+    {
         return answer;
     }
     let query = MachinesRequest::Release { machine: machine.clone(), action: ReleaseAction::Status };
@@ -277,7 +286,7 @@ async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<Machine
             tokio::time::sleep(Duration::from_secs(1)).await;
             if let Ok(mut link) = Link::for_request(path, &query).await
                 && let Ok(MachinesAnswer::Release { status }) = link.ask(&query).await
-                && status.running == *target
+                && matches(&status)
             {
                 return MachinesAnswer::Release { status };
             }
@@ -355,7 +364,7 @@ fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectF
             (Outage::Older, format!("{daemon} runs an older Lithium ({versions}): {upgrade}"))
         }
         false => {
-            let upgrade = "update this machine, with lithium update, then open lithium again";
+            let upgrade = format!("update the {} on this machine", crate::reopen::interface());
             (Outage::Newer, format!("{daemon} runs a newer Lithium ({versions}): {upgrade}"))
         }
     };

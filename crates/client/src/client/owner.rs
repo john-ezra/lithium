@@ -290,6 +290,7 @@ impl Owner {
 
     fn heard(&mut self, notice: daemons::Notice) {
         let told = match notice {
+            daemons::Notice::InterfaceUpdated => Notice::InterfaceUpdated,
             daemons::Notice::Response { ticket, response } => {
                 if let Response::Thread(ThreadResponse::Opened(id)) = response
                     && self.making.contains(&ticket)

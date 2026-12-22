@@ -662,6 +662,7 @@ impl Screen {
     /// refusal is said where it was asked.
     fn told(&mut self, app: &App, notice: Notice) {
         match notice {
+            Notice::InterfaceUpdated => self.reopen(),
             Notice::Reopened(at) => self.reopened(app, at),
             Notice::Started(at) => self.started(app, at),
             Notice::NotStarted => {

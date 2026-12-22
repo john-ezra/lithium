@@ -24,8 +24,8 @@ pub fn word(machine: Machine, outage: Outage, updating: bool, reopens: bool) -> 
 /// What parts this machine from one whose Lithium speaks another protocol, and what brings the two level.
 pub fn apart(name: &str, outage: Outage) -> Option<String> {
     match outage {
-        Outage::Older => Some(format!("{name} is on an older Lithium. Update it to continue")),
-        Outage::Newer => Some(format!("{name} is on a newer Lithium. Update this machine to continue")),
+        Outage::Older => Some(format!("Update the daemon on {name} to continue")),
+        Outage::Newer => Some(format!("Update the {} here to connect to {name}", crate::reopen::interface())),
         Outage::Untried | Outage::Retrying | Outage::Refused => None,
     }
 }
