@@ -114,7 +114,7 @@ Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon a
 3. Add a project folder or press `Esc` to start without a project. If you connected to a computer with existing projects or conversations, Lithium shows them in the project list.
 4. Choose permissions before sending your first message in a new conversation. **Supervised** asks before commands and file changes. The choice sets the default for new conversations on the computer shown.
 
-Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
+If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 
 Agents keep working after you close the app. To make a machine available before you open Lithium, turn on **Start at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service).
 
@@ -122,8 +122,8 @@ After switching accounts in a provider’s CLI, choose **Refresh providers** und
 
 ## Your first project
 
-1. In a new conversation, press `Ctrl+Alt+K` to choose a folder for your project. You can also press `Alt+L`, then `A`.
-2. Pick an agent and model with `Alt+M`. Set permissions with `Alt+Y`.
+1. If you skipped adding a project, press `Ctrl+Alt+K` in a new conversation to choose a folder. You can also press `Alt+L`, then `A`.
+2. Use `Alt+M` to change the agent or model, and `Alt+Y` to change permissions.
 3. Ask “How do I run the tests for this project?” and press `Enter`.
 4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
 
