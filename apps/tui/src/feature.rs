@@ -392,6 +392,7 @@ pub enum Ask {
     Cover(DialogKind),
     Providers(Machine),
     AgentEnabled(Machine),
+    SkipSetup,
     Paired(String),
     FirstProject(Machine, Option<ProjectAt>),
     PermissionsSet,

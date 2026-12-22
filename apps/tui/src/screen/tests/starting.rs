@@ -357,39 +357,39 @@ fn skipping_setup_leaves_the_first_draft_unsent_until_permissions_are_confirmed(
     use lithium_protocol::Account;
 
     let state = TestDirectory::new("first-draft");
-    next_interface(Interface::in_state(&state.0));
-    let (app, sent) = starting(100, 26, StartPage::Home { agent: None });
-    let mut account = Account {
-        id: "codex".into(),
-        provider: "codex".into(),
-        enabled: false,
-        missing_programs: Vec::new(),
-        name: "Codex".into(),
-        arguments: None,
-        limits: Limits::NoSource,
+    let launch = |enabled| {
+        next_interface(Interface::in_state(&state.0));
+        let (app, sent) = starting(100, 26, StartPage::Home { agent: None });
+        let account = Account {
+            id: "codex".into(),
+            provider: "codex".into(),
+            enabled,
+            missing_programs: Vec::new(),
+            name: "Codex".into(),
+            arguments: None,
+            limits: Limits::NoSource,
+        };
+        let agents: Vec<_> = enabled.then(|| account.id.clone()).into_iter().collect();
+        let list =
+            WholeList { agents: agents.clone(), choosing: agents, accounts: vec![account], ..WholeList::default() };
+        app.proxy()
+            .send(GroupUpdate::Reachability {
+                needs_kind: false,
+                kind: MachineKind::Both,
+                by: None,
+                lan: None,
+                listening: Vec::new(),
+            })
+            .unwrap();
+        app.proxy().send(list.with_scratch("/scratch")).unwrap();
+        settled(&app);
+        (app, sent)
     };
-    let empty = WholeList { accounts: vec![account.clone()], ..WholeList::default() };
-    app.proxy()
-        .send(GroupUpdate::Reachability {
-            needs_kind: false,
-            kind: MachineKind::Both,
-            by: None,
-            lan: None,
-            listening: Vec::new(),
-        })
-        .unwrap();
-    app.proxy().send(empty.with_scratch("/scratch")).unwrap();
-    settled(&app);
+    let (app, _) = launch(false);
     app.press("escape");
-    account.enabled = true;
-    app.proxy()
-        .send(WorkspaceUpdate::Accounts {
-            agents: vec![account.id.clone()],
-            choosing: vec![account.id.clone()],
-            accounts: vec![account],
-        })
-        .unwrap();
-    settled(&app);
+    drop(app);
+
+    let (app, sent) = launch(true);
     app.type_text("Check the project");
     let unsent = || !sent.borrow().iter().any(|m| matches!(m, ClientMessage::Start(_) | ClientMessage::Send(_)));
     app.press("enter");

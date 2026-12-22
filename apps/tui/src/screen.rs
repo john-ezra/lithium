@@ -9,6 +9,7 @@ mod navigation;
 mod palette;
 mod reopen;
 mod routing;
+mod setup;
 mod staging;
 mod workspace;
 
@@ -110,7 +111,7 @@ pub fn build(
     visibility: StoredToolCalls,
     mut look: Look,
     keys: Keys,
-    interface: Interface,
+    mut interface: Interface,
     now: impl Fn() -> u64 + 'static,
     clipboard: impl Fn(&App, &str) -> bool + 'static,
     transport: Box<dyn Transport>,
@@ -141,7 +142,7 @@ pub fn build(
     let popup = dialog::Layer::new(app, &clicks, dialog::VIEW);
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
-    let staging = staging::Staging::new(&start, on, &machines, &interface);
+    let staging = staging::Staging::new(&start, on, &machines, &mut interface);
     let shown = match start {
         StartPage::Thread(opened) => {
             let copy = daemons.follow(ThreadAt::new(on, opened.thread.id), *opened);
@@ -1386,13 +1387,10 @@ impl Screen {
                 },
                 Ask::Providers(on) => self.providers(app, on, false),
                 Ask::AgentEnabled(on) => self.enabled(app, on),
-                Ask::Paired(name) => {
-                    if self.staging.permissions_due {
-                        self.staging.paired = Some(name);
-                    }
-                }
+                Ask::Paired(name) => self.paired_in_setup(app, name),
+                Ask::SkipSetup => self.defer_setup(),
                 Ask::FirstProject(on, project) => self.first_project(app, on, project),
-                Ask::PermissionsSet => self.staging.permissions_due = false,
+                Ask::PermissionsSet => self.interface.set_setup(None),
                 Ask::Cover(kind) => self.cover(app, kind),
                 Ask::Open(id) => self.open(app, id),
                 Ask::Show(id) => {
@@ -1433,12 +1431,12 @@ impl Screen {
                 Ask::Found { thread, find } => self.open_found(app, thread, find),
                 Ask::New { machine, folder, text } => self.new_with(app, machine, folder, text),
                 Ask::OpenDialog(open) => {
-                    let open = match open {
-                        crate::dialogs::DialogOpen::Chooser(Command::Mode, None) if self.staging.permissions_due => {
-                            crate::dialogs::DialogOpen::FirstPermissions
-                        }
-                        _ => open,
-                    };
+                    if matches!(open, crate::dialogs::DialogOpen::Chooser(Command::Mode, None))
+                        && self.interface.kept().permissions_due()
+                    {
+                        self.first_permissions(app);
+                        continue;
+                    }
                     let kind = open.kind();
                     if self.stack().dialog() != Some(kind) {
                         self.cover(app, kind);

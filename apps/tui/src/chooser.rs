@@ -43,6 +43,7 @@ pub struct Chooser {
     /// The tickets that a project's defaults set come back under.
     setting: Vec<Ticket>,
     saving: Option<(Ticket, RuntimeMode)>,
+    save_error: Option<String>,
 }
 
 impl Chooser {
@@ -66,6 +67,7 @@ impl Chooser {
             room: room.clone(),
             setting: Vec::new(),
             saving: None,
+            save_error: None,
         }
     }
 
@@ -129,6 +131,7 @@ impl Chooser {
             .choosing
             .rows(models)
             .into_iter()
+            .chain(self.save_error.clone().map(Row::Said))
             .flat_map(|row| -> Vec<ChooserLine> {
                 match row {
                     Row::Heading(heading) => vec![ChooserLine::Heading(one_line(app, &heading))],
@@ -270,6 +273,7 @@ impl Dialog for Chooser {
 
     fn hidden(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
         self.saving = None;
+        self.save_error = None;
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
@@ -296,10 +300,13 @@ impl Dialog for Chooser {
                         return DialogOutcome::Close;
                     }
                     let Ok(ticket) = around.daemons().set_default_mode(on, selection.mode) else {
-                        around.queue(Ask::Note(DROPPED.to_owned()));
-                        return DialogOutcome::Close;
+                        self.save_error = Some(DROPPED.to_owned());
+                        self.draw(app);
+                        return DialogOutcome::Took;
                     };
+                    self.save_error = None;
                     self.saving = Some((ticket, selection.mode));
+                    self.draw(app);
                     around.hear(ticket);
                     return DialogOutcome::Took;
                 }
@@ -400,10 +407,14 @@ impl Feature for Chooser {
             {
                 cx.daemons().choose_new_mode(mode);
                 cx.queue(Ask::PermissionsSet);
+                cx.close();
+            } else if let Answer::Response(Response::Refused(reason)) = answer {
+                self.save_error = Some(reason);
+                self.draw(app);
             } else {
-                cx.queue(Ask::Note("Permissions were not saved. Choose them again before sending.".into()));
+                cx.queue(Ask::Note(DROPPED.to_owned()));
+                cx.close();
             }
-            cx.close();
             return;
         }
         let Some(at) = self.setting.iter().position(|asked| *asked == ticket) else { return };
