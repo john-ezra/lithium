@@ -235,7 +235,7 @@ package_menu() {
         line
     fi
     # Last, so that choosing mise takes away no row above the one in focus.
-    if [ "$reach" = open ] && [ "$owner" != mise ]; then
+    if path_offered; then
         checkbox path "$path" "Add $shown to your PATH (recommended)"
         if [ "$path" = yes ]; then
             line "      Adds one line to $rc, so that a new terminal finds the commands."
@@ -274,7 +274,11 @@ review() {
         no) line "Automatic startup will be off." ;;
         *) line "Startup at login stays unchanged." ;;
     esac
-    if adding_path; then line "One line in $rc will add $shown to your PATH."; fi
+    if adding_path; then
+        line "One line in $rc will add $shown to your PATH."
+    elif path_offered; then
+        line "$shown stays off your PATH. The installer ends with the command that adds it."
+    fi
     if moving; then
         line "The programs move from $(named "$holder") to $(named "$owner")."
         while IFS= read -r ended; do line "$ended"; done < "$stage/ends"
@@ -366,7 +370,8 @@ interactive_install() {
                     packages)
                         if moving && [ "$channel" != "$kept" ]; then
                             notice="A move keeps the channel, and this machine follows $kept. Choose $channel in Settings > Updates first."
-                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] && ! moving && ! adding_path; then
+                        # A run that is only about PATH goes on either way, to add the line or to hand over its command.
+                        elif [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ] && ! moving && ! path_offered; then
                             notice="Select an interface with Space to add it."
                         else
                             if moving; then
@@ -792,14 +797,19 @@ find_path() {
     if grep -Fxq -- "$adds" "$rc_file" 2>/dev/null; then reach=added; else reach=open; fi
 }
 
-# Whether this run is to write that line. mise puts its own commands on PATH.
-adding_path() {
-    [ "$reach" = open ] && [ "$path" = yes ] && [ "$owner" != mise ]
+# Whether adding that line is the person's to choose. mise puts its own commands on PATH.
+path_offered() {
+    [ "$reach" = open ] && [ "$owner" != mise ]
 }
 
-# The line goes at the end, under one that says where it came from, and a blank line apart from what the file held.
-# That also ends a last line left without its newline, so that nothing is joined to it. Nothing else in the file is
-# read or changed.
+# Whether this run is to write that line.
+adding_path() {
+    path_offered && [ "$path" = yes ]
+}
+
+# The line goes at the end, under one that says where it came from. A line break goes first where the file holds
+# anything, which ends a last line left without its newline, so that nothing is joined to it. Nothing else in the
+# file is read or changed.
 add_to_path() {
     { mkdir -p "${rc_file%/*}" && if [ -s "$rc_file" ]; then echo >> "$rc_file"; fi &&
         printf '# Added by the Lithium installer\n%s\n' "$adds" >> "$rc_file"; } 2>/dev/null
