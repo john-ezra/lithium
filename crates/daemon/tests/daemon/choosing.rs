@@ -19,6 +19,25 @@ async fn models(client: &mut Client, agent: &str) -> ModelList {
 }
 
 #[test]
+fn a_failed_permission_save_must_be_retried_before_setup_can_finish() {
+    let path = SocketPath::new();
+    let run = Run::start(&path, agents());
+    let defaults = path.state().join("defaults.json");
+    let mode = RuntimeMode::ApprovalRequired;
+    run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        std::fs::create_dir(&defaults).unwrap();
+        assert!(client.call(request::SetDefaultMode { mode }).await.is_err());
+        std::fs::remove_dir(&defaults).unwrap();
+        client.call(request::SetDefaultMode { mode }).await.unwrap();
+    });
+    run.stop();
+    let restarted = Run::start(&path, agents());
+    let saved = restarted.block_on(async { Client::join(&path.0).await.workspace().await.default_mode });
+    assert_eq!(saved, mode);
+}
+
+#[test]
 fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_restart() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());

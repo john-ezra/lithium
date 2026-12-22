@@ -27,6 +27,7 @@ mod pictures;
 mod preferences;
 mod pull_request;
 mod reopen;
+mod selecting;
 mod shell;
 mod shown;
 mod tabs;
@@ -35,19 +36,22 @@ mod viewer;
 
 use gpui::App;
 use lithium_client::launch::Request;
-use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};
+use lithium_client::local::{
+    Home, hold_set, home, log_panics_by_place_only, refuse_unread_settings, remove_unused_versions,
+};
 use lithium_client::reopen::{Left, kept_in};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: lithium-gui [options]
-       lithium-gui launcher install
+       lithium-gui launcher (install | uninstall)
 
 Opens Lithium's desktop app on a new thread in your last project.
 
 Commands:
-  launcher install  List the app in your desktop's app launcher
+  launcher install    List the app in your desktop's app launcher
+  launcher uninstall  Remove it from the app launcher
 
 Options:
   --on <machine>  Open on a linked machine
@@ -63,6 +67,11 @@ pub struct Places {
 }
 
 fn main() -> ExitCode {
+    let _set = hold_set();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--package-info") {
+        println!("{}", lithium_client::package_info(env!("CARGO_PKG_NAME")));
+        return ExitCode::SUCCESS;
+    }
     log_panics_by_place_only("lithium-gui");
     let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
     let Ok(args) = args else {
@@ -106,6 +115,7 @@ fn main() -> ExitCode {
         }
     };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
+    remove_unused_versions();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         reopen::start(&places, resumed, cx);
@@ -128,7 +138,8 @@ fn launcher(args: &[&str]) -> ExitCode {
     let done = match args {
         [help] if matches!(*help, "-h" | "--help") => Ok(launcher::HELP.to_owned()),
         ["install"] => launcher::install(),
-        _ => Err("expected launcher install\n\nRun 'lithium-gui launcher --help' for usage.".to_owned()),
+        ["uninstall"] => launcher::uninstall(),
+        _ => Err("expected launcher install or uninstall\n\nRun 'lithium-gui launcher --help' for usage.".to_owned()),
     };
     match done {
         Ok(said) => {

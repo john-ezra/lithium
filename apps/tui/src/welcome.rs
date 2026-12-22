@@ -1,7 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Context, Feature};
+use crate::feature::{Answer, Ask, Context, Feature};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
@@ -28,6 +28,7 @@ pub struct Welcome {
     window: Window<usize>,
     room: Room,
     state: Setup<Ticket>,
+    resuming: Option<String>,
 }
 
 impl Welcome {
@@ -49,15 +50,21 @@ impl Welcome {
             room: room.clone(),
             window: Window::new(clicks),
             state: Setup::default(),
+            resuming: None,
         }
     }
 
     pub fn open(&mut self, on: Machine, first: bool, hosts_projects: bool) {
+        self.resuming = None;
         self.state = Setup::open(on, first, hosts_projects);
     }
 
+    pub fn resuming(&mut self, name: String) {
+        self.resuming = Some(name);
+    }
+
     pub fn first_launch(&self) -> bool {
-        self.state.first_launch()
+        self.resuming.is_some() || self.state.first_launch()
     }
 
     fn accounts(&self, around: &dyn DialogSurroundings) -> Vec<Account> {
@@ -92,7 +99,16 @@ impl Welcome {
         match step {
             Step::Passed => DialogOutcome::Passed,
             Step::Took => DialogOutcome::Took,
-            Step::Close => DialogOutcome::Close,
+            Step::Close => {
+                if self.first_launch() {
+                    around.queue(Ask::SkipSetup);
+                }
+                DialogOutcome::Close
+            }
+            Step::Enabled(machine) => {
+                around.queue(Ask::AgentEnabled(machine));
+                DialogOutcome::Took
+            }
             Step::Run(command) => DialogOutcome::Run(command),
         }
     }
@@ -115,6 +131,13 @@ impl Dialog for Welcome {
 
     fn key(&mut self, _: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if key.kind == KeyEventKind::Release {
+            return DialogOutcome::Passed;
+        }
+        if self.resuming.is_some() {
+            if key.matches("escape") {
+                around.queue(Ask::SkipSetup);
+                return DialogOutcome::Close;
+            }
             return DialogOutcome::Passed;
         }
         let named = [("escape", Key::Escape), ("up", Key::Up), ("down", Key::Down), ("enter", Key::Enter)];
@@ -140,6 +163,14 @@ impl Dialog for Welcome {
         let inner = width.saturating_sub(2);
         self.rows.clear();
         self.window.afresh();
+        if let Some(name) = &self.resuming {
+            self.title.set_text("Resume setup");
+            self.note
+                .set_text(cut_end(app, &format!("Waiting for {}…", one_line(app, name)), inner))
+                .fg(app.theme().muted);
+            self.keys.set_text(self.named.asked(app, &[Hint::own("esc", "skip for now")], width));
+            return;
+        }
         let accounts = self.accounts(around);
         let on = self.state.on();
         for (at, row) in self.state.rows(&accounts).into_iter().enumerate() {
@@ -162,8 +193,8 @@ impl Feature for Welcome {
             Answer::Dropped => Some(DROPPED.into()),
             _ => None,
         };
-        if self.state.heard(ticket, refused) == Step::Close {
-            cx.close();
+        if let Step::Enabled(machine) = self.state.heard(ticket, refused) {
+            cx.queue(Ask::AgentEnabled(machine));
         }
     }
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Untaken {
     threads: Vec<OfThread>,
@@ -23,7 +23,7 @@ pub struct Untaken {
 }
 
 /// `machine` is this machine's daemon's name for a member of its group, and `None` is this machine.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct OfThread {
     machine: Option<String>,
     thread: ThreadId,
@@ -36,7 +36,7 @@ struct OfThread {
     agent: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Starting {
     machine: Option<String>,
     start: Start,
@@ -44,7 +44,7 @@ struct Starting {
 
 impl Untaken {
     /// Let the interface recognize its standalone actions in the messages carried across an update.
-    pub fn identify_commands(&mut self, is_command: impl Fn(&str) -> bool) {
+    pub(crate) fn identify_commands(&mut self, is_command: impl Fn(&str) -> bool) {
         for sent in self.threads.iter_mut().flat_map(|thread| &mut thread.sent) {
             sent.command = sent.files.is_empty() && sent.contexts.is_empty() && is_command(&sent.text);
         }
@@ -54,18 +54,13 @@ impl Untaken {
     }
 
     /// Of the new thread the page showed, where it showed one.
-    pub fn new_folder(&self) -> Option<&str> {
+    pub(crate) fn new_folder(&self) -> Option<&str> {
         self.new.as_ref().map(|(new, _)| new.folder.as_str())
-    }
-
-    /// Whether a new thread was starting, which starts again as this is taken up.
-    pub fn starts(&self) -> bool {
-        self.starting.is_some()
     }
 }
 
 impl Daemons {
-    pub fn untaken(&self) -> Untaken {
+    pub(crate) fn untaken(&self) -> Untaken {
         let drafted = self.unsent().threads();
         let held = self.each.iter().flat_map(|(machine, daemon)| {
             let held = daemon.submitted.keys().chain(daemon.chosen.keys());
@@ -98,7 +93,7 @@ impl Daemons {
 
     /// By an app that has typed and sent nothing yet. What was sent is sent again once its thread shows it never came.
     /// What was typed for a machine no longer in the group goes, as it does when one leaves.
-    pub fn take_up(&mut self, untaken: Untaken) {
+    pub(crate) fn take_up(&mut self, untaken: Untaken) {
         let Untaken { threads, new, starting } = untaken;
         for OfThread { machine, thread, draft, sent, chosen, agent } in threads {
             let Some(machine) = self.machines().of_paired(machine.as_deref()) else { continue };

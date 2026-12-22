@@ -34,6 +34,12 @@ impl Shell {
         Daemons::global(cx).snapshot().has_input() || self.holds_input(cx)
     }
 
+    /// Whether the projects column asks the user something in place, as a rename, a machine to add a project on, or a
+    /// row's actions.
+    pub(super) fn list_asks(&self, cx: &App) -> bool {
+        self.features.at(Place::Threads).is_some_and(|list| list.key_state(cx).asking)
+    }
+
     /// Whether any view holds something typed of its own, which only it keeps: a dialog only while it is up.
     pub(super) fn holds_input(&self, cx: &App) -> bool {
         let shown = self.dialog.and_then(|kind| self.dialog_view(kind));

@@ -5,9 +5,10 @@
 use super::snapshot::{Read, moved};
 use super::{Client, Part, Snapshot, Ticket};
 use crate::comments::Comment;
-use crate::daemons::{Daemons, Shown, Untaken};
+use crate::daemons::{Daemons, Shown};
 use crate::machine::ThreadAt;
-use crate::unsent::{Draft, DraftOf, EditEnd};
+use crate::reopen::Typed;
+use crate::unsent::{Draft, DraftOf, EditEnd, EditTakenUp};
 use lithium_protocol::{ItemId, ThreadId, Upload};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -81,20 +82,21 @@ impl Client {
 
     /// What the user typed that no daemon has taken, for the app that takes this one's place after an update to take
     /// up. Waits for the library's thread to read it, and is empty where that thread has ended.
-    pub fn untaken(&self) -> Untaken {
-        let (read, reading) = std::sync::mpsc::sync_channel(1);
-        self.change(move |daemons| _ = read.send(daemons.untaken()));
-        reading.recv().unwrap_or_default()
+    pub fn typed(&self) -> Typed {
+        self.wait_for(|daemons| Typed::of(daemons)).unwrap_or_default()
     }
 
-    /// What an app that left after an update had typed and no daemon took, taken up by one that has typed and sent
-    /// nothing yet.
-    pub fn take_up(&self, untaken: Untaken) {
-        self.change(move |daemons| daemons.take_up(untaken));
+    /// As the page shows a thread whose box held an edit begun before: what became of the edit. Waits for the
+    /// library's thread, as the page says what came of it.
+    pub fn take_up_edit(&self, at: ThreadAt) -> Option<EditTakenUp> {
+        self.wait_for(move |daemons| daemons.take_up_edit(at)).flatten()
     }
 
-    pub fn take_up_edit(&self, at: ThreadAt) {
-        self.change(move |daemons| _ = daemons.take_up_edit(at));
+    /// What `read` makes of what the library holds, once its thread has run it, and `None` where that thread has ended.
+    fn wait_for<T: Send + 'static>(&self, read: impl FnOnce(&mut Daemons) -> T + Send + 'static) -> Option<T> {
+        let (answer, answered) = std::sync::mpsc::sync_channel(1);
+        self.change(move |daemons| _ = answer.send(read(daemons)));
+        answered.recv().ok()
     }
 
     pub fn send_now(&self, at: ThreadAt) {

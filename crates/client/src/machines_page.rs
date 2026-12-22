@@ -324,6 +324,7 @@ pub struct MachinesPage<T> {
     reachable: Option<Reachability>,
     opened: Option<Destination>,
     from_settings: bool,
+    paired: Option<String>,
     release: Option<ReleaseStatus>,
     reading_release: Option<T>,
     startup: Option<Startup<T>>,
@@ -368,6 +369,7 @@ impl<T: Copy + Eq> Default for MachinesPage<T> {
             reachable: None,
             opened: None,
             from_settings: false,
+            paired: None,
             release: None,
             reading_release: None,
             startup: None,
@@ -394,6 +396,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// Opened from Settings, at the group's machines, or to pair, at adding a machine.
     pub fn open(&mut self, pairing: bool, asking: &mut impl Asking<Ticket = T>) {
         self.from_settings = !pairing;
+        self.paired = None;
         (self.asking, self.apart, self.code, self.said, self.tailnet, self.opened) =
             (None, None, None, None, None, None);
         (self.choosing, self.refused, self.pairing) = (None, None, None);
@@ -406,6 +409,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
             self.cursor = self.group.as_ref().map(initial_row);
             self.send(Asked::Refresh, asking);
         }
+    }
+
+    /// Only a successful outgoing connection identifies the member the user chose to work on.
+    pub fn take_paired(&mut self) -> Option<String> {
+        self.paired.take()
     }
 
     /// Whether it was opened from Settings, which going back returns to.
@@ -640,6 +648,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             _ => None,
         };
         if let Some(name) = paired {
+            self.paired = Some(name.clone());
             self.back();
             self.cursor = Some(Row::Open(Destination::Member(name.clone())));
         }
@@ -842,6 +851,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             Some(Row::Startup) => match self.startup {
                 Some(Startup::Known { enabled, uses_linger }) => {
+                    // Older Linux daemons can still change startup for the whole account.
                     if (enabled && self.shown_member().is_some()) || (!enabled && uses_linger) {
                         self.confirm(Prompt::Startup(!enabled));
                     } else {
@@ -1092,12 +1102,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     self.shown_member().map_or_else(|| "this machine".into(), |member| fit.one_line(&member.name));
                 match on {
                     true => (
-                        format!("Start Lithium at login on {name}?"),
-                        "Linux user lingering lets all services for this account keep running after logout.".to_owned(),
+                        format!("Start Lithium's background server at login on {name}?"),
+                        "Enabling startup also lets all services for this account run after logout.".to_owned(),
                         "Enable startup",
                     ),
                     false => (
-                        format!("Turn off startup at login on {name}?"),
+                        format!("Turn off server startup at login on {name}?"),
                         format!("After a reboot, open Lithium on {name} before reconnecting."),
                         "Disable startup",
                     ),
@@ -1556,7 +1566,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         lines.text(pairing_title(group).to_owned());
         if let Some(release) = &self.release {
             let running = fit.one_line(&release.running);
-            lines.said(&format!("This machine · Lithium {running} · {:?} updates", release.channel), 0);
+            lines.said(&format!("This machine · Daemon {running} · {:?} updates", release.channel), 0);
         }
         lines.drawn.push(Line::Gap);
         if self.offer_tailnet() {
@@ -1730,15 +1740,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     fn startup_line(&self, lines: &mut Lines, width: Width) {
         let (state, hint) = match &self.startup {
-            Some(Startup::Known { enabled: true, .. }) => ("On", ""),
-            Some(Startup::Known { enabled: false, .. }) => ("Off", "Starts when you open Lithium"),
+            Some(Startup::Known { enabled: true, .. }) => ("On", "Runs in the background. No window opens."),
+            Some(Startup::Known { enabled: false, .. }) => ("Off", "Starts when you open either interface"),
             Some(Startup::Pending(_, true)) => ("Saving…", ""),
             Some(Startup::Failed(_)) => ("Unavailable", ""),
             _ if self.lost => ("Unknown", ""),
             _ => ("Checking…", ""),
         };
         let cells = vec![Cell::new(state, Tone::Foreground), Cell::new(hint, Tone::Muted)];
-        lines.setting(Row::Startup, "Start at login", width, cells);
+        lines.setting(Row::Startup, "Start server at login", width, cells);
         if let Some(Startup::Failed(reason)) = &self.startup {
             lines.said(&shown_reason(lines.fit, reason), 4);
         }

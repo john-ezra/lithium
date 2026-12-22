@@ -1,18 +1,59 @@
 //! First launch starts with where to work. The same agent picker also opens from a new thread or a linked
 //! machine, leaving the current draft in place. Only choosing an installed agent asks the daemon to enable it.
 
+use crate::daemons::DaemonOffer;
 use crate::data::{Account, AccountChange};
+use crate::home::LastProject;
 use crate::keys::{Command, Hint};
 use crate::link::DROPPED;
-use crate::machine::Machine;
+use crate::machine::{Machine, ProjectAt};
 use crate::models::provider_name;
 use crate::palette::Tone;
+use crate::thread_list::ThreadList;
 
-/// This machine, as its daemon first lists what it has on an app's first launch here.
+use serde::{Deserialize, Serialize};
+
+/// The next unfinished step, shared between the terminal and desktop on this computer.
+/// An existing preferences file with no step is also how an upgrade keeps a user's choices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Setup {
+    Welcome,
+    /// Setup was dismissed, or the app was opened past it. The first new conversation still needs a permission choice.
+    Later,
+    /// A paired name survives a restart, while a Machine number does not.
+    Workspace(Option<String>),
+    /// An empty folder means the user chose to start without a project.
+    Permissions(LastProject),
+}
+
+impl Setup {
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Workspace(name) => name.as_deref(),
+            Self::Permissions(place) => place.machine.as_deref(),
+            Self::Welcome | Self::Later => None,
+        }
+    }
+
+    /// Resolve against the target's current listing. A saved folder cannot authorize reopening a removed project.
+    pub fn permission_folder(&self, list: &ThreadList, on: Machine, offer: &DaemonOffer) -> Option<String> {
+        let Self::Permissions(place) = self else { return None };
+        if place.folder.is_empty() {
+            return offer.scratch.clone();
+        }
+        list.project_in(on, &place.folder).map(|project| project.folder.clone())
+    }
+}
+
+/// This machine, as its daemon first lists what it has while setup is yet to start.
 pub struct FirstLaunch<'a> {
+    /// Whether this machine is in no group and, in the terminal app, nothing but its home was asked for.
+    pub plain: bool,
     /// Whether a dialog already shows.
     pub covered: bool,
     pub any_project: bool,
+    /// On this machine, whatever its group holds.
     pub any_thread: bool,
     /// A controller is set up by joining a group, which its home offers.
     pub controller: bool,
@@ -21,13 +62,61 @@ pub struct FirstLaunch<'a> {
 }
 
 impl FirstLaunch<'_> {
-    /// Whether the dialog opens: on a machine with nothing yet, whose daemon detects providers and has none enabled.
-    pub fn offers(&self) -> bool {
+    /// The step setup starts at. Welcome opens only for an app opened plainly on a machine with nothing yet, whose
+    /// daemon detects providers and has none enabled. Conversations already held here make the installation a
+    /// returning user's, with nothing left to set up. However else the app was opened, the first new conversation
+    /// still waits for a permission choice.
+    pub fn begins(&self) -> Option<Setup> {
         let unchosen = self
             .accounts
             .is_some_and(|accounts| !accounts.is_empty() && !accounts.iter().any(|account| account.enabled));
-        !self.covered && !self.any_project && !self.any_thread && !self.controller && unchosen
+        let empty = !self.any_project && !self.any_thread;
+        if self.plain && !self.covered && empty && !self.controller && unchosen {
+            Some(Setup::Welcome)
+        } else if self.any_thread {
+            None
+        } else {
+            Some(Setup::Later)
+        }
     }
+}
+
+/// Where setup on the chosen machine continues after pairing or enabling a provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Agent,
+    Projects(Option<ProjectAt>),
+    Folder,
+    Unavailable,
+}
+
+/// Only a direct listing can say that a new machine is empty. A cached group catalogue may be incomplete.
+pub fn next(on: Machine, list: &ThreadList, offer: Option<&DaemonOffer>, hosts_projects: bool) -> Option<Next> {
+    if !list.listed.contains(&on) {
+        return None;
+    }
+    if !hosts_projects {
+        return Some(Next::Unavailable);
+    }
+    let offer = offer?;
+    if offer.agent_names.is_empty() && !offer.accounts.is_empty() {
+        return Some(Next::Agent);
+    }
+    let first = list.projects_on(on).first().map(|project| ProjectAt::new(on, project.id));
+    let threads = list.threads.iter().any(|(at, thread)| at.machine == on && thread.place.archived.is_none());
+    Some(if first.is_some() || threads { Next::Projects(first) } else { Next::Folder })
+}
+
+/// A relative path on another machine must never start at this app's working directory.
+pub fn project_path(on: Machine) -> String {
+    if on == Machine::HERE
+        && let Ok(path) = std::env::current_dir()
+        && path.parent().is_some()
+        && let Some(folder) = path.to_str()
+    {
+        return format!("{folder}/");
+    }
+    crate::asking::ADD_FROM.to_owned()
 }
 
 /// A key the dialog takes.
@@ -46,6 +135,7 @@ pub enum Step {
     Passed,
     Took,
     Close,
+    Enabled(Machine),
     /// The dialog goes, and the command runs.
     Run(Command),
 }
@@ -204,13 +294,13 @@ impl<T: Copy + PartialEq> Welcome<T> {
     }
 
     fn enabled(&mut self) -> Step {
-        // Home already has a new conversation ready. A worker can only take work from another machine.
+        // A worker can only take work from another machine.
         if self.first_launch() && !self.hosts_projects {
             self.page = Page::Welcome;
             self.cursor = 1;
             Step::Took
         } else {
-            Step::Close
+            Step::Enabled(self.on)
         }
     }
 

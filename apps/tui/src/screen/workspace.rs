@@ -614,7 +614,7 @@ impl Screen {
         // As the page's box takes the draft of the thread it shows.
         let draft = takes.then(|| {
             if self.daemons.take_up_edit(id) == Some(EditTakenUp::InBox) {
-                self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
+                self.note(EDIT_IN_BOX.to_owned());
             }
             (self.daemons.unsent().draft(DraftOf::Thread(id)).shown(), self.page.message_box.take_notes(id))
         });

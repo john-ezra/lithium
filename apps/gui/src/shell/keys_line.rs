@@ -6,7 +6,6 @@
 //! fitted to one is the client library's, [`line`]; a click on the hint of a command runs it, as its key would.
 
 use super::{Shell, confirming};
-use crate::feature::Place;
 use crate::keys::{self, Column, DialogKind, Hint, Layer};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
 use crate::preferences;
@@ -100,8 +99,12 @@ impl Shell {
         let lines = self.wrapped(self.dialog_wide - MARGIN * 2. - HAIRLINE * 2., window, cx)?;
         let colors = Look::global(cx).colors;
         // As wide as the panel, which alone sets how wide the two are.
-        let footer = div().w_0().min_w_full().px(MARGIN).py(UNIT * 2.).bg(colors.surface).border_color(colors.border);
-        Some(footer.border_l(HAIRLINE).border_r(HAIRLINE).border_b(HAIRLINE).child(lines))
+        let footer = div().w_0().min_w_full().flex_none().px(MARGIN).py(UNIT * 2.).child(lines);
+        if self.covers() {
+            return Some(footer.bg(colors.background));
+        }
+        let footer = footer.bg(colors.surface).border_color(colors.border);
+        Some(footer.border_l(HAIRLINE).border_r(HAIRLINE).border_b(HAIRLINE))
     }
 
     /// The panel shown over everything, with its keys under it. How wide it was drawn is kept, for the keys to be
@@ -123,21 +126,23 @@ impl Shell {
         .absolute()
         .size_full();
         // No wider than the window, so that a dialog narrows with it as the terminal's does.
-        div()
-            .relative()
-            .max_w_full()
-            .flex()
-            .flex_col()
-            .child(measured)
-            .child(panel)
-            .children(self.dialog_keys(window, cx))
+        let framed = div().relative().max_w_full().flex().flex_col().child(measured);
+        let framed = match self.covers() {
+            true => framed.size_full().child(div().flex_1().min_h_0().child(panel)),
+            false => framed.child(panel),
+        };
+        framed.children(self.dialog_keys(window, cx))
+    }
+
+    /// Whether what is over everything covers the whole window, as a picture shown large does, and the terminal's.
+    pub(super) fn covers(&self) -> bool {
+        self.dialog == Some(DialogKind::Large) && self.confirming.is_none()
     }
 
     /// Whether the keys are those of a question the user answers, or of the keys view itself, which the key to the
     /// keys view does not follow, as in the terminal interface.
     fn asks(&self, cx: &App) -> bool {
-        let list_asks = || self.features.at(Place::Threads).is_some_and(|list| list.key_state(cx).asking);
-        self.confirming.is_some() || self.dialog == Some(DialogKind::Keys) || list_asks()
+        self.confirming.is_some() || self.dialog == Some(DialogKind::Keys) || self.list_asks(cx)
     }
 
     /// Broken over as few lines as hold them in `room`, with the key to the keys view after them where it follows.

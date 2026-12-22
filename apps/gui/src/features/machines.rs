@@ -155,26 +155,21 @@ impl Machines {
     fn leave(&mut self, leave: Option<Leave>, cx: &mut Context<Self>) {
         match leave {
             None => {}
-            Some(Leave::Back) => {
-                self.model.hidden();
-                match self.model.from_settings() {
-                    true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
-                    false => cx.emit(Ask::Close),
-                }
-            }
+            Some(Leave::Back) => match self.model.from_settings() {
+                true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
+                false => cx.emit(Ask::Close),
+            },
             Some(Leave::CopyLink) => self.model.copy_link(|link| {
                 cx.write_to_clipboard(ClipboardItem::new_string(link.to_owned()));
                 true
             }),
             Some(Leave::Updates) => {
-                self.model.hidden();
                 cx.emit(Ask::PutUp(Opening::Settings(Section::Updates)));
             }
             Some(Leave::Providers(name)) => {
                 let daemons = Daemons::global(cx);
                 match daemons.snapshot().roster().named(&name).filter(|on| daemons.reaches(*on)) {
                     Some(on) => {
-                        self.model.hidden();
                         cx.emit(Ask::PutUp(Opening::Welcome { on, first: false }));
                     }
                     None => self.model.not_reached(),
@@ -362,6 +357,10 @@ impl View for Machines {
         cx.notify();
     }
 
+    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.model.hidden();
+    }
+
     fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(press) = keys::typed(keystroke, false) else { return true };
         if press.matches("ctrl+v") {
@@ -397,6 +396,13 @@ impl View for Machines {
                 };
                 if self.with(cx, |model, asks| model.heard(*ticket, answer, asks, &DesktopFit)) == Some(true) {
                     self.scroll_to_cursor();
+                }
+                if let Some(name) = self.model.take_paired()
+                    && !self.model.from_settings()
+                    && crate::preferences::permissions_due(cx)
+                {
+                    crate::preferences::set_setup(Some(lithium_client::welcome::Setup::Workspace(Some(name))), cx);
+                    cx.emit(Ask::PutUp(Opening::ResumeSetup));
                 }
                 cx.notify();
             }

@@ -8,8 +8,9 @@ use crate::list::runs;
 use lithium_client::data::{Channel, ReleaseAction, ThreadSummary};
 use lithium_client::files::write_whole;
 use lithium_client::link::{Link, local_release};
-use lithium_client::local::{Home, RESTART_PENDING, canonical, started_as};
-use lithium_update::{Installer, Version, next_release};
+use lithium_client::local::{Home, RESTART_PENDING, canonical};
+use lithium_client::settings::package_versions;
+use lithium_update::{Components, Installer, Version, next_release};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,10 +19,10 @@ pub const HELP: &str = "\
 Usage: lithium update [--yes]
 
 Upgrade Lithium from the channel chosen in Settings > Updates (default Stable).
-Ask before restarting the daemon.
+Ask before updating multiple packages or restarting the daemon.
 A restart ends running turns and every process in thread terminals.
 
-  --yes  Restart without asking";
+  --yes  Install and restart if needed without asking";
 
 pub struct Update {
     pub installer: Installer,
@@ -49,7 +50,7 @@ impl Update {
     pub fn of_this_program(yes: bool) -> Result<Self, String> {
         let unnamed = |error: io::Error| format!("cannot find this program: {error}");
         let program = std::env::current_exe().and_then(canonical).map_err(unnamed)?;
-        let daemon = started_as().map_err(unnamed)?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
+        let daemon = lithium_client::startup::daemon().map_err(unnamed)?;
         let home = Home::of_this_user().map_err(|error| format!("cannot find Lithium's home: {error}"))?;
         let consent = match yes {
             true => Consent::Given,
@@ -61,6 +62,9 @@ impl Update {
     }
 
     pub async fn run(&self, socket: &Path) -> Result<(), String> {
+        if let Some(before) = self.installer.components()? {
+            return self.update_components(socket, before).await;
+        }
         let before = self.installer.version()?;
         let channel = Interface::in_state(&self.state).update_channel();
         // Let the installer resolve its normal stable request, including any configured version pin.
@@ -91,9 +95,91 @@ impl Update {
             return Ok(());
         }
         if self.restart(socket, &after).await {
-            self.installer.remove_older();
+            for (folder, error) in self.installer.remove_unused(true) {
+                println!("Cannot remove the older version in {}: {error}.", folder.display());
+            }
         }
         Ok(())
+    }
+
+    /// A running daemon owns the same checked offer as in Settings, including the snapshot of work
+    /// covered by the confirmation. Only an installation with no running daemon updates directly.
+    async fn update_components(&self, socket: &Path, before: Components) -> Result<(), String> {
+        let status = match local_release(socket, ReleaseAction::Check).await {
+            Ok(status) => status,
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                let channel = self.installer.channel(&self.state, &before)?;
+                let proposed = self.installer.plan(channel)?;
+                let changes = proposed.changes_from(&before)?;
+                if changes.is_empty() {
+                    println!("No newer compatible packages on {channel:?}.");
+                    return Ok(());
+                }
+                if proposed.channel != channel {
+                    return Err("The installer chose another channel. Check again.".into());
+                }
+                println!("Update on {channel:?}: {}", package_versions(&changes));
+                if before.threads != proposed.threads {
+                    println!("Conversations with linked machines may need matching protocol updates.");
+                }
+                if changes.len() > 1 && !self.confirm("Install these packages together?")? {
+                    return Ok(());
+                }
+                self.installer.install(&proposed)?;
+                println!("Updated. No daemon was running.");
+                return Ok(());
+            }
+            Err(e) => return Err(printable_line(&e.to_string())),
+        };
+        if status.installed != before.versions {
+            return Err("The daemon uses a different installation. Check your launch path.".into());
+        }
+        let Some(offer) = status.update else {
+            println!("No newer compatible packages on {:?}.", status.channel);
+            return Ok(());
+        };
+        println!("Update on {:?}: {}", status.channel, printable_line(&package_versions(&offer.changes)));
+        if !offer.affected.is_empty() {
+            println!(
+                "Conversations with {} may need matching protocol updates.",
+                printable_line(&offer.affected.join(", "))
+            );
+        }
+        if offer.restarts() {
+            let turn = if offer.turns == 1 { "turn" } else { "turns" };
+            let terminal = if offer.terminals == 1 { "terminal" } else { "terminals" };
+            println!(
+                "Restarting ends {} active {turn} and all processes in {} {terminal}.",
+                offer.turns, offer.terminals
+            );
+            for thread in &offer.threads {
+                println!("  {}", printable_line(thread));
+            }
+            if !self.confirm("Install and restart the daemon?")? {
+                return Ok(());
+            }
+        } else if offer.changes.len() > 1 && !self.confirm("Install these packages together?")? {
+            return Ok(());
+        }
+        local_release(socket, offer.install()).await.map_err(|e| printable_line(&e.to_string()))?;
+        if offer.restarts() {
+            println!("Updated. The daemon now runs {}.", offer.target);
+        } else {
+            println!("Updated. The daemon kept running.");
+        }
+        Ok(())
+    }
+
+    fn confirm(&self, question: &str) -> Result<bool, String> {
+        match &self.consent {
+            Consent::Given => Ok(true),
+            Consent::Asked(ask) if ask(question) => Ok(true),
+            Consent::Asked(_) => {
+                println!("No changes made.");
+                Ok(false)
+            }
+            Consent::Withheld => Err("No changes made. Run lithium update --yes to confirm.".into()),
+        }
     }
 
     /// Whether no daemon is left running an older version. The pending restart is noted before asking, so that an
@@ -130,10 +216,10 @@ impl Update {
                 return false;
             };
             println!("{} active turns, {} open terminals.", plan.turns, plan.terminals);
-            for thread in plan.threads {
-                println!("  {}", printable_line(&thread));
+            for thread in &plan.threads {
+                println!("  {}", printable_line(thread));
             }
-            Some(ReleaseAction::Install { target: plan.target, offer: plan.offer })
+            Some(plan.install())
         } else {
             match here {
                 Err(error) => println!("{}", unnamed(&error)),

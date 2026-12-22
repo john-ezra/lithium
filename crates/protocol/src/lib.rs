@@ -100,6 +100,17 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 
+/// A distribution build compiles one program at a time, including the libraries it identifies itself through.
+pub const PACKAGE_VERSION: &str = match option_env!("LITHIUM_PACKAGE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// Use the connection definitions themselves when producing and verifying a release.
+pub fn package_info(name: &str) -> String {
+    format!("{name} {PACKAGE_VERSION} {PROTOCOL_VERSION} {}", machines::MACHINES_VERSION)
+}
+
 /// Raise on any change a peer of the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 119;
 
@@ -511,6 +522,9 @@ pub struct MemberId(pub String);
 /// The group as this daemon knows it. Only other machines are in `members`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinesListed {
+    /// Only the local group stream carries installation changes to open interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<machines::PackageVersion>,
     /// Only on the local group stream. `None` names this daemon.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_names: BTreeMap<MemberId, Option<String>>,

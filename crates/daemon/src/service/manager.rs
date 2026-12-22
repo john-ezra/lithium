@@ -14,10 +14,13 @@ pub(super) enum Manager {
     TaskScheduler,
 }
 
+const LAUNCHD_ENVIRONMENT: &str = "<key>EnvironmentVariables</key>";
+
 const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
                           LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale-after-kind where that was not \
-                          set and Tailscale is installed: to change them, run it again with every one the service \
-                          should have. The daemon takes PATH from your login shell.";
+                          set and Tailscale is installed, or with --keep-settings those of the service it replaced: to \
+                          change them, run it again with every one the service should have. The daemon takes PATH from \
+                          your login shell.";
 
 impl Manager {
     pub(super) fn of_this_system() -> Self {
@@ -56,11 +59,7 @@ impl Manager {
                         "systemd cannot run {program:?}, whose path holds a quote, a backslash, or a control character"
                     ));
                 }
-                let program = systemd_quoted(&program);
-                let environment: String = settings
-                    .iter()
-                    .map(|(variable, value)| format!("Environment={variable}={}\n", systemd_quoted(value)))
-                    .collect();
+                let (program, environment) = (systemd_quoted(&program), self.environment(settings));
                 Ok(format!(
                     "# {WRITTEN_BY}\n\
                      [Unit]\n\
@@ -85,17 +84,7 @@ impl Manager {
             Self::Launchd => {
                 let (log, home) = (utf8(&self.log_file(home, name))?, utf8(home)?);
                 let (name, program, home, log) = (escaped(name), escaped(&program), escaped(&home), escaped(&log));
-                let environment = if settings.is_empty() {
-                    String::new()
-                } else {
-                    let variables: String = settings
-                        .iter()
-                        .map(|(variable, value)| {
-                            format!("    <key>{variable}</key>\n    <string>{}</string>\n", escaped(value))
-                        })
-                        .collect();
-                    format!("  <key>EnvironmentVariables</key>\n  <dict>\n{variables}  </dict>\n")
-                };
+                let environment = self.environment(settings);
                 Ok(format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                      <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -182,6 +171,72 @@ impl Manager {
         }
     }
 
+    /// The lines of a service's file that give its daemon its settings. A task is given them as arguments instead.
+    fn environment(self, settings: &[(&str, String)]) -> String {
+        match self {
+            Self::Systemd => settings
+                .iter()
+                .map(|(variable, value)| format!("Environment={variable}={}\n", systemd_quoted(value)))
+                .collect(),
+            Self::Launchd if !settings.is_empty() => {
+                let variables: String = settings
+                    .iter()
+                    .map(|(variable, value)| {
+                        format!("    <key>{variable}</key>\n    <string>{}</string>\n", escaped(value))
+                    })
+                    .collect();
+                format!("  {LAUNCHD_ENVIRONMENT}\n  <dict>\n{variables}  </dict>\n")
+            }
+            Self::Launchd | Self::TaskScheduler => String::new(),
+        }
+    }
+
+    /// The settings a service's file gives its daemon, in its order, read back as [`Self::written`] writes them.
+    /// `Err` says why they are not known for certain: what was read, written again, must be the very lines the file
+    /// has, so that a file in another form, as one edited by hand may be, is never taken to hold less than it does.
+    pub(super) fn settings(self, file: &[u8]) -> Result<Vec<(&str, String)>, String> {
+        let text = || std::str::from_utf8(file).map_err(|_| "that file is not UTF-8".to_owned());
+        let (had, settings): (Vec<&str>, Vec<(&str, String)>) = match self {
+            Self::Systemd => {
+                // Every line that bears on the daemon's environment, whichever of systemd's settings it is.
+                let bears = |line: &&str| {
+                    !line.trim_start().starts_with(['#', ';'])
+                        && line.split_once('=').is_some_and(|(setting, _)| setting.contains("Environment"))
+                };
+                let had: Vec<&str> = text()?.lines().filter(bears).collect();
+                let settings = had.iter().filter_map(|line| {
+                    let (variable, value) = line.strip_prefix("Environment=")?.split_once('=')?;
+                    Some((variable, systemd_unquoted(value)))
+                });
+                let settings = settings.collect();
+                (had, settings)
+            }
+            Self::Launchd => {
+                let text = text()?;
+                // From the line of the key to the line that closes what it holds, and nothing where no setting was
+                // written.
+                let had = text.find(LAUNCHD_ENVIRONMENT).map_or("", |key| {
+                    let held = &text[text[..key].rfind('\n').map_or(0, |line| line + 1)..];
+                    held.find("</dict>\n").map_or(held, |end| &held[..end + "</dict>\n".len()])
+                });
+                let mut variables = had.split("<key>").skip(2);
+                let settings = std::iter::from_fn(|| {
+                    let (variable, value) = variables.next()?.split_once("</key>")?;
+                    let value = value.split_once("<string>")?.1.split_once("</string>")?.0;
+                    Some((variable, unescaped(value)))
+                });
+                (had.lines().collect(), settings.collect())
+            }
+            Self::TaskScheduler => return Err("a task's settings cannot be read back on Windows yet".to_owned()),
+        };
+        let written = self.environment(&settings);
+        let mut written = written.lines();
+        match had.iter().find(|line| Some(**line) != written.next()) {
+            Some(line) => Err(format!("{line:?} is not as lithiumd service install writes a setting")),
+            None => Ok(settings),
+        }
+    }
+
     /// The Task Scheduler takes a task's file only in UTF-16.
     pub(super) fn encoded(self, written: &str) -> Vec<u8> {
         match self {
@@ -189,39 +244,6 @@ impl Manager {
                 "\u{feff}".encode_utf16().chain(written.encode_utf16()).flat_map(u16::to_le_bytes).collect()
             }
             Self::Systemd | Self::Launchd => written.into(),
-        }
-    }
-
-    /// systemd's user manager runs a service from boot on, and after the user's last session ends, only for a user who
-    /// lingers. Turning lingering on asks for no password where the system's policy lets users do it for themselves, as
-    /// it commonly does. launchd and the Task Scheduler have no such thing.
-    pub(super) fn linger(self) -> Result<(), String> {
-        let Self::Systemd = self else { return Ok(()) };
-        let user = user();
-        let shown = Command::new("loginctl")
-            .args(["show-user", &user, "--property=Linger", "--value"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        let lingers = shown.ok().filter(|shown| shown.status.success()).map(|shown| shown.stdout);
-        match lingers.as_deref().map(|lingers| String::from_utf8_lossy(lingers).trim().to_owned()).as_deref() {
-            Some("yes") => Ok(()),
-            Some("no") => {
-                let enabled = Command::new("loginctl")
-                    .args(["enable-linger", "--no-ask-password", &user])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .status();
-                match enabled {
-                    Ok(status) if status.success() => Ok(()),
-                    _ => Err("Linux needs user lingering to keep services running after logout. Run `sudo loginctl \
-                              enable-linger \"$(id -un)\"` on that machine, then retry."
-                        .to_owned()),
-                }
-            }
-            _ => Err("cannot tell whether systemd keeps the service running once you log out: run `loginctl \
-                      show-user \"$(id -un)\" --property=Linger`, and check that systemd-logind runs"
-                .to_owned()),
         }
     }
 
@@ -294,6 +316,18 @@ impl Manager {
         }
     }
 
+    /// Has the manager know a service's file as it is now written, where the service is left off at login and nothing
+    /// is started or stopped.
+    pub(super) fn read_again(self) -> Result<(), String> {
+        match self {
+            Self::Systemd => systemctl("read the units again", &["daemon-reload"]),
+            // launchd reads an agent's file only as it takes the agent, and the Task Scheduler a task's only as it is
+            // handed it, which starting the service does. An agent launchd still holds from this login runs on as it
+            // was read, until it is let go.
+            Self::Launchd | Self::TaskScheduler => Ok(()),
+        }
+    }
+
     pub(super) fn start(self, name: &str, file: &Path) -> Result<(), String> {
         match self {
             Self::Systemd => {
@@ -355,7 +389,8 @@ impl Manager {
                 if held {
                     // One request, which launchd carries out even if the command that made it is ended first. It starts
                     // the agent as launchd last read it, which is as written, since `install`, the one command that
-                    // writes the file, has launchd take the agent again.
+                    // writes the file, has launchd take the agent again, but for one taken over while it is off at
+                    // login.
                     let mut kick = Command::new("launchctl");
                     kick.arg("kickstart");
                     if restart {
@@ -372,6 +407,53 @@ impl Manager {
         }
     }
 
+    /// The program a service's file starts, read back as [`Self::written`] writes it.
+    pub(super) fn program(self, written: &str) -> Option<PathBuf> {
+        let program = match self {
+            Self::Systemd => {
+                let started = written.lines().find_map(|line| line.strip_prefix("ExecStart="))?;
+                let program = match started.strip_prefix('"') {
+                    Some(quoted) => quoted.split_once('"')?.0,
+                    None => started.split_whitespace().next()?,
+                };
+                program.replace("%%", "%")
+            }
+            Self::Launchd => {
+                let arguments = written.split_once("<key>ProgramArguments</key>")?.1;
+                let program = arguments.split_once("<string>")?.1.split_once("</string>")?.0;
+                unescaped(program)
+            }
+            // Nothing asks on Windows yet.
+            Self::TaskScheduler => return None,
+        };
+        Some(program.into())
+    }
+
+    /// The one request that stops the service's daemon and leaves its file.
+    pub(super) fn stopping(self, name: &str) -> Command {
+        let (program, args) = match self {
+            Self::Systemd => ("systemctl", vec!["--user".to_owned(), "stop".to_owned(), unit(name)]),
+            Self::Launchd => ("launchctl", vec!["bootout".to_owned(), target(name)]),
+            Self::TaskScheduler => ("schtasks", vec!["/End".to_owned(), "/TN".to_owned(), name.to_owned()]),
+        };
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    }
+
+    /// Stops the service's daemon where one runs.
+    pub(super) fn stop(self, name: &str) -> Result<(), String> {
+        let stopped = quietly(&mut self.stopping(name)).map_err(|error| format!("could not stop the service: {error}"));
+        match (self, stopped?) {
+            // systemctl ends with 5 for a unit it does not hold, as one that is not running is once its file has gone.
+            (Self::Systemd, stopped) if !stopped.success() && stopped.code() != Some(5) => {
+                Err(format!("could not stop the service: `systemctl --user stop {}` ended with {stopped}", unit(name)))
+            }
+            // An agent launchd has not taken, or a task that is not running, has nothing to stop.
+            _ => Ok(()),
+        }
+    }
+
     /// Stopping the service is the last thing done.
     pub(super) fn remove(self, name: &str, file: &Path) -> Result<(), String> {
         let removed =
@@ -383,13 +465,11 @@ impl Manager {
                 self.set_enabled(name, false)?;
                 removed()?;
                 systemctl("read the units again", &["daemon-reload"])?;
-                systemctl("stop the service", &["stop", &unit(name)])
+                self.stop(name)
             }
             Self::Launchd => {
                 removed()?;
-                // An agent launchd has not taken has nothing to stop.
-                _ = quietly(Command::new("launchctl").args(["bootout", &target(name)]));
-                Ok(())
+                self.stop(name)
             }
             // Deleting a task leaves its daemon running, and ending it first may end this command. So the task is run
             // without its file, which has it end the daemon and delete itself.
@@ -439,8 +519,25 @@ fn systemd_quoted(value: &str) -> String {
     }
 }
 
+/// What [`systemd_quoted`] wrote, read back.
+fn systemd_unquoted(written: &str) -> String {
+    let Some(quoted) = written.strip_prefix('"').and_then(|quoted| quoted.strip_suffix('"')) else {
+        return written.replace("%%", "%");
+    };
+    let mut value = String::new();
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        value.push(if character == '\\' { characters.next().unwrap_or(character) } else { character });
+    }
+    value.replace("%%", "%")
+}
+
 fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn unescaped(text: &str) -> String {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn systemctl(what: &str, args: &[&str]) -> Result<(), String> {
@@ -462,4 +559,41 @@ fn ran(what: &str, command: &mut Command) -> Result<(), String> {
 
 fn quietly(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_a_service_starts_is_read_back_from_its_file() {
+        let program = Path::new("/home/some one/100%/R&D <new>/bin/lithiumd");
+        let settings = [("LITHIUM_HOME", "/home/some one/.lithium".to_owned())];
+        for manager in [Manager::Systemd, Manager::Launchd] {
+            let written = manager.written(Path::new("/home/some one"), "lithiumd", program, &settings).unwrap();
+            assert_eq!(manager.program(&written).as_deref(), Some(program), "{manager:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_of_a_service_are_read_back_from_its_file_or_refused() {
+        let settings = [
+            ("LITHIUM_LISTEN", "127.0.0.1:7300,[::1]:7300".to_owned()),
+            ("LITHIUM_HOME", r#"/home/some one/100%/R&D <new>/"it's"\here"#.to_owned()),
+        ];
+        let edits = [
+            (Manager::Systemd, "Environment=LITHIUM_LISTEN=", "Environment=MORE=1 LITHIUM_LISTEN="),
+            (Manager::Launchd, "<key>LITHIUM_LISTEN</key>\n    <string>", "<key>LITHIUM_LISTEN</key><string>"),
+        ];
+        for (manager, written, edited) in edits {
+            let file = |settings| {
+                manager.written(Path::new("/home/some one"), "lithiumd", Path::new("/bin/lithiumd"), settings).unwrap()
+            };
+            for settings in [&settings[..], &[]] {
+                assert_eq!(manager.settings(file(settings).as_bytes()).as_deref(), Ok(settings), "{manager:?}");
+            }
+            let edited = file(&settings).replace(written, edited);
+            assert!(manager.settings(edited.as_bytes()).is_err(), "{manager:?} took {edited}");
+        }
+    }
 }

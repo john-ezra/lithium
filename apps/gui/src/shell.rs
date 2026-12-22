@@ -180,6 +180,7 @@ impl Shell {
                 self.follow(cx);
                 self.tell_all(Heard::Link, window, cx);
             }
+            Told::Notice(lithium_client::client::Notice::InterfaceUpdated) => self.reopen(window, cx),
             Told::Notice(notice) => {
                 self.page_hears(notice, window, cx);
                 self.navigation.visit(window, cx);
@@ -547,7 +548,7 @@ impl Shell {
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
-        self.welcoming = matches!(opening, Opening::Welcome { first: true, .. });
+        self.welcoming = matches!(opening, Opening::Welcome { first: true, .. } | Opening::ResumeSetup);
         self.give_keys(window, cx);
     }
 
@@ -739,10 +740,7 @@ impl Shell {
             .justify_center()
             .items_start()
             .pt(px(96.))
-            // A picture shown large covers the whole window, as the terminal's does.
-            .when(self.dialog == Some(DialogKind::Large) && self.confirming.is_none(), |layer| {
-                layer.p_0().items_stretch()
-            })
+            .when(self.covers(), |layer| layer.p_0().items_stretch())
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())
     }

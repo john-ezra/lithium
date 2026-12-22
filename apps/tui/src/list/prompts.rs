@@ -44,7 +44,13 @@ pub(super) struct ThreadActionsMenu {
 const MENU_SIDES: usize = 4;
 
 impl List {
+    pub fn ask_first_project(&mut self, machine: Machine) {
+        self.first_project = true;
+        self.ask_folder(machine, &lithium_client::welcome::project_path(machine));
+    }
+
     pub(super) fn ask_to_add(&mut self) {
+        self.first_project = false;
         match self.can_add_on()[..] {
             [only] => self.ask_folder(only, ADD_FROM),
             [] => self.say("No machine is available to add a folder.".into()),
@@ -183,6 +189,11 @@ impl List {
         self.said = None;
         if key.matches("escape") {
             self.hide_question(app);
+            if self.first_project
+                && let ListPrompt::Folder(browser) = asking
+            {
+                cx.queue(Ask::FirstProject(browser.machine(), None));
+            }
             return None;
         }
         let value = self.question.input.value();
@@ -396,7 +407,11 @@ impl List {
                     let on = one_line(app, &self.machines.name(machine));
                     self.say(format!("Added a checkout on {on} for delegated work."));
                 } else if cx.model().has_keys() {
-                    cx.queue(Ask::Enter(project));
+                    cx.queue(if self.first_project {
+                        Ask::FirstProject(machine, Some(project))
+                    } else {
+                        Ask::Enter(project)
+                    });
                 }
             }
             (Request::AddProject(folder), Answer::Response(Response::Refused(reason))) => {

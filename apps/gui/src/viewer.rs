@@ -6,18 +6,18 @@
 
 mod finding;
 mod preview;
-mod selecting;
 mod source;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View, Word};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, MARGIN};
+use crate::selecting;
 use crate::shown::Showing;
 use finding::Find;
 use gpui::{
-    App, ClipboardItem, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton,
-    ParentElement, Render, Styled, Window, div,
+    App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
+    Render, Styled, Window, div,
 };
 use gpui_component::input::Copy;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
@@ -137,7 +137,7 @@ impl Viewer {
 
     /// What is selected in Source, as the file has it.
     fn selected(&self, cx: &App) -> Option<String> {
-        Some(self.file()?.text()[self.rows.chosen(cx)?].to_owned())
+        self.file().and_then(|_| self.rows.selected(cx))
     }
 
     fn file(&self) -> Option<&FileText> {
@@ -354,12 +354,7 @@ impl Render for Viewer {
                     }
                 }),
             )
-            // The window's copy trims what it copies, which would take a selected line's indent and last line break;
-            // Source's selection is copied as the file has it.
-            .on_action(cx.listener(|viewer, _: &Copy, _, cx| match viewer.selected(cx) {
-                Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                None => cx.propagate(),
-            }))
+            .on_action(cx.listener(|viewer, _: &Copy, _, cx| selecting::copy(viewer.selected(cx), cx)))
             .child(div().flex_1().min_h_0().child(body))
             .children(find)
     }

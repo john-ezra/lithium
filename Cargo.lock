@@ -726,6 +726,7 @@ dependencies = [
  "lithium-local",
  "lithium-protocol",
  "lithium-testing",
+ "lithium-update",
  "lithiumd",
  "pulldown-cmark",
  "serde",
@@ -786,6 +787,7 @@ name = "lithium-update"
 version = "0.0.0"
 dependencies = [
  "lithium-protocol",
+ "lithium-testing",
  "semver",
  "serde",
  "serde_json",

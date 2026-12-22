@@ -15,8 +15,9 @@ use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::data::{ToolCalls, Values};
 use lithium_client::home::LastProject;
-use lithium_client::machine::ProjectAt;
+use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::settings::{self, Kept, StoredToolCalls};
+use lithium_client::welcome::Setup;
 use std::path::Path;
 
 pub struct Preferences {
@@ -27,10 +28,14 @@ pub struct Preferences {
 impl Global for Preferences {}
 
 pub fn start(state: Option<&Path>, cx: &mut App) {
-    let preferences = match state {
+    let mut preferences = match state {
         Some(state) => Preferences { kept: Kept::in_state(state), tool_calls: StoredToolCalls::in_state(state) },
         None => Preferences { kept: Kept::kept_nowhere(), tool_calls: StoredToolCalls::kept_nowhere() },
     };
+    // Before the app keeps anything else, as only a file not yet written says the installation is new.
+    if let Err(error) = preferences.kept.initialize() {
+        eprintln!("Cannot initialize interface preferences: {error}");
+    }
     cx.set_global(preferences);
 }
 
@@ -70,14 +75,6 @@ pub fn lane_within(width: Pixels, cx: &App) -> Pixels {
         true => width.min(LANE),
         false => width,
     }
-}
-
-/// Whether this is the first launch of an app on this machine, which from now on it is not.
-pub fn initialize(cx: &App) -> bool {
-    cx.global::<Preferences>().kept.initialize().unwrap_or_else(|error| {
-        eprintln!("Cannot initialize interface preferences: {error}");
-        false
-    })
 }
 
 /// What this machine keeps, as another app may have changed it since.
@@ -146,4 +143,26 @@ pub fn use_page_project(cx: &mut App) {
     }
     let used = LastProject { machine: snapshot.roster().paired_name(machine), folder };
     cx.global_mut::<Preferences>().kept.use_project(used);
+}
+
+pub fn permissions_due(cx: &App) -> bool {
+    cx.global::<Preferences>().kept.permissions_due()
+}
+
+pub fn setup(cx: &App) -> Option<Setup> {
+    cx.global::<Preferences>().kept.setup()
+}
+
+pub fn set_setup(step: Option<Setup>, cx: &mut App) {
+    if let Err(error) = cx.global_mut::<Preferences>().kept.set_setup(step) {
+        eprintln!("Cannot save setup progress: {error}");
+    }
+}
+
+pub fn await_permissions(on: Machine, folder: String, cx: &mut App) {
+    let snapshot = Daemons::global(cx).snapshot();
+    let machine = snapshot.roster().paired_name(on);
+    let scratch = snapshot.offer(on).and_then(|offer| offer.scratch);
+    let folder = if scratch.as_ref() == Some(&folder) { String::new() } else { folder };
+    set_setup(Some(Setup::Permissions(LastProject { machine, folder })), cx);
 }

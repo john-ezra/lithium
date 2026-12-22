@@ -197,7 +197,10 @@ pub enum Heard<'a> {
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Word {
     /// The thread goes on the page's message box as a reference to read.
-    Refer { thread: ThreadAt, title: String },
+    Refer {
+        thread: ThreadAt,
+        title: String,
+    },
     /// What the page's message box holds changed, as though typed: the conversation marks the message edited, and the
     /// panes show what goes with it.
     Typed,
@@ -210,6 +213,9 @@ pub enum Word {
     Goal(String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
+    /// On first use, browse the machine's folders or select one of its projects.
+    FirstFolder(Machine),
+    FirstProject(Option<ProjectAt>),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
     Archive,
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
@@ -229,7 +235,6 @@ pub enum Word {
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum SaidIn {
     /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
     /// the list has the keys, until the list's next key.
@@ -325,6 +330,8 @@ pub enum Opening {
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },
+    /// Continue where setup left off, waiting for the chosen machine if necessary.
+    ResumeSetup,
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
     Pairing,
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
@@ -360,7 +367,7 @@ impl Opening {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
             Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
-            Self::Welcome { .. } => DialogKind::Welcome,
+            Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
             Self::Pairing => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,
@@ -403,6 +410,8 @@ pub enum Ask {
     ShowNew(Machine),
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
+    /// Where setup continues after enabling an agent or reaching a newly paired machine.
+    FirstWorkspace(Machine, lithium_client::welcome::Next),
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
     MoveNew { machine: Machine, folder: String },
     /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in
@@ -418,6 +427,9 @@ pub enum Ask {
     OpenPane(PaneOf),
     /// Told to every view, as [`Heard::Word`].
     Say(Word),
+    /// This machine is updated, or the user asked in Settings: the app replaces itself with the one installed, once
+    /// nothing the user has begun would be cut short.
+    Reopen,
 }
 
 /// What the shell asks of anything it shows. Every method has a default, so a view says only what it has.
@@ -492,6 +504,18 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         false
     }
 
+    /// Of a dialog: whether the app may be replaced after an update while it is up, as it may while Settings shows its
+    /// updates, as the terminal interface's may. Any other dialog keeps it waiting until it goes.
+    fn lets_reopen(&self, _cx: &App) -> bool {
+        false
+    }
+
+    /// What the app that takes this one's place after an update is to say, read as this one leaves: Settings' which
+    /// other machines were not updated, as the terminal interface's are.
+    fn left_notes(&self, _cx: &App) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, as the message box
     /// that would send it says. Search shows it where the command does not work. `None`, the default, leaves search
     /// to say why.
@@ -562,6 +586,8 @@ trait Held {
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
     fn has_input(&self, cx: &App) -> bool;
+    fn lets_reopen(&self, cx: &App) -> bool;
+    fn left_notes(&self, cx: &App) -> Vec<String>;
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str>;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
     fn files_named(&self, cx: &App) -> Vec<String>;
@@ -613,6 +639,14 @@ impl<V: View> Held for Entity<V> {
 
     fn has_input(&self, cx: &App) -> bool {
         self.read(cx).has_input(cx)
+    }
+
+    fn lets_reopen(&self, cx: &App) -> bool {
+        self.read(cx).lets_reopen(cx)
+    }
+
+    fn left_notes(&self, cx: &App) -> Vec<String> {
+        self.read(cx).left_notes(cx)
     }
 
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
@@ -697,6 +731,14 @@ impl Registered {
 
     pub fn has_input(&self, cx: &App) -> bool {
         self.held.has_input(cx)
+    }
+
+    pub fn lets_reopen(&self, cx: &App) -> bool {
+        self.held.lets_reopen(cx)
+    }
+
+    pub fn left_notes(&self, cx: &App) -> Vec<String> {
+        self.held.left_notes(cx)
     }
 
     pub fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {

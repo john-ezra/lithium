@@ -1,9 +1,11 @@
 //! Each of [`SETTINGS`] set where `install` runs is written into the service, and nothing else gives them to its
-//! daemon, so that an interface started where `install` ran agrees with it. The service runs the program by the path it
-//! was reached by, links and all, so that one reached through a link an upgrade moves, as mise's for a version is, runs
-//! the new version once the service restarts. The daemon ends its terminals' processes as it stops, and its agents end
-//! their commands, either of which may be a command here. So each command changes the disk first, and ends with the one
-//! request that stops the daemon, which the manager carries out whether or not the command lives to hear the answer.
+//! daemon, so that an interface started where `install` ran agrees with it. An installation that takes the service
+//! over from another runs where none is set, so [`KEEP_SETTINGS`] has it keep those the service's file holds, and
+//! whether the service starts at login. The service runs the program by the path it was reached by, links and all, so
+//! that one reached through a link an upgrade moves, as mise's for a version is, runs the new version once the service
+//! restarts. The daemon ends its terminals' processes as it stops, and its agents end their commands, either of which
+//! may be a command here. So each command changes the disk first, and ends with the one request that stops the daemon,
+//! which the manager carries out whether or not the command lives to hear the answer.
 
 #[cfg_attr(windows, path = "login/windows.rs")]
 mod login;
@@ -27,14 +29,24 @@ const HELP: &str = "\
 Usage: lithiumd service <command>
 
   install [--kind <kind>]  Start the daemon now and at login
+  install --keep-settings  Take over the installed service, settings kept
   restart                  Restart the installed service
   uninstall                Stop and remove the service
 
 Kinds: controller (send), worker (receive), both
-By default, all kinds let your Tailscale devices pair without a code.
+A fresh service starts locally. Choosing a kind on a new machine lets
+your own Tailscale devices pair without a code when Tailscale is installed.
+After a reboot, you may need to sign in before connecting remotely.
+
+install sets the service's LITHIUM_LISTEN, LITHIUM_HOME and LITHIUM_SOCKET
+from where it runs, and drops any not set there. --keep-settings keeps the
+ones the installed service has, for an installation that takes it over. A
+service turned off at login stays off, and is not started.
 
 Installing again restarts the service. A restart ends running turns and
 processes in thread terminals.";
+
+const KEEP_SETTINGS: &str = "--keep-settings";
 
 const SETTINGS: [&str; 4] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET", "LITHIUM_SERVICE"];
 
@@ -53,12 +65,16 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
         ["install", "--kind", kind] => {
             kind.parse::<MachineKind>().map_err(str::to_owned).and_then(|kind| service()?.install(Some(kind)))
         }
+        ["install", KEEP_SETTINGS] => service().and_then(|service| service.take_over()),
         ["restart"] => service().and_then(|service| service.restart()),
         ["uninstall"] => service().and_then(|service| service.uninstall()),
         _ => {
             let reason = match words[..] {
                 [] => "choose install, restart or uninstall",
                 ["install", "--kind"] => "--kind requires controller, worker or both",
+                ["install", ..] if ["--kind", KEEP_SETTINGS].iter().all(|option| words.contains(option)) => {
+                    "--kind does not go with --keep-settings, which leaves the machine's kind as it is"
+                }
                 ["install" | "restart" | "uninstall", ..] => "unexpected service argument",
                 _ => "unknown service command",
             };
@@ -78,11 +94,11 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-struct Service {
-    name: String,
+pub(crate) struct Service {
+    pub(crate) name: String,
     manager: Manager,
     home: PathBuf,
-    file: PathBuf,
+    pub(crate) file: PathBuf,
 }
 
 pub(crate) fn running_as_service() -> bool {
@@ -98,6 +114,29 @@ pub(crate) static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new(
 
 pub async fn restart_requested() {
     RESTART.notified().await
+}
+
+static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Ready once the daemon is asked over its socket to end, as a signal asks it.
+pub async fn stop_requested() {
+    STOP.notified().await
+}
+
+/// Ends this daemon as whatever started it would have it end. A login service starts again a daemon that ends by
+/// itself, so its manager is asked, and not waited on from a thread, since the stop it brings ends the wait.
+pub(crate) async fn end() -> Result<(), String> {
+    if !running_as_service() {
+        STOP.notify_one();
+        return Ok(());
+    }
+    let service = service()?;
+    let mut stopping = tokio::process::Command::from(service.manager.stopping(&service.name));
+    match stopping.stdin(std::process::Stdio::null()).status().await {
+        Ok(stopped) if stopped.success() => Ok(()),
+        Ok(stopped) => Err(format!("The service {} did not stop ({stopped}).", service.name)),
+        Err(error) => Err(format!("Cannot stop the service {}: {error}", service.name)),
+    }
 }
 
 /// Use an enabled service's saved settings without replacing a daemon that is already starting. Windows tasks
@@ -143,8 +182,6 @@ pub(crate) fn startup(program: Result<PathBuf, String>, enabled: Option<bool>) -
     if let Some(on) = enabled {
         if !installed {
             service.configure(&program?, None)?;
-        } else if on {
-            service.manager.linger()?;
         }
         service.manager.set_enabled(&service.name, on)?;
     }
@@ -156,7 +193,7 @@ pub(crate) fn startup(program: Result<PathBuf, String>, enabled: Option<bool>) -
 }
 
 /// `LITHIUM_SERVICE` names another, so that one installed to be tried leaves the user's own alone.
-fn service() -> Result<Service, String> {
+pub(crate) fn service() -> Result<Service, String> {
     let lithium_protocol::LoginService { name, home, file } = lithium_protocol::LoginService::of_this_user()?;
     let manager = Manager::of_this_system();
     Ok(Service { name, manager, home, file })
@@ -173,21 +210,74 @@ impl Service {
             settings.insert(0, ("LITHIUM_LISTEN", crate::machines::AFTER_KIND.to_owned()));
         }
         let written = self.manager.written(&self.home, &self.name, program, &settings)?;
-        self.manager.linger()?;
         if let Some(kind) = kind {
             crate::machines::install_kind(kind)?;
         }
-        write(&self.file, &self.manager.encoded(&written))
-            .map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
+        self.save(&written)?;
         Ok(given(&settings, on_tailnet, crate::machines::stored_reachability()))
+    }
+
+    fn save(&self, written: &str) -> Result<(), String> {
+        write(&self.file, &self.manager.encoded(written))
+            .map_err(|error| format!("cannot write {}: {error}", self.file.display()))
     }
 
     fn install(&self, kind: Option<MachineKind>) -> Result<String, String> {
         let program = launcher()?;
         let settings = self.configure(&program, kind)?;
+        self.start(&program, &settings)
+    }
+
+    /// Installs the service for this program with the settings its file has, and none from where this runs: the
+    /// machine's kind and how it is reached are in the home those settings name, which may not be the one named here.
+    /// Whether it starts at login is kept as well, so one turned off is neither turned on nor started.
+    fn take_over(&self) -> Result<String, String> {
+        let program = launcher()?;
+        let had = match std::fs::read(&self.file) {
+            Ok(had) => had,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "the service {} is not installed, so it has no settings to keep: lithiumd service install \
+                     installs it",
+                    self.name
+                ));
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", self.file.display())),
+        };
+        let settings = self.manager.settings(&had).map_err(|why| {
+            format!(
+                "cannot keep the settings of the service {}, written in {}: {why}. Nothing was changed. To write the \
+                 service anew, run lithiumd service install with every setting it should have.",
+                self.name,
+                self.file.display()
+            )
+        })?;
+        let at_login = self.manager.enabled(&self.name).map_err(|why| {
+            format!("cannot tell whether the service {} starts at login, so nothing was changed: {why}", self.name)
+        })?;
+        self.save(&self.manager.written(&self.home, &self.name, &program, &settings)?)?;
+        let kept = format!(
+            "{}, as the service it replaces did: {KEEP_SETTINGS} takes these from that service's file, and none from \
+             where it runs.",
+            shown(&settings)
+        );
+        if at_login {
+            return self.start(&program, &format!("It runs with {kept}"));
+        }
+        self.manager.read_again()?;
+        Ok(format!(
+            "The service {} is installed for {} and stays off at login, as it was. Nothing was started or stopped: \
+             the daemon starts when an interface opens. Its log: {}\nOnce turned on, it runs with {kept}",
+            self.name,
+            program.display(),
+            self.manager.log(&self.home, &self.name)
+        ))
+    }
+
+    fn start(&self, program: &Path, settings: &str) -> Result<String, String> {
         self.manager.start(&self.name, &self.file)?;
         Ok(format!(
-            "The service {} runs {} from every login on, and runs now. Its log: {}\n{}",
+            "The service {} starts {} now and at login. Its log: {}\n{}",
             self.name,
             program.display(),
             self.manager.log(&self.home, &self.name),
@@ -201,12 +291,22 @@ impl Service {
         Ok(format!("The service {} runs again.", self.name))
     }
 
-    fn uninstall(&self) -> Result<String, String> {
+    pub(crate) fn uninstall(&self) -> Result<String, String> {
         if self.installed().is_err() {
             return Ok(format!("The service {} is not installed.", self.name));
         }
         self.manager.remove(&self.name, &self.file)?;
         Ok(format!("The service {} is stopped and removed.", self.name))
+    }
+
+    /// The program the installed service starts, as its file names it.
+    pub(crate) fn program(&self) -> Option<PathBuf> {
+        self.manager.program(&std::fs::read_to_string(&self.file).ok()?)
+    }
+
+    /// Stops the service's daemon and leaves its file, for another installation's `install` to write anew.
+    pub(crate) fn stop(&self) -> Result<(), String> {
+        self.manager.stop(&self.name)
     }
 
     fn installed(&self) -> Result<(), String> {
@@ -242,18 +342,21 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
 
 /// Tells the user what the service runs with, so that a setting dropped by leaving it out is seen.
 fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
-    let given = if settings.is_empty() {
-        "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned()
-    } else {
-        let given = settings.iter().map(|(variable, value)| format!("{variable}={}", shell_quoted(value)));
-        given.collect::<Vec<_>>().join(" ")
-    };
     let named = settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN");
     format!(
-        "It runs with {given}. Each install sets these anew, from its own environment only: to change one, run it \
+        "It runs with {}. Each install sets these anew, from its own environment only: to change one, run it \
          again with every one the service should have. {}",
+        shown(settings),
         reached(named, on_tailnet, stored)
     )
+}
+
+fn shown(settings: &[(&str, String)]) -> String {
+    if settings.is_empty() {
+        return "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned();
+    }
+    let shown = settings.iter().map(|(variable, value)| format!("{variable}={}", shell_quoted(value)));
+    shown.collect::<Vec<_>>().join(" ")
 }
 
 fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {

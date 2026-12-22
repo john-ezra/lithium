@@ -2,11 +2,7 @@
 # Builds target/dist/lithium-gui-<version>-<platform>.tar.gz, the desktop app for this machine, with its SHA-256 beside
 # it in a file of the same name and .sha256, and publishes nothing. It needs the cargo first on PATH to be as new as the
 # app's rust-version.
-#
-# The archive holds no folder of its own name: it is laid over an install of Lithium of the same version, as the
-# install script and mise lay it, which puts the app in the bin that holds lithium and lithiumd. Every file of the app's
-# but its program is in lib/lithium-gui, which nothing of Lithium's own uses, and the program comes last in the archive,
-# so that a folder holding the program holds the whole app. Unpacked into an empty folder, the app runs from there.
+# bin/package-gui 0.29.0
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -21,6 +17,9 @@ esac
 command -v sha256sum >/dev/null 2>&1 || { echo "package-gui: sha256sum is required" >&2; exit 1; }
 
 bin/fetch-opentui
+version=${1:-0.0.0}
+export LITHIUM_PACKAGE_VERSION=$version
+name="lithium-gui-$version-$platform"
 root=$PWD
 target=${CARGO_TARGET_DIR:-$root/apps/gui/target}
 work=$(mktemp -d)
@@ -34,29 +33,13 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
     CFLAGS="-ffile-prefix-map=$cargo_home=cargo" \
     cargo build --profile dist --locked --message-format=json-render-diagnostics) > "$work/artifacts.jsonl"
 
-app="$work/app"
+app="$work/$name"
 mkdir -p "$app/bin" "$app/lib/lithium-gui/opentui" "$app/lib/lithium-gui/licenses"
 cp "$target/dist/lithium-gui" "$app/bin/"
 native=.native/opentui
 cp "$native/libopentui.so" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" \
     "$app/lib/lithium-gui/opentui/"
-# The app's own version, which is Lithium's while the two are released together. Asking it also shows that it finds
-# the library.
-version=$("$app/bin/lithium-gui" --version 2>/dev/null | sed -n 's/^lithium-gui //p') || true
-if [ -z "$version" ]; then
-    echo "package-gui: the built app does not run from the archive's folders, so it names no version" >&2
-    exit 1
-fi
-name="lithium-gui-$version-$platform"
-
+test "$("$app/bin/lithium-gui" --version)" = "lithium-gui $version"
 cp LICENSE.md "$app/lib/lithium-gui/"
 bin/crate-notices < "$work/artifacts.jsonl" > "$app/lib/lithium-gui/licenses/Rust"
-
-# Owners by number, as this machine's user means nothing where the archive is unpacked. lib before bin, so that the
-# program is the last file unpacked.
-tar --owner=0 --group=0 --numeric-owner -czf "$work/$name.tar.gz" -C "$app" lib bin
-mkdir -p "$root/target/dist"
-mv "$work/$name.tar.gz" "$root/target/dist/"
-sum=$(sha256sum -b < "$root/target/dist/$name.tar.gz")
-printf '%s  %s\n' "${sum%% *}" "$name.tar.gz" > "$root/target/dist/$name.tar.gz.sha256"
-echo "package-gui: made target/dist/$name.tar.gz and its .sha256" >&2
+bin/archive "$app" "$root/target/dist"

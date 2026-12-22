@@ -4,15 +4,40 @@
 //! program that cannot open loses nothing. Every app writes and reads the same file, so either can take up what the
 //! other left.
 
-use crate::daemons::Untaken;
+use crate::daemons::{Daemons, Untaken};
 use crate::files::write_whole;
 use crate::handoff;
+use crate::link::{Disconnected, Outage};
+use crate::machine::Machine;
 use crate::new_thread::NewThread;
-use crate::unsent::Draft;
+use crate::unsent::{Draft, Parked};
 use lithium_protocol::ThreadId;
+use lithium_protocol::machines::PackageVersion;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+/// The program is named by the archive, even when started through a launcher or a link.
+pub(crate) fn program() -> &'static str {
+    static NAME: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        if std::env::current_exe().is_ok_and(|p| p.file_stem().is_some_and(|n| n == "lithium-gui")) {
+            "lithium-gui"
+        } else {
+            "lithium"
+        }
+    })
+}
+
+pub(crate) fn interface() -> &'static str {
+    if program() == "lithium-gui" { "desktop app" } else { "terminal interface" }
+}
+
+pub(crate) fn changed(installed: &[PackageVersion]) -> bool {
+    installed.iter().any(|p| p.name == program() && p.version != crate::VERSION)
+}
 
 /// Read by a newer Lithium than the one that wrote it, so a field added to it needs a default.
 #[derive(Default, Serialize, Deserialize)]
@@ -26,22 +51,31 @@ pub struct Left {
     pub thread: Option<ThreadId>,
     /// Whether the new thread the page showed lists though nothing is typed in it.
     pub explicit_draft: bool,
-    /// New threads written and left for another page.
-    pub parked: Vec<LeftDraft>,
     /// For the page to say.
     pub notes: Vec<String>,
-    pub untaken: Untaken,
+    #[serde(flatten)]
+    pub typed: Typed,
     /// Where this was read from, to be removed once the app holds it.
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
 
+/// What the user typed and no daemon took, with each new thread put aside and what its box held: the part of what an
+/// app leaves that the library takes up as it starts, before the app can place, type or send anything.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Typed {
+    /// New threads written and left for another page.
+    parked: Vec<LeftDraft>,
+    untaken: Untaken,
+}
+
 /// A new thread written and left for another page, on the machine this machine's daemon names so, `None` for this one.
-#[derive(Serialize, Deserialize)]
-pub struct LeftDraft {
-    pub machine: Option<String>,
-    pub new: NewThread,
-    pub input: Draft,
+#[derive(Clone, Serialize, Deserialize)]
+struct LeftDraft {
+    machine: Option<String>,
+    new: NewThread,
+    input: Draft,
 }
 
 impl Left {
@@ -66,43 +100,126 @@ impl Left {
         })
     }
 
-    /// What the user typed and no daemon took, to be taken up, each message that was one of Lithium's own commands
-    /// known as one again: a handoff, a compaction or a goal.
-    pub fn take_untaken(&mut self) -> Untaken {
-        let mut untaken = std::mem::take(&mut self.untaken);
-        untaken.identify_commands(|text| text == handoff::REQUEST || text == "/compact" || text.starts_with("/goal "));
-        untaken
-    }
-
     /// What the page says of the update, where the app that left this was of another version.
     pub fn updated(&self) -> Option<String> {
         (!self.version.is_empty() && self.version != crate::VERSION)
-            .then(|| format!("Lithium is updated to {}.", crate::VERSION))
+            .then(|| format!("Updated the {} to {}.", interface(), crate::VERSION))
     }
 }
 
-/// Said where the new program did not open: `program` is the command that opens the app.
-pub fn kept_in(program: &str, left: &Path) -> String {
-    format!("What you had typed is kept: {program} --resume {} brings it back.", left.display())
+impl Typed {
+    /// What `daemons` holds that the app taking this one's place is to take up.
+    pub fn of(daemons: &Daemons) -> Self {
+        let machines = daemons.machines();
+        let roster = machines.read();
+        let left = |parked: &Parked| LeftDraft {
+            machine: roster.paired_name(parked.machine),
+            new: NewThread::clone(&parked.new),
+            input: Draft::clone(&parked.input),
+        };
+        let parked = daemons.unsent().aside().parked.iter().map(|(_, parked)| left(parked)).collect();
+        Self { parked, untaken: daemons.untaken() }
+    }
+
+    /// Taken up by a library that has typed and sent nothing yet: each message that was one of Lithium's own commands
+    /// is known as one again, a handoff, a compaction or a goal, and the new threads are put aside again, oldest first.
+    /// What was typed on a machine that has left the group goes, as it does when one leaves.
+    pub fn take_up(self, daemons: &mut Daemons) {
+        let Self { parked, mut untaken } = self;
+        untaken.identify_commands(|text| text == handoff::REQUEST || text == "/compact" || text.starts_with("/goal "));
+        daemons.take_up(untaken);
+        let machines = daemons.machines();
+        for LeftDraft { machine, new, input } in parked {
+            if let Some(machine) = machines.of_paired(machine.as_deref()) {
+                daemons.park(Parked { machine, new: Arc::new(new), input: Arc::new(input) });
+            }
+        }
+    }
+
+    /// Of the new thread the page showed, where it showed one.
+    pub fn new_folder(&self) -> Option<&str> {
+        self.untaken.new_folder()
+    }
+}
+
+/// The `program` the installer now selects, where it is another version than this one, in the folder of the version
+/// it installed. `running` is this program as it started, since an update can remove its folder. It is asked for its
+/// help first, which every version answers, so that one that cannot start is found while the app it is to replace is
+/// still open to say so and keeps everything: once that app has ended, a launcher-started one has nowhere to say it,
+/// and a terminal shows only the loader's error. Run away from the app's thread, as asking mise starts it.
+pub fn installed_since(running: &Path, program: &str) -> Result<PathBuf, String> {
+    let installer = lithium_update::Installer::of(Path::new("mise"), running)?;
+    let version = match installer.components()? {
+        Some(packages) => packages.version(program).ok_or_else(|| format!("{program} is not installed"))?.to_owned(),
+        None => installer.selected()?,
+    };
+    if version == crate::VERSION {
+        return Err(format!("the Lithium installed here is still {version}"));
+    }
+    let found = installer.program(program)?;
+    // Not the terminal's input, which a terminal interface holds in raw mode.
+    let answered = Command::new(&found).arg("--help").stdin(Stdio::null()).output();
+    let answered = answered.map_err(|error| format!("cannot run {}: {error}", found.display()))?;
+    if !answered.status.success() {
+        let why = String::from_utf8_lossy(&answered.stderr);
+        let why = why.lines().find(|line| !line.trim().is_empty()).map_or(answered.status.to_string(), str::to_owned);
+        return Err(format!("{} {version} does not start: {why}", found.display()));
+    }
+    Ok(found)
+}
+
+/// Once the app has ended, `program` takes its place with the file `left` to it. What is returned is why it could not:
+/// `name` is the command that opens the app.
+pub fn take_place(program: &Path, left: &Path, name: &str) -> String {
+    let mut command = Command::new(program);
+    command.arg("--resume").arg(left);
+    #[cfg(unix)]
+    let failed = std::os::unix::process::CommandExt::exec(&mut command);
+    // Windows replaces no running program, so this one waits for the new one and ends as it does.
+    #[cfg(windows)]
+    let failed = match command.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => error,
+    };
+    format!("cannot run {}: {failed}. {}", program.display(), kept_in(name, left))
+}
+
+/// What becomes of an app that could not be replaced, for the reason given.
+pub struct NotReplaced {
+    /// Why this machine's daemon is given up on, where it runs a newer Lithium, which this app cannot use: the user
+    /// is to quit and open the app again.
+    pub give_up: Option<String>,
+    pub said: String,
+}
+
+impl NotReplaced {
+    /// `name` is the command that opens the app, and `here` how this machine's daemon is down, where it is.
+    pub fn new(name: &str, why: &str, here: Option<&Disconnected>) -> Self {
+        let lost = here.is_some_and(|down| down.outage == Outage::Newer);
+        let give_up = lost.then(|| {
+            format!(
+                "its daemon runs a newer Lithium, which could not take over here ({why}); copy anything unsent, then \
+                 quit and open {name} again"
+            )
+        });
+        Self { give_up, said: format!("Lithium did not reopen: {why}.") }
+    }
+
+    /// Whether the page says it, where Settings is not up to: unless its daemon is given up on on the machine the page
+    /// is of, as what the page says of that daemon says so already.
+    pub fn page_says(&self, on: Machine) -> bool {
+        self.give_up.is_none() || on != Machine::HERE
+    }
+}
+
+/// Said where the new program did not open: `name` is the command that opens the app.
+pub fn kept_in(name: &str, left: &Path) -> String {
+    format!("What you had typed is kept: {name} --resume {} brings it back.", left.display())
 }
 
 /// Said where the thread the page showed did not open in the new app, for the reason given.
 pub fn not_opened(why: impl std::fmt::Display) -> String {
     format!("The thread you were in did not open: {why}.")
-}
-
-/// Said where the app could not be replaced, for the reason given.
-pub fn not_reopened(why: &str) -> String {
-    format!("Lithium did not reopen: {why}.")
-}
-
-/// Why this machine's daemon cannot be used, where it runs a newer Lithium and the app could not be replaced, for the
-/// reason given: `program` is the command that opens the app.
-pub fn not_taken_over(program: &str, why: &str) -> String {
-    format!(
-        "its daemon runs a newer Lithium, which could not take over here ({why}); copy anything unsent, then quit and \
-         open {program} again"
-    )
 }
 
 #[cfg(test)]

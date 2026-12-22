@@ -3184,6 +3184,7 @@ dependencies = [
  "jiff 1.1.1",
  "lithium-local",
  "lithium-protocol",
+ "lithium-update",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -3205,7 +3206,6 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "lithium-client",
- "lithium-update",
  "opentui",
  "serde_json",
 ]

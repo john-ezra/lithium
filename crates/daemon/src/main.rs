@@ -2,8 +2,8 @@ use lithium_local::local_socket_path;
 use lithium_protocol::{Home, ON_OPEN, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
-    Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
-    service, take_login_environment,
+    Store, TOOLS_MODE, Terminals, TestAgent, UNINSTALL_COMMAND, bridge, claude_writer, codex_writer,
+    end_on_panics_outside_agents, serve, service, take_login_environment, uninstall,
 };
 use std::env::consts::EXE_SUFFIX;
 use std::io::Write;
@@ -22,6 +22,7 @@ const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 const HELP: &str = "\
 Usage: lithiumd [--login]
        lithiumd service <command>
+       lithiumd uninstall [options]
 
 Run the daemon in the foreground.
 
@@ -29,10 +30,12 @@ Run the daemon in the foreground.
   -h, --help     Show help
   -V, --version  Show the daemon version
 
-Run 'lithiumd service --help' to manage the login service.";
+Run 'lithiumd service --help' to manage the login service.
+Run 'lithiumd uninstall --help' to remove Lithium or one interface.";
 
 /// The tool bridge needs a runtime only for Windows pipes.
 fn main() -> ExitCode {
+    let _set = lithium_update::hold_set();
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref().is_some_and(|word| word == TOOLS_MODE) {
@@ -41,16 +44,33 @@ fn main() -> ExitCode {
     if first.as_deref().is_some_and(|word| word == SERVICE_COMMAND) {
         return service(args);
     }
+    if first.as_deref().is_some_and(|word| word == UNINSTALL_COMMAND) {
+        return uninstall(args);
+    }
     let login = first.as_deref().is_some_and(|word| word == LOGIN);
     let on_open = first.as_deref().is_some_and(|word| word == ON_OPEN);
     let flag = if login || on_open { args.next() } else { first };
     match flag {
+        Some(flag) if flag == "--package-info" => {
+            println!("{}", lithium_protocol::package_info(env!("CARGO_PKG_NAME")));
+            ExitCode::SUCCESS
+        }
         Some(flag) if flag == "--help" || flag == "-h" => {
             println!("{HELP}");
             ExitCode::SUCCESS
         }
+        Some(flag) if flag == "--update-channel" => match update_channel() {
+            Ok(channel) => {
+                println!("{channel}");
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("lithiumd: {reason}");
+                ExitCode::FAILURE
+            }
+        },
         Some(flag) if flag == "--version" || flag == "-V" => {
-            println!("lithiumd {}", env!("CARGO_PKG_VERSION"));
+            println!("lithiumd {}", lithium_protocol::PACKAGE_VERSION);
             ExitCode::SUCCESS
         }
         Some(_) => {
@@ -90,6 +110,23 @@ fn main() -> ExitCode {
             result
         }
     }
+}
+
+// The installer uses the same channel as Settings when adding another interface.
+fn update_channel() -> Result<&'static str, String> {
+    use lithium_protocol::machines::Channel;
+    use lithium_update::Installer;
+    let state = Home::of_this_user().map_err(|e| e.to_string())?.userdata();
+    let installer = std::env::current_exe().and_then(canonical).ok().and_then(|program| Installer::at(&program));
+    let installed = installer.as_ref().map(Installer::components).transpose()?.flatten();
+    let channel = match (&installer, &installed) {
+        (Some(installer), Some(installed)) => installer.channel(&state, installed)?,
+        _ => lithium_update::channel(&state, Channel::default())?,
+    };
+    Ok(match channel {
+        Channel::Stable => "stable",
+        Channel::Dev => "dev",
+    })
 }
 
 // Keep the launch path through the installer's link, which now selects the confirmed version.
@@ -144,6 +181,7 @@ async fn daemon(restart: &mut bool) -> ExitCode {
         }
     };
     eprintln!("lithiumd: listening at {}", path.display());
+    remove_unused_versions(&home);
     clear_restart_pending(&home.userdata().join(RESTART_PENDING));
     let Ok(stop) = stop::asked() else {
         eprintln!("lithiumd: cannot watch for signals");
@@ -170,6 +208,7 @@ async fn daemon(restart: &mut bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
         () = stop => {}
+        () = lithiumd::stop_requested() => {}
         () = lithiumd::restart_requested() => *restart = true,
     }
     // Order matters. Clients stop first; the store then closes, syncing every thread file, after which nothing is
@@ -208,22 +247,33 @@ fn raise_open_files_limit() {
     }
 }
 
+/// Run once this daemon has its home's store. Where it is the daemon the home's installer selects, no older one runs
+/// from the installer's other versions. The combined package's installer unpacks among its versions, so those go only
+/// once the restart that an update awaited has come. The removing has a thread of its own, as serving waits on
+/// nothing that goes and mise is asked where it holds the packages.
+fn remove_unused_versions(home: &Home) {
+    let Ok(program) = std::env::current_exe().and_then(canonical) else { return };
+    let Some(installer) = lithium_update::Installer::at(&program) else { return };
+    let current = lithium_protocol::PACKAGE_VERSION;
+    let selected = canonical(home.path().join(format!("versions/current/bin/lithiumd{EXE_SUFFIX}")))
+        .is_ok_and(|binary| binary == program)
+        && installer.version().as_deref() == Ok(current);
+    let sets = || installer.components().is_ok_and(|installed| installed.is_some());
+    let awaited = || {
+        std::fs::read_to_string(home.userdata().join(RESTART_PENDING)).is_ok_and(|awaited| awaited.trim() == current)
+    };
+    let no_older_daemon = selected && (sets() || awaited());
+    std::thread::spawn(move || {
+        for (folder, error) in installer.remove_unused(no_older_daemon) {
+            eprintln!("lithiumd: cannot remove {}: {error}", folder.display());
+        }
+    });
+}
+
 fn clear_restart_pending(marker: &Path) {
     let Ok(awaited) = std::fs::read_to_string(marker) else { return };
-    let current = env!("CARGO_PKG_VERSION");
-    if newer(awaited.trim(), current) {
+    if newer(awaited.trim(), lithium_protocol::PACKAGE_VERSION) {
         return;
-    }
-    // Only a daemon actually running the requested script install can retire its predecessor.
-    if awaited.trim() == current
-        && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
-        && let Ok(binary) = canonical(versions.join(format!("current/bin/lithiumd{EXE_SUFFIX}")))
-        && std::env::current_exe().and_then(canonical).is_ok_and(|p| p == binary)
-        && let Ok(script @ lithium_update::Installer::Script { .. }) =
-            lithium_update::Installer::of(Path::new("mise"), &binary)
-        && script.version().as_deref() == Ok(current)
-    {
-        script.remove_older();
     }
     if let Err(error) = std::fs::remove_file(marker) {
         eprintln!("lithiumd: cannot remove {}: {error}", marker.display());

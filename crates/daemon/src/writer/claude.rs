@@ -135,7 +135,7 @@ async fn run(
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
     std::fs::write(&file, input).map_err(cannot)?;
     let input = File::open(&file).map_err(cannot)?;
-    let named = [(CLIENT_APP.0, OsStr::new(CLIENT_APP.1))];
+    let named = [(CLIENT_APP.0, OsStr::new(&CLIENT_APP.1))];
     let ran = git.program("claude", folder, &args, Some(input), &named, WRITING_LIMIT).await?;
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     // A stream of JSON is a message to a line, the result last.

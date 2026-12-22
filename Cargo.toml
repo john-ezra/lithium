@@ -5,11 +5,17 @@ members = ["apps/tui", "crates/update", "crates/protocol", "crates/local", "crat
 exclude = ["apps/gui"]
 
 [workspace.metadata]
-# Advance once for a release with new features or breaking changes. Fixes stay on the published line.
+# The previous release workflow on main still reads this from dev until the first promotion.
 release-line = "0.28"
 
+[workspace.metadata.release-lines]
+# Advance each affected package once for a feature or breaking change. Fixes stay on its Stable line.
+lithiumd = "0.29"
+lithium = "0.29"
+lithium-gui = "0.29"
+
 [workspace.package]
-# Release builds set this in the runner checkout from the release line and the latest stable tag.
+# Each release build sets LITHIUM_PACKAGE_VERSION for its own package.
 version = "0.0.0"
 edition = "2024"
 publish = false

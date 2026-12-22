@@ -4,6 +4,7 @@ use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::Clicks;
 use crate::confirm::Confirm;
 use crate::dialog::{self, Layer};
+use crate::feature::Model;
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::keys_line::{self, KeysLine};
@@ -94,7 +95,7 @@ impl Question {
 }
 
 impl List {
-    pub(super) fn draw_question(&mut self, app: &App, presentation: Presentation) {
+    pub(super) fn draw_question(&mut self, app: &App, presentation: Presentation, model: &Model) {
         if !matches!(presentation, Presentation::Confirmation | Presentation::Prompt) {
             self.popup.show(false);
             return;
@@ -103,7 +104,7 @@ impl List {
         if presentation == Presentation::Confirmation {
             self.draw_confirmation(app);
         } else {
-            self.draw_asking(app);
+            self.draw_asking(app, model);
         }
         self.popup.show(true);
         self.take_typing();
@@ -129,16 +130,25 @@ impl List {
         }
     }
 
-    fn draw_asking(&mut self, app: &App) {
+    fn draw_asking(&mut self, app: &App, model: &Model) {
         let theme = app.theme();
         let (width, height) = (usize::from(self.popup.room().width()), usize::from(self.popup.room().height()));
         let inside = self.asked_inside();
         let (heading, aside, keys) = match &self.asking {
             Some(ListPrompt::Machine(_)) => ("Add project", None, MACHINE_KEYS.to_vec()),
             Some(ListPrompt::Folder(browser)) => {
-                let on =
+                let mut on =
                     self.machines.paired_name(browser.machine()).map(|name| format!("on {}", one_line(app, &name)));
-                ("Add project", on, browser.keys(&self.question.input.value()))
+                let mut keys = browser.keys(&self.question.input.value());
+                if self.first_project {
+                    keys.retain(|hint| hint.key != "esc");
+                    keys.insert(1, Hint::own("esc", "start without a project"));
+                } else if let Some(offer) = model.offered(browser.machine()) {
+                    let mode = lithium_client::chooser::mode_name(offer.default_mode);
+                    let place = on.map_or(String::new(), |name| format!("{name} · "));
+                    on = Some(format!("{place}{mode} · /permissions in chat"));
+                }
+                ("Add project", on, keys)
             }
             Some(ListPrompt::Name(Target::Project(id))) => {
                 let on = self.project_named(app, *id).map(|(_, on)| on.trim().to_owned()).filter(|on| !on.is_empty());

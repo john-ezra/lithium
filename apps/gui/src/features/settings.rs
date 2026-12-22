@@ -14,7 +14,7 @@ mod updates;
 
 use crate::daemons::Daemons;
 use crate::dialog;
-use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::notify;
@@ -33,7 +33,7 @@ use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
-    self, Apart, Choice, Fit, General, Host, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
+    self, Apart, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
 };
 use std::collections::HashMap;
 
@@ -329,8 +329,10 @@ impl Settings {
         match mark {
             Mark::Section(section) => {
                 self.enter(section, window, cx);
-                if section == Section::Updates {
-                    self.updates.entered(cx);
+                if section == Section::Updates
+                    && let Some(marked) = self.updates.entered(cx)
+                {
+                    self.cursor = Some(marked.into());
                 }
             }
             found @ Mark::Setting(section, _) => {
@@ -345,6 +347,7 @@ impl Settings {
     }
 
     fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_asked();
         match act {
             Act::Chose(Choice::EditGroup(group)) => self.group_defaults = group,
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
@@ -374,10 +377,16 @@ impl Settings {
                     accounts.chose(row, window, cx);
                 }
             }
+            Act::Updates(updates::Act::Manage(Manage::Install(only))) => {
+                if let Some(confirmation) = self.updates.confirm_install(only) {
+                    cx.emit(Ask::Confirm(confirmation));
+                }
+            }
             Act::Updates(act) => {
                 if let Some(said) = self.updates.act(act, cx) {
                     self.said = Some(said);
                 }
+                self.reopen_if_asked(cx);
             }
             Act::Notify(mode) => self.said = notify::choose(mode, cx).map(str::to_owned),
             Act::Configure(action) => {
@@ -400,6 +409,24 @@ impl Settings {
         }
         let _ = window;
         cx.notify();
+    }
+
+    /// A confirmation takes the keys while it is up, so a choice or a key here means none is: what a part asked and the
+    /// user backed out of is forgotten, so that going on with a later question runs only what that one asked.
+    fn forget_asked(&mut self) {
+        self.updates.forget_asked();
+        self.configuration.forget_asked();
+        self.projects.forget_asked();
+        if let Some(accounts) = &mut self.accounts {
+            accounts.forget_asked();
+        }
+    }
+
+    /// Where the updates page asked for the app to be replaced with the one installed here, the shell is asked to.
+    fn reopen_if_asked(&mut self, cx: &mut Context<Self>) {
+        if self.updates.reopen_asked() {
+            cx.emit(Ask::Reopen);
+        }
     }
 
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -478,6 +505,7 @@ impl View for Settings {
         notify::read_again(cx);
         (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);
         self.projects.put_away(cx);
+        self.configuration.put_away();
         self.refreshed.clear();
         self.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.at = None;
@@ -490,8 +518,10 @@ impl View for Settings {
             if let Some((_, act)) = left_from.filter(|(page, _)| page == section) {
                 self.cursor = Some(act);
             }
-            if *section == Section::Updates {
-                self.updates.look(cx);
+            if *section == Section::Updates
+                && let Some(marked) = self.updates.opened(cx)
+            {
+                self.cursor = Some(marked.into());
             }
         }
         if let Opening::Project(project) | Opening::ProjectDefaults(project) = opening {
@@ -507,6 +537,7 @@ impl View for Settings {
     }
 
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.forget_asked();
         if self.page == Some(Section::Projects) {
             let focus = self.focus.clone();
             if let Some((taken, said)) = self.projects.key(keystroke, &mut self.cursor, &focus, window, cx) {
@@ -661,6 +692,14 @@ impl View for Settings {
             || self.projects.has_input(cx)
     }
 
+    fn lets_reopen(&self, _cx: &App) -> bool {
+        self.page == Some(Section::Updates)
+    }
+
+    fn left_notes(&self, _cx: &App) -> Vec<String> {
+        self.updates.not_updated()
+    }
+
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
@@ -674,6 +713,7 @@ impl View for Settings {
                     self.said = Some(said);
                 } else {
                     self.updates.answered(*ticket, outcome, cx);
+                    self.reopen_if_asked(cx);
                     self.configuration.answered(*ticket, outcome, cx);
                 }
                 cx.notify();
@@ -690,7 +730,13 @@ impl View for Settings {
                 }
                 cx.notify();
             }
+            Heard::Word(Word::Say(SaidIn::Settings, said)) => {
+                self.said = Some(said.clone());
+                cx.notify();
+            }
             Heard::Confirmed(_) => {
+                self.updates.confirmed(cx);
+                self.reopen_if_asked(cx);
                 for ask in self.configuration.confirmed(cx) {
                     cx.emit(ask);
                 }

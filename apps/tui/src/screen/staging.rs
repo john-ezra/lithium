@@ -2,7 +2,7 @@
 
 use super::*;
 use lithium_client::unsent::{Opens, has_draft};
-use lithium_client::welcome::FirstLaunch;
+use lithium_client::welcome::Setup;
 
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
 
@@ -14,7 +14,9 @@ pub(super) struct Staging {
     pub(super) homing: bool,
     /// Avoid reopening a dismissed chooser on each failed reconnect.
     offered_checkout: Option<ProjectAt>,
-    welcome: bool,
+    pub(super) resume_setup: bool,
+    /// Whether nothing but home on this machine was asked for, which alone lets Welcome open.
+    pub(super) plain: bool,
     /// The project the new thread shown is in, which tells whether a project gone took it.
     new_in: Option<ProjectAt>,
     /// A user-created thread appears even when empty. The initial blank page does not.
@@ -27,19 +29,24 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub(super) fn new(start: &StartPage, on: Machine, machines: &Machines, interface: &Interface) -> Self {
+    pub(super) fn new(start: &StartPage, on: Machine, interface: &mut Interface) -> Self {
         let homing = matches!(start, StartPage::Home { .. });
-        let welcome = on == Machine::HERE
-            && matches!(start, StartPage::Home { agent: None })
-            && !machines.several()
-            && interface.initialize().unwrap_or_else(|error| {
-                eprintln!("Cannot initialize interface preferences: {error}");
-                false
-            });
+        let plain = on == Machine::HERE && matches!(start, StartPage::Home { agent: None });
+        // However the app was opened, so that no way of opening a new installation skips its permission choice.
+        if let Err(error) = interface.initialize() {
+            eprintln!("Cannot initialize interface preferences: {error}");
+        }
+        // A step already begun moves the page to where it left off, which only a plain launch leaves it free to do.
+        let resume_setup = match interface.kept().setup() {
+            Some(Setup::Welcome) => true,
+            Some(_) => plain,
+            None => false,
+        };
         Self {
             homing,
             offered_checkout: None,
-            welcome,
+            resume_setup,
+            plain,
             new_in: None,
             explicit_draft: false,
             relisted: (Machine::HERE, Revision::default()),
@@ -90,7 +97,7 @@ impl Screen {
     }
 
     /// The folder is the project's, where a thread's own may be a worktree of it.
-    fn project_here(&self) -> (String, Option<String>) {
+    pub(super) fn project_here(&self) -> (String, Option<String>) {
         let (folder, agent, project) = self.here();
         let on = project.map(|project| (self.list.on(project.machine), project.id));
         let project = on.as_ref().and_then(|(on, id)| on.project(*id));
@@ -201,20 +208,7 @@ impl Screen {
         if before.0 == relisted.0 && before != relisted {
             self.ask_head();
         }
-        if self.staging.welcome && self.daemons.thread_list().read().listed.contains(&Machine::HERE) {
-            self.staging.welcome = false;
-            let offered = self.daemons.offered(Machine::HERE);
-            let first = FirstLaunch {
-                covered: self.stack().covered(),
-                any_project: self.daemons.any_project(),
-                any_thread: !self.daemons.thread_list().read().threads.is_empty(),
-                controller: self.machines.is_controller(Machine::HERE),
-                accounts: offered.as_ref().map(|offer| &offer.accounts[..]),
-            };
-            if first.offers() {
-                self.providers(app, Machine::HERE, true);
-            }
-        }
+        self.resume_setup(app);
         self.follow_avoided(app);
     }
 
@@ -418,14 +412,26 @@ impl Screen {
         }
     }
 
+    /// What holds the page's new thread from starting is put up or said: an agent to choose, something its machine has
+    /// yet to tell, or a new installation's choice of permissions. Whether anything held it.
+    pub(super) fn start_held(&mut self, app: &App) -> bool {
+        if self.model().needs_provider() {
+            self.providers(app, self.on, false);
+        } else if let Some(why) = self.start_waits(app) {
+            self.note(why);
+            self.marks.page(app);
+        } else if self.interface.kept().permissions_due() && !self.model().refuses_agent() {
+            self.first_permissions(app);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// The new thread the page shows starts, with what its box holds as its first message.
     pub(super) fn start_new(&mut self, app: &App, then_new: bool, directive: Option<(String, bool)>) {
-        if self.model().needs_provider() {
-            return self.providers(app, self.on, false);
-        }
-        if let Some(why) = self.start_waits(app) {
-            self.note(why);
-            return self.marks.page(app);
+        if self.start_held(app) {
+            return;
         }
         let alone = self.alone();
         let Some(new) = self.page.shown.new_mut() else { return };
