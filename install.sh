@@ -61,7 +61,7 @@ open_menu() {
     esc=$(printf '\033')
     enter=$(printf '\r')
     eof=$(printf '\004')
-    bold=$esc'[1m' reverse=$esc'[7m' reset=$esc'[0m'
+    bold=$esc'[1m' reset=$esc'[0m'
     saved_tty=$(stty -g <&3) || fail "cannot read terminal settings"
     stty -echo -icanon -icrnl inlcr min 0 time 10 <&3
     printf '\033[?1049h\033[?25l\033[?2004h' >&3
@@ -127,28 +127,9 @@ draw() {
     printf '\033[H\033[J%s' "$screen" >&3
 }
 
-buttons() {
-    if [ "$choice" = 1 ]; then
-        line "$reverse $1 $reset   $2"
-    else
-        line " $1    $reverse $2 $reset"
-    fi
-}
-
-# Count only editable rows, so focus always follows the options on this machine.
-option() {
-    if [ "$page" = review ]; then
-        case "$2" in
-            keep) line "  $3 (already installed)" ;;
-            yes) line "  $3" ;;
-        esac
-        return
-    fi
-    case "$2" in
-        keep) line "      $3 (already installed)"; return ;;
-        yes) mark='[x]' ;;
-        *) mark='[ ]' ;;
-    esac
+# Count only editable rows, so focus follows the options on this machine.
+checkbox() {
+    if [ "$2" = yes ]; then mark='[x]'; else mark='[ ]'; fi
     count=$((count + 1))
     if [ "$focus" = "$count" ]; then
         field=$1
@@ -158,15 +139,35 @@ option() {
     fi
 }
 
+choice() {
+    if [ "$selected" = "$1" ]; then
+        checkbox "$1" yes "$2"
+    else
+        checkbox "$1" no "$2"
+    fi
+}
+
+app() {
+    if [ "$page" = review ]; then
+        case "$2" in
+            keep) line "  $3 (already installed)" ;;
+            yes) line "  $3" ;;
+        esac
+    elif [ "$2" = keep ]; then
+        line "      $3 (already installed)"
+    else
+        checkbox "$@"
+    fi
+}
+
 apps() {
-    option tui "$tui" "Terminal interface"
+    app tui "$tui" "Terminal interface"
     if [ "$available" = yes ] || [ "$desktop" = keep ]; then
-        option desktop "$desktop" "Desktop app (experimental)"
+        app desktop "$desktop" "Desktop app (experimental)"
     fi
 }
 
 package_menu() {
-    count=0 field=
     line "${bold}Applications$reset"
     apps
     line
@@ -175,7 +176,7 @@ package_menu() {
         line
     fi
     if [ "$fresh" = yes ]; then
-        option startup "$startup" "Start the Lithium background server at login (recommended)"
+        checkbox startup "$startup" "Start the Lithium background server at login (recommended)"
         if [ "$startup" = yes ]; then
             line "      Starts now and at login. No app or terminal window opens."
         elif [ "$tui" = yes ] || [ "$desktop" = yes ]; then
@@ -227,9 +228,10 @@ review() {
             line "Switch commands and any login service from mise after installing."
         fi
         line
-        buttons Back Migrate
+        choice back Back
+        choice migrate Migrate
         line
-        line "← → Choose   Enter Confirm   Esc Back   Q Cancel"
+        line "↑ ↓ Move   Space Select   Enter Confirm   Esc Back   Q Cancel"
     else
         line "Enter Install   Esc Back   Q Cancel"
     fi
@@ -237,7 +239,7 @@ review() {
 
 interactive_install() {
     open_menu
-    pasting=no notice= focus=1 choice=1 release=
+    pasting=no notice= focus=1 selected=stable release=
     fixed_channel=$channel
     if [ -n "$fixed_channel" ]; then
         page=load exit_keys="Esc Cancel"
@@ -246,7 +248,7 @@ interactive_install() {
     fi
     if [ "$fresh" = yes ]; then startup=yes; fi
     while :; do
-        screen=
+        screen= count=0 field=
         line
         line "${bold}Lithium$reset   $platform   ${release:-}"
         line
@@ -254,12 +256,13 @@ interactive_install() {
             channel)
                 line "${bold}Release channel$reset"
                 line
-                buttons Stable Dev
+                choice stable Stable
+                choice dev Dev
                 line
                 line "Stable is recommended. Dev gets changes earlier."
                 line
                 if [ -n "$notice" ]; then line "$notice"; fi
-                line "← → Choose   Enter Continue   Esc Cancel" ;;
+                line "↑ ↓ Move   Space Select   Enter Continue   Esc Cancel" ;;
             load)
                 line "Checking $channel packages…"
                 draw
@@ -270,7 +273,7 @@ interactive_install() {
                         exit 1
                     fi
                     notice="Could not load $channel packages. Retry or choose the other channel."
-                    page=channel
+                    page=channel focus=$channel_focus
                     continue
                 fi
                 desktop_availability
@@ -283,40 +286,43 @@ interactive_install() {
         draw
         read_key
         notice=
-        case "$page:$key" in
-            channel:back) cancel ;;
-            channel:enter)
-                if [ "$choice" = 1 ]; then channel=stable; else channel=dev; fi
-                page=load ;;
-            channel:prev|channel:next|review:prev|review:next) choice=$((3 - choice)) ;;
-            packages:back)
-                if [ -n "$fixed_channel" ]; then cancel; fi
-                if [ "$channel" = dev ]; then choice=2; else choice=1; fi
-                page=channel release= focus=1 ;;
-            packages:prev)
+        case "$key" in
+            prev)
                 if [ "$focus" -le 1 ]; then focus=$count; else focus=$((focus - 1)); fi ;;
-            packages:next)
+            next)
                 if [ "$focus" -ge "$count" ]; then focus=1; else focus=$((focus + 1)); fi ;;
-            packages:space)
+            space)
                 case "$field" in
                     tui) tui=$(toggle "$tui") ;;
                     desktop) desktop=$(toggle "$desktop") ;;
                     startup) startup=$(toggle "$startup") ;;
+                    stable|dev|back|migrate) selected=$field ;;
                 esac ;;
-            packages:enter)
-                if [ -z "$legacy" ] && [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
-                    notice="Select an interface with Space to add it."
-                else
-                    page=review choice=1
-                fi ;;
-            review:back) page=packages ;;
-            review:enter)
-                if [ -n "$legacy" ]; then
-                    if [ "$choice" = 1 ]; then page=packages; continue; fi
-                    migrate=yes
-                fi
-                close_menu
-                return ;;
+            back)
+                case "$page" in
+                    review) page=packages focus=$package_focus ;;
+                    packages)
+                        if [ -n "$fixed_channel" ]; then cancel; fi
+                        page=channel release= selected=$channel focus=$channel_focus ;;
+                    channel) cancel ;;
+                esac ;;
+            enter)
+                case "$page" in
+                    channel) channel=$selected channel_focus=$focus page=load focus=1 ;;
+                    packages)
+                        if [ -z "$legacy" ] && [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
+                            notice="Select an interface with Space to add it."
+                        else
+                            page=review package_focus=$focus focus=1 selected=back
+                        fi ;;
+                    review)
+                        if [ -n "$legacy" ]; then
+                            if [ "$selected" = back ]; then page=packages focus=$package_focus; continue; fi
+                            migrate=yes
+                        fi
+                        close_menu
+                        return ;;
+                esac ;;
         esac
     done
 }
