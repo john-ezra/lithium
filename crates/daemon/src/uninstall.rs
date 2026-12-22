@@ -32,7 +32,8 @@ projects, settings, pairings and worktrees are kept.
   --tui           Remove only the terminal interface
   --desktop       Remove only the desktop app
   --keep-service  Stop the login service but keep its file, for another
-                  installation to take over with lithiumd service install
+                  installation to take over with
+                  lithiumd service install --keep-settings
   --dry-run       Show what would be removed and what work would end
   --yes           Remove without asking. Required without a terminal
 
