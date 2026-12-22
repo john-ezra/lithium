@@ -140,7 +140,7 @@ impl Installer {
     }
 }
 
-fn run(command: &mut Command) -> Result<String, String> {
+pub(crate) fn run(command: &mut Command) -> Result<String, String> {
     let output = command.output().map_err(|e| format!("Cannot run the installer: {e}"))?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);

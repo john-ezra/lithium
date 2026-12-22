@@ -105,6 +105,17 @@ impl UpdateOffer {
     }
 }
 
+/// What ending a daemon would end, as it stood when asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopOffer {
+    pub offer: u64,
+    /// The daemon's own program with every link resolved, which tells whoever asks which installation it runs from.
+    pub program: String,
+    pub turns: usize,
+    pub terminals: usize,
+    pub threads: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseStatus {
     pub running: String,
@@ -118,10 +129,11 @@ pub struct ReleaseStatus {
 /// Raised by any change a peer of the previous version would misread.
 pub const MACHINES_VERSION: u32 = 16;
 
-/// Only the update exchange keeps the same meaning across incompatible versions.
+/// Only the update exchange and a stop keep the same meaning across incompatible versions.
 const RELEASE: &str = "release_v1";
 pub const PAIRING_LINKS: &str = "pairing_links";
-pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS];
+const STOP: &str = "stop_v1";
+pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, STOP];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,16 +156,21 @@ impl MachinesHello {
         self.supports(RELEASE)
     }
 
+    /// Whether the daemon can be asked what its ending would end, and to end.
+    pub fn can_stop(&self) -> bool {
+        self.supports(STOP)
+    }
+
     pub fn accepts(&self, request: &MachinesRequest) -> bool {
         self.is_compatible()
-            || (self.can_recover()
-                && matches!(
-                    request,
-                    MachinesRequest::Release {
-                        action: ReleaseAction::Status | ReleaseAction::Check | ReleaseAction::Install { .. },
-                        ..
-                    }
-                ))
+            || match request {
+                MachinesRequest::Release {
+                    action: ReleaseAction::Status | ReleaseAction::Check | ReleaseAction::Install { .. },
+                    ..
+                } => self.can_recover(),
+                MachinesRequest::Stop { .. } => self.can_stop(),
+                _ => false,
+            }
     }
 
     pub fn is_compatible(&self) -> bool {
@@ -220,6 +237,14 @@ pub enum MachinesRequest {
     Release {
         machine: Option<String>,
         action: ReleaseAction,
+    },
+    /// Without an offer, asks what ending this daemon would end, answered with [`MachinesAnswer::Stop`]. With the
+    /// offer that answer gave, asks it to end, as whatever started it would have it end: answered with
+    /// [`MachinesAnswer::Done`], or with nothing where its ending came first, or with [`MachinesAnswer::Refused`],
+    /// changing nothing, where work has started that the offer did not count.
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<u64>,
     },
     /// Good once and for five minutes. Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`]
     /// where a member has that name.
@@ -317,6 +342,9 @@ pub enum MachinesAnswer {
     },
     Release {
         status: ReleaseStatus,
+    },
+    Stop {
+        offer: StopOffer,
     },
     /// `id` is the number [`MachinesRequest::Revoke`] takes; `listening` is where the daemon listens now.
     Code {

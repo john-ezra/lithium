@@ -94,6 +94,10 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
         Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,
         Ok(MachinesAnswer::Unreachable { reason }) | Err(reason) => MachinesResponse::Unanswered(reason),
+        // Only `lithiumd uninstall` asks a daemon to stop.
+        Ok(MachinesAnswer::Stop { .. }) => {
+            MachinesResponse::Unanswered("the daemon answered with what was not asked".to_owned())
+        }
     };
     Response::Machines(answered)
 }

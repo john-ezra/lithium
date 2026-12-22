@@ -2,8 +2,8 @@ use lithium_local::local_socket_path;
 use lithium_protocol::{Home, ON_OPEN, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
-    Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
-    service, take_login_environment,
+    Store, TOOLS_MODE, Terminals, TestAgent, UNINSTALL_COMMAND, bridge, claude_writer, codex_writer,
+    end_on_panics_outside_agents, serve, service, take_login_environment, uninstall,
 };
 use std::env::consts::EXE_SUFFIX;
 use std::io::Write;
@@ -22,6 +22,7 @@ const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 const HELP: &str = "\
 Usage: lithiumd [--login]
        lithiumd service <command>
+       lithiumd uninstall [options]
 
 Run the daemon in the foreground.
 
@@ -29,7 +30,8 @@ Run the daemon in the foreground.
   -h, --help     Show help
   -V, --version  Show the daemon version
 
-Run 'lithiumd service --help' to manage the login service.";
+Run 'lithiumd service --help' to manage the login service.
+Run 'lithiumd uninstall --help' to remove Lithium or one interface.";
 
 /// The tool bridge needs a runtime only for Windows pipes.
 fn main() -> ExitCode {
@@ -40,6 +42,9 @@ fn main() -> ExitCode {
     }
     if first.as_deref().is_some_and(|word| word == SERVICE_COMMAND) {
         return service(args);
+    }
+    if first.as_deref().is_some_and(|word| word == UNINSTALL_COMMAND) {
+        return uninstall(args);
     }
     let login = first.as_deref().is_some_and(|word| word == LOGIN);
     let on_open = first.as_deref().is_some_and(|word| word == ON_OPEN);
@@ -196,6 +201,7 @@ async fn daemon(restart: &mut bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
         () = stop => {}
+        () = lithiumd::stop_requested() => {}
         () = lithiumd::restart_requested() => *restart = true,
     }
     // Order matters. Clients stop first; the store then closes, syncing every thread file, after which nothing is

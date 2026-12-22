@@ -2,69 +2,47 @@
 //! applications folder that starts this program as it was started, links kept, as `lithiumd service install` names the
 //! daemon to the service. So an app started through the install script's link, or the folder mise keeps for its newest
 //! version, is started through it by the launcher too, and an upgrade moves what the entry starts without rewriting it.
+//! `launcher uninstall` takes the entry away again, where it still starts this program.
 
-use lithium_client::local::{home, started_as};
-use std::path::{Path, PathBuf};
+use lithium_client::local::{LauncherEntry, canonical, started_as};
 
 pub const HELP: &str = "\
-Usage: lithium-gui launcher install
+Usage: lithium-gui launcher (install | uninstall)
 
-Lists the app in your desktop's app launcher. The launcher starts this program by the path you ran it by.";
-
-/// Named as the window names itself, so that the desktop matches its windows to the entry.
-const ENTRY: &str = "lithium-gui.desktop";
+install lists the app in your desktop's app launcher. The launcher starts this program by the path you ran it by.
+uninstall removes that entry, and leaves one that starts another copy of the app.";
 
 /// Writes the entry and says where.
 pub fn install() -> Result<String, String> {
+    let entry = entry()?;
+    let program = started_as().map_err(|error| format!("cannot find this program: {error}"))?;
+    entry.write(&program)?;
+    let entry = entry.file().display();
+    Ok(format!("Lithium is in your app launcher, which starts {}. Its entry: {entry}", program.display()))
+}
+
+/// Removes the entry only where it leads to this program, so that another copy's stays.
+pub fn uninstall() -> Result<String, String> {
+    let entry = entry()?;
+    let Some(program) = entry.program() else {
+        return Ok(format!(
+            "Lithium has no entry of this app's in your app launcher. Looked for {}",
+            entry.file().display()
+        ));
+    };
+    let this =
+        std::env::current_exe().and_then(canonical).map_err(|error| format!("cannot find this program: {error}"))?;
+    if canonical(&program).ok() != Some(this) {
+        let entry = entry.file().display();
+        return Ok(format!("The entry {entry} starts {}, which is not this program, so it stays.", program.display()));
+    }
+    entry.remove().map_err(|error| format!("cannot remove {}: {error}", entry.file().display()))?;
+    Ok(format!("Lithium is no longer in your app launcher. Removed {}", entry.file().display()))
+}
+
+fn entry() -> Result<LauncherEntry, String> {
     if cfg!(any(target_os = "macos", windows)) {
         return Err("only a Linux desktop lists the app by an entry".to_owned());
     }
-    let program = started_as().map_err(|error| format!("cannot find this program: {error}"))?;
-    let folder = applications().ok_or("HOME is not set, so your applications folder is not known")?;
-    let entry = folder.join(ENTRY);
-    std::fs::create_dir_all(&folder).map_err(|error| format!("cannot make {}: {error}", folder.display()))?;
-    let incoming = folder.join(format!(".{ENTRY}.{}", std::process::id()));
-    let written = std::fs::write(&incoming, desktop_entry(&program)?).and_then(|()| std::fs::rename(&incoming, &entry));
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&incoming);
-        return Err(format!("cannot write {}: {error}", entry.display()));
-    }
-    Ok(format!("Lithium is in your app launcher, which starts {}. Its entry: {}", program.display(), entry.display()))
-}
-
-/// Where the XDG base directories put the user's own entries.
-fn applications() -> Option<PathBuf> {
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|data| data.is_absolute());
-    Some(data.or_else(|| Some(home()?.join(".local/share")))?.join("applications"))
-}
-
-/// The repository has no icon yet, so the entry names none.
-fn desktop_entry(program: &Path) -> Result<String, String> {
-    let program = program.to_str().filter(|path| !path.chars().any(char::is_control)).ok_or_else(|| {
-        format!("{} cannot be written in a desktop entry: name it by a path of plain text", program.display())
-    })?;
-    Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=Lithium\nComment=Run coding agents across your machines\n\
-         Exec={}\nTerminal=false\nCategories=Development;\nStartupWMClass=lithium-gui\n",
-        quoted(program)
-    ))
-}
-
-/// An argument of `Exec` as the desktop entry specification has it: quoted, with `"`, `` ` ``, `$` and `\` escaped,
-/// then `\` escaped again as a string's is, and `%` doubled, as it starts a field code.
-fn quoted(argument: &str) -> String {
-    let mut quoted = String::from("\"");
-    for c in argument.chars() {
-        match c {
-            '\\' => quoted.push_str("\\\\\\\\"),
-            '"' | '`' | '$' => {
-                quoted.push_str("\\\\");
-                quoted.push(c);
-            }
-            '%' => quoted.push_str("%%"),
-            c => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    quoted
+    LauncherEntry::of_this_user().ok_or_else(|| "HOME is not set, so your applications folder is not known".to_owned())
 }

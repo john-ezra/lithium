@@ -73,6 +73,8 @@ Run `lithium` to open the terminal interface or open Lithium from the desktop la
 
 To add the desktop app later, run the same command again. The installer marks the terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference.
 
+To remove Lithium, run `lithiumd uninstall`. It lists what it will remove and asks first. Your conversations, projects and settings stay in `~/.lithium`, so installing again opens the same threads. To remove one interface and leave the daemon running, run `lithiumd uninstall --tui` or `lithiumd uninstall --desktop`. See [uninstalling](docs/TECHNICAL.md#uninstalling).
+
 For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. Choose it in **Connect to another machine** on your other computer. For a one-time pairing link, install the terminal interface here too.
 
 No release carries a Windows archive yet. Until one does, [build the archive](docs/TECHNICAL.md#building) on Windows and unpack it where you want Lithium. Once one does, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.

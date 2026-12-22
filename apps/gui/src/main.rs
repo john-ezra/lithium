@@ -43,12 +43,13 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: lithium-gui [options]
-       lithium-gui launcher install
+       lithium-gui launcher (install | uninstall)
 
 Opens Lithium's desktop app on a new thread in your last project.
 
 Commands:
-  launcher install  List the app in your desktop's app launcher
+  launcher install    List the app in your desktop's app launcher
+  launcher uninstall  Remove it from the app launcher
 
 Options:
   --on <machine>  Open on a linked machine
@@ -133,7 +134,8 @@ fn launcher(args: &[&str]) -> ExitCode {
     let done = match args {
         [help] if matches!(*help, "-h" | "--help") => Ok(launcher::HELP.to_owned()),
         ["install"] => launcher::install(),
-        _ => Err("expected launcher install\n\nRun 'lithium-gui launcher --help' for usage.".to_owned()),
+        ["uninstall"] => launcher::uninstall(),
+        _ => Err("expected launcher install or uninstall\n\nRun 'lithium-gui launcher --help' for usage.".to_owned()),
     };
     match done {
         Ok(said) => {
