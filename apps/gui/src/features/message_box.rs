@@ -35,7 +35,8 @@ use lithium_client::beside;
 use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
-use lithium_client::data::{CommandList, OrganizeAction, ThreadId, Upload};
+use lithium_client::data::{CommandList, OrganizeAction, ThreadId, ThreadState, Upload};
+use lithium_client::goal;
 use lithium_client::keys::Reach;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
@@ -1133,6 +1134,25 @@ impl Feature for MessageBox {
     }
 }
 
+impl MessageBox {
+    /// How the goal of the page's thread stands, on a line over the box, as the terminal's page says it. A side chat's
+    /// box says none, as the terminal's does not.
+    fn goal_line(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        if self.thread.is_some() {
+            return None;
+        }
+        let at = self.page(cx).thread()?;
+        let of = Daemons::global(cx).snapshot().thread(at)?;
+        let thread = of.thread();
+        let goal = thread.goal.as_ref()?;
+        let working = matches!(thread.state(), ThreadState::Working | ThreadState::Asking);
+        let muted = Look::global(cx).colors.muted;
+        let line = div().w_full().max_w(preferences::lane(cx)).h(LINE).line_height(LINE).mb(UNIT).pl(UNIT * 3.).flex();
+        let objective = div().min_w_0().truncate().text_color(muted).child(format!(" · {}", goal::objective(goal)));
+        Some(line.child(div().flex_none().child(goal::standing(goal.status, working))).child(objective))
+    }
+}
+
 impl Render for MessageBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
@@ -1159,6 +1179,6 @@ impl Render for MessageBox {
         let inset = gpui_component::Size::Medium.input_px();
         let placed = self.thread.is_none().then(|| placement::row(self.runs.as_ref(), inset, cx)).flatten();
         let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(MARGIN / 2.);
-        page.child(block).children(placed)
+        page.children(self.goal_line(cx)).child(block).children(placed)
     }
 }
