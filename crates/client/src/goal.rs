@@ -64,6 +64,20 @@ pub fn title(status: Option<GoalStatus>) -> &'static str {
     }
 }
 
+/// What the page says of a goal over its message box, before the objective, as T3 Code words each state. `working` is
+/// whether the thread is at work.
+pub fn standing(status: GoalStatus, working: bool) -> &'static str {
+    match status {
+        GoalStatus::Active if working => "Pursuing goal",
+        GoalStatus::Active => "Goal set",
+        GoalStatus::Paused => "Goal paused",
+        GoalStatus::Blocked => "Goal blocked",
+        GoalStatus::UsageLimited => "Goal hit a usage limit",
+        GoalStatus::BudgetLimited => "Goal reached its token budget",
+        GoalStatus::Complete => "Goal complete",
+    }
+}
+
 /// The objective as the field shows it, on one line.
 pub fn objective(goal: &Goal) -> String {
     goal.objective.replace(['\r', '\n'], " ")

@@ -7,7 +7,7 @@
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{LINE, Look, MARGIN, SMALL, UNIT, one_line};
+use crate::look::{LINE, Look, MARGIN, UNIT, one_line};
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ObjectFit, ParentElement,
@@ -122,8 +122,7 @@ impl Feature for Large {
 
 impl Render for Large {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = Look::global(cx);
-        let (colors, mono) = (look.colors, look.mono.clone());
+        let colors = Look::global(cx).colors;
         let (label, image) = self.shown.pictures.get(self.large.at()).cloned().unwrap_or_default();
         let bar = div()
             .flex()
@@ -159,27 +158,6 @@ impl Render for Large {
             .px(MARGIN)
             .child(picture)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Close)));
-        let named = self.large.hints().into_iter().map(|hint| {
-            let key = div().font_family(mono.clone()).text_color(colors.foreground).child(hint.key.to_string());
-            div().flex().gap(UNIT).child(key).child(hint.does)
-        });
-        let keys = div()
-            .flex()
-            .flex_none()
-            .gap(UNIT * 4.)
-            .px(MARGIN)
-            .py(UNIT * 3.)
-            .text_size(SMALL)
-            .text_color(colors.muted)
-            .children(named);
-        div()
-            .track_focus(&self.focus)
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(colors.background)
-            .child(bar)
-            .child(stage)
-            .child(keys)
+        div().track_focus(&self.focus).size_full().flex().flex_col().bg(colors.background).child(bar).child(stage)
     }
 }
