@@ -240,4 +240,13 @@ main() {
     esac
 }
 
-main "$@"
+# A machine that has moved to a dated release must not be switched back to the combined package.
+run() {
+    current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
+    if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
+        exec sh "$current/install.sh" "$@"
+    fi
+    main "$@"
+}
+
+run "$@"
