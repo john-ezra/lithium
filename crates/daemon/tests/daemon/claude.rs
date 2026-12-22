@@ -1617,10 +1617,10 @@ async fn a_message_sent_as_claude_starts_a_turn_by_itself_opens_its_turn_only_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
+async fn a_message_turn_ends_only_at_the_result_that_names_its_message_if_claude_names_any() {
     let plain = || json!({"type": "result", "subtype": "success", "is_error": false, "result": "Mine"}).to_string();
-    let older = |mut line: Value| {
-        line["claude_code_version"] = json!("2.1.281");
+    let older = |mut line: Value, version: &str| {
+        line["claude_code_version"] = json!(version);
         line.to_string()
     };
     let own = [
@@ -1642,13 +1642,15 @@ async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
         (UserMessage, "Third"),
         (AssistantText, "Three"),
     ];
+    let unnamed = [&own[..2], &own[4..]].concat();
     let mut reply_of_older = reply("Two");
-    reply_of_older[0] = older(init());
+    reply_of_older[0] = older(init(), "2.1.281");
     let cases = [
         ([own_turn(Some("Mine"), succeeded()), reply("Two")].concat(), &own[..]),
         (vec![init().to_string(), unnamed_reply("Mine"), plain()].into_iter().chain(reply("Two")).collect(), &own),
         (vec![unnamed_reply("Mine"), plain()].into_iter().chain(reply("Two")).collect(), &within),
-        ([vec![older(init()), unnamed_reply("Mine"), plain()], reply_of_older].concat(), &within),
+        ([vec![older(init(), "2.1.281"), unnamed_reply("Mine"), plain()], reply_of_older].concat(), &within),
+        (vec![older(init(), "2.1.245"), unnamed_reply("Two"), plain()], &unnamed),
     ];
     for (second, expected) in cases {
         let path = SocketPath::new();

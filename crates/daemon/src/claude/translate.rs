@@ -615,6 +615,8 @@ pub struct Translator {
     interrupted: bool,
     /// In a result that names no message, since the last line that named the turn.
     nameless_failure: Option<NamelessFailure>,
+    /// Whether this Claude Code is too old to name the message in every result, so that one naming none ends the turn.
+    leaves_results_unnamed: bool,
     streaming: Option<StreamedMessage>,
     /// By the id their results name.
     tools: HashMap<String, Key>,
@@ -845,6 +847,10 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        if let Some(version) = &parsed.claude_code_version {
+            self.leaves_results_unnamed =
+                dotted(version).is_some_and(|numbers| Some(numbers) < dotted(NAMES_EVERY_RESULT));
+        }
         self.hear_compaction(&message, &mut steps);
         self.measure(&message, &mut steps);
         match message {
@@ -910,7 +916,7 @@ impl Translator {
             // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
             // own failure, which is why the turn failed should the adapter stop before the turn's own result.
             Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
-                if unnamed && self.answers.is_some() =>
+                if unnamed && !self.leaves_results_unnamed && self.answers.is_some() =>
             {
                 if let Err(reason) = outcome(&subtype, is_error, result, errors) {
                     let refused = startup_failure_reason.is_some();
@@ -1352,6 +1358,9 @@ fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<St
 /// The first Claude Code seen to name, in the first reply of each turn, the message the turn answers, as the Agent SDK
 /// declares it does: 2.1.282 and 2.1.332 were recorded doing so.
 const NAMES_ITS_FIRST_REPLY: &str = "2.1.282";
+
+/// The Agent SDK that came with it is the first to declare that a result of any outcome does.
+const NAMES_EVERY_RESULT: &str = "2.1.246";
 
 fn names_its_first_reply(version: &str) -> bool {
     let needed = dotted(NAMES_ITS_FIRST_REPLY).expect("the version needed is dotted numbers");
