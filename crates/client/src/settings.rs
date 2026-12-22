@@ -196,6 +196,8 @@ impl Section {
             Section::Environments => &[
                 "machines",
                 "start at login",
+                "start server at login",
+                "background server",
                 "startup",
                 "service",
                 "availability",

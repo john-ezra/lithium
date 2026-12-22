@@ -65,9 +65,11 @@ The choices below are available with the first dated releases. Until then, the p
 
 - **Stable** is selected by default. Choose **Dev** to try changes earlier.
 - Every installation includes the daemon. Keep the **Terminal interface** selected, add the **Desktop app (experimental)** on Linux, or choose both. For a machine you use only through another computer, you can leave both off.
-- **Start Lithium automatically (recommended)** starts the daemon now and whenever you sign in. You can turn it off during installation or later in Settings. Connecting machines is a separate step.
+- **Start the Lithium background server at login (recommended)** starts the daemon now and whenever you log in. Neither interface opens. You can turn this off during installation or later in Settings. Connecting machines is a separate step.
 
-Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed. Run the installer again to add an interface. Moving from an older installation or mise? Follow the [one-time migration steps](docs/TECHNICAL.md#moving-from-the-combined-package-or-mise).
+Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed.
+
+To add the desktop app later, run the same command again. The installer marks the daemon and terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference. Older combined packages and mise installations need a [one-time migration](docs/TECHNICAL.md#moving-from-the-combined-package-or-mise).
 
 For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. Choose it in **Connect to another machine** on your other computer. For a one-time pairing link, install the terminal interface here too.
 
@@ -92,7 +94,7 @@ Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon a
 
 If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 
-Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service) to choose whether Lithium starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
+Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start server at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service) to choose whether the background server starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
 
 After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
 
@@ -152,7 +154,7 @@ On the laptop, press `Alt+L` and open the project. Its threads stay on the machi
 - Schedule agents to run recurring tasks.
 - Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.
 - [Check for Lithium updates on startup](docs/TECHNICAL.md#upgrading) across the group. Update one machine or all that are ready.
-- Choose which reachable machines start Lithium at login from any member of the group.
+- Choose which reachable machines start the background server at login from any member of the group.
 
 See the [technical manual](docs/TECHNICAL.md) for configuration, command-line options, and building Lithium from source.
 
