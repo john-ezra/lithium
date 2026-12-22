@@ -17,12 +17,18 @@ if [ "$(uname -s)" = Darwin ]; then
         echo "package: LITHIUM_MAC_SIGN_IDENTITY is not set, so the programs are signed ad hoc" >&2
         set -- --sign -
     fi
-    codesign --force "$@" "$dylib"
-    codesign --force "$@" --entitlements bin/package.entitlements "$app"
-    codesign --force "$@" --identifier lithium --entitlements bin/package.entitlements "$root/bin/lithium"
+    signable="$root/bin/lithium"
+    if [ -f "$root/bin/lithium" ]; then
+        codesign --force "$@" "$dylib"
+        codesign --force "$@" --identifier lithium --entitlements bin/package.entitlements "$root/bin/lithium"
+    fi
+    if [ -d "$app" ]; then
+        codesign --force "$@" --entitlements bin/package.entitlements "$app"
+        signable=$app
+    fi
 
     profile=${LITHIUM_MAC_NOTARY_PROFILE:-}
-    if ! codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    if ! codesign -dvv "$signable" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
         if [ -n "$profile" ]; then
             echo "package: notarization requires a Developer ID Application identity" >&2
             exit 1
@@ -32,11 +38,13 @@ if [ "$(uname -s)" = Darwin ]; then
     else
         # A bare program cannot be stapled, and neither is the app, so macOS fetches each ticket from Apple when it
         # first checks the file.
-        mkdir "$work/notarize"
-        cp "$root/bin/lithium" "$dylib" "$work/notarize/"
-        ditto "$app" "$work/notarize/Lithium.app"
-        ditto -c -k "$work/notarize" "$work/notarize.zip"
-        result=$(xcrun notarytool submit "$work/notarize.zip" --keychain-profile "$profile" --wait \
+        submission=$(mktemp -d "$work/notarize.XXXXXXXX")
+        trap 'rm -rf "$submission"' EXIT
+        mkdir "$submission/files"
+        if [ -f "$root/bin/lithium" ]; then cp "$root/bin/lithium" "$dylib" "$submission/files/"; fi
+        if [ -d "$app" ]; then ditto "$app" "$submission/files/Lithium.app"; fi
+        ditto -c -k "$submission/files" "$submission/archive.zip"
+        result=$(xcrun notarytool submit "$submission/archive.zip" --keychain-profile "$profile" --wait \
             --output-format json) || true
         status=$(printf '%s' "$result" | plutil -extract status raw -o - - 2>/dev/null) || status=
         if [ "$status" != Accepted ]; then
@@ -78,7 +86,8 @@ case "$name" in
     *-windows-x64) exit 0 ;;
 esac
 
-# Reuse the same signed daemon bundle on macOS. The headless installation has no OpenTUI library.
+# The pre-promotion workflow still expects a second archive from the combined build.
+[ -f "$root/bin/lithium" ] && [ -f "$root/bin/lithiumd" ] || exit 0
 headless="lithiumd-${name#lithium-}"
 daemon="$work/$headless"
 mkdir -p "$daemon/bin"

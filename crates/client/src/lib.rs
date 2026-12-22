@@ -95,5 +95,4 @@ pub mod viewer;
 pub mod welcome;
 pub mod writer;
 
-/// Lithium's version, which every app carries: the one the repository's manifest sets for all its parts.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use lithium_protocol::{PACKAGE_VERSION as VERSION, package_info};

@@ -539,7 +539,7 @@ fn appending(tools: Tools) -> Meta {
 }
 
 fn introduction() -> InitializeRequest {
-    let lithium = Implementation::new("lithium", env!("CARGO_PKG_VERSION")).title("Lithium".to_owned());
+    let lithium = Implementation::new("lithium", lithium_protocol::PACKAGE_VERSION).title("Lithium".to_owned());
     InitializeRequest::new(ProtocolVersion::V1).client_info(lithium)
 }
 
