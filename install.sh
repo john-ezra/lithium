@@ -38,7 +38,7 @@ find_installation() {
         mise=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}
         found=$(command -v lithiumd || :)
         case "$found" in
-            "$mise"/installs/github-john-ezra-lithium/*/bin/lithiumd|"$mise"/shims/lithiumd)
+            "$mise"/installs/github-john-ezra-lithium/*/bin/lithiumd)
                 legacy=mise
                 existing=${found%/*} ;;
         esac
@@ -47,10 +47,7 @@ find_installation() {
         if [ "$interactive" = no ] && [ "$migrate" = no ]; then
             fail "found a $legacy installation. Finish active work and run with --migrate to move it once"
         fi
-        # A shim hides the active version. Never run it to infer the channel.
-        if [ -z "$channel" ] && [ "${existing##*/}" = shims ]; then
-            [ "$interactive" = yes ] || fail "choose --stable or --dev for this mise migration"
-        elif [ -z "$channel" ]; then
+        if [ -z "$channel" ]; then
             version=$(CDPATH='' cd -P "$existing/.." && pwd -P)
             case "${version##*/}" in *-build.*) channel=dev ;; *) channel=stable ;; esac
         fi
@@ -142,8 +139,8 @@ checkbox() {
     fi
 }
 
-choice() {
-    if [ "$selected" = "$1" ]; then
+channel_option() {
+    if [ "$channel" = "$1" ]; then
         checkbox "$1" yes "$2"
     else
         checkbox "$1" no "$2"
@@ -174,7 +171,7 @@ package_menu() {
     line "${bold}Applications$reset"
     apps
     line
-    if [ "$installed" = /dev/null ] && [ "${tui:-no}" = no ] && [ "${desktop:-no}" = no ]; then
+    if [ ! -x "$existing/lithiumd" ] && [ "${tui:-no}" = no ] && [ "${desktop:-no}" = no ]; then
         line "Only the background server will be installed."
         line
     fi
@@ -191,10 +188,7 @@ package_menu() {
         line "Startup at login stays unchanged."
     fi
     line
-    if [ -n "$legacy" ]; then
-        line "You can migrate this $legacy installation without adding an app."
-        line
-    elif [ "$count" = 0 ]; then
+    if [ "$count" = 0 ]; then
         line "All available components are already installed."
         close_menu
         printf '%s' "$screen"
@@ -202,7 +196,6 @@ package_menu() {
     fi
     if [ -n "$notice" ]; then line "$notice"; fi
     case "$count" in
-        0) line "Enter Review   $exit_keys" ;;
         1) line "Space Toggle   Enter Review   $exit_keys" ;;
         *) line "↑ ↓ Move   Space Toggle   Enter Review   $exit_keys" ;;
     esac
@@ -224,30 +217,17 @@ review() {
         *) line "Startup at login stays unchanged." ;;
     esac
     line
-    if [ -n "$legacy" ]; then
-        line "Move to separate packages and keep your data."
-        line "Finish active work first. The running server will not restart."
-        if [ "$legacy" = mise ]; then
-            line "Switch commands and any login service from mise after installing."
-        fi
-        line
-        choice back Back
-        choice migrate Migrate
-        line
-        line "↑ ↓ Move   Space Select   Enter Confirm   Esc Back   Q Cancel"
-    else
-        line "Enter Install   Esc Back   Q Cancel"
-    fi
+    line "Enter Install   Esc Back   Q Cancel"
 }
 
 interactive_install() {
     open_menu
-    pasting=no notice= focus=1 selected=stable release=
+    pasting=no notice= focus=1 release=
     fixed_channel=$channel
     if [ -n "$fixed_channel" ]; then
         page=load exit_keys="Esc Cancel"
     else
-        page=channel exit_keys="Esc Back   Q Cancel"
+        page=channel channel=stable exit_keys="Esc Back   Q Cancel"
     fi
     if [ "$fresh" = yes ]; then startup=yes; fi
     while :; do
@@ -259,14 +239,10 @@ interactive_install() {
             channel)
                 line "${bold}Release channel$reset"
                 line
-                choice stable Stable
-                choice dev Dev
+                channel_option stable Stable
+                channel_option dev Dev
                 line
-                if [ "$legacy" = mise ]; then
-                    line "Choose the channel you use with mise."
-                else
-                    line "Stable is recommended. Dev gets changes earlier."
-                fi
+                line "Stable is recommended. Dev gets changes earlier."
                 line
                 if [ -n "$notice" ]; then line "$notice"; fi
                 line "↑ ↓ Move   Space Select   Enter Continue   Esc Cancel" ;;
@@ -303,35 +279,41 @@ interactive_install() {
                     tui) tui=$(toggle "$tui") ;;
                     desktop) desktop=$(toggle "$desktop") ;;
                     startup) startup=$(toggle "$startup") ;;
-                    stable|dev|back|migrate) selected=$field ;;
+                    stable|dev) channel=$field ;;
                 esac ;;
             back)
                 case "$page" in
                     review) page=packages focus=$package_focus ;;
                     packages)
                         if [ -n "$fixed_channel" ]; then cancel; fi
-                        page=channel release= selected=$channel focus=$channel_focus ;;
+                        page=channel release= focus=$channel_focus ;;
                     channel) cancel ;;
                 esac ;;
             enter)
                 case "$page" in
-                    channel) channel=$selected channel_focus=$focus page=load focus=1 ;;
+                    channel) channel_focus=$focus page=load focus=1 ;;
                     packages)
-                        if [ -z "$legacy" ] && [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
+                        if [ -x "$existing/lithiumd" ] && [ "$tui" != yes ] && [ "$desktop" != yes ]; then
                             notice="Select an interface with Space to add it."
                         else
-                            page=review package_focus=$focus focus=1 selected=back
+                            page=review package_focus=$focus focus=1
                         fi ;;
-                    review)
-                        if [ -n "$legacy" ]; then
-                            if [ "$selected" = back ]; then page=packages focus=$package_focus; continue; fi
-                            migrate=yes
-                        fi
-                        close_menu
-                        return ;;
+                    review) close_menu; return ;;
                 esac ;;
         esac
     done
+}
+
+confirm_migration() {
+    printf '\nYour %s installation needs a one-time move to separate packages.\n' "$legacy" >&3
+    printf 'The installer will add all selected commands to %s and keep your data.\n' "$bin_dir" >&3
+    printf 'Finish active work first. The running server will not restart.\n' >&3
+    if [ "$legacy" = mise ]; then
+        printf 'You will need to switch your commands and any login service from mise.\n' >&3
+    fi
+    printf 'Continue with the one-time migration? [y/N] ' >&3
+    IFS= read -r answer <&3 || fail "installation cancelled"
+    case "$answer" in y|Y|yes|Yes) migrate=yes ;; *) printf 'No changes made.\n'; exit 0 ;; esac
 }
 
 # A Stable release is GitHub's latest. Dev prereleases have their own dated tags.
@@ -503,6 +485,13 @@ main() {
     if [ "$#" = 0 ] && ( : </dev/tty ) 2>/dev/null; then
         exec 3<>/dev/tty
         interactive=yes
+    else
+        # A newly fetched menu must be able to replace an old one. Unattended
+        # calls still use the installer packaged with the installed daemon.
+        current=${LITHIUM_HOME:-$HOME/.lithium}/versions/current
+        if [ -f "$current/components" ] && [ "$0" != "$current/install.sh" ]; then
+            exec sh "$current/install.sh" "$@"
+        fi
     fi
     for arg do
         case "$arg" in
@@ -588,6 +577,7 @@ main() {
     if [ -x "$existing/lithium-gui" ]; then desktop=keep; fi
     if [ "$interactive" = yes ]; then
         interactive_install
+        if [ -n "$legacy" ]; then confirm_migration; fi
     else
         release=$(index)
         desktop_availability

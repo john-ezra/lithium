@@ -75,9 +75,9 @@ Set any environment variables your provider needs outside Lithium. To resume a s
 
 ### The install script
 
-Run the [install command](../README.md#installing) in a terminal. It reads keys from the terminal even when you pipe the script to `sh`. If the installer offers a channel, move with the arrow keys, select Stable (the default) or Dev with Space and press Enter to continue. A dated release command already selects its channel.
+Run the [install command](../README.md#installing) in a terminal. It reads keys from the terminal even when you pipe the script to `sh`. If the installer offers a channel, move with the arrow keys, select Stable (the default) or Dev with Space and press Enter to continue. Selecting one channel clears the other. A dated release command already selects its channel.
 
-Use the arrow keys to move between options and Space to toggle the highlighted choice. Leave both apps off to install just the background server. Enter shows the server and the apps that will be installed. Press Escape to go back and change your choices, or Enter to install. Where only one choice is allowed, Space selects it and clears the previous choice. A confirmation starts with **Back** selected. Press Q to cancel at any step.
+Use the arrow keys to move between options and Space to toggle the highlighted choice. Leave both apps off to install just the background server. Enter shows the server and the apps that will be installed. Press Escape to go back and change your choices, or Enter to install. Press Q to cancel at any step.
 
 For unattended installs, end the command with `| sh -s --` followed by the options. For example, `| sh -s -- --dev --headless --no-service` installs only the Dev daemon and leaves startup off.
 
