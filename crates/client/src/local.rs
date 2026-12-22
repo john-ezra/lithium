@@ -8,12 +8,12 @@ pub use lithium_protocol::{
 };
 pub use lithium_update::{LauncherEntry, hold_set};
 
-/// Run as an app opens, on a thread of its own, as removing a set takes a moment. An app cannot know that no older
-/// daemon runs.
-pub fn remove_unused_sets() {
+/// Run as an app opens, on a thread of its own, as removing a version takes a moment and mise is asked where it
+/// holds the packages. An app cannot know that no older daemon runs.
+pub fn remove_unused_versions() {
     std::thread::spawn(|| {
         if let Ok(program) = std::env::current_exe().and_then(canonical)
-            && let Some(installer) = lithium_update::Installer::script(&program)
+            && let Some(installer) = lithium_update::Installer::at(&program)
         {
             installer.remove_unused(false);
         }

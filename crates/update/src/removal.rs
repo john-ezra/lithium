@@ -42,13 +42,15 @@ impl Interface {
 impl Installer {
     /// `Err` names the tool that removes the programs, where that is not Lithium's to do.
     pub fn removes(&self) -> Result<(), String> {
-        match self {
-            Self::Script { .. } => Ok(()),
-            Self::Mise { tool, .. } => Err(format!(
-                "mise installed this copy of Lithium, as {tool}, and removes its programs: use mise unuse or mise \
-                 uninstall. lithiumd service uninstall removes the login service."
-            )),
-        }
+        let tools = match self {
+            Self::Script { .. } => return Ok(()),
+            Self::Mise { tool, .. } => tool,
+            Self::MisePackages { .. } => "a tool for each program",
+        };
+        Err(format!(
+            "mise installed this copy of Lithium, as {tools}, and removes its programs: use mise unuse or mise \
+             uninstall. lithiumd service uninstall removes the login service."
+        ))
     }
 
     /// Whether `path` leads into this installation: it lies among its versions, itself or through links, or it is the
@@ -152,7 +154,7 @@ mod tests {
             versions
         };
         let (own, other) = (installed("own"), installed("other"));
-        let installer = Installer::script(&own.join("set-1/bin/lithiumd")).unwrap();
+        let installer = Installer::at(&own.join("set-1/bin/lithiumd")).unwrap();
         let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
         symlink(own.join("current/bin/lithiumd"), bin.join("lithiumd")).unwrap();

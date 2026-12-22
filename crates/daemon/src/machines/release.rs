@@ -102,11 +102,15 @@ impl Machines {
         let launcher = self.launcher.clone()?;
         let program = lithium_protocol::canonical(&launcher).map_err(|_| "Cannot find the installed daemon")?;
         // A status request reads the local selection without invoking a package manager or contacting GitHub.
-        let components = Installer::script(&program).map(|i| i.components()).transpose()?.flatten();
-        let default = components.as_ref().map(|c| c.channel).unwrap_or_default();
+        let installer = Installer::at(&program);
+        let components = installer.as_ref().map(Installer::components).transpose()?.flatten();
+        let chosen = || match (&installer, &components) {
+            (Some(installer), Some(installed)) => installer.channel(state, installed),
+            _ => channel(state, Channel::default()),
+        };
         let mut status = ReleaseStatus {
             running,
-            channel: channel(state, default)?,
+            channel: chosen()?,
             installed: components.as_ref().map(|c| c.versions.clone()).unwrap_or_default(),
             update: None,
         };
@@ -116,8 +120,9 @@ impl Machines {
             ReleaseAction::Status => {}
             ReleaseAction::Check => {
                 // A background lookup in another window must not block a confirmation while GitHub answers.
-                let installer = Installer::of(Path::new("mise"), &program)?;
-                let mut next = self.updates.check(status.channel, &status.running, installer, launcher, components)?;
+                let asked = Installer::of(Path::new("mise"), &program)?;
+                let installed = components.as_ref();
+                let mut next = self.updates.check(status.channel, &status.running, asked, launcher, installed)?;
                 if let Some(plan) = &mut next
                     && let Some(proposed) = &plan.proposed
                     && proposed.threads != lithium_protocol::PROTOCOL_VERSION
@@ -125,7 +130,7 @@ impl Machines {
                     plan.offer.affected = self.members()?.into_iter().filter(|m| !m.off).map(|m| m.name).collect();
                 }
                 let mut checked = lock()?;
-                if channel(state, default)? != status.channel {
+                if chosen()? != status.channel {
                     return Err("The channel changed. Check again.".into());
                 }
                 if let Some(plan) = &mut next {
@@ -146,7 +151,7 @@ impl Machines {
                 let plan = checked
                     .take_if(|p| p.offer.offer == offer && p.offer.target == target && p.offer.changes == changes)
                     .ok_or("The update changed. Check again.")?;
-                if status.channel != plan.channel || plan.installer.selected()?.0 != plan.installed {
+                if status.channel != plan.channel || plan.installer.selected()? != plan.installed {
                     return Err("The channel or installed version changed. Check again.".into());
                 }
                 restarting = plan.offer.restarts();
@@ -160,6 +165,9 @@ impl Machines {
                 }
             }
             ReleaseAction::Choose(channel) => {
+                if let Some(why) = installer.as_ref().and_then(Installer::fixed_channel) {
+                    return Err(why.into());
+                }
                 let mut checked = lock()?;
                 edit_interface(state, |settings: &mut Settings| settings.update_channel = channel)
                     .map_err(|_| "Cannot save update channel")?;
@@ -182,7 +190,7 @@ impl Updates {
         let installed = std::env::current_exe()
             .and_then(lithium_protocol::canonical)
             .ok()
-            .and_then(|p| Installer::script(&p))
+            .and_then(|p| Installer::at(&p))
             .and_then(|installer| installer.components().ok().flatten())
             .map(|c| c.versions)
             .unwrap_or_default();
@@ -225,9 +233,9 @@ impl Updates {
         running: &str,
         installer: Installer,
         launcher: PathBuf,
-        components: Option<Components>,
+        components: Option<&Components>,
     ) -> Result<Option<Plan>, String> {
-        let installed = installer.selected()?.0;
+        let installed = installer.selected()?;
         let (target, proposed, changes) = if let Some(current) = components {
             // A previously installed daemon may still be waiting for consent to restart.
             if current.daemon() != running {
@@ -238,7 +246,7 @@ impl Updates {
                 (daemon.version.clone(), None, vec![daemon])
             } else {
                 let proposed = installer.plan(channel)?;
-                let changes = proposed.changes_from(&current)?;
+                let changes = proposed.changes_from(current)?;
                 if changes.is_empty() {
                     return Ok(None);
                 }

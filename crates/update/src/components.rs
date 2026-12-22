@@ -1,7 +1,7 @@
 //! The installer resolves the machine's selection. The daemon keeps the proposed manifest with
 //! the offer, so a later release cannot add a restart or a companion to a user's confirmation.
 
-use crate::{Installer, Version};
+use crate::{Installer, Version, mise};
 use lithium_protocol::machines::{Channel, PackageVersion};
 use serde::Deserialize;
 use std::io;
@@ -13,6 +13,8 @@ pub struct Components {
     pub channel: Channel,
     pub versions: Vec<PackageVersion>,
     pub threads: u32,
+    /// Of the release a set or a plan came from. Empty for mise's packages, each of which has a collection of its
+    /// own, and whose programs say nothing of the rows.
     tag: String,
     manifest: String,
 }
@@ -62,6 +64,21 @@ impl Components {
         Ok(Self { channel, tag: tag.into(), versions, threads: compatible.unwrap().0, manifest })
     }
 
+    /// What mise holds, as the programs themselves tell it. Their protocols are not compared: mise switches each
+    /// package on its own, and the plan that follows refuses a selection that cannot run together.
+    pub(crate) fn held(versions: Vec<PackageVersion>, threads: u32) -> Result<Self, String> {
+        let daemon =
+            versions.iter().find(|p| p.name == "lithiumd").ok_or("The daemon is missing from the installation")?;
+        let channel = channel_of(&daemon.version)?;
+        Ok(Self { channel, versions, threads, tag: String::new(), manifest: String::new() })
+    }
+
+    /// The release's tag without its channel, which is what mise knows the collection by.
+    pub(crate) fn date(&self) -> Result<&str, String> {
+        let date = self.tag.strip_prefix("stable-").or_else(|| self.tag.strip_prefix("dev-"));
+        date.ok_or_else(|| "The update names no release".into())
+    }
+
     pub fn version(&self, name: &str) -> Option<&str> {
         self.versions.iter().find(|p| p.name == name).map(|p| p.version.as_str())
     }
@@ -86,6 +103,13 @@ impl Components {
     }
 }
 
+/// The channel that built a package. Only a Dev build's version says which build it is, and a collection holds
+/// only its own channel's builds.
+pub(crate) fn channel_of(version: &str) -> Result<Channel, String> {
+    let version = Version::parse(version).map_err(|_| format!("Invalid version {version}"))?;
+    Ok(if version.pre.is_empty() { Channel::Stable } else { Channel::Dev })
+}
+
 /// Choosing a channel in Settings overrides the installation's starting channel. A fresh
 /// installation must not create interface.json before first-run setup.
 pub fn channel(state: &Path, default: Channel) -> Result<Channel, String> {
@@ -103,11 +127,31 @@ pub fn channel(state: &Path, default: Channel) -> Result<Channel, String> {
 }
 
 impl Installer {
+    /// The separate packages in use, read without the network or a package manager. `None` for the older combined
+    /// package, which gives every program one version.
     pub fn components(&self) -> Result<Option<Components>, String> {
-        if !matches!(self, Self::Script { .. }) {
-            return Ok(None);
+        match self {
+            Self::Mise { .. } => Ok(None),
+            Self::MisePackages { installs, .. } => mise::installed(installs).map(Some),
+            Self::Script { versions, .. } => Components::read(&crate::set(versions)?.1),
         }
-        Components::read(&self.selected()?.1)
+    }
+
+    /// The channel this installation follows. The install script starts it on one and Settings can choose another.
+    pub fn channel(&self, state: &Path, installed: &Components) -> Result<Channel, String> {
+        match self.fixed_channel() {
+            Some(_) => Ok(installed.channel),
+            None => channel(state, installed.channel),
+        }
+    }
+
+    /// Why Settings cannot choose this installation's channel, where it cannot. mise's configuration says which
+    /// channel its packages follow, and its versions are dates that both channels share: moving a package to an
+    /// older-dated release of the other channel would leave mise's link on the newer one. So changing channel is a
+    /// reinstall, which is the installer's to do.
+    pub fn fixed_channel(&self) -> Option<&'static str> {
+        matches!(self, Self::MisePackages { .. })
+            .then_some("This machine's channel is set in mise's configuration, and rerunning the installer changes it.")
     }
 
     fn script_command(&self, action: &str, channel: Channel) -> Result<Command, String> {
@@ -123,12 +167,20 @@ impl Installer {
         Ok(command)
     }
 
+    /// What a release on `channel` would make of the packages in use, by the install script's rules.
     pub fn plan(&self, channel: Channel) -> Result<Components, String> {
-        let output = run(&mut self.script_command("plan", channel)?)?;
+        let output = match self {
+            Self::MisePackages { installs, .. } => mise::plan(installs, channel)?,
+            _ => run(&mut self.script_command("plan", channel)?)?,
+        };
         Components::parse(output)
     }
 
+    /// Installs the packages that `proposed` changes and confirms that it is now what is in use.
     pub fn install(&self, proposed: &Components) -> Result<(), String> {
+        if let Self::MisePackages { mise, installs } = self {
+            return mise::install(mise, installs, proposed);
+        }
         run(self
             .script_command("upgrade", proposed.channel)?
             .env("LITHIUM_RELEASE_TAG", &proposed.tag)

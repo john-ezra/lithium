@@ -112,13 +112,18 @@ fn main() -> ExitCode {
     }
 }
 
-// The installer uses the same channel preference as Settings when adding another interface.
+// The installer uses the same channel as Settings when adding another interface.
 fn update_channel() -> Result<&'static str, String> {
     use lithium_protocol::machines::Channel;
-    let home = Home::of_this_user().map_err(|e| e.to_string())?;
-    let installed = lithium_update::Components::read(&home.path().join("versions/current"))?;
-    let default = installed.map(|components| components.channel).unwrap_or_default();
-    Ok(match lithium_update::channel(&home.userdata(), default)? {
+    use lithium_update::Installer;
+    let state = Home::of_this_user().map_err(|e| e.to_string())?.userdata();
+    let installer = std::env::current_exe().and_then(canonical).ok().and_then(|program| Installer::at(&program));
+    let installed = installer.as_ref().map(Installer::components).transpose()?.flatten();
+    let channel = match (&installer, &installed) {
+        (Some(installer), Some(installed)) => installer.channel(&state, installed)?,
+        _ => lithium_update::channel(&state, Channel::default())?,
+    };
+    Ok(match channel {
         Channel::Stable => "stable",
         Channel::Dev => "dev",
     })
@@ -244,21 +249,25 @@ fn raise_open_files_limit() {
 
 /// Run once this daemon has its home's store. Where it is the daemon the home's installer selects, no older one runs
 /// from the installer's other versions. The combined package's installer unpacks among its versions, so those go only
-/// once the restart that an update awaited has come.
+/// once the restart that an update awaited has come. The removing has a thread of its own, as serving waits on
+/// nothing that goes and mise is asked where it holds the packages.
 fn remove_unused_versions(home: &Home) {
     let Ok(program) = std::env::current_exe().and_then(canonical) else { return };
-    let Some(installer) = lithium_update::Installer::script(&program) else { return };
+    let Some(installer) = lithium_update::Installer::at(&program) else { return };
     let current = lithium_protocol::PACKAGE_VERSION;
     let selected = canonical(home.path().join(format!("versions/current/bin/lithiumd{EXE_SUFFIX}")))
         .is_ok_and(|binary| binary == program)
         && installer.version().as_deref() == Ok(current);
-    let sets = installer.components().is_ok_and(|installed| installed.is_some());
+    let sets = || installer.components().is_ok_and(|installed| installed.is_some());
     let awaited = || {
         std::fs::read_to_string(home.userdata().join(RESTART_PENDING)).is_ok_and(|awaited| awaited.trim() == current)
     };
-    for (folder, error) in installer.remove_unused(selected && (sets || awaited())) {
-        eprintln!("lithiumd: cannot remove {}: {error}", folder.display());
-    }
+    let no_older_daemon = selected && (sets() || awaited());
+    std::thread::spawn(move || {
+        for (folder, error) in installer.remove_unused(no_older_daemon) {
+            eprintln!("lithiumd: cannot remove {}: {error}", folder.display());
+        }
+    });
 }
 
 fn clear_restart_pending(marker: &Path) {

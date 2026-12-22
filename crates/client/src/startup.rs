@@ -6,7 +6,7 @@ use crate::link::{Disconnected, Link, Outage};
 use crate::local::{Home, home, local_socket_path, started_as};
 use lithium_protocol::{ON_OPEN, lock_userdata};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -60,8 +60,13 @@ pub fn connect(runtime: &Runtime, socket: &Path, on: Option<&str>) -> Result<Lin
     result
 }
 
+/// The daemon this app starts and restarts, by a path that goes on leading to the one in use after an update.
+pub fn daemon() -> io::Result<PathBuf> {
+    Ok(lithium_update::daemon_for(&started_as()?))
+}
+
 fn launch() -> io::Result<Child> {
-    let daemon = started_as()?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
+    let daemon = daemon()?;
     let mut command = Command::new(&daemon);
     command.arg(ON_OPEN).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Launch in the user's home as the service does. Keep relative overrides pointing at the same files.

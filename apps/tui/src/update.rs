@@ -8,7 +8,7 @@ use crate::list::runs;
 use lithium_client::data::{Channel, ReleaseAction, ThreadSummary};
 use lithium_client::files::write_whole;
 use lithium_client::link::{Link, local_release};
-use lithium_client::local::{Home, RESTART_PENDING, canonical, started_as};
+use lithium_client::local::{Home, RESTART_PENDING, canonical};
 use lithium_client::settings::package_versions;
 use lithium_update::{Components, Installer, Version, next_release};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -50,7 +50,7 @@ impl Update {
     pub fn of_this_program(yes: bool) -> Result<Self, String> {
         let unnamed = |error: io::Error| format!("cannot find this program: {error}");
         let program = std::env::current_exe().and_then(canonical).map_err(unnamed)?;
-        let daemon = started_as().map_err(unnamed)?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
+        let daemon = lithium_client::startup::daemon().map_err(unnamed)?;
         let home = Home::of_this_user().map_err(|error| format!("cannot find Lithium's home: {error}"))?;
         let consent = match yes {
             true => Consent::Given,
@@ -108,7 +108,7 @@ impl Update {
         let status = match local_release(socket, ReleaseAction::Check).await {
             Ok(status) => status,
             Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                let channel = lithium_update::channel(&self.state, before.channel)?;
+                let channel = self.installer.channel(&self.state, &before)?;
                 let proposed = self.installer.plan(channel)?;
                 let changes = proposed.changes_from(&before)?;
                 if changes.is_empty() {

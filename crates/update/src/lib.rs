@@ -1,5 +1,6 @@
 mod components;
 mod launcher;
+mod mise;
 mod removal;
 
 pub use components::{Components, channel};
@@ -73,12 +74,24 @@ pub fn next_release(channel: Channel, current: &str) -> Result<Option<Version>, 
     Ok(included.then_some(next))
 }
 
-/// What installed this program, and so what fetches a newer one.
+/// What installed this program, and so what fetches a newer one. Nothing records it: it is told from where the
+/// program is.
+///
+/// The install script's sets and mise's packages are each an installation of separate packages, which
+/// [`Installer::components`] reads, [`Installer::plan`] finds the next release for, and [`Installer::install`]
+/// changes one package at a time. The older combined package gives every program one version, and is upgraded whole.
 pub enum Installer {
+    /// mise, holding the older combined package as one tool.
     Mise {
         mise: PathBuf,
         /// As mise lists it.
         tool: String,
+    },
+    /// mise, holding each package as a tool of its own.
+    MisePackages {
+        mise: PathBuf,
+        /// The folder of all that mise installed, where each tool has a folder of its versions.
+        installs: PathBuf,
     },
     /// Lithium's own install script.
     Script {
@@ -109,15 +122,25 @@ struct InstalledVersion {
 }
 
 impl Installer {
-    /// `program` with every link resolved, so that it lies inside the install that holds it.
-    pub fn script(program: &Path) -> Option<Self> {
-        let version = version_of(program)?;
-        Some(Self::Script { versions: version.parent()?.to_owned(), script: version.join(SCRIPT) })
+    /// The installer of the installation that holds `program`, where the place alone tells it, so that no package
+    /// manager is run: the install script's, or mise's separate packages. `program` has every link resolved, so that
+    /// it lies inside the install that holds it.
+    pub fn at(program: &Path) -> Option<Self> {
+        Self::placed(Path::new("mise"), program)
     }
 
+    fn placed(mise: &Path, program: &Path) -> Option<Self> {
+        if let Some(version) = version_of(program) {
+            return Some(Self::Script { versions: version.parent()?.to_owned(), script: version.join(SCRIPT) });
+        }
+        let installs = mise::installs_of(program)?.to_owned();
+        Some(Self::MisePackages { mise: mise.to_owned(), installs })
+    }
+
+    /// As [`Installer::at`], and otherwise asks `mise` whether one of its tools holds `program`.
     pub fn of(mise: &Path, program: &Path) -> Result<Self, String> {
-        if let Some(script) = Self::script(program) {
-            return Ok(script);
+        if let Some(placed) = Self::placed(mise, program) {
+            return Ok(placed);
         }
         // The folder of all the tool's versions is enough, as an upgrade may have removed the one that held `program`.
         let holds = |version: &InstalledVersion| {
@@ -144,33 +167,37 @@ impl Installer {
         if let Some(installed) = self.components()? {
             return Ok(installed.daemon().to_owned());
         }
-        self.selected().map(|(version, _)| version)
+        self.selected()
     }
 
-    pub fn selected(&self) -> Result<(String, PathBuf), String> {
+    /// Names what is selected, and differs whenever that does: the combined package's version, the install script's
+    /// set, or the collection each of mise's packages is at.
+    pub fn selected(&self) -> Result<String, String> {
         match self {
-            Self::Mise { mise, tool } => {
-                let versions = installed(mise)?.remove(tool);
-                versions
-                    .into_iter()
-                    .flatten()
-                    .rfind(|v| v.active != Some(false))
-                    .map(|v| (v.version, v.install_path))
-                    .ok_or_else(|| format!("mise has no active version of {tool}. Nothing was restarted"))
-            }
-            Self::Script { versions, .. } => selection(versions)
-                .and_then(|folder| Some((folder.file_name()?.to_str()?.to_owned(), folder)))
-                .ok_or_else(|| {
-                    format!("{} leads to no version: nothing was restarted", versions.join(CURRENT).display())
-                }),
+            Self::Mise { mise, tool } => active(mise, tool).map(|(version, _)| version),
+            Self::MisePackages { installs, .. } => mise::selection(installs),
+            Self::Script { versions, .. } => set(versions).map(|(name, _)| name),
         }
     }
 
+    /// The selected program of the package `name`.
+    pub fn program(&self, name: &str) -> Result<PathBuf, String> {
+        let folder = match self {
+            Self::Mise { mise, tool } => active(mise, tool)?.1,
+            Self::MisePackages { installs, .. } => return mise::program(installs, name),
+            Self::Script { versions, .. } => set(versions)?.1,
+        };
+        Ok(folder.join("bin").join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+    }
+
+    /// Upgrades the combined package whole.
     pub fn upgrade(&self, target: Option<&Version>) -> Result<(), String> {
         let (mut command, by) = match self {
+            Self::MisePackages { .. } => return Err("mise holds separate packages. Check for updates again.".into()),
             Self::Mise { mise, tool } => {
                 let mut command = Command::new(mise);
-                command.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s");
+                // Asking mise's version service would send it the repository's name, where GitHub answers the same.
+                command.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s").env("MISE_USE_VERSIONS_HOST", "false");
                 if let Some(version) = target {
                     command.arg("install").arg(format!("{tool}@{version}")).env("MISE_PRERELEASES", "1");
                 } else {
@@ -202,15 +229,21 @@ impl Installer {
     }
 
     /// Removes the versions beside the selected one that nothing keeps, and returns those it could not remove, which
-    /// the next call tries again. What mise installed is mise's to remove.
+    /// the next call tries again. The combined package that mise holds is mise's to remove.
     ///
     /// A set is kept by each program started from it, which holds [`hold_set`]'s lock for as long as it runs. A set
     /// from an installer older than that lock has no file to hold, and neither has any version of the combined
     /// package, one left beside the sets that replaced it included, so their programs cannot say that they run: those
     /// go only where `no_older_daemon`, as a daemon gives its agents its own path for Lithium's tools until it ends.
+    ///
+    /// mise removes its own packages, and itself keeps a version that a running program was started from.
     pub fn remove_unused(&self, no_older_daemon: bool) -> Vec<(PathBuf, io::Error)> {
         let mut failed = Vec::new();
-        let Self::Script { versions, .. } = self else { return failed };
+        let versions = match self {
+            Self::Mise { .. } => return failed,
+            Self::MisePackages { mise, installs } => return mise::remove_unused(mise, installs),
+            Self::Script { versions, .. } => versions,
+        };
         // Listed before the link is read, so that a set an installer adds and selects meanwhile is not taken for an
         // older one.
         let Ok(folders) = std::fs::read_dir(versions) else { return failed };
@@ -238,6 +271,16 @@ impl Installer {
     }
 }
 
+/// Where an interface started as `started`, links kept, finds the daemon to start: beside itself, and for one of
+/// mise's packages in the daemon's own tool.
+pub fn daemon_for(started: &Path) -> PathBuf {
+    let beside = started.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
+    if beside.exists() {
+        return beside;
+    }
+    canonical(started).ok().and_then(|program| mise::daemon_beside(&program)).unwrap_or(beside)
+}
+
 /// Keeps the set this program started from, for as long as what is returned is held: a shared lock on the set's
 /// [`IN_USE`] file, which [`Installer::remove_unused`] finds taken. Every program holds it until it ends. The lock
 /// ends with the program, and passes neither to the programs it starts nor to one that takes its place. `None` where
@@ -259,6 +302,24 @@ fn version_of(program: &Path) -> Option<&Path> {
     // without assuming how deep inside that version the executable lives.
     let version = program.ancestors().find(|p| p.parent().is_some_and(|dir| dir.ends_with("versions")))?;
     version.parent()?.join(CURRENT).is_symlink().then_some(version)
+}
+
+/// The version of `tool` that mise has active, and its folder.
+fn active(mise: &Path, tool: &str) -> Result<(String, PathBuf), String> {
+    let versions = installed(mise)?.remove(tool);
+    versions
+        .into_iter()
+        .flatten()
+        .rfind(|v| v.active != Some(false))
+        .map(|v| (v.version, v.install_path))
+        .ok_or_else(|| format!("mise has no active version of {tool}. Nothing was restarted"))
+}
+
+/// The install script's selected folder, a set or a version of the combined package, and its name.
+pub(crate) fn set(versions: &Path) -> Result<(String, PathBuf), String> {
+    selection(versions)
+        .and_then(|folder| Some((folder.file_name()?.to_str()?.to_owned(), folder)))
+        .ok_or_else(|| format!("{} leads to no version: nothing was restarted", versions.join(CURRENT).display()))
 }
 
 /// The folder [`CURRENT`] leads to, where that is a version's, directly inside `versions`.
@@ -313,7 +374,7 @@ mod tests {
         let switching = versions.join(SWITCHING);
         std::fs::create_dir(&switching).unwrap();
         std::os::unix::fs::symlink("set-selected", versions.join(CURRENT)).unwrap();
-        let installer = Installer::script(&selected.join("bin/lithium")).unwrap();
+        let installer = Installer::at(&selected.join("bin/lithium")).unwrap();
         let running = hold(&held.join("bin/lithiumd")).expect("a program started from a set holds it");
 
         assert!(installer.remove_unused(false).is_empty());
