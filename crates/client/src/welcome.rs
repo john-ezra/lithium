@@ -1,12 +1,14 @@
 //! First launch starts with where to work. The same agent picker also opens from a new thread or a linked
 //! machine, leaving the current draft in place. Only choosing an installed agent asks the daemon to enable it.
 
+use crate::daemons::DaemonOffer;
 use crate::data::{Account, AccountChange};
 use crate::keys::{Command, Hint};
 use crate::link::DROPPED;
-use crate::machine::Machine;
+use crate::machine::{Machine, ProjectAt};
 use crate::models::provider_name;
 use crate::palette::Tone;
+use crate::thread_list::ThreadList;
 
 /// This machine, as its daemon first lists what it has on an app's first launch here.
 pub struct FirstLaunch<'a> {
@@ -30,6 +32,44 @@ impl FirstLaunch<'_> {
     }
 }
 
+/// Where setup on the chosen machine continues after pairing or enabling a provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Agent,
+    Projects(Option<ProjectAt>),
+    Folder,
+    Unavailable,
+}
+
+/// Only a direct listing can say that a new machine is empty. A cached group catalogue may be incomplete.
+pub fn next(on: Machine, list: &ThreadList, offer: Option<&DaemonOffer>, hosts_projects: bool) -> Option<Next> {
+    if !list.listed.contains(&on) {
+        return None;
+    }
+    if !hosts_projects {
+        return Some(Next::Unavailable);
+    }
+    let offer = offer?;
+    if offer.agent_names.is_empty() && !offer.accounts.is_empty() {
+        return Some(Next::Agent);
+    }
+    let first = list.projects_on(on).first().map(|project| ProjectAt::new(on, project.id));
+    let threads = list.threads.iter().any(|(at, thread)| at.machine == on && thread.place.archived.is_none());
+    Some(if first.is_some() || threads { Next::Projects(first) } else { Next::Folder })
+}
+
+/// A relative path on another machine must never start at this app's working directory.
+pub fn project_path(on: Machine) -> String {
+    if on == Machine::HERE
+        && let Ok(path) = std::env::current_dir()
+        && path.parent().is_some()
+        && let Some(folder) = path.to_str()
+    {
+        return format!("{folder}/");
+    }
+    crate::asking::ADD_FROM.to_owned()
+}
+
 /// A key the dialog takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -46,6 +86,7 @@ pub enum Step {
     Passed,
     Took,
     Close,
+    Enabled(Machine),
     /// The dialog goes, and the command runs.
     Run(Command),
 }
@@ -204,13 +245,13 @@ impl<T: Copy + PartialEq> Welcome<T> {
     }
 
     fn enabled(&mut self) -> Step {
-        // Home already has a new conversation ready. A worker can only take work from another machine.
+        // A worker can only take work from another machine.
         if self.first_launch() && !self.hosts_projects {
             self.page = Page::Welcome;
             self.cursor = 1;
             Step::Took
         } else {
-            Step::Close
+            Step::Enabled(self.on)
         }
     }
 

@@ -2024,12 +2024,7 @@ impl Daemons {
         }
     }
 
-    /// Whether the daemon was told. The offers hold the mode once it tells it.
-    pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
-        self.up(machine) && self.send(machine, request::SetDefaultMode { mode })
-    }
-
-    /// As [`Self::set_default_mode`].
+    /// Whether the daemon was told. Its offer holds the choice once the daemon tells it.
     pub fn let_agents_start_fast(&mut self, machine: Machine, allowed: bool) -> bool {
         self.up(machine) && self.send(machine, request::LetAgentsStartFast { allowed })
     }

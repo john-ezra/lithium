@@ -268,6 +268,7 @@ enum Shows {
     Model,
     Effort,
     Mode,
+    FirstPermissions(String),
     /// `own` is the project's mode, if it names one; `all` is the mode for every project, which they start in where it
     /// names none.
     Defaults {
@@ -440,6 +441,17 @@ impl Chooser {
         }
     }
 
+    /// Keep the draft's model and options. Only an explicit choice will change its permissions.
+    pub fn first_permissions(&mut self, machine: &str) {
+        self.shows = Shows::FirstPermissions(machine.to_owned());
+        self.selection.mode = RuntimeMode::ApprovalRequired;
+        self.cursor = Some(Choice::Mode(self.selection.mode));
+    }
+
+    pub fn is_first_permissions(&self) -> bool {
+        matches!(self.shows, Shows::FirstPermissions(_))
+    }
+
     /// The agents whose models it lists.
     pub fn agents(&self) -> &[String] {
         &self.agents
@@ -464,7 +476,7 @@ impl Chooser {
     pub fn opened_by(&self) -> Command {
         match self.shows {
             Shows::Effort => Command::Effort,
-            Shows::Mode => Command::Mode,
+            Shows::Mode | Shows::FirstPermissions(_) => Command::Mode,
             Shows::RunOn { .. } => Command::Host,
             Shows::Model | Shows::Defaults { .. } => Command::Model,
         }
@@ -660,6 +672,12 @@ impl Chooser {
                     rows.push(Row::Said(message));
                 }
             }
+            Shows::FirstPermissions(_) => {
+                rows.push(Row::Said(
+                    "Choose permissions for this conversation and future ones on this machine.".into(),
+                ));
+                rows.extend(modes(Choice::Mode));
+            }
             Shows::Mode => {
                 rows.push(heading());
                 rows.extend(modes(Choice::Mode));
@@ -816,6 +834,7 @@ impl Chooser {
                 None => "Effort".to_owned(),
             },
             Shows::Mode => "Permissions".to_owned(),
+            Shows::FirstPermissions(name) => format!("Permissions · {name}"),
             Shows::Defaults { title, .. } => format!("New threads in {title}"),
             Shows::RunOn { machines, on, .. } if !machines.iter().any(|(machine, _)| machine == on) => {
                 "Machine unavailable · Choose a checkout".to_owned()
