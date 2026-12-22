@@ -253,7 +253,7 @@ When a daemon is running from the installation, the command first names the acti
 | `--desktop` | Remove only the desktop app and its launcher entry. |
 | `--dry-run` | Show what would be removed and what work would end. Nothing changes. |
 | `--yes` | Remove without asking. Required where there is no terminal to ask in. |
-| `--keep-service` | Stop the login service and keep its file, for another installation to take over with `lithiumd service install`. |
+| `--keep-service` | Stop the login service and keep its file, for another installation to take over with `lithiumd service install --keep-settings`. |
 
 The command removes only what leads into the installation it was run from: a service or launcher entry that starts its programs, and command links that point into its folders. It looks for links where it was started from, in `~/.local/bin`, in `LITHIUM_INSTALL_BIN_DIR` and on your `PATH`. What belongs to another installation stays, a running daemon included, and the command says so, even where both use the same home.
 
@@ -782,6 +782,7 @@ To install or replace the service explicitly, restart it or remove it, use these
 
 ```sh
 lithiumd service install [--kind (controller | worker | both)]
+lithiumd service install --keep-settings
 lithiumd service restart
 lithiumd service uninstall
 ```
@@ -790,6 +791,7 @@ lithiumd service uninstall
 
 - **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
 - **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. Without `LITHIUM_LISTEN`, a new installation starts locally. If Tailscale is installed, the service records `tailscale-after-kind` so pairing can turn on Tailscale listening. An explicit address enables listening immediately unless a previous installation explicitly disabled it. Local network access always requires an explicit choice.
+- **Taking a service over.** `install --keep-settings` installs the service for the program it is run from and keeps the settings the installed service has, read back from its file. It takes none from where it runs and adds none, so another installation can take the service over from a shell that has none of them set. `LITHIUM_SERVICE` still says which service that is. Whether the service starts at login is kept as well: one that is turned off stays off and is not started, nothing running is stopped, and the daemon starts when an interface opens. The machine's kind stays as it is, so `--kind` does not go with it. Where no service is installed, or its file gives a setting in a form `install` does not write, as one edited by hand may, the command says so and changes nothing. It is not available on Windows yet.
 - **Kind.** `--kind` saves the kind before starting the service. Omit it to keep the current choice. A service installed with `LITHIUM_LISTEN=tailscale` keeps listening across upgrades.
 - **Upgrades.** The service follows the installer’s link through `current`. When you update the daemon and agree to restart it, the service uses the newly selected binary.
 - **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
