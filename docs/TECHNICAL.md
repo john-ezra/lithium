@@ -122,8 +122,6 @@ The installer leaves shell files and existing unrelated commands alone. If your 
 
 [mise](https://mise.jdx.dev) can hold Lithium's programs in place of the installer's own folders. Add `--mise` to the install command, as in `| sh -s -- --mise --dev`, or select **Install with mise** in the menu, which offers it on a new machine where `mise` is on your `PATH` and leaves it off unless you choose it. The review page says which of the two will hold the programs. The installer never installs mise: with `--mise` and no `mise` on `PATH` it stops and changes nothing.
 
-mise installs only from a dated release. Until the first dated Stable release this works on Dev alone: `--mise --stable` stops where the installer finds no dated Stable release to read, and changes nothing.
-
 Each package is a mise tool of its own, named for its program. All three come from the same repository, and each takes its own archive from a release. This is everything the installer writes, into your own global configuration, normally `~/.config/mise/config.toml`:
 
 ```toml
@@ -1179,7 +1177,7 @@ Keep `main` as the default branch. Start ordinary work from `dev` and target `de
 - **Stable.** Promote tested work with a pull request from `dev` into `main`. Check that its head is the commit you tested. Use a merge commit between these permanent branches so the next release includes only new work. After Check passes on the push to `main`, Release publishes the stable build as Latest. Its notes start at the previous stable tag, even if there have been several prereleases.
 - **Emergency fixes.** Branch from `main` under `fix/hotfix-*` and open a pull request into `main`. Merge `main` back into `dev` through a pull request with a merge commit before publishing another Dev build.
 
-Release runs from `main` so the release environment stays restricted to that branch. While `main` still uses the combined package, GitHub Actions can publish dated Dev builds. Stable waits for a checked promotion with the component release lines in `Cargo.toml`. The Dev release notes pin the installer and its downloads to the same tag. Changes to the schedule take effect when they reach `main`. The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
+Release runs from `main` so the release environment stays restricted to that branch. The Dev release notes pin the installer and its downloads to the same tag. Changes to the schedule take effect when they reach `main`. The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
 
 Each channel publishes a complete collection. Its tag includes the channel, Pacific date and workflow run number, as in `dev-2026-12-21.105` or `stable-2026-12-21.106`. The date is for finding a download. Each program has its own semantic version. Source checkouts build as `0.0.0`.
 

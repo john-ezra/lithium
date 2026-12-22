@@ -61,7 +61,7 @@ On Linux and macOS, run the installer on each machine.
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 ```
 
-The command above installs the terminal interface and daemon together until the first dated Stable release. To use the choices below on Dev, use the command in the latest [dated Dev release](https://github.com/john-ezra/lithium/releases). The [experimental Linux desktop app](docs/TECHNICAL.md#the-desktop-app) can be built from source.
+An installation from before Lithium came as separate packages needs a one-time move, which the same command makes after asking. See [from the older combined package](docs/TECHNICAL.md#from-the-older-combined-package).
 
 Use the arrow keys to move and Space to select. Press Enter to review your choices and Enter again to install. Escape goes back. Q cancels.
 
@@ -71,7 +71,7 @@ Use the arrow keys to move and Space to select. Press Enter to review your choic
 
 Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed.
 
-Where [mise](https://mise.jdx.dev) is installed, the menu also offers **Install with mise**, and `--mise` chooses it without the menu. mise then holds the programs as tools of its own, declared in your mise configuration so that it can set up another machine, and Lithium has mise install their updates. mise installs from dated releases, so until the first dated Stable release this works on Dev only. See [packages held by mise](docs/TECHNICAL.md#packages-held-by-mise).
+Where [mise](https://mise.jdx.dev) is installed, the menu also offers **Install with mise**, and `--mise` chooses it without the menu. mise then holds the programs as tools of its own, declared in your mise configuration so that it can set up another machine, and Lithium has mise install their updates. See [packages held by mise](docs/TECHNICAL.md#packages-held-by-mise).
 
 To move an installation from the installer's folders to mise or back, run the command again with `--mise` or `--no-mise`, or change **Install with mise** in the menu. The installer shows what the move ends and asks first. Your conversations and settings stay, and a login service keeps its settings. See [moving between owners](docs/TECHNICAL.md#moving-between-owners).
 
