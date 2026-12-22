@@ -13,6 +13,7 @@ use lithium_client::link::{Disconnected, Outage};
 use lithium_client::local::local_socket_path;
 use lithium_client::machine::Machine;
 use lithium_client::palette::Tone;
+use lithium_client::reopen::Typed;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -137,12 +138,14 @@ impl Observer for Forward {
 
 /// Starts the client, trying again quietly until this machine's daemon answers, and from then on has each notice
 /// bring the snapshot up to date and go to whatever hears it. Nothing is drawn again here: each view redraws itself
-/// from what it hears. With `on`, a linked machine's name, it opens on that machine.
+/// from what it hears. With `on`, a linked machine's name, it opens on that machine. What the app an update replaced
+/// had typed, the client holds from its first snapshot.
 pub fn start(on: Option<String>, cx: &mut App) {
     let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
+    let typed = reopen::take_typed(cx);
     cx.spawn(async move |cx| {
-        let Some((client, mut notices)) = started(&daemons, on, cx).await else { return };
+        let Some((client, mut notices)) = started(&daemons, on, typed, cx).await else { return };
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {
                 daemons.snapshot = client.snapshot();
@@ -164,14 +167,15 @@ pub fn start(on: Option<String>, cx: &mut App) {
 async fn started(
     daemons: &Entity<Daemons>,
     on: Option<String>,
+    typed: Typed,
     cx: &mut AsyncApp,
 ) -> Option<(Arc<Client>, UnboundedReceiver<Notice>)> {
     let socket = local_socket_path().to_string_lossy().into_owned();
     loop {
         let (told, notices) = mpsc::unbounded();
-        let (socket, on) = (socket.clone(), on.clone());
+        let (socket, on, typed) = (socket.clone(), on.clone(), typed.clone());
         // Away from the app's thread, as it waits for the daemon's first answer.
-        let starting = cx.background_spawn(async move { Client::start(socket, on, Box::new(Forward(told))) });
+        let starting = cx.background_spawn(async move { Client::start(socket, on, Box::new(Forward(told)), typed) });
         match starting.await {
             Ok(client) => {
                 let client = Arc::new(client);

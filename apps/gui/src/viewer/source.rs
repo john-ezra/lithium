@@ -1,12 +1,12 @@
 //! Source: the file's lines, numbered, in the monospace face, colored as its language says through the kit's
 //! tree-sitter grammars in Lithium's code colors, as code in a reply is. A long line wraps, numbered on its first row.
 //! The rows are a list that lays out only those in sight, so even a large file costs a screenful to draw. Their text
-//! is selected with the mouse and copied, the numbers beside it not, as `selecting` says.
+//! is selected with the mouse and copied, the numbers beside it not, as [`crate::selecting`] says.
 
 use super::Viewer;
-use super::selecting::Selecting;
 use crate::find_line::marked;
 use crate::look::{LINE, Look, MARGIN, UNIT};
+use crate::selecting::Selecting;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, HighlightStyle, IntoElement, ListAlignment, ListOffset, ListState, ParentElement, Styled,
@@ -31,7 +31,7 @@ pub(super) struct Source {
 
 impl Source {
     pub fn new(cx: &mut Context<Viewer>) -> Self {
-        let (list, selecting) = (ListState::new(0, ListAlignment::Top, px(400.)), Selecting::new(cx));
+        let (list, selecting) = (ListState::new(0, ListAlignment::Top, px(400.)), selecting("".into(), cx));
         Self { list, colors: None, coloring: None, reveal: None, selecting }
     }
 
@@ -42,7 +42,7 @@ impl Source {
         self.list.reset(file.count());
         self.list.scroll_to(ListOffset { item_ix: top.item_ix.min(file.count() - 1), ..top });
         (self.colors, self.coloring) = (None, None);
-        self.selecting = Selecting::new(cx);
+        self.selecting = selecting(file.text().clone(), cx);
         if !file.formatted() {
             return;
         }
@@ -61,9 +61,9 @@ impl Source {
         }));
     }
 
-    /// The bytes of the file selected.
-    pub fn chosen(&self, cx: &App) -> Option<std::ops::Range<usize>> {
-        self.selecting.chosen(cx)
+    /// What is selected, as the file has it.
+    pub fn selected(&self, cx: &App) -> Option<String> {
+        self.selecting.selected(cx)
     }
 
     /// The first line shown, counted from nothing.
@@ -126,8 +126,13 @@ impl Source {
             .py(UNIT * 2.)
             .font_family(look.mono.clone())
             .line_height(LINE)
-            .child(self.selecting.over(rows.into_any_element(), &self.list))
+            .child(self.selecting.over(rows, &self.list))
     }
+}
+
+/// The selection of a file's text, which copies its bytes as they are.
+fn selecting(text: Arc<str>, cx: &mut Context<Viewer>) -> Selecting {
+    Selecting::new(text, |text, chosen| text[chosen.bytes.clone()].to_owned(), cx)
 }
 
 /// A line of the file: its number, and its text in its colors, with what find found marked.
@@ -164,7 +169,7 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
         })
         .collect();
     let text = StyledText::new(shown).with_highlights(highlights);
-    let text = viewer.rows.selecting.line(file, number, text, viewer.rows.chosen(cx).as_ref());
+    let text = viewer.rows.selecting.line(bytes, None, text, viewer.rows.selecting.chosen(cx).as_ref());
     let here = viewer.line.is_some_and(|line| line as usize == number + 1);
     let digits = file.count().to_string().len();
     let element = div()

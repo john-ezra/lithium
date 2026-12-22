@@ -796,6 +796,8 @@ fn the_interface_that_takes_over_after_an_update_has_what_was_typed_and_sends_on
         let mut relay = Relay::new(&places);
         let state = places.directory.0.join("state");
         std::fs::create_dir_all(&state).unwrap();
+        // Preferences already kept, as an installation being updated has, leave no first-run setup owed.
+        std::fs::write(state.join("interface.json"), "{}").unwrap();
         let interface = Interface::built(relay.path.clone(), crate::Interface::in_state(&state), |_, _| {
             (StartPage::New { agent: Some("test".to_owned()), folder: places.folder() }, None)
         });

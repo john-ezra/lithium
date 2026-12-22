@@ -42,6 +42,7 @@ use std::sync::Arc;
 /// A dialog opened with something to show, as another feature asks: read only by the dialog it names.
 pub enum DialogOpen {
     Chooser(Command, Option<ThreadAt>),
+    FirstPermissions,
     /// At the section.
     Settings(Section),
     Private(ThreadAt, SendId),
@@ -51,7 +52,7 @@ pub enum DialogOpen {
 impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
-            Self::Chooser(..) => DialogKind::Chooser,
+            Self::Chooser(..) | Self::FirstPermissions => DialogKind::Chooser,
             Self::Settings(_) => DialogKind::Settings,
             Self::Private(..) => DialogKind::Private,
             Self::Large(..) => DialogKind::Large,
@@ -254,7 +255,8 @@ impl Dialogs {
     /// The dialog `open` names takes what it is to show, once it covers the page.
     pub fn open(&mut self, app: &App, open: DialogOpen, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match open {
-            DialogOpen::Chooser(command, thread) => self.chooser.open(app, command, thread, around),
+            DialogOpen::Chooser(command, thread) => self.chooser.open(app, command, thread, false, around),
+            DialogOpen::FirstPermissions => self.chooser.open(app, Command::Mode, None, true, around),
             DialogOpen::Settings(section) => {
                 let chosen = self.settings.enter(section);
                 self.settings.chose(chosen)

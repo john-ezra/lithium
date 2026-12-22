@@ -9,7 +9,7 @@
 mod hunks;
 mod layout;
 
-pub use hunks::{HunkLine, Kind, Number, NumberedLine, digits, hunked, numbered, side};
+pub use hunks::{HunkLine, Kind, Number, NumberedLine, digits, hunked, lines, numbered, selected, side};
 pub use layout::{Half, Layout, Row, comment_said, lay_out, said};
 
 use crate::comments::{Comment, Rows};
@@ -135,6 +135,11 @@ impl DiffState {
         self.state = State::Reading;
         self.marking = None;
         self.unread = None;
+    }
+
+    /// Whether it is being read, so that what it showed last may yet show again.
+    pub fn reading(&self) -> bool {
+        matches!(self.state, State::Reading)
     }
 
     /// Which file was chosen. The app takes the change and the list back to their starts.

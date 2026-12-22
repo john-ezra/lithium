@@ -20,10 +20,9 @@ use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
 use lithium_client::conversation::words::outcome;
 use lithium_client::daemons::Daemons;
-use lithium_client::data::{
-    Action, GoalStatus, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState,
-};
+use lithium_client::data::{Action, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState};
 use lithium_client::down::{CATCHING_UP, Down, choose_provider};
+use lithium_client::goal;
 use lithium_client::group::NO_PROJECT;
 use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
 use lithium_client::keys::PageLayer;
@@ -784,7 +783,7 @@ impl Page {
         self.lay_out(app, model, facts, &about, Footing { notice, goal: goaled, cue: cued }, session);
     }
 
-    /// As T3 Code words a goal's state, with what the goal is after it.
+    /// How the thread's goal stands, with what the goal is after it.
     fn goal_says(&self, app: &App, room: usize) -> Vec<Span<'static>> {
         let PageContents::Thread(conversation) = &*self.shown else { return Vec::new() };
         let conversation = conversation.borrow();
@@ -792,15 +791,7 @@ impl Page {
         let Some(goal) = &thread.goal else { return Vec::new() };
         // A message handed over is worked on before its turn starts, which some agents start only as they first answer.
         let working = matches!(thread.state(), ThreadState::Working | ThreadState::Asking);
-        let title = match goal.status {
-            GoalStatus::Active if working => "Pursuing goal",
-            GoalStatus::Active => "Goal set",
-            GoalStatus::Paused => "Goal paused",
-            GoalStatus::Blocked => "Goal blocked",
-            GoalStatus::UsageLimited => "Goal hit a usage limit",
-            GoalStatus::BudgetLimited => "Goal reached its token budget",
-            GoalStatus::Complete => "Goal complete",
-        };
+        let title = goal::standing(goal.status, working);
         let theme = app.theme();
         let title = cut_end(app, title, room);
         let rest = cut_end(app, &format!(" · {}", one_line(app, &goal.objective)), room - columns(app, &title));

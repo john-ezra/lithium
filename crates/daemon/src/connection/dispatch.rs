@@ -284,12 +284,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 )
             }
             ClientMessage::SetDefaultMode(asked) => {
-                let at = At::of(Source::Workspace, daemon.remembered().set_default_mode(asked.mode));
-                Replying::Now(asked.replier(request).reply((Ok(()), at)))
+                let set = daemon.remembered().set_default_mode(asked.mode);
+                Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
             }
             ClientMessage::LetAgentsStartFast(asked) => {
-                let at = At::of(Source::Workspace, daemon.remembered().let_agents_start_fast(asked.allowed));
-                Replying::Now(asked.replier(request).reply((Ok(()), at)))
+                let set = daemon.remembered().let_agents_start_fast(asked.allowed);
+                Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
             }
             ClientMessage::Organize(asked) => {
                 let reply = asked.replier(request);

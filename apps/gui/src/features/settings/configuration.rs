@@ -64,6 +64,16 @@ impl Configuration {
         }
     }
 
+    pub fn forget_asked(&mut self) {
+        self.confirming = None;
+    }
+
+    /// Settings opens again: the page starts afresh, a folder asked for before let go, as the terminal interface's
+    /// does.
+    pub fn put_away(&mut self) {
+        (self.model, self.confirming) = (AgentSettings::default(), None);
+    }
+
     /// The page opens, reading this machine's library, or the group's machines where there is a group.
     pub fn open(&mut self, cx: &mut Context<Settings>) {
         self.confirming = None;

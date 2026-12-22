@@ -16,13 +16,14 @@ use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, MARGIN, SMALL, UNIT, note, one_line, tone};
+use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
     MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
     Task, Window, div, point, prelude::FluentBuilder, px,
 };
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{Copy, InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextViewState;
 use lithium_client::client::{Notice, Outcome, Ticket};
 use lithium_client::data::{PullRequestAct, PullRequestDetail};
@@ -517,6 +518,7 @@ impl Render for PullRequest {
             .line_height(LINE)
             .text_color(colors.foreground)
             .on_mouse_down(MouseButton::Left, cx.listener(|pane, _, window, cx| window.focus(&pane.focus, cx)))
+            .on_action(cx.listener(|pane, _: &Copy, _, cx| selecting::copy(pane.changes.selected(cx), cx)))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .children(said)
             .children(self.asking(cx))

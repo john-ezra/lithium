@@ -52,12 +52,12 @@ impl Remembered {
 
     /// The list's number that holds the mode, the one it is now at where nothing changed. The agent last used is told
     /// with it, read under its own lock, which a choice remembered meanwhile holds as it is told.
-    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> u64 {
+    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> Result<u64, String> {
         let tell = || {
             let choices = self.choices.lock();
             self.list.send(ListChange::NewThreads(mode, choices.last.clone()))
         };
-        self.defaults.set(|held| held.mode = mode, tell).unwrap_or_else(|| self.list.count())
+        Ok(self.defaults.set(|held| held.mode = mode, tell)?.unwrap_or_else(|| self.list.count()))
     }
 
     /// Off unless the user says otherwise, as fast mode uses up an account's limits sooner.
@@ -66,9 +66,9 @@ impl Remembered {
     }
 
     /// The list's number that holds it, the one it is now at where nothing changed.
-    pub(crate) fn let_agents_start_fast(&self, allowed: bool) -> u64 {
+    pub(crate) fn let_agents_start_fast(&self, allowed: bool) -> Result<u64, String> {
         let tell = || self.list.send(ListChange::AgentsStartFast(allowed));
-        self.defaults.set(|held| held.agents_start_fast = allowed, tell).unwrap_or_else(|| self.list.count())
+        Ok(self.defaults.set(|held| held.agents_start_fast = allowed, tell)?.unwrap_or_else(|| self.list.count()))
     }
 
     /// Who writes text for the user.
@@ -176,19 +176,19 @@ impl ThreadDefaults {
         self.lock().clone()
     }
 
-    /// Where the file cannot keep it, the daemon holds it until it stops. `tell` is told under the lock.
-    fn set(&self, change: impl FnOnce(&mut DefaultsFile), tell: impl FnOnce() -> u64) -> Option<u64> {
+    /// An app finishes setup on a successful reply. Publish a change only once it can survive a restart.
+    fn set(&self, change: impl FnOnce(&mut DefaultsFile), tell: impl FnOnce() -> u64) -> Result<Option<u64>, String> {
         let mut held = self.lock();
-        let before = held.clone();
-        change(&mut held);
-        if *held == before {
-            return None;
+        let mut next = held.clone();
+        change(&mut next);
+        if next == *held {
+            return Ok(None);
         }
-        let bytes = serde_json::to_vec(&*held).expect("the defaults for new threads are JSON");
-        if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("lithiumd: the defaults for new threads cannot be kept: {error}");
-        }
-        Some(tell())
+        let bytes = serde_json::to_vec(&next).expect("the defaults for new threads are JSON");
+        crate::store::replace(&self.path, &bytes)
+            .map_err(|error| format!("Could not save defaults for new conversations: {error}"))?;
+        *held = next;
+        Ok(Some(tell()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DefaultsFile> {

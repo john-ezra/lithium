@@ -9,6 +9,7 @@ mod navigation;
 mod palette;
 mod reopen;
 mod routing;
+mod setup;
 mod staging;
 mod workspace;
 
@@ -69,7 +70,7 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::settings::{STARTUP_CHECK_AFTER, StoredToolCalls};
 use lithium_client::standing::SPIN_EVERY;
-use lithium_client::unsent::{DraftOf, EditTakenUp};
+use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -110,7 +111,7 @@ pub fn build(
     visibility: StoredToolCalls,
     mut look: Look,
     keys: Keys,
-    interface: Interface,
+    mut interface: Interface,
     now: impl Fn() -> u64 + 'static,
     clipboard: impl Fn(&App, &str) -> bool + 'static,
     transport: Box<dyn Transport>,
@@ -141,7 +142,7 @@ pub fn build(
     let popup = dialog::Layer::new(app, &clicks, dialog::VIEW);
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
-    let staging = staging::Staging::new(&start, on, &machines, &interface);
+    let staging = staging::Staging::new(&start, on, &mut interface);
     let shown = match start {
         StartPage::Thread(opened) => {
             let copy = daemons.follow(ThreadAt::new(on, opened.thread.id), *opened);
@@ -661,6 +662,7 @@ impl Screen {
     /// refusal is said where it was asked.
     fn told(&mut self, app: &App, notice: Notice) {
         match notice {
+            Notice::InterfaceUpdated => self.reopen(),
             Notice::Reopened(at) => self.reopened(app, at),
             Notice::Started(at) => self.started(app, at),
             Notice::NotStarted => {
@@ -1385,6 +1387,14 @@ impl Screen {
                     _ => {}
                 },
                 Ask::Providers(on) => self.providers(app, on, false),
+                Ask::AgentEnabled(on) => self.enabled(app, on),
+                Ask::Paired(name) => self.paired_in_setup(app, name),
+                Ask::SkipSetup => self.defer_setup(),
+                Ask::FirstProject(on, project) => self.first_project(app, on, project),
+                Ask::PermissionsSet => self.interface.set_setup(None),
+                // A goal starts a new thread, and what is typed in its dialog is kept nowhere else, so the dialog opens
+                // only once the thread can start, as the desktop app's does.
+                Ask::Cover(DialogKind::Goal) if self.shown_id().is_none() && self.start_held(app) => {}
                 Ask::Cover(kind) => self.cover(app, kind),
                 Ask::Open(id) => self.open(app, id),
                 Ask::Show(id) => {
@@ -1425,6 +1435,12 @@ impl Screen {
                 Ask::Found { thread, find } => self.open_found(app, thread, find),
                 Ask::New { machine, folder, text } => self.new_with(app, machine, folder, text),
                 Ask::OpenDialog(open) => {
+                    if matches!(open, crate::dialogs::DialogOpen::Chooser(Command::Mode, None))
+                        && self.interface.kept().permissions_due()
+                    {
+                        self.first_permissions(app);
+                        continue;
+                    }
                     let kind = open.kind();
                     if self.stack().dialog() != Some(kind) {
                         self.cover(app, kind);

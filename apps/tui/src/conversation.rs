@@ -490,28 +490,38 @@ impl Conversation {
     }
 
     fn add_new(&mut self, app: &App) {
+        self.draw_waiting(app);
+        self.add_items(app, &self.thread.read());
+    }
+
+    fn draw_waiting(&mut self, app: &App) {
         let theme = self.theme(app);
-        let copy = self.thread.clone();
-        let thread = copy.read();
-        let waiting = &thread.waiting;
+        let thread = self.thread.read();
+        let shown = waiting::shown(&thread, self.reachable, self.editing, |text| one_line(app, text));
         let picture_room = self.picture_room();
         self.waiting_messages.retain(|row| {
-            let waits = waiting.iter().any(|message| message.id == row.id);
+            let waits = shown.iter().any(|waiting| waiting.message.id == row.id);
             if !waits {
                 row.view.detach();
             }
             waits
         });
-        let in_place = self.waiting_messages.iter().zip(waiting).take_while(|(row, message)| row.id == message.id);
+        let in_place =
+            self.waiting_messages.iter().zip(&shown).take_while(|(row, waiting)| row.id == waiting.message.id);
         let in_place = in_place.count();
         for row in self.waiting_messages.drain(in_place..) {
             row.view.detach();
         }
         let muted = theme.muted;
-        for message in &waiting[self.waiting_messages.len()..] {
+        for waiting in &shown[self.waiting_messages.len()..] {
+            let message = waiting.message;
             let text = Text::new(app, "").fg(muted);
             let label = Text::new(app, "").fg(muted).italic().padding_edge(Edge::Left, INDENT);
-            let block = said(app, &theme, muted).child(&text);
+            let block = if waiting.wake {
+                quote(app, muted, &text).margin_edge(Edge::Left, INDENT)
+            } else {
+                said(app, &theme, muted).child(&text)
+            };
             let mut gallery = None;
             for attachment in &message.attachments {
                 let line = attachment_text(attachment);
@@ -533,22 +543,9 @@ impl Conversation {
             self.waiting_messages.push(WaitingRow { id: message.id, view, block, text, label, gallery, shown: None });
             self.choosable(app, Hangs::Waiting(message.id), hung);
         }
-        self.draw_waiting(app);
-        self.add_items(app, &thread);
-    }
-
-    fn draw_waiting(&mut self, app: &App) {
-        let thread = self.thread.read();
-        let theme = self.theme(app);
-        let muted = theme.muted;
-        let shown = waiting::shown(&thread, self.reachable, self.editing, |text| one_line(app, text));
-        for row in &mut self.waiting_messages {
-            let Some(waiting) = shown.iter().find(|waiting| waiting.message.id == row.id) else {
-                row.view.visible(false);
-                continue;
-            };
-            row.view.visible(true);
-            let drawn = (waiting.said.clone(), waiting.edited, waiting.word.to_owned());
+        self.waiting.visible(!shown.is_empty());
+        for (row, waiting) in self.waiting_messages.iter_mut().zip(shown) {
+            let drawn = (waiting.said, waiting.edited, waiting.word);
             if row.shown.as_ref() != Some(&drawn) {
                 let color = if waiting.edited { theme.accent } else { muted };
                 row.text.set_text(drawn.0.clone());
@@ -557,7 +554,6 @@ impl Conversation {
                 row.shown = Some(drawn);
             }
         }
-        self.waiting.visible(!shown.is_empty());
     }
 
     /// Milliseconds since the Unix epoch.
@@ -1405,7 +1401,7 @@ struct WaitingRow {
     /// Its images, where it has any.
     gallery: Option<Gallery>,
     /// What it shows, whether as edited, and the label under it; none until it shows anything.
-    shown: Option<(String, bool, String)>,
+    shown: Option<(String, bool, &'static str)>,
 }
 
 /// The line, and a space on each side of the child.

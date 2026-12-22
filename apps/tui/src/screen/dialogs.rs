@@ -258,7 +258,7 @@ impl Screen {
                 }
             }
             Act::Chose(Choice::Mode(mode)) => {
-                let told = self.daemons.set_default_mode(self.on, mode);
+                let told = self.daemons.set_default_mode(self.on, mode).is_ok();
                 self.say_unless(told);
             }
             Act::Chose(Choice::AgentsStartFast(allowed)) => {

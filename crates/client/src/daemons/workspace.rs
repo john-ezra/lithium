@@ -142,6 +142,12 @@ impl Daemons {
     fn group_changed(&mut self, update: GroupUpdate) {
         match update {
             GroupUpdate::Machines(list) => {
+                if crate::reopen::changed(&list.installed)
+                    && self.machines_listed.as_ref().is_none_or(|last| last.installed != list.installed)
+                    && !self.updating(Machine::HERE)
+                {
+                    self.told.push_back(Notice::InterfaceUpdated);
+                }
                 self.machines.member_names(&list.member_names);
                 self.update_links(&list.members);
                 self.group_told.0.bump();

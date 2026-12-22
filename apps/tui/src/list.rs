@@ -103,6 +103,7 @@ pub struct List {
     shelving: Option<Shelving>,
     awaiting: HashMap<Ticket, Awaiting>,
     asking: Option<ListPrompt>,
+    first_project: bool,
     pub popup: Layer,
     pub menu: AnchoredPopup,
     /// The menu's entries as drawn.
@@ -267,6 +268,7 @@ impl List {
             shelving: None,
             awaiting: HashMap::new(),
             asking: None,
+            first_project: false,
             popup,
             menu,
             offered: Window::new(clicks),
@@ -360,6 +362,7 @@ impl List {
 
     pub fn hide(&mut self) {
         self.keyboard = false;
+        self.first_project = false;
         self.left_list();
         self.removal.hide();
         self.asking = None;
@@ -599,7 +602,7 @@ impl List {
         self.status.fg(theme.foreground);
         self.keys.fg(theme.muted);
         self.draw_foot(app, named, model, presentation);
-        self.draw_question(app, presentation);
+        self.draw_question(app, presentation, model);
         self.menu.view.visible(false);
         let marked = self.draw_rows(app, model, presentation);
         if presentation == Presentation::Menu {

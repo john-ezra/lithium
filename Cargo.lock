@@ -726,6 +726,7 @@ dependencies = [
  "lithium-local",
  "lithium-protocol",
  "lithium-testing",
+ "lithium-update",
  "lithiumd",
  "pulldown-cmark",
  "serde",

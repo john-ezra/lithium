@@ -9,6 +9,7 @@ use crate::daemons::{self, Daemons, ThreadCopy};
 use crate::inbox::{Inbox, Waker};
 use crate::link::{Link, Links, Outage};
 use crate::machine::{Machine, Machines, ThreadAt};
+use crate::reopen::Typed;
 use crate::response::Response;
 use crate::response::thread::ThreadResponse;
 use crate::revision::Revision;
@@ -146,6 +147,7 @@ pub(super) fn start(
     socket: PathBuf,
     on: Option<String>,
     observer: Box<dyn Observer>,
+    typed: Typed,
     posts: Sender<Post>,
     published: Arc<Published>,
 ) -> Result<Owner, StartFailed> {
@@ -180,6 +182,7 @@ pub(super) fn start(
         outcomes: Vec::new(),
         copies: HashMap::new(),
     };
+    typed.take_up(&mut owner.daemons);
     owner.daemons.show(owner.shown.clone());
     owner.publish(false);
     Ok(owner)
@@ -287,6 +290,7 @@ impl Owner {
 
     fn heard(&mut self, notice: daemons::Notice) {
         let told = match notice {
+            daemons::Notice::InterfaceUpdated => Notice::InterfaceUpdated,
             daemons::Notice::Response { ticket, response } => {
                 if let Response::Thread(ThreadResponse::Opened(id)) = response
                     && self.making.contains(&ticket)

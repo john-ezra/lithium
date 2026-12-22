@@ -69,9 +69,14 @@ impl Interface {
         }
     }
 
-    /// Initialize the ordinary preferences once, even when the user skips setup without changing a setting.
-    pub fn initialize(&self) -> std::io::Result<bool> {
+    pub fn initialize(&mut self) -> std::io::Result<()> {
         self.preferences.initialize()
+    }
+
+    pub fn set_setup(&mut self, step: Option<lithium_client::welcome::Setup>) {
+        if let Err(error) = self.preferences.set_setup(step) {
+            eprintln!("Cannot save setup progress: {error}");
+        }
     }
 
     pub fn state(&self) -> Option<&Path> {

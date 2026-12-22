@@ -11,12 +11,13 @@ use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, MARGIN, SMALL, TEXT, UNIT, note};
+use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
     MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
 };
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::input::{Copy, Textarea, TextareaState};
 use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Mutations, Room};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::comments;
@@ -294,6 +295,7 @@ impl Render for Changes {
             .line_height(LINE)
             .text_color(colors.foreground)
             .on_mouse_down(MouseButton::Left, cx.listener(|changes, _, window, cx| window.focus(&changes.focus, cx)))
+            .on_action(cx.listener(|changes, _: &Copy, _, cx| selecting::copy(changes.view.selected(cx), cx)))
             .child(div().flex_1().min_h_0().child(diff))
             .when(self.state.writes(), |pane| pane.child(self.writing(cx)))
     }

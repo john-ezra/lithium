@@ -323,6 +323,10 @@ impl Projects {
         None
     }
 
+    pub fn forget_asked(&mut self) {
+        self.asking = None;
+    }
+
     /// The user went on with what was asked.
     pub fn confirmed(&mut self, cx: &mut Context<Settings>) -> Option<String> {
         let asked = self.asking.take()?;

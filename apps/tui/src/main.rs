@@ -122,11 +122,20 @@ Options:
   --agent <name>  Choose the agent for a new thread
   --thread <id>   Open an existing thread
   --resume <file> Bring back what an update kept
+  -V, --version   Show the version
   -h, --help      Show help
 
 Run 'lithium <command> --help' for details.";
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--package-info") {
+        println!("{}", lithium_client::package_info(env!("CARGO_PKG_NAME")));
+        return ExitCode::SUCCESS;
+    }
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
+        println!("lithium {}", lithium_client::VERSION);
+        return ExitCode::SUCCESS;
+    }
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
     log_panics_by_place_only("lithium");
     if let Err(unread) = refuse_unread_settings() {
@@ -330,17 +339,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     });
     app.run()?;
     if let Some(Replace { program, left }) = replaced.take() {
-        let mut command = std::process::Command::new(&program);
-        command.arg("--resume").arg(&left);
-        #[cfg(unix)]
-        let failed = std::os::unix::process::CommandExt::exec(&mut command);
-        // Windows replaces no running program, so this one waits for the new one and ends as it does.
-        #[cfg(windows)]
-        let failed = match command.status() {
-            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(error) => error,
-        };
-        return Err(format!("cannot run {}: {failed}. {}", program.display(), reopen::kept_in("lithium", &left)).into());
+        return Err(reopen::take_place(&program, &left, "lithium").into());
     }
     Ok(())
 }
@@ -372,7 +371,7 @@ fn page_left(
             Ok((machine, opened)) => return Ok((machine, StartPage::Thread(Box::new(opened)))),
             Err(why) => left.notes.push(reopen::not_opened(why)),
         }
-    } else if let (Some(machine), Some(folder)) = (machine, left.untaken.new_folder()) {
+    } else if let (Some(machine), Some(folder)) = (machine, left.typed.new_folder()) {
         return Ok((machine, new_in(None, Some(folder.to_owned()).filter(|folder| !folder.is_empty()))));
     }
     let avoided = machines.avoided().contains(&Machine::HERE);

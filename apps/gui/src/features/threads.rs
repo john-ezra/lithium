@@ -381,6 +381,15 @@ impl View for Threads {
                 self.rows_moved(cx);
                 cx.notify();
             }
+            Heard::Word(Word::FirstFolder(on)) => self.first_folder(*on, window, cx),
+            Heard::Word(Word::FirstProject(project)) => {
+                let read = Listed::of(cx);
+                let group = project.map_or(lithium_client::group::GroupKey::NoProject, |at| read.group_of(at));
+                self.cursor = Some(Spot::Project(group));
+                self.rows_moved(cx);
+                self.follow_cursor();
+                cx.notify();
+            }
             Heard::Word(Word::Archive) => {
                 self.archive = true;
                 self.cursor = None;
@@ -419,10 +428,15 @@ impl Feature for Threads {
             threads.done_acting(cx);
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
-        // A question it asked takes the keys from it, and it takes them back once it is answered.
+        // A question it asked takes the keys from it, and it takes them back once it is answered. A menu or prompt of
+        // its own goes as anything else takes them, as a click elsewhere or the column hidden, as the terminal
+        // interface's list lets its prompt go as it hides.
         let given = cx.on_focus_out(&focus, window, |threads, _, window, cx| {
             threads.keyed = false;
             threads.acting &= threads.questioned;
+            if !threads.questioned {
+                (threads.asking, threads.browser) = (None, None);
+            }
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
         let input = cx.new(|cx| InputState::new(window, cx));

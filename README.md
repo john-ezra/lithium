@@ -10,7 +10,7 @@ Agents can delegate work across providers, even on a single machine. Tell Codex,
 
 Switch computers in the middle of a task. Open the same conversation on another connected machine and pick up where you left off. The agent keeps working, with the same files and terminals, right where it started.
 
-A mobile app and native desktop apps are planned.
+The Linux desktop app is experimental. A macOS desktop app and a mobile app are planned.
 
 [Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy policy](PRIVACY.md)
 
@@ -43,38 +43,35 @@ Each machine keeps working when you close Lithium. Your machines connect directl
 
 ## Installing
 
-Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The experimental Windows build (x86-64) is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). The release needs no compiler, Node.js or npm.
+Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The experimental Windows build (x86-64) is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). You can install and run Lithium without a compiler, Node.js, npm or the Claude Agent SDK.
 
 You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs). Install only the tools you use on each machine. If you only control other machines from here, skip this table.
 
 | To use | You'll need |
 | --- | --- |
 | Codex | Signed-in `codex` |
-| Claude Code | Signed-in `claude` |
+| Claude Code | Signed-in `claude` ([native installer](https://code.claude.com/docs/en/setup)) |
 | Antigravity | Signed-in `agy` |
 | Git repositories | `git` on each machine with a checkout |
 | GitHub pull requests and checks | Signed-in `gh` where the thread runs |
 
-On Linux or macOS, install the terminal app and its daemon with one command. The installer uses `sh`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`.
+On Linux and macOS, run the installer on each machine.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 ```
 
-Run `lithium` to open it. Add `~/.local/bin` to your `PATH` if needed.
+The command above installs the terminal interface and daemon together until the first dated Stable release. To use the choices below on Dev, use the command in the latest [dated Dev release](https://github.com/john-ezra/lithium/releases). The [experimental Linux desktop app](docs/TECHNICAL.md#the-desktop-app) can be built from source.
 
-<details>
-<summary>Install just the daemon on another machine</summary>
+- **Stable** is selected by default. Choose **Dev** to try changes earlier.
+- Every installation includes the daemon. Keep the **Terminal interface** selected, add the **Desktop app (experimental)** on Linux, or choose both. For a machine you use only through another computer, you can leave both off.
+- **Start the Lithium background server at login (recommended)** starts the daemon now and whenever you log in. Neither interface opens. You can turn this off during installation or later in Settings. Connecting machines is a separate step.
 
-For a machine you use through another computer, choose [headless installation](docs/TECHNICAL.md#the-install-script). Once the first release with a daemon archive is available, the command is
+Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- headless
-```
+To add the desktop app later, run the same command again. The installer marks the daemon and terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference. Older combined packages and mise installations need a [one-time migration](docs/TECHNICAL.md#moving-from-the-combined-package-or-mise).
 
-On a machine signed in to your Tailscale account, run `lithiumd service install --kind both` to start now and at login and let your own devices connect. On Linux this also enables user lingering. Choose the machine from the app on your other computer. For a one-time pairing link, install the terminal app here too.
-
-</details>
+For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. Choose it in **Connect to another machine** on your other computer. For a one-time pairing link, install the terminal interface here too.
 
 No release carries a Windows archive yet. Until one does, [build the archive](docs/TECHNICAL.md#building) on Windows and unpack it where you want Lithium. Once one does, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
 
@@ -82,49 +79,7 @@ No release carries a Windows archive yet. Until one does, [build the archive](do
 irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 ```
 
-See [installation options](docs/TECHNICAL.md#installing) for unattended installations and custom paths.
-
-On Linux, the desktop app needs only the daemon. The script keeps any terminal app already installed and updates both together.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- app
-```
-
-No release carries the desktop app yet. Until one does, [build its archive](docs/TECHNICAL.md#the-desktop-app) on Linux.
-
-<details>
-<summary>Install with mise instead</summary>
-
-Add this to `~/.config/mise/config.toml` and run `mise install`. If an older Lithium entry has a `postinstall` that runs `npm ci`, remove that option first.
-
-```toml
-[settings]
-versions_host_exclude = ["john-ezra/lithium"]
-
-[tools]
-"github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
-```
-
-For the daemon alone, add `matching_regex = "^lithiumd-"` inside the braces after `minimum_release_age = "0s"`, separated by a comma.
-
-For the desktop app on Linux, write Lithium's entry as this table in place of its line. It adds the app on Linux alone, so a Mac can read the same config.
-
-```toml
-[tools."github:john-ezra/lithium"]
-version = "latest"
-minimum_release_age = "0s"
-platforms.linux-x64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-x64.tar.gz"]
-platforms.linux-arm64.additional_asset_patterns = ["lithium-gui-{{ version }}-linux-arm64.tar.gz"]
-```
-
-Then add the app to the version you have, and list it in your app launcher:
-
-```sh
-mise install "github:john-ezra/lithium@$(lithiumd --version | cut -d' ' -f2)"
-lithium-gui launcher install
-```
-
-</details>
+See [installation options](docs/TECHNICAL.md#the-install-script) for unattended installs and custom paths.
 
 ## First launch
 
@@ -133,18 +88,20 @@ lithium-gui launcher install
 Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon automatically. On macOS, set your terminal to send Option as Alt.
 
 1. Choose **Start working on this machine** or [**Connect to another machine**](#connect-your-machines). Connecting needs no local agent.
-2. To work here, select an installed agent and press `Enter` to enable it. You can start typing right away. If you need to sign in, use the agent’s own CLI.
+2. Choose an installed agent on the computer where you want to work. If you need to sign in, use the agent’s own CLI there.
+3. Add a project folder or press `Esc` to start without a project. If you connected to a computer with existing projects or conversations, Lithium shows them in the project list.
+4. Choose permissions before sending your first message in a new conversation. **Supervised** asks before commands and file changes. The choice sets the default for new conversations on the computer shown.
 
-Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
+If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 
-Agents keep working after you close the app. To make a machine available before you open Lithium, turn on **Start at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service).
+Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start server at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service) to choose whether the background server starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
 
 After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
 
 ## Your first project
 
-1. In a new conversation, press `Ctrl+Alt+K` to choose a folder for your project. You can also press `Alt+L`, then `A`.
-2. Pick an agent and model with `Alt+M`. Set permissions with `Alt+Y`.
+1. If you skipped adding a project, press `Ctrl+Alt+K` in a new conversation to choose a folder. You can also press `Alt+L`, then `A`.
+2. Use `Alt+M` to change the agent or model, and `Alt+Y` to change permissions.
 3. Ask “How do I run the tests for this project?” and press `Enter`.
 4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
 
@@ -197,7 +154,7 @@ On the laptop, press `Alt+L` and open the project. Its threads stay on the machi
 - Schedule agents to run recurring tasks.
 - Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.
 - [Check for Lithium updates on startup](docs/TECHNICAL.md#upgrading) across the group. Update one machine or all that are ready.
-- Choose which reachable machines start Lithium at login from any member of the group.
+- Choose which reachable machines start the background server at login from any member of the group.
 
 See the [technical manual](docs/TECHNICAL.md) for configuration, command-line options, and building Lithium from source.
 

@@ -49,7 +49,7 @@ mod workspace;
 pub use lithium_protocol::MachinesListed;
 pub(crate) use shown::delegated;
 pub use shown::{Page, Shown};
-pub use untaken::Untaken;
+pub(crate) use untaken::Untaken;
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
@@ -615,6 +615,8 @@ struct Gone {
 
 /// What was heard, applied.
 pub enum Notice {
+    /// A different copy of this interface was installed from outside this window.
+    InterfaceUpdated,
     /// What the daemon answered to the command that gave out `ticket`.
     Response { ticket: Ticket, response: Response },
     /// Whatever the connection was asked or sent and had yet to answer or take is in `dropped`.
@@ -2024,12 +2026,7 @@ impl Daemons {
         }
     }
 
-    /// Whether the daemon was told. The offers hold the mode once it tells it.
-    pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
-        self.up(machine) && self.send(machine, request::SetDefaultMode { mode })
-    }
-
-    /// As [`Self::set_default_mode`].
+    /// Whether the daemon was told. Its offer holds the choice once the daemon tells it.
     pub fn let_agents_start_fast(&mut self, machine: Machine, allowed: bool) -> bool {
         self.up(machine) && self.send(machine, request::LetAgentsStartFast { allowed })
     }

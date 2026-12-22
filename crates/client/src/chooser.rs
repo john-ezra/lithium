@@ -33,7 +33,7 @@ pub fn mode_description(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
         RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
-        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
+        RuntimeMode::Auto => "Approve routine actions if supported, else ask.",
         RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
     }
 }
@@ -125,6 +125,13 @@ pub fn needs_provider(facts: &impl Facts) -> bool {
     offer.agent_names.is_empty()
         && !offer.accounts.is_empty()
         && facts.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
+}
+
+/// Whether the page's machine says it does not run the new thread's agent. Starting is then the daemon's to refuse,
+/// which says what to check, so a new installation's permissions are not asked for a thread that cannot start.
+pub fn refuses_agent(facts: &impl Facts) -> bool {
+    let offer = facts.offered(facts.on());
+    facts.shown().is_none() && facts.agent().zip(offer).is_some_and(|(agent, offer)| !offer.runs(&agent))
 }
 
 /// Whether the command, one of those the chooser owns, can run now.
@@ -268,6 +275,7 @@ enum Shows {
     Model,
     Effort,
     Mode,
+    FirstPermissions(String),
     /// `own` is the project's mode, if it names one; `all` is the mode for every project, which they start in where it
     /// names none.
     Defaults {
@@ -440,6 +448,17 @@ impl Chooser {
         }
     }
 
+    /// Keep the draft's model and options. Only an explicit choice will change its permissions.
+    pub fn first_permissions(&mut self, machine: &str) {
+        self.shows = Shows::FirstPermissions(machine.to_owned());
+        self.selection.mode = RuntimeMode::ApprovalRequired;
+        self.cursor = Some(Choice::Mode(self.selection.mode));
+    }
+
+    pub fn is_first_permissions(&self) -> bool {
+        matches!(self.shows, Shows::FirstPermissions(_))
+    }
+
     /// The agents whose models it lists.
     pub fn agents(&self) -> &[String] {
         &self.agents
@@ -464,7 +483,7 @@ impl Chooser {
     pub fn opened_by(&self) -> Command {
         match self.shows {
             Shows::Effort => Command::Effort,
-            Shows::Mode => Command::Mode,
+            Shows::Mode | Shows::FirstPermissions(_) => Command::Mode,
             Shows::RunOn { .. } => Command::Host,
             Shows::Model | Shows::Defaults { .. } => Command::Model,
         }
@@ -660,6 +679,10 @@ impl Chooser {
                     rows.push(Row::Said(message));
                 }
             }
+            Shows::FirstPermissions(_) => {
+                rows.push(Row::Said("Your choice also sets the default for new conversations.".into()));
+                rows.extend(modes(Choice::Mode));
+            }
             Shows::Mode => {
                 rows.push(heading());
                 rows.extend(modes(Choice::Mode));
@@ -816,6 +839,7 @@ impl Chooser {
                 None => "Effort".to_owned(),
             },
             Shows::Mode => "Permissions".to_owned(),
+            Shows::FirstPermissions(name) => format!("Permissions · {name}"),
             Shows::Defaults { title, .. } => format!("New threads in {title}"),
             Shows::RunOn { machines, on, .. } if !machines.iter().any(|(machine, _)| machine == on) => {
                 "Machine unavailable · Choose a checkout".to_owned()

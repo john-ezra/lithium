@@ -35,7 +35,8 @@ use lithium_client::beside;
 use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::daemons::Page;
-use lithium_client::data::{CommandList, OrganizeAction, ThreadId, Upload};
+use lithium_client::data::{CommandList, OrganizeAction, ThreadId, ThreadState, Upload};
+use lithium_client::goal;
 use lithium_client::keys::Reach;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
@@ -196,21 +197,32 @@ impl MessageBox {
         }
     }
 
+    /// A new thread can also start from a goal. Both paths leave the draft in place until setup is complete.
+    fn ready(&self, cx: &mut Context<Self>) -> bool {
+        let Page::New(machine) = self.page(cx) else { return true };
+        if chooser::needs_provider(&ChooserPage::of(self.thread, cx)) {
+            cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
+        } else if preferences::permissions_due(cx) {
+            cx.emit(Ask::PutUp(Opening::Chooser(Command::Mode, None)));
+        } else {
+            return true;
+        }
+        false
+    }
+
     /// What the box holds goes as `how` says, to the page's thread or as the first message of its new thread.
     fn send(&mut self, how: SendMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.take_command(window, cx) {
             return;
         }
         let sending = self.stands(cx).sending(how);
+        if matches!(sending, Sending::Start { .. }) && !self.ready(cx) {
+            return;
+        }
         let (page, daemons) = (self.page(cx), Daemons::global(cx));
         let Some(client) = daemons.client() else { return };
         match (sending, page) {
             (Sending::Nothing, _) => {}
-            (Sending::Start { .. }, Page::New(machine))
-                if chooser::needs_provider(&ChooserPage::of(self.thread, cx)) =>
-            {
-                cx.emit(Ask::PutUp(Opening::Welcome { on: machine, first: false }));
-            }
             (Sending::Start { then_new }, Page::New(machine)) => {
                 cx.emit(Ask::Start { alone: alone(machine, cx), then_new, text: None });
             }
@@ -478,6 +490,9 @@ impl MessageBox {
     fn goal(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if let Some(reason) = self.here(cx, |here| slash::reason(Command::Goal, here)) {
             cx.emit(Ask::Note(reason.to_owned()));
+            return false;
+        }
+        if !self.ready(cx) {
             return false;
         }
         let Some(client) = Daemons::global(cx).client() else { return false };
@@ -980,7 +995,7 @@ impl View for MessageBox {
             Command::NewLocal => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
             Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
-            Command::Goal => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
+            Command::Goal if self.ready(cx) => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
             Command::Compact | Command::Handoff => _ = self.direct(command, cx),
             _ => {}
@@ -1119,6 +1134,25 @@ impl Feature for MessageBox {
     }
 }
 
+impl MessageBox {
+    /// How the goal of the page's thread stands, on a line over the box, as the terminal's page says it. A side chat's
+    /// box says none, as the terminal's does not.
+    fn goal_line(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        if self.thread.is_some() {
+            return None;
+        }
+        let at = self.page(cx).thread()?;
+        let of = Daemons::global(cx).snapshot().thread(at)?;
+        let thread = of.thread();
+        let goal = thread.goal.as_ref()?;
+        let working = matches!(thread.state(), ThreadState::Working | ThreadState::Asking);
+        let muted = Look::global(cx).colors.muted;
+        let line = div().w_full().max_w(preferences::lane(cx)).h(LINE).line_height(LINE).mb(UNIT).pl(UNIT * 3.).flex();
+        let objective = div().min_w_0().truncate().text_color(muted).child(format!(" · {}", goal::objective(goal)));
+        Some(line.child(div().flex_none().child(goal::standing(goal.status, working))).child(objective))
+    }
+}
+
 impl Render for MessageBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
@@ -1145,6 +1179,6 @@ impl Render for MessageBox {
         let inset = gpui_component::Size::Medium.input_px();
         let placed = self.thread.is_none().then(|| placement::row(self.runs.as_ref(), inset, cx)).flatten();
         let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(MARGIN / 2.);
-        page.child(block).children(placed)
+        page.children(self.goal_line(cx)).child(block).children(placed)
     }
 }

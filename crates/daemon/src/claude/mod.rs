@@ -171,8 +171,9 @@ impl OpenRequest {
     }
 }
 
-pub(crate) const CLIENT_APP: (&str, &str) =
-    ("CLAUDE_AGENT_SDK_CLIENT_APP", concat!("lithium/", env!("CARGO_PKG_VERSION")));
+pub(crate) static CLIENT_APP: std::sync::LazyLock<(&str, String)> = std::sync::LazyLock::new(|| {
+    ("CLAUDE_AGENT_SDK_CLIENT_APP", format!("lithium/{}", lithium_protocol::PACKAGE_VERSION))
+});
 
 type Pipes = dyn Fn(&Command) -> io::Result<Adapter> + Send + Sync;
 

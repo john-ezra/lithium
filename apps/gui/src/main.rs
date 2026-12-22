@@ -27,6 +27,7 @@ mod pictures;
 mod preferences;
 mod pull_request;
 mod reopen;
+mod selecting;
 mod shell;
 mod shown;
 mod tabs;
@@ -63,6 +64,10 @@ pub struct Places {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--package-info") {
+        println!("{}", lithium_client::package_info(env!("CARGO_PKG_NAME")));
+        return ExitCode::SUCCESS;
+    }
     log_panics_by_place_only("lithium-gui");
     let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
     let Ok(args) = args else {

@@ -75,6 +75,9 @@ impl Edit {
     }
 }
 
+/// Said where the message an edit was of no longer waits as its box comes back on screen, the edit's words above the draft.
+pub const EDIT_IN_BOX: &str = "The message being edited no longer waits. The edit is in the box.";
+
 /// What became of an edit of a waiting message as its box came back on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditTakenUp {
