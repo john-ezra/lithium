@@ -11,7 +11,7 @@ fail() {
 }
 
 fetch() {
-    curl -qfsSL --connect-timeout 15 -o "$2" "$1" || fail "cannot download $1"
+    curl -qfsSL --connect-timeout 15 --max-time "${3:-30}" -o "$2" "$1" || fail "cannot download $1"
 }
 
 mark() {
@@ -23,7 +23,7 @@ toggle() {
 }
 
 choose() {
-    printf '\nLithium  ·  %s\n' "$platform" >&3
+    printf '\nLithium  ·  %s\n\n' "$platform" >&3
     if [ -z "$channel" ]; then
         printf 'Channel  [1] Stable (default)   [2] Dev\n' >&3
         while :; do
@@ -43,20 +43,26 @@ options() {
     if [ -x "$current/bin/lithium-gui" ]; then desktop=keep; fi
     if [ "$fresh" = yes ]; then startup=yes; fi
     while :; do
-        printf '\n%s  ·  %s\n\n      Daemon (required)\n' "$channel" "$release" >&3
+        printf '\nPackages in %s\n\n          Daemon (required)\n' "$release" >&3
         if [ "$tui" = keep ]; then
-            printf '      Terminal interface (installed)\n' >&3
+            printf '          Terminal interface (installed)\n' >&3
         else
             printf '  1   %s Terminal interface\n' "$(mark "$tui")" >&3
         fi
         if [ "$desktop" = keep ]; then
-            printf '      Desktop app (experimental, installed)\n' >&3
+            printf '          Desktop app (experimental, installed)\n' >&3
         elif [ "$available" = yes ]; then
             printf '  2   %s Desktop app (experimental)\n' "$(mark "$desktop")" >&3
         fi
         if [ "$fresh" = yes ]; then
             printf '\n  S   %s Start Lithium automatically (recommended)\n' "$(mark "$startup")" >&3
-            printf '          Starts now and whenever you sign in.\n' >&3
+            if [ "$startup" = yes ]; then
+                printf '          Starts now and whenever you sign in.\n' >&3
+            elif [ "$tui" = yes ] || [ "$desktop" = yes ]; then
+                printf '          Starts when you open an interface.\n' >&3
+            else
+                printf '          Run lithiumd to start the daemon.\n' >&3
+            fi
         fi
         printf '\nType a key and press Enter to toggle. Enter to install, Q to cancel: ' >&3
         IFS= read -r answer <&3 || fail "installation cancelled"
@@ -76,7 +82,7 @@ index() {
     tag=$LITHIUM_RELEASE_TAG
     if [ -z "$tag" ] && [ "$channel" = dev ]; then
         fetch "https://api.github.com/repos/$repository/releases?per_page=100" "$stage/releases"
-        tag=$(sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\(dev-[0-9.-]*\)".*/\1/p' "$stage/releases" | head -n 1)
+        tag=$(tr ',' '\n' < "$stage/releases" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\(dev-[0-9.-]*\)".*/\1/p' | head -n 1)
         [ -n "$tag" ] || fail "no dated Dev release is available yet"
     fi
     if [ -z "$tag" ]; then
@@ -157,7 +163,7 @@ assemble() {
         else
             archive=$name-$version-$platform
             printf 'Downloading %s %s\n' "$name" "$version" >&2
-            fetch "$base/$release/$archive.tar.gz" "$stage/$archive.tar.gz"
+            fetch "$base/$release/$archive.tar.gz" "$stage/$archive.tar.gz" 1800
             [ "$(checksum "$stage/$archive.tar.gz")" = "$digest" ] || fail "checksum mismatch for $archive"
             tar -xzf "$stage/$archive.tar.gz" -C "$stage"
             source=$stage/$archive
@@ -254,6 +260,12 @@ main() {
     repository=john-ezra/lithium
     base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
     LITHIUM_RELEASE_TAG=${LITHIUM_RELEASE_TAG:-}
+    if [ -n "${LITHIUM_RELEASE_BASE_URL:-}" ] && [ -z "$LITHIUM_RELEASE_TAG" ]; then
+        fail "set LITHIUM_RELEASE_TAG to select a release on the custom download server"
+    fi
+    if [ -n "${LITHIUM_VERSION:-}" ]; then
+        fail "each package has its own version. Unset LITHIUM_VERSION and select a channel or LITHIUM_RELEASE_TAG"
+    fi
     home=${LITHIUM_HOME:-$HOME/.lithium}
     bin_dir=${LITHIUM_INSTALL_BIN_DIR:-$HOME/.local/bin}
     case "$home" in /*) ;; *) home=$PWD/$home ;; esac
