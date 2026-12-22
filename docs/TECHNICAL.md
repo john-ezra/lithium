@@ -88,8 +88,8 @@ For unattended installs, end the command with `| sh -s --` followed by the optio
 | `--tui` | Include the terminal interface. This is the default on a new machine. |
 | `--desktop` | Include the experimental Linux desktop app and add it to the desktop launcher. Combine with `--tui` for both interfaces. |
 | `--service` or `--no-service` | Start the background server now and at login (recommended and selected by default) or leave automatic startup off. Neither interface opens. |
-| `--mise` or `--no-mise` | Have [mise hold the programs](#packages-held-by-mise), or the installer's own folders. With neither, a machine keeps the owner it has and a new machine gets the installer's own folders. |
-| <a name="moving-from-the-combined-package-or-mise"></a>`--migrate` | Allow the installer to move an existing installation to separate packages. [Original upgrade notes](https://github.com/john-ezra/lithium/blob/dev-2026-12-21.78/docs/TECHNICAL.md#moving-from-the-combined-package-or-mise) |
+| `--mise` or `--no-mise` | Have [mise hold the programs](#packages-held-by-mise), or the installer's own folders. With neither, a machine keeps the owner it has and a new machine gets the installer's own folders. Naming the owner a machine does not have [moves the installation](#moving-between-owners). |
+| `--migrate` | Agree, where there is no terminal to ask at, to [a move between owners](#moving-between-owners) or to the one-time move of [an older combined installation](#from-the-older-combined-package). |
 
 With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. If you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
 
@@ -162,7 +162,7 @@ Stable has `version_prefix = "stable-"` and `prerelease = false`. Only the tools
 
 The installer then has mise install each selected package from the release it resolved, the channel's newest or the one `LITHIUM_RELEASE_TAG` names, with `mise install <tool>@<date>`, the daemon last. The declaration says `latest`, so the next update moves forward from there. It confirms that each tool's program is the package the release lists, then adds the launcher entry and the login service as for its own folders, each naming the program through its tool's `latest` link so that both follow updates. If any step of a first install fails, the installer has mise remove what it declared and installed, so no half-declared tool stays behind. mise puts the commands on your `PATH` through its shims or its shell activation, and the installer says so where it finds neither.
 
-Run the install command again to add an interface. With no owner option the installer keeps the owner a machine has, and where both hold an installation it works on its own folders. It cannot yet move an installation between the two: `--mise` on a machine its own folders hold, `--no-mise` on a machine mise holds, and `--mise` where one mise tool holds the older combined package each stop with a message and change nothing.
+Run the install command again to add an interface. With no owner option the installer keeps the owner a machine has, and where both hold an installation it works on its own folders. Naming the other owner [moves the installation](#moving-between-owners).
 
 mise knows each release by its date, the tag without the channel, and unpacks each package it installs into a folder of that name:
 
@@ -193,6 +193,8 @@ Lithium and the installer run mise from your home directory, so that it reads yo
 
 Checking contacts GitHub as it does for the install script: `github.com` for the `components` file of the newest release and of each release an installed package came from, and on Dev `api.github.com` first for the list of releases. Installing has mise ask `api.github.com` for the release and its attestations and download the archive from GitHub. By default mise would first send the repository's name to its own version service, so Lithium and the installer turn that service off for each install they ask for, with `MISE_USE_VERSIONS_HOST=false`. Every other run of mise, to write the configuration, to remove a tool or to clean up, is offline. Your own `mise install` and `mise upgrade` follow your mise settings, with the `versions_host_exclude` line above.
 
+mise may also ask its own project, `mise.jdx.dev`, whether a newer mise is out, and tell you when one is. That request is mise's own and names nothing of Lithium's. Lithium and the installer ask mise to leave it out of each run they make, with `MISE_DISABLE_UPDATE_WARNING=1`, and change no setting of yours, so your own runs of mise may still make it.
+
 #### Changing channel
 
 The channel is the one the installed daemon was built for: a version with `-build.` is a Dev build. Settings shows it and declines to change it. To change it, run the install command again with `--stable` or `--dev`, or choose the channel on the menu's first page, which the menu shows on every machine mise holds.
@@ -200,6 +202,40 @@ The channel is the one the installed daemon was built for: a version with `-buil
 The installer then declares every tool on the new channel and has mise install that channel's newest release of every package at once. It does so only where that release comes after what is installed, in two ways. Each package must be an update by the rules of [upgrading](#upgrading), a newer version that includes the installed work, so returning to Stable waits for a build that includes the installed Dev work. The release must also be later by date, because both channels share mise's dates and `latest` leads to the highest one installed. Otherwise the installer stops, names the release and changes nothing. Run it again once the channel has a later release, or run `lithiumd uninstall` and install again on the other channel, which keeps your conversations and settings. If the change fails part-way, the installer puts the declaration back on the channel it was on.
 
 A running daemon keeps its version until it restarts. **Settings > Updates** and `lithium update` then offer the restart as they do after any daemon update.
+
+### Moving between owners
+
+Either the installer's own folders or mise hold an installation. Run the install command with `--mise` on a machine the installer's folders hold, or with `--no-mise` on a machine mise holds, and the installer moves it to the owner you named. In the menu, **Install with mise** is checked where mise holds the programs. Change it, and the review page says that the programs move and what the move ends.
+
+A move keeps the programs you have on the channel they are on, and takes none of them back to an older version. Your conversations, projects, settings and pairings are not touched. The steps come in this order:
+
+1. The installer asks the installed copy what removing it would take away and end, with `lithiumd uninstall --keep-service --dry-run`, and resolves the release to install from. It stops here where that release holds a package older than the one installed, and where the command asks for another channel: change the channel before the move or after it.
+2. It shows what the copy said, with the turns and terminals that stopping the daemon ends, and asks. Nothing changes unless you answer yes. Without a terminal it stops unless the command has `--migrate`, so that a setup command that always names an owner never moves a machine and ends its work by surprise.
+3. The new owner installs the programs as it does on a new machine. If that fails, the installer takes back what the new owner was given, and the installation is as it was.
+4. The earlier copy removes itself with `lithiumd uninstall --keep-service --yes`. It stops its daemon, removes its command links, launcher entry and programs, and leaves the login service's file.
+5. Where a login service's file is there, the new daemon takes it over with [`lithiumd service install --keep-settings`](#running-as-a-service). The service keeps the settings its file has and starts at login or not as it did. Where it does, the daemon starts again from the new copy, and where there was no service there is still none. The desktop app's launcher entry is written again for the new copy.
+
+Afterwards one owner holds every program and nothing of them is left with the other: no folder of versions and no command links, or no mise tool, alias or line in mise's configuration. At most one daemon runs, from the new copy. Where the login service does not start it, opening an interface does.
+
+If the earlier copy cannot remove itself, or the service cannot be taken over, the installer says what holds what and which command finishes the move, and stops. Running the same install command again finishes it too. A login service whose program has gone is taken over by any later run of the installer, which is also how an installation made after `lithiumd uninstall --keep-service` gets its service back.
+
+A copy from before `lithiumd uninstall --keep-service` cannot hand itself over. The installer says so and changes nothing. Update that copy first, then run the command again.
+
+#### From the older combined package
+
+Releases before the dated ones put every program in one package, installed by the old script or as one mise tool, `github:john-ezra/lithium`. Use the install command in the [dated release](https://github.com/john-ezra/lithium/releases) for your channel. Such a copy cannot say what its ending would end and cannot be asked to stop, so the installer moves it once to separate packages and does not stop its daemon. Conversations, worktrees, linked machines and preferences need no migration: keep the same user account and `LITHIUM_HOME`.
+
+Finish active turns and terminal work first, and close the interfaces. In the menu the installer recognizes the old installation when you add an interface, and asks before it moves anything. Without the menu, add `--migrate` to the command with the interfaces to keep, such as `sh -s -- --migrate --dev --tui`. The installer finds the mise tool by the `lithiumd` on your `PATH`.
+
+- **From the old script's installation.** The installer puts the separate packages in the same folders and keeps the interfaces and the login service you have. The running daemon keeps its version: run `lithiumd service restart` when ready, or quit the old daemon when it is idle and open an interface. To have mise hold the programs, run the command again with `--mise` afterwards, as `--mise` on a combined installation stops and says so.
+- **From the mise tool, staying with mise.** This is what happens with no owner option. The installer declares and installs the separate tools, then takes the combined tool's line out of mise's global configuration with `mise unuse`, so that its commands do not compete with the new ones. It leaves that tool's files, which a daemon may still be running from. A login service that starts the combined tool is taken over with `lithiumd service install --keep-settings`, which restarts the daemon where the service starts at login. Where the service's file cannot be read back, the installer says so and gives the command that writes it anew. It ends by saying how many versions are left, how much space they take and the command that removes them, `mise uninstall --all github:john-ezra/lithium`.
+- **From the mise tool to the installer's folders**, with `--no-mise`. The installer puts the separate packages in its own folders and leaves everything of mise's as it is. Check each new command by its full path, such as `~/.local/bin/lithiumd --version`. Run `~/.local/bin/lithiumd service install --keep-settings` to have a login service start the new copy with the settings it has. Then take the combined tool's line out of mise's configuration, open a new shell and confirm the new path with `command -v lithiumd`.
+
+Afterwards, check that the interface opens your threads, that your other machines still connect and that startup at login is as you left it.
+
+#### Versions the combined tool left with mise
+
+A machine that has moved off the combined tool still has its versions in mise's data, under `installs/github-john-ezra-lithium`. When the installer runs with mise as the owner, it looks for such versions that mise's configuration does not select and that neither `lithiumd` on your `PATH` nor the login service leads into. It says how many there are and how much space they take, and asks whether to remove them. The default is no. Without a terminal it prints the command instead, `mise uninstall --all github:john-ezra/lithium`. Nothing else of mise's is touched.
 
 ### Windows
 
@@ -281,7 +317,7 @@ All of this passes through one file, `userdata/left-<process id>.json`, which on
 - the desktop launcher entry
 - the installed programs in `~/.lithium/versions`, with any unfinished install beside them
 
-Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads.
+Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads. The command prints the one to use. For a Dev installation that is the command of the dated release it came from, which pins the script and the packages to the same release, and where mise holds the programs it ends with `--mise`.
 
 When a daemon is running from the installation, the command first names the active turns and terminals that stopping it ends, as an update's restart does. On yes it stops that daemon, whether the login service, an interface or you started it, and only then removes anything. If new work starts while you decide, the daemon keeps running and nothing is removed. Run the command from a terminal of your own. In a thread's terminal or through an agent it ends with the daemon, having removed nothing. Run it again to finish.
 

@@ -40,7 +40,7 @@ projects, settings, pairings and worktrees are kept.
 Stopping the daemon ends running turns and processes in thread terminals.
 Removing one interface leaves the daemon and its work running.";
 
-const INSTALL: &str = "curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh";
+const SCRIPTS: &str = "https://raw.githubusercontent.com/john-ezra/lithium";
 
 const ANSWERED_WITHIN: Duration = Duration::from_secs(10);
 
@@ -145,8 +145,7 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
             home.display()
         );
     }
-    let option = installer.option().map(|option| format!(" -s -- {option}")).unwrap_or_default();
-    println!("To install Lithium again: {INSTALL}{option}");
+    println!("To install Lithium again: {}", install_command(installer));
     listed.say_left();
     match &running {
         Listening::Here(daemon) => daemon.say_work(),
@@ -180,6 +179,19 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     installer.remove_programs()?;
     println!("Lithium is uninstalled.");
     Ok(())
+}
+
+/// The command that installs Lithium again with the owner this installation has. A Dev installation names the
+/// collection it came from, for the script and the packages alike, as a Dev release's notes do: the default script
+/// installs Stable, and may be older than the collection.
+fn install_command(installer: &Installer) -> String {
+    let option = installer.option().map(|option| format!(" -s -- {option}")).unwrap_or_default();
+    match installer.collection() {
+        Ok(Some(tag)) if tag.starts_with("dev-") => {
+            format!("curl -fsSL {SCRIPTS}/{tag}/install.sh | LITHIUM_RELEASE_TAG={tag} sh{option}")
+        }
+        _ => format!("curl -fsSL {SCRIPTS}/main/install.sh | sh{option}"),
+    }
 }
 
 fn remove_interface(installer: &Installer, interface: Interface, options: &Options) -> Result<(), String> {

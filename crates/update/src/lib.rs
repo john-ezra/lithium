@@ -198,6 +198,7 @@ impl Installer {
                 let mut command = Command::new(mise);
                 // Asking mise's version service would send it the repository's name, where GitHub answers the same.
                 command.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s").env("MISE_USE_VERSIONS_HOST", "false");
+                command.env(mise::NO_NEWER_MISE.0, mise::NO_NEWER_MISE.1);
                 if let Some(version) = target {
                     command.arg("install").arg(format!("{tool}@{version}")).env("MISE_PRERELEASES", "1");
                 } else {
@@ -335,7 +336,7 @@ fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, Str
         _ => format!("cannot run mise: {error}"),
     };
     let mut list = Command::new(mise);
-    list.args(["ls", "--installed", "--json"]);
+    list.args(["ls", "--installed", "--json"]).env(mise::NO_NEWER_MISE.0, mise::NO_NEWER_MISE.1);
     // Where it reads the user's own settings and no project's, which may be one mise is not to trust.
     if let Some(home) = lithium_protocol::home().filter(|home| home.is_dir()) {
         list.current_dir(home);

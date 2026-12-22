@@ -9,7 +9,7 @@ use lithium_protocol::machines::{Channel, PackageVersion};
 use lithium_testing::TestFolder;
 use lithium_update::{Installer, SCRIPT};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Stands in for mise beside its folders. It installs a package as mise does, a folder named for the release's date
@@ -37,6 +37,7 @@ static ALONE: Mutex<()> = Mutex::new(());
 struct Mise {
     folder: TestFolder,
     program: PathBuf,
+    platform: &'static str,
     _alone: MutexGuard<'static, ()>,
 }
 
@@ -67,7 +68,7 @@ impl Mise {
         );
         std::fs::write(folder.path().join(SCRIPT), script).unwrap();
         let program = lithium_testing::program(folder.path(), "mise", MISE);
-        Some(Self { folder, program, _alone: alone })
+        Some(Self { folder, program, platform, _alone: alone })
     }
 
     fn install(&self, package: &str) {
@@ -122,4 +123,34 @@ fn cleanup_removes_nothing_where_mise_would_remove_a_version_in_use() {
     assert!(installer.remove_unused(false).is_empty());
     let asked = std::fs::read_to_string(&pruned).expect("mise was not asked to remove the earlier version");
     assert_eq!(asked, "prune --yes --tools lithiumd\n", "mise was asked for more than Lithium's own tools");
+}
+
+#[test]
+fn a_move_takes_no_program_back_to_an_older_version() {
+    let Some(mise) = Mise::new("mise-move-older") else { return };
+    let folder = mise.folder.path();
+    // The installer's own folders hold a daemon newer than the one in the release this run is to install from.
+    let set = folder.join("lithium/versions/set-1");
+    std::fs::create_dir_all(&set).unwrap();
+    let row = format!("lithiumd 0.30.2 1 1 {} {} 3\n", mise.platform, "0".repeat(64));
+    std::fs::write(set.join("components"), format!("stable stable-2026-12-23.1\n{row}")).unwrap();
+    std::os::unix::fs::symlink("set-1", folder.join("lithium/versions/current")).unwrap();
+
+    let moved = Command::new("sh")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"))
+        .args(["--mise", "--migrate"])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", folder.display()))
+        .env("HOME", folder)
+        .env("LITHIUM_HOME", folder.join("lithium"))
+        .env("MISE_DATA_DIR", folder)
+        .env("LITHIUM_RELEASE_BASE_URL", format!("file://{}", folder.join("release").display()))
+        .env("LITHIUM_RELEASE_TAG", "stable-2026-12-22.1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let said = String::from_utf8_lossy(&moved.stderr);
+    assert!(!moved.status.success() && said.contains("older than the installed 0.30.2"), "{said}");
+    assert!(!folder.join("installs").exists(), "mise was given a program though the move was refused");
 }
