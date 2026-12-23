@@ -7,6 +7,7 @@ mod branches;
 pub(crate) mod checkout;
 mod checkpoint;
 pub(crate) mod diff;
+mod placeholder;
 pub(crate) mod private_files;
 mod upstream;
 
@@ -290,7 +291,7 @@ impl Git {
                 Some(("true", top)) => WorkTree::Inside(top.strip_suffix('\n').unwrap_or(top).to_owned()),
                 _ => WorkTree::Outside,
             },
-            Err(why) if why == NOT_INSTALLED => WorkTree::Outside,
+            Err(why) if [NOT_INSTALLED, placeholder::NOT_INSTALLED].contains(&why.as_str()) => WorkTree::Outside,
             Err(_) => WorkTree::Unsaid,
         }
     }
@@ -553,6 +554,9 @@ impl Git {
         given: &[(&str, &OsStr)],
         input: Option<std::fs::File>,
     ) -> Result<CapturedOutput, String> {
+        if let Some(why) = self.only_placeholder(folder, purpose) {
+            return Err(why.to_owned());
+        }
         let groups = if matches!(purpose, Purpose::Undo) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
@@ -616,10 +620,30 @@ impl Git {
 
     /// Run at once as the daemon starts, without a read's limit: Git reads only the directory's settings.
     pub(crate) fn recorded_top(&self, directory: &Path) -> Option<PathBuf> {
+        if self.only_placeholder(directory, Purpose::Read).is_some() {
+            return None;
+        }
         let mut command = self.command(directory, Purpose::Read, ["rev-parse", "--show-toplevel"]);
         let read = command.as_std_mut().output().ok().filter(|read| read.status.success())?;
         let top = String::from_utf8(read.stdout).ok()?;
         top.strip_suffix('\n').filter(|top| !top.is_empty()).map(PathBuf::from)
+    }
+
+    /// Why no `git` is to be started: only Apple's placeholder is there to run. Git is needed where a repository is,
+    /// and for what the user asked that starts outside one, which is to clone. There macOS is left to offer the tools.
+    fn only_placeholder(&self, folder: &Path, purpose: Purpose) -> Option<&'static str> {
+        let path = match &self.environment {
+            Some(environment) => environment.iter().find(|(name, _)| name == "PATH").map(|(_, path)| path.clone()),
+            None => std::env::var_os("PATH"),
+        };
+        if !placeholder::stands_alone(path.as_deref()) {
+            return None;
+        }
+        // Git finds a repository by the `.git` in the folder or above it.
+        if matches!(purpose, Purpose::Reach) || folder.ancestors().any(|above| above.join(".git").exists()) {
+            placeholder::offer();
+        }
+        Some(placeholder::NOT_INSTALLED)
     }
 
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
