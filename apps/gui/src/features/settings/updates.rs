@@ -28,7 +28,7 @@ impl From<Manage> for super::Act {
 impl Act {
     pub fn does(self) -> &'static str {
         match self {
-            Act::Manage(_) => "choose",
+            Act::Manage(action) => action.verb(),
             Act::StartupChecks => "toggle",
         }
     }
@@ -102,6 +102,14 @@ impl Updates {
     pub fn lines(&self, cx: &App) -> Vec<Line> {
         let startup = (super::Act::Updates(Act::StartupChecks), preferences::checks_updates_on_startup(cx));
         self.model.lines(&DesktopFit, false, startup)
+    }
+
+    pub fn detail_title(&self) -> Option<String> {
+        self.model.detail_title().map(|name| crate::look::one_line(&name))
+    }
+
+    pub fn back(&mut self) -> Option<Manage> {
+        self.model.back()
     }
 
     /// Whether the rules asked for the app to be replaced with the one installed here, once.
